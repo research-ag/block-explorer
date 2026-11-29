@@ -6,7 +6,7 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `c69e7e0` (PR #15) plus `sha2` 0.3.3 → 0.3.4 in mops.toml (branch `sha2-0.3.4`) |
+| commit | `81e630b568080c8d5ec6663c3f49783d4a2fa13e` (`81e630b`, PR #18) |
 | date | 2026-11-26 |
 | canister upgraded | block_explorer only (header_fetcher and frontend unchanged) |
 | module hash | `0x94af1ad5e93e54a7b9db4bf28923ed389c0c51570c5ef151fa6ef5e66eb51811` |
