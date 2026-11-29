@@ -27,9 +27,10 @@ import Sha256 "mo:sha2/Sha256";
 
 import Header "mo:btc/Header";
 import Chain "../src/block_explorer/Chain";
-import Bitcoin "mo:mmr/Bitcoin";
-import Prove "mo:mmr/Prove";
+import Bitcoin "mo:merkle/Bitcoin";
+import MerkleTree "mo:merkle/MerkleTree";
 import HeaderValue "../src/block_explorer/HeaderValue";
+import Migration "../src/block_explorer/Migration";
 
 // --- Test harness ---------------------------------------------------------
 
@@ -854,7 +855,7 @@ func slice(a : [Blob], lo : Nat, hi : Nat) : [Blob] = Array.tabulate<Blob>(hi - 
 
 // The proof for a chunk of `txids` that ends at leaf m: the peaks to the
 // right of leaf m - 1, lowest first (empty for m = n).
-func proofFor(txids : [Blob], m : Nat) : [Blob] = Prove.rightPeaks(Bitcoin.levels(txids), m);
+func proofFor(txids : [Blob], m : Nat) : [Blob] = MerkleTree.rightPeaks(Bitcoin.merkleTree(txids), m);
 
 // Upload a chunk [lo, hi) of `b` with the proof for the leaves after it; the
 // coinbase goes with the chunk at offset 0.
@@ -888,6 +889,48 @@ func chainWithBlock1(b : Body) : (Chain.State, Blob) {
   let h1 = mkHeaderM(g.hash, EASY_BITS, 1, 1, b.root);
   ignore push(c, h1);
   (c, hashOf(h1));
+};
+
+// The state as the deployed build (mmr 8cbebae) kept it: the verifier's
+// tree as `chunkTree`, and an upload's verifier inside its BodyChunks (made by
+// Bitcoin.verifierOn on that same tree). For the migration test.
+func toOld(c : Chain.State) : Migration.OldState {
+  let v = c.chunkVerifier;
+  let tree : Migration.OldPeaks = { hasher = v.tree.hasher; double = v.tree.double; var count = v.tree.count };
+  {
+    headerTrie = c.headerTrie;
+    txTrie = c.txTrie;
+    forks = c.forks;
+    uploaders = c.uploaders;
+    reorgLog = c.reorgLog;
+    coinbasesRegion = c.coinbasesRegion;
+    var coinbasesRegionSize = c.coinbasesRegionSize;
+    var coinbaseBackfillCursor = c.coinbaseBackfillCursor;
+    var tipWork = c.tipWork;
+    var bodiesNextHeight = c.bodiesNextHeight;
+    var bodyChunks = switch (c.bodyChunks) {
+      case (?p) ?{
+        hash = p.hash;
+        height = p.height;
+        firstTxIndex = p.firstTxIndex;
+        coinbase = p.coinbase;
+        verifier = {
+          root = v.root;
+          tree;
+          backup = null;
+          fill = #copy;
+          checked = true;
+          var done = v.state == #done;
+          var failed = v.state == #failed;
+        };
+      };
+      case null null;
+    };
+    chunkTree = tree;
+    var recentTimes = c.recentTimes;
+    var workMemo = c.workMemo;
+    var initialized = c.initialized;
+  };
 };
 
 // Coinbase + 6 more txids.
@@ -1067,7 +1110,34 @@ suite(
           case (#ok ok) assert ok.complete and ok.offset == 2;
           case _ assert false;
         };
-        assert c.chunkTree.hasher.size() == 22;
+        assert c.chunkVerifier.tree.hasher.size() == 22;
+      },
+    );
+
+    test(
+      "the migration carries an upload in progress over to the new verifier",
+      func() {
+        let b = body7();
+        let (c, h) = chainWithBlock1(b);
+        switch (chunk(c, h, b, 0, 3)) { case (#ok _) {}; case _ assert false };
+        let m = Migration.run({ chain = toOld(c) }).chain;
+        assert tipIs(m, 1, 3);
+        assert m.chunkVerifier.tree.hasher.size() == 22 and m.chunkVerifier.state == #running;
+        switch (chunk(m, h, b, 3, 7)) {
+          case (#ok ok) assert ok.complete and ok.offset == 7 and ok.first_tx_index == 1;
+          case _ assert false;
+        };
+        assert tipIs(m, 2, 0);
+        assert m.blockTxids(h, 0, 10) == b.txids;
+        // Without an upload in progress, the next block starts from a reset.
+        let m2 = Migration.run({ chain = toOld(m) }).chain;
+        assert m2.bodyChunks == null;
+        let b2 = body(20, [txid(21), txid(22), txid(23)]);
+        let h2 = mkHeaderM(h, EASY_BITS, 2, 2, b2.root);
+        ignore push(m2, h2);
+        switch (chunk(m2, hashOf(h2), b2, 0, 2)) { case (#ok ok) assert not ok.complete; case _ assert false };
+        switch (chunk(m2, hashOf(h2), b2, 2, 4)) { case (#ok ok) assert ok.complete; case _ assert false };
+        assert m2.blockTxids(hashOf(h2), 0, 10) == b2.txids;
       },
     );
 

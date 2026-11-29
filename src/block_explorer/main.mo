@@ -38,7 +38,12 @@ import HeaderValue "HeaderValue";
 import Headers "Headers";
 import Chain "Chain";
 import Esplora "Esplora";
+import Migration "Migration";
 
+// One-off migration to merkle (mmr's initial-package head): the chunk tree
+// and its verifier changed shape (see Migration.mo). Remove with
+// Migration.mo after the upgrade has run on mainnet.
+(with migration = Migration.run)
 actor BlockExplorer {
 
   // ---------------------------------------------------------------------
@@ -86,7 +91,7 @@ actor BlockExplorer {
   transient let pushBodyInsnsExit = tracker.newGauge("push_body_insns_exit", [], []);
 
   // The same three counters for push_body_chunk, the middle one across the
-  // chunk's verifyChunk (its Merkle work; with an empty proof a full root
+  // chunk's Chunks.advance (its Merkle work; with an empty proof a full root
   // check, comparable with push_body_insns_merkle). Exit minus entry minus
   // verify is then mostly the txid trie inserts. Plus the chunk's txid
   // count, to read the counters per txid.
@@ -345,7 +350,7 @@ actor BlockExplorer {
   // Chunked upload of the canonical body at the txid tip (see txid_tip):
   // the block's txids in order, each chunk verified on arrival against the
   // header's Merkle root with `proof`, the proof for the leaves after the
-  // chunk (mmr's Prove.rightPeaks; empty for the last chunk).
+  // chunk (merkle's MerkleTree.rightPeaks; empty for the last chunk).
   // `start` is #coinbase_tx (the raw witness-stripped coinbase) for the
   // first chunk, which starts at offset 0, and #offset (> 0, the txid tip's
   // offset) for every later chunk. A whole body in one chunk with an empty
@@ -366,7 +371,7 @@ actor BlockExplorer {
   };
 
   // Closure for Chain.pushBodyChunkWithObserver: the instruction delta across
-  // verifyChunk (see onMerkleInsns).
+  // Chunks.advance (see onMerkleInsns).
   func onVerifyInsns(delta : Nat64) { pushBodyChunkInsnsVerify.update(delta.toNat()) };
 
   // Batched upload; processes entries in order, stopping at the first

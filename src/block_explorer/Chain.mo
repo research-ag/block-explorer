@@ -46,9 +46,8 @@ import Prim "mo:⛔";
 import Sha256 "mo:sha2/Sha256";
 import StableTrie "mo:stable-trie/Enumeration";
 
-import Bitcoin "mo:mmr/Bitcoin";
-import Chunks "mo:mmr/Chunks";
-import Peaks "mo:mmr/Peaks";
+import Bitcoin "mo:merkle/Bitcoin";
+import Chunks "mo:merkle/Chunks";
 
 import ForkStore "mo:heaviest-chain/ForkStore";
 import Reorg "mo:heaviest-chain/Reorg";
@@ -165,8 +164,8 @@ module {
   };
 
   // A canonical block body arriving in chunks (push_body_chunk), verified
-  // chunk by chunk with mmr's Chunks, on State.chunkTree and without a
-  // backup (Bitcoin.verifierOn). At most one exists, and it is always for the
+  // chunk by chunk by State.chunkVerifier (merkle's Chunks), which is reset
+  // for it on the first chunk. At most one exists, and it is always for the
   // canonical block at `bodiesNextHeight`. The accepted txids are already in
   // `txTrie`, from `firstTxIndex` on (and F is written into the block's
   // HeaderValue on the first chunk); `bodiesNextHeight` advances, and the
@@ -178,7 +177,6 @@ module {
     height : Nat;
     firstTxIndex : Nat;
     coinbase : Blob; // raw witness-stripped coinbase from the first chunk
-    verifier : Chunks.Verifier;
   };
 
   public type BodyChunkOk = {
@@ -230,10 +228,11 @@ module {
     // A chunked upload of the body at `bodiesNextHeight`, if one is in
     // progress. See BodyChunks.
     var bodyChunks : ?BodyChunks;
-    // The tree of the chunk verifier, allocated once and used by the
-    // upload of block after block (Bitcoin.verifierOn); at most one upload is
-    // in progress at a time. See newChunkTree.
-    chunkTree : Peaks.Peaks;
+    // The chunk verifier, allocated once and reset for the upload of block
+    // after block; at most one upload is in progress at a time. Between
+    // uploads (bodyChunks == null) its root and state mean nothing. See
+    // newChunkVerifier.
+    chunkVerifier : Chunks.Verifier;
     // Timestamps of the canonical tip and its ancestors, newest first, at
     // most MTP_WINDOW (11) entries — the median-time-past context. Kept in
     // sync on every canonical append / reorg so the per-push MTP check never
@@ -315,7 +314,7 @@ module {
     var tipWork = 0;
     var bodiesNextHeight = 0;
     var bodyChunks = null;
-    chunkTree = newChunkTree();
+    chunkVerifier = newChunkVerifier();
     var recentTimes = [];
     var workMemo = { bits = 0 : Nat32; target = 0; work = 0 };
     var initialized = false;
@@ -1487,9 +1486,9 @@ module {
   //
   // A canonical body may also arrive in chunks, in order, each verified on
   // arrival against the header's Merkle root with the uploader's proof for
-  // the leaves still to come: mmr's Chunks, on one tree kept across blocks
-  // and without a backup (Bitcoin.verifierOn), with the proofs of mmr's
-  // Prove.rightPeaks. The
+  // the leaves still to come: merkle's Chunks, one verifier kept across
+  // blocks and reset for each (State.chunkVerifier), with the proofs of
+  // merkle's MerkleTree.rightPeaks. The
   // first chunk carries the raw coinbase, which pins txids[0] to a real
   // transaction and with it the depth of the tree; later chunks carry none.
   // A chunk with an empty proof is the last one, and only then is the
@@ -1506,15 +1505,20 @@ module {
   // units).
   let CHUNK_MAX_DEPTH : Nat = 20;
 
-  // The tree of State.chunkTree: CHUNK_MAX_DEPTH + 2 hashers (22), double
-  // SHA-256. Its verifiers take proofs of at most CHUNK_MAX_DEPTH peaks.
-  public func newChunkTree() : Peaks.Peaks = Peaks.withDepth(CHUNK_MAX_DEPTH, true);
+  // State.chunkVerifier: Bitcoin's rules (double SHA-256, an odd last node
+  // paired with itself, equal siblings rejected) on a tree of
+  // CHUNK_MAX_DEPTH + 2 hashers (22), taking proofs of at most
+  // CHUNK_MAX_DEPTH peaks. A verifier needs a root from the start, so it
+  // gets a placeholder; every upload resets it to its block's root.
+  public func newChunkVerifier() : Chunks.Verifier = Bitcoin.verifier(NO_ROOT, CHUNK_MAX_DEPTH);
+
+  let NO_ROOT : Blob = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00";
 
   public func txidTip(self : State) : TxidTip {
     {
       height = self.bodiesNextHeight;
       offset = switch (self.bodyChunks) {
-        case (?p) p.verifier.count().toNat();
+        case (?_) self.chunkVerifier.count().toNat();
         case null 0;
       };
     };
@@ -1555,14 +1559,14 @@ module {
     );
     switch (self.bodyChunks, start) {
       case (?p, #offset o) {
-        let tip = p.verifier.count().toNat();
+        let tip = self.chunkVerifier.count().toNat();
         if (o != tip) return mismatch(o, tip);
         // Invariant: an upload in progress is for the canonical block at
         // bodiesNextHeight, which is `b`.
         if (p.hash != b.hash) Runtime.trap("pushBodyChunk: upload in progress is for another block");
         #ok((b, ?p));
       };
-      case (?p, #coinbase_tx _) mismatch(0, p.verifier.count().toNat());
+      case (?_, #coinbase_tx _) mismatch(0, self.chunkVerifier.count().toNat());
       case (null, #offset o) mismatch(o, 0);
       case (null, #coinbase_tx cb) {
         // Depth-of-tree binding, as in pushBody: a coinbase longer than 64
@@ -1580,8 +1584,9 @@ module {
   // Accept the next chunk of the canonical body at the body tip: the txids
   // from the txid tip's offset on, named by `start` (the coinbase for the
   // first chunk, the offset for later ones). `proof` is
-  // the proof for the leaves after the chunk (mmr's
-  // Prove.rightPeaks(Bitcoin.levels(txids), m) for a chunk ending at leaf m); empty for the last chunk. A chunk that
+  // the proof for the leaves after the chunk (merkle's
+  // MerkleTree.rightPeaks(Bitcoin.merkleTree(txids), m) for a chunk ending at
+  // leaf m); empty for the last chunk. A chunk that
   // fails a check before the verification returns #err; one that does not
   // verify TRAPS (see verifyBodyChunk). Either way the upload stays as it was.
   // Wrapper without the measurement side-channel (tests and anywhere else);
@@ -1595,7 +1600,7 @@ module {
   ) : Result.Result<BodyChunkOk, Text> = pushBodyChunkWithObserver(self, blockHashInternal, start, txids, proof, null);
 
   // `onVerifyInsns` is an optional observer that gets the Wasm instruction
-  // delta across `verifyChunk` (the chunk's Merkle work: hashing its leaves
+  // delta across `Chunks.advance` (the chunk's Merkle work: hashing its leaves
   // and closing the tree with the proof; with an empty proof a full root
   // check, the counterpart of pushBody's `onMerkleInsns`). Not called on the
   // checks that return before it; for a chunk that does not verify it is
@@ -1625,11 +1630,11 @@ module {
     if (not isCompressedBodyHeight(b.height)) {
       let hv = encodeHeight(b.height);
       for (t in txids.values()) ignore self.txTrie.add(t, hv);
-      if (self.txTrie.size() != p.firstTxIndex + p.verifier.count().toNat()) {
+      if (self.txTrie.size() != p.firstTxIndex + self.chunkVerifier.count().toNat()) {
         Runtime.trap("pushBodyChunk: unexpected duplicate txid at height " # debug_show b.height);
       };
     };
-    let complete = p.verifier.complete();
+    let complete = self.chunkVerifier.complete();
     if (complete) {
       // Same gated coinbase storage as pushBody.
       if (b.height == self.coinbaseBackfillCursor) {
@@ -1640,7 +1645,7 @@ module {
     };
     #ok({
       height = b.height;
-      offset = p.verifier.count().toNat();
+      offset = self.chunkVerifier.count().toNat();
       complete;
       first_tx_index = p.firstTxIndex;
     });
@@ -1650,22 +1655,23 @@ module {
   // inspect mirror: checkBodyChunk (the block, the start against the txid tip
   // and, for the first chunk, the coinbase: dSHA == txids[0], > 64 bytes),
   // then the chunk and its proof against the header's root with
-  // Chunks.verifyChunk, its equal-sibling checks included (which also reject
+  // Chunks.advance, its equal-sibling checks included (which also reject
   // a mutated block, CVE-2012-2459, where the duplicated tail meets its
   // original).
   //
-  // It writes nothing: no stable structure and no field of State. It returns
-  // the upload the chunk belongs to (for the first chunk a new one, not yet
-  // stored) and whether the chunk is its first. Its verifier is the one
-  // thing that changes: a chunk that verifies advances it.
+  // It writes no stable structure and no field of State but one, the chunk
+  // verifier: the first chunk resets it to the block's root, and a chunk
+  // that verifies advances it. It returns the upload the chunk belongs to
+  // (for the first chunk a new one, not yet stored) and whether the chunk is
+  // its first.
   //
   // A chunk that does not verify TRAPS: the verifier keeps no backup of the
-  // peaks, so it is left broken (Chunks.broken), and the trap rolls that back
-  // with the rest of the call (in inspect: rejects the message). The checks
-  // of checkBodyChunk, which come before the verifier is touched, return
-  // #err as before.
+  // peaks, so it is left failed (Chunks.broken), and the trap rolls that
+  // back with the rest of the call (in inspect: rejects the message). The
+  // checks of checkBodyChunk, which come before the verifier is touched,
+  // return #err as before.
   //
-  // `onVerifyInsns` gets the instruction delta across verifyChunk (see
+  // `onVerifyInsns` gets the instruction delta across Chunks.advance (see
   // pushBodyChunkWithObserver). The performance counter is read only with an
   // observer: it traps in wasi test mode.
   func verifyBodyChunk(
@@ -1687,24 +1693,23 @@ module {
           case (#coinbase_tx cb) cb;
           case (#offset _) Runtime.trap("pushBodyChunk: first chunk without coinbase");
         };
+        // No upload is in progress, so nothing else uses the verifier.
+        self.chunkVerifier.reset(HeaderValue.merkleOf(b.value));
         {
           hash = b.hash;
           height = b.height;
           firstTxIndex = self.txTrie.size();
           coinbase = cb;
-          // On the tree: no upload is in progress, so nothing else uses
-          // it. Bitcoin's rules: double SHA-256, an odd last node paired
-          // with itself, equal siblings rejected.
-          verifier = Bitcoin.verifierOn(HeaderValue.merkleOf(b.value), self.chunkTree);
         };
       };
     };
-    let isFirst = p.verifier.count() == 0;
+    let v = self.chunkVerifier;
+    let isFirst = v.count() == 0;
     let verified = switch (onVerifyInsns) {
-      case null p.verifier.verifyChunk(txids, proof);
+      case null v.advance(txids, proof);
       case (?f) {
         let v0 = Prim.performanceCounter(0);
-        let ok = p.verifier.verifyChunk(txids, proof);
+        let ok = v.advance(txids, proof);
         f(Prim.performanceCounter(0) - v0);
         ok;
       };
