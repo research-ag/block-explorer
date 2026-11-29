@@ -1,4 +1,4 @@
-// Inline actor migration to merkle (mmr's initial-package, b2326f1).
+// Inline actor migration to merkle (mmr's initial-package, 74fe77f) and sha2 0.4.
 //
 // The package changed the stored shapes of its tree and its chunk verifier:
 //   - `Peaks.Peaks {hasher; double; var count}` became
@@ -11,6 +11,8 @@
 //     tree for every upload, is gone. The explorer now keeps one verifier
 //     (`chain.chunkVerifier`, replacing `chain.chunkTree`) and resets it for
 //     each upload, so `BodyChunks` no longer holds a verifier.
+//   - sha2 0.4, which merkle now builds on, changed the SHA-256 hasher state
+//     the trees are made of from 16 Nat16 words to 8 Nat32 words.
 //
 // Nothing of the old verifiers is kept: between uploads they hold nothing
 // worth keeping, and the new verifier starts idle. An upload in progress
@@ -34,7 +36,6 @@
 import List "mo:core/List";
 import Runtime "mo:core/Runtime";
 
-import Hasher "mo:sha2/Hasher/Sha256";
 import ForkStore "mo:heaviest-chain/ForkStore";
 import StableTrie "mo:stable-trie/Enumeration";
 
@@ -44,10 +45,14 @@ import Uploaders "Uploaders";
 
 module {
 
-  // --- OLD stable shapes (mmr 8cbebae), inline: the package no longer has them ---
+  // --- OLD stable shapes (mmr 8cbebae, sha2 0.3.4), inline: the packages no
+  // longer have them ---
+
+  // sha2 0.3's SHA-256 hasher state, 16 Nat16 words (0.4 has 8 Nat32 words).
+  public type OldHasher = [var Nat16];
 
   public type OldPeaks = {
-    hasher : [var Hasher.Hasher];
+    hasher : [var OldHasher];
     double : Bool;
     var count : Nat64;
   };

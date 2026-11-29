@@ -892,12 +892,15 @@ func chainWithBlock1(b : Body) : (Chain.State, Blob) {
   (c, hashOf(h1));
 };
 
-// The state as the deployed build (mmr 8cbebae) kept it: the verifier's
-// tree as `chunkTree`, and an upload's verifier inside its BodyChunks (made by
-// Bitcoin.verifierOn on that same tree). For the migration test.
+// The state as the deployed build (mmr 8cbebae, sha2 0.3.4) kept it: the
+// verifier's tree as `chunkTree`, and an upload's verifier inside its
+// BodyChunks (made by Bitcoin.verifierOn on that same tree). The tree's
+// hashers are sha2 0.3's (16 Nat16 words); what they hold does not matter, as
+// the migration drops them. For the migration test.
 func toOld(c : Chain.State) : Migration.OldState {
   let v = c.chunkVerifier;
-  let tree : Migration.OldPeaks = { hasher = v.tree.hasher; double = v.tree.double; var count = v.tree.count };
+  let hasher = VarArray.tabulate<Migration.OldHasher>(v.tree.hasher.size(), func _ = VarArray.repeat<Nat16>(0, 16));
+  let tree : Migration.OldPeaks = { hasher; double = v.tree.double; var count = v.tree.count };
   {
     headerTrie = c.headerTrie;
     txTrie = c.txTrie;

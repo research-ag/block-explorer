@@ -21,11 +21,11 @@ args = ["--max-stable-pages", "2097152"]
 
 [dependencies]
 core = "2.7.0"
-sha2 = "0.3.4"
+sha2 = "0.4.0"
 # Merkle trees as Merkle mountain ranges (Bitcoin roots, chunk verification).
 # Not on mops yet: the initial-package branch, pinned to a commit. The
 # package is now named merkle; its repository is still research-ag/mmr.
-merkle = "https://github.com/research-ag/mmr#initial-package@b2326f16f781ef2600d14c6a7e4aacb6ab56b0ae"
+merkle = "https://github.com/research-ag/mmr#initial-package@74fe77fda118cc8b12c0738d61e1f6fa6505ad1d"
 promtracker = "1.0.2"
 stable-trie = "0.2.0"
 enumeration = "0.3.1"
