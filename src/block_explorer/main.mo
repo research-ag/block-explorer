@@ -623,9 +623,10 @@ actor BlockExplorer {
   //                                    against the Merkle root (Chunks,
   //                                    equal-sibling checks included, so
   //                                    mutated bodies too). Unlike push_body
-  //                                    this fits: ~140M for a 5000-txid
-  //                                    chunk; chunks over ~7000 txids exceed
-  //                                    the budget and are rejected.
+  //                                    this fits: ~144M for an 8000-txid
+  //                                    chunk (the uploader's limit); chunks
+  //                                    over ~11000 txids exceed the budget
+  //                                    and are rejected.
   //   push_coinbases_backfill        — Chain.validatePushCoinbasesBackfillFirst.
   //   push_fork_coinbase             — Chain.validatePushForkCoinbase.
   //   set_cycles_per_call            — controller-only (match real check).

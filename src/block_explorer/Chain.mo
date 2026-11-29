@@ -1742,11 +1742,12 @@ module {
   // changes; called outside inspect (the tests), a passing check must not be
   // followed by pushBodyChunk on the same state.
   //
-  // Cost: about 25.5K instructions per txid for the verification (measured
-  // on mainnet, push_body_chunk_insns_verify), plus about 1.9K for decoding
-  // the arguments: a 5000-txid chunk takes about 140M of inspect's 200M, and
-  // a chunk of more than about 7000 txids runs out of the budget and is
-  // rejected at ingress.
+  // Cost: about 16.6K instructions per txid for the verification (measured
+  // on mainnet with sha2 0.4, push_body_chunk_insns_verify; 25.5K with sha2
+  // 0.3), plus about 1.3K for decoding the arguments: an 8000-txid chunk
+  // (the uploader's limit) takes about 144M of inspect's 200M, and a chunk
+  // of more than about 11000 txids runs out of the budget and is rejected at
+  // ingress.
   public func validatePushBodyChunk(
     self : State,
     blockHashInternal : Blob,
