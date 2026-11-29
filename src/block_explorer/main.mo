@@ -38,12 +38,7 @@ import HeaderValue "HeaderValue";
 import Headers "Headers";
 import Chain "Chain";
 import Esplora "Esplora";
-import Migration "Migration";
 
-// One-off migration to merkle (mmr's initial-package head): the chunk tree
-// and its verifier changed shape (see Migration.mo). Remove with
-// Migration.mo after the upgrade has run on mainnet.
-(with migration = Migration.run)
 actor BlockExplorer {
 
   // ---------------------------------------------------------------------

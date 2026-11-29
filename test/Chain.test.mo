@@ -28,10 +28,8 @@ import Sha256 "mo:sha2/Sha256";
 import Header "mo:btc/Header";
 import Chain "../src/block_explorer/Chain";
 import Bitcoin "mo:merkle/Bitcoin";
-import Chunks "mo:merkle/Chunks";
 import MerkleTree "mo:merkle/MerkleTree";
 import HeaderValue "../src/block_explorer/HeaderValue";
-import Migration "../src/block_explorer/Migration";
 
 // --- Test harness ---------------------------------------------------------
 
@@ -892,51 +890,6 @@ func chainWithBlock1(b : Body) : (Chain.State, Blob) {
   (c, hashOf(h1));
 };
 
-// The state as the deployed build (mmr 8cbebae, sha2 0.3.4) kept it: the
-// verifier's tree as `chunkTree`, and an upload's verifier inside its
-// BodyChunks (made by Bitcoin.verifierOn on that same tree). The tree's
-// hashers are sha2 0.3's (16 Nat16 words); what they hold does not matter, as
-// the migration drops them. For the migration test.
-func toOld(c : Chain.State) : Migration.OldState {
-  let v = c.chunkVerifier;
-  let hasher = VarArray.tabulate<Migration.OldHasher>(v.tree.hasher.size(), func _ = VarArray.repeat<Nat16>(0, 16));
-  let tree : Migration.OldPeaks = { hasher; double = v.tree.double; var count = v.tree.count };
-  {
-    headerTrie = c.headerTrie;
-    txTrie = c.txTrie;
-    forks = c.forks;
-    uploaders = c.uploaders;
-    reorgLog = c.reorgLog;
-    coinbasesRegion = c.coinbasesRegion;
-    var coinbasesRegionSize = c.coinbasesRegionSize;
-    var coinbaseBackfillCursor = c.coinbaseBackfillCursor;
-    var tipWork = c.tipWork;
-    var bodiesNextHeight = c.bodiesNextHeight;
-    var bodyChunks = switch (c.bodyChunks) {
-      case (?p) ?{
-        hash = p.hash;
-        height = p.height;
-        firstTxIndex = p.firstTxIndex;
-        coinbase = p.coinbase;
-        verifier = {
-          root = v.root;
-          tree;
-          backup = null;
-          fill = #copy;
-          checked = true;
-          var done = v.complete();
-          var failed = v.broken();
-        };
-      };
-      case null null;
-    };
-    chunkTree = tree;
-    var recentTimes = c.recentTimes;
-    var workMemo = c.workMemo;
-    var initialized = c.initialized;
-  };
-};
-
 // Coinbase + 6 more txids.
 func body7() : Body = body(1, [txid(2), txid(3), txid(4), txid(5), txid(6), txid(7)]);
 
@@ -1115,36 +1068,6 @@ suite(
           case _ assert false;
         };
         assert c.chunkVerifier.tree.hasher.size() == 22;
-      },
-    );
-
-    test(
-      "the migration refuses to run during an upload, and starts fresh after one",
-      func() {
-        let b = body7();
-        let (c, h) = chainWithBlock1(b);
-        assert Migration.blocker(toOld(c)) == null;
-        // During an upload the migration must not run: run traps, which
-        // rolls the upgrade back.
-        switch (chunk(c, h, b, 0, 3)) { case (#ok _) {}; case _ assert false };
-        assert Migration.blocker(toOld(c)) != null;
-        // Once the upload has completed it may run again.
-        switch (chunk(c, h, b, 3, 7)) {
-          case (#ok ok) assert ok.complete and ok.offset == 7 and ok.first_tx_index == 1;
-          case _ assert false;
-        };
-        assert Migration.blocker(toOld(c)) == null;
-        let m = Migration.run({ chain = toOld(c) }).chain;
-        assert m.bodyChunks == null and tipIs(m, 2, 0);
-        assert m.chunkVerifier.tree.hasher.size() == 22 and m.chunkVerifier.state == #idle;
-        assert m.blockTxids(h, 0, 10) == b.txids;
-        // The next block uploads in chunks on the fresh verifier.
-        let b2 = body(20, [txid(21), txid(22), txid(23)]);
-        let h2 = mkHeaderM(h, EASY_BITS, 2, 2, b2.root);
-        ignore push(m, h2);
-        switch (chunk(m, hashOf(h2), b2, 0, 2)) { case (#ok ok) assert not ok.complete; case _ assert false };
-        switch (chunk(m, hashOf(h2), b2, 2, 4)) { case (#ok ok) assert ok.complete; case _ assert false };
-        assert m.blockTxids(hashOf(h2), 0, 10) == b2.txids;
       },
     );
 
