@@ -21,7 +21,7 @@ args = ["--max-stable-pages", "2097152"]
 
 [dependencies]
 core = "2.7.0"
-sha2 = "0.3.3"
+sha2 = "0.3.4"
 # Merkle mountain ranges (Bitcoin tree, chunk verification). Not on mops yet:
 # the initial-package branch, pinned to a commit.
 mmr = "https://github.com/research-ag/mmr#initial-package@8cbebae7c5d89c7849e827212bc6e6b6a5da533f"
