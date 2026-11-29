@@ -6,19 +6,25 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `c69e7e0998e3563392ee48cbd075d3f7ba8d633f` (`c69e7e0`, PR #15) |
-| date | 2026-11-23 |
+| commit | `c69e7e0` (PR #15) plus `sha2` 0.3.3 → 0.3.4 in mops.toml (branch `sha2-0.3.4`) |
+| date | 2026-11-26 |
 | canister upgraded | block_explorer only (header_fetcher and frontend unchanged) |
-| module hash | `0xd6b7695ef491f975cb1a13a9566c7c2f75d7a438756ddab40f7c2f30e5f14126` |
-| moc | 2.2.4 (core 2.7.0) |
+| module hash | `0x94af1ad5e93e54a7b9db4bf28923ed389c0c51570c5ef151fa6ef5e66eb51811` |
+| moc | 2.2.4 (core 2.7.0, sha2 0.3.4) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
 
-> Stable layout is **unchanged** from the previous deploy (`32827e4`, the
-> same day, module hash `0x805832a1…03a9`). No migration ran, and
-> `block_explorer.most` differs only in no longer listing that deploy's
+> Stable layout is **unchanged** from the previous deploy (`c69e7e0`,
+> 2026-11-23, module hash `0xd6b7695e…4126`). sha2 0.3.4 only speeds up the
+> compressor's Ch and Maj; the `Hasher` is still `[var Nat16]`. No migration
+> ran, and `block_explorer.most` differs only in the hashed suffixes of the
+> `Hasher` and `State` type alias names; both are still `[var Nat16]`.
+>
+> Before that, `c69e7e0`'s stable layout was **unchanged** from the deploy
+> before it (`32827e4`, module hash `0x805832a1…03a9`). No migration ran, and
+> its `block_explorer.most` differed only in no longer listing that deploy's
 > migration input (`in chain : OldState`). That deploy ran a one-off
 > migration (`Migration.mo`, removed since): enumeration 0.3 changed its
 > tree's node layout, so the tree of `chain.uploaders.enum` was converted
@@ -41,7 +47,7 @@ every deploy (the git history of this directory is the deploy log).
 - `enumeration` 0.3.1: `uploaders.enum` persists as its `BlobEnumeration`.
   0.3.0 changed the tree's node layout (listed as "Breaking (stable type)"
   in its CHANGELOG) and needed a migration: check that before bumping it.
-- `sha2` 0.3.3: its `Hasher` (`[var Nat16]` of length 16) sits inside
+- `sha2` 0.3.4: its `Hasher` (`[var Nat16]` of length 16) sits inside
   `Peaks.Peaks`, so its representation is part of the stable layout too.
 - `heaviest-chain` (`./packages/heaviest-chain`): `forks` persists as its
   `ForkStore`.

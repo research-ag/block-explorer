@@ -33,7 +33,7 @@ type ForkBody__1064556805 =
   {coinbase : ?Blob; firstTxIndex : Nat; txids : [Blob]};
 type ForkStore__323451345<B> =
   {byHeight : Map__175655829<Nat, [Blob]>; byId : Map__175655829<Blob, B>};
-type Hasher__900105027 = State__681818436;
+type Hasher__636344478 = State__868962214;
 type Internal__1060388275<K, V> =
   {children : [var ?Node__1010487028<K, V>]; data : Data__1061330525<K, V>};
 type Leaf__8515789<K, V> = {data : Data__1061330525<K, V>};
@@ -62,7 +62,7 @@ type Nat__920180692 = Nat;
 type Node__1010487028<K, V> =
   {#internal : Internal__1060388275<K, V>; #leaf : Leaf__8515789<K, V>};
 type Peaks__270657632 =
-  {var count : Nat64; double : Bool; hasher : [var Hasher__900105027]};
+  {var count : Nat64; double : Bool; hasher : [var Hasher__636344478]};
 type Region__387902757 = Region;
 type Region__626854913 = Region__387902757;
 type ReorgEvent__808211227 =
@@ -111,7 +111,7 @@ type StableTrie__775205806 =
     value_size : Nat;
     zero_leaf : Blob
   };
-type State__681818436 = [var Nat16];
+type State__868962214 = [var Nat16];
 type Store__98599885 = Region__626854913;
 type Tree__772734212 = ?(Tree__772734212, Nat32, Tree__772734212);
 type Uploaders__952700464 =
