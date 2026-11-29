@@ -28,6 +28,7 @@ import Sha256 "mo:sha2/Sha256";
 import Header "mo:btc/Header";
 import Chain "../src/block_explorer/Chain";
 import Bitcoin "mo:merkle/Bitcoin";
+import Chunks "mo:merkle/Chunks";
 import MerkleTree "mo:merkle/MerkleTree";
 import HeaderValue "../src/block_explorer/HeaderValue";
 import Migration "../src/block_explorer/Migration";
@@ -920,8 +921,8 @@ func toOld(c : Chain.State) : Migration.OldState {
           backup = null;
           fill = #copy;
           checked = true;
-          var done = v.state == #done;
-          var failed = v.state == #failed;
+          var done = v.complete();
+          var failed = v.broken();
         };
       };
       case null null;
@@ -1115,29 +1116,32 @@ suite(
     );
 
     test(
-      "the migration carries an upload in progress over to the new verifier",
+      "the migration refuses to run during an upload, and starts fresh after one",
       func() {
         let b = body7();
         let (c, h) = chainWithBlock1(b);
+        assert Migration.blocker(toOld(c)) == null;
+        // During an upload the migration must not run: run traps, which
+        // rolls the upgrade back.
         switch (chunk(c, h, b, 0, 3)) { case (#ok _) {}; case _ assert false };
-        let m = Migration.run({ chain = toOld(c) }).chain;
-        assert tipIs(m, 1, 3);
-        assert m.chunkVerifier.tree.hasher.size() == 22 and m.chunkVerifier.state == #running;
-        switch (chunk(m, h, b, 3, 7)) {
+        assert Migration.blocker(toOld(c)) != null;
+        // Once the upload has completed it may run again.
+        switch (chunk(c, h, b, 3, 7)) {
           case (#ok ok) assert ok.complete and ok.offset == 7 and ok.first_tx_index == 1;
           case _ assert false;
         };
-        assert tipIs(m, 2, 0);
+        assert Migration.blocker(toOld(c)) == null;
+        let m = Migration.run({ chain = toOld(c) }).chain;
+        assert m.bodyChunks == null and tipIs(m, 2, 0);
+        assert m.chunkVerifier.tree.hasher.size() == 22 and m.chunkVerifier.state == #idle;
         assert m.blockTxids(h, 0, 10) == b.txids;
-        // Without an upload in progress, the next block starts from a reset.
-        let m2 = Migration.run({ chain = toOld(m) }).chain;
-        assert m2.bodyChunks == null;
+        // The next block uploads in chunks on the fresh verifier.
         let b2 = body(20, [txid(21), txid(22), txid(23)]);
         let h2 = mkHeaderM(h, EASY_BITS, 2, 2, b2.root);
-        ignore push(m2, h2);
-        switch (chunk(m2, hashOf(h2), b2, 0, 2)) { case (#ok ok) assert not ok.complete; case _ assert false };
-        switch (chunk(m2, hashOf(h2), b2, 2, 4)) { case (#ok ok) assert ok.complete; case _ assert false };
-        assert m2.blockTxids(hashOf(h2), 0, 10) == b2.txids;
+        ignore push(m, h2);
+        switch (chunk(m, hashOf(h2), b2, 0, 2)) { case (#ok ok) assert not ok.complete; case _ assert false };
+        switch (chunk(m, hashOf(h2), b2, 2, 4)) { case (#ok ok) assert ok.complete; case _ assert false };
+        assert m.blockTxids(hashOf(h2), 0, 10) == b2.txids;
       },
     );
 

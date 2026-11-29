@@ -25,7 +25,7 @@ sha2 = "0.3.4"
 # Merkle trees as Merkle mountain ranges (Bitcoin roots, chunk verification).
 # Not on mops yet: the initial-package branch, pinned to a commit. The
 # package is now named merkle; its repository is still research-ag/mmr.
-merkle = "https://github.com/research-ag/mmr#initial-package@ec931f19c1e2c7752c93b08044c4bd965db98480"
+merkle = "https://github.com/research-ag/mmr#initial-package@b2326f16f781ef2600d14c6a7e4aacb6ab56b0ae"
 promtracker = "1.0.2"
 stable-trie = "0.2.0"
 enumeration = "0.3.1"

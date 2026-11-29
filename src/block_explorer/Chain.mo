@@ -229,9 +229,9 @@ module {
     // progress. See BodyChunks.
     var bodyChunks : ?BodyChunks;
     // The chunk verifier, allocated once and reset for the upload of block
-    // after block; at most one upload is in progress at a time. Between
-    // uploads (bodyChunks == null) its root and state mean nothing. See
-    // newChunkVerifier.
+    // after block; at most one upload is in progress at a time. It is idle
+    // until the first upload; between uploads (bodyChunks == null) its root
+    // and state mean nothing. See newChunkVerifier.
     chunkVerifier : Chunks.Verifier;
     // Timestamps of the canonical tip and its ancestors, newest first, at
     // most MTP_WINDOW (11) entries — the median-time-past context. Kept in
@@ -1508,11 +1508,9 @@ module {
   // State.chunkVerifier: Bitcoin's rules (double SHA-256, an odd last node
   // paired with itself, equal siblings rejected) on a tree of
   // CHUNK_MAX_DEPTH + 2 hashers (22), taking proofs of at most
-  // CHUNK_MAX_DEPTH peaks. A verifier needs a root from the start, so it
-  // gets a placeholder; every upload resets it to its block's root.
-  public func newChunkVerifier() : Chunks.Verifier = Bitcoin.verifier(NO_ROOT, CHUNK_MAX_DEPTH);
-
-  let NO_ROOT : Blob = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00";
+  // CHUNK_MAX_DEPTH peaks. It is created idle, without a root; every upload
+  // resets it to its block's root.
+  public func newChunkVerifier() : Chunks.Verifier = Bitcoin.verifier(CHUNK_MAX_DEPTH);
 
   public func txidTip(self : State) : TxidTip {
     {
@@ -1715,9 +1713,22 @@ module {
       };
     };
     if (not verified) {
-      Runtime.trap("pushBodyChunk: chunk does not verify against the block's merkle root with this proof");
+      Runtime.trap("pushBodyChunk: chunk rejected: " # rejectionText(v.rejection()));
     };
     #ok((b, p, isFirst));
+  };
+
+  // Why the verifier rejected a chunk, for the trap message. (An empty chunk
+  // never reaches it: checkBodyChunk refuses one first.)
+  func rejectionText(r : ?Chunks.Reject) : Text = switch r {
+    case (?#emptyChunk) "empty chunk";
+    case (?#tooLongProof) "proof longer than the tree has levels (at most " # debug_show CHUNK_MAX_DEPTH # " peaks)";
+    case (?#malformedLeaf) "a txid is not 32 bytes";
+    case (?#malformedProof) "a proof entry is not 32 bytes";
+    case (?#tooManyLeaves) "more txids than the verifier's 2^" # debug_show CHUNK_MAX_DEPTH # " leaves";
+    case (?#equalSiblings) "two equal siblings would combine (a mutated block, CVE-2012-2459)";
+    case (?#rootMismatch) "does not verify against the block's merkle root with this proof";
+    case null "the verifier is not running";
   };
 
   // Inspect mirror of pushBodyChunk: verifyBodyChunk, the same verification

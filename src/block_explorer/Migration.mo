@@ -1,4 +1,4 @@
-// Inline actor migration to merkle (mmr's initial-package head, ec931f1).
+// Inline actor migration to merkle (mmr's initial-package, b2326f1).
 //
 // The package changed the stored shapes of its tree and its chunk verifier:
 //   - `Peaks.Peaks {hasher; double; var count}` became
@@ -6,17 +6,24 @@
 //     its fill rule.
 //   - `Chunks.Verifier` dropped `backup` and `fill` (the tree has it), made
 //     `root` a var (for `reset`), and replaced the flags `done` and `failed`
-//     with `state : {#running; #done; #failed}`.
+//     with `state : {#idle; #running; #done; #failed : Reject}`.
 //   - `Bitcoin.verifierOn(root, tree)`, which made a new verifier on a shared
 //     tree for every upload, is gone. The explorer now keeps one verifier
 //     (`chain.chunkVerifier`, replacing `chain.chunkTree`) and resets it for
 //     each upload, so `BodyChunks` no longer holds a verifier.
 //
-// The old chunk tree's hashers are kept: they become the tree of the new
-// verifier. An upload in progress carries over with its root, count and
-// state; without one, the verifier gets the placeholder root and its state
-// does not matter (every upload resets it).
+// Nothing of the old verifiers is kept: between uploads they hold nothing
+// worth keeping, and the new verifier starts idle. An upload in progress
+// would need its verifier, so the migration refuses to run during one: it
+// traps, the IC rolls the upgrade back (old module, old state), and the
+// upgrade can be retried once the upload has completed. A chunked upload only
+// stays in progress between the calls of a block of more than one chunk, so
+// at the tip this is a window of seconds. An upload left in progress by a
+// stopped chunk uploader does not complete on its own: restart the uploader,
+// or push the block whole with push_body.
 //
+// The old types are restated below because the migration's input must match
+// the stored state; `bodyChunks` is a var, so its type must match exactly.
 // Everything else passes through by reference. The whole `chain` record must
 // be rebuilt because it is a single bundled stable variable: a field left out
 // here would be lost.
@@ -25,12 +32,11 @@
 // the upgrade has run on mainnet.
 
 import List "mo:core/List";
+import Runtime "mo:core/Runtime";
 
 import Hasher "mo:sha2/Hasher/Sha256";
 import ForkStore "mo:heaviest-chain/ForkStore";
 import StableTrie "mo:stable-trie/Enumeration";
-import Chunks "mo:merkle/Chunks";
-import Peaks "mo:merkle/Peaks";
 
 import Chain "Chain";
 import Coinbases "Coinbases";
@@ -88,44 +94,24 @@ module {
     var initialized : Bool;
   };
 
-  // The verifier for State.chunkVerifier, on the old chunk tree's hashers.
-  // The old verifier of an upload in progress was made by verifierOn on that
-  // same tree, so the tree's count is the upload's.
-  public func verifier(o : OldState) : Chunks.Verifier {
-    let fresh = Chain.newChunkVerifier();
-    let tree : Peaks.Tree = {
-      hasher = o.chunkTree.hasher;
-      double = o.chunkTree.double;
-      fill = fresh.tree.fill;
-      var count = o.chunkTree.count;
-    };
-    switch (o.bodyChunks) {
-      case (?p) {
-        {
-          var root = p.verifier.root;
-          tree;
-          checked = p.verifier.checked;
-          var state = if (p.verifier.failed) #failed else if (p.verifier.done) #done else #running;
-        };
-      };
-      case null {
-        { var root = fresh.root; tree; checked = fresh.checked; var state = fresh.state };
-      };
-    };
-  };
-
-  public func bodyChunks(old : ?OldBodyChunks) : ?Chain.BodyChunks = switch old {
-    case (?p) ?{
-      hash = p.hash;
-      height = p.height;
-      firstTxIndex = p.firstTxIndex;
-      coinbase = p.coinbase;
-    };
+  // Why the migration cannot run on this state, if it cannot: an upload in
+  // progress. (Its verifier's tree is chunkTree, so chunkTree's count is the
+  // number of txids it has accepted.)
+  public func blocker(o : OldState) : ?Text = switch (o.bodyChunks) {
+    case (?p) ?(
+      "a chunked upload is in progress (height " # debug_show p.height #
+      ", " # debug_show o.chunkTree.count # " txids accepted); " #
+      "retry the upgrade once it has completed"
+    );
     case null null;
   };
 
   public func run(old : { chain : OldState }) : { chain : Chain.State } {
     let o = old.chain;
+    switch (blocker(o)) {
+      case (?reason) Runtime.trap("migration: " # reason);
+      case null {};
+    };
     {
       chain : Chain.State = {
         headerTrie = o.headerTrie;
@@ -138,8 +124,8 @@ module {
         var coinbaseBackfillCursor = o.coinbaseBackfillCursor;
         var tipWork = o.tipWork;
         var bodiesNextHeight = o.bodiesNextHeight;
-        var bodyChunks = bodyChunks(o.bodyChunks);
-        chunkVerifier = verifier(o);
+        var bodyChunks = null;
+        chunkVerifier = Chain.newChunkVerifier();
         var recentTimes = o.recentTimes;
         var workMemo = o.workMemo;
         var initialized = o.initialized;
