@@ -618,7 +618,7 @@ actor BlockExplorer {
   //                                    against the Merkle root (Chunks,
   //                                    equal-sibling checks included, so
   //                                    mutated bodies too). Unlike push_body
-  //                                    this fits: ~144M for an 8000-txid
+  //                                    this fits: ~180M for a 10000-txid
   //                                    chunk (the uploader's limit); chunks
   //                                    over ~11000 txids exceed the budget
   //                                    and are rejected.

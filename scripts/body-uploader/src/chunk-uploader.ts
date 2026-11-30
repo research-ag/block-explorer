@@ -2,7 +2,7 @@
  * chunk-uploader
  *
  * Uploads block bodies to the block_explorer canister through the chunked
- * interface, `push_body_chunk`, at most CHUNK_SIZE (<= 8000) txids per call,
+ * interface, `push_body_chunk`, at most CHUNK_SIZE (<= 10000) txids per call,
  * with the proof each chunk needs (see chunk-proof.ts). The bound is the
  * canister's inspect_message budget (200M instructions), which verifies the
  * whole chunk before the call is accepted.
@@ -40,7 +40,7 @@
  *   IC_URL=https://icp0.io
  *   CANISTER_ID=                          # required
  *   IDENTITY_JSON=                        # path; if unset, anonymous identity
- *   CHUNK_SIZE=8000                       # txids per chunk, 1..8000
+ *   CHUNK_SIZE=10000                      # txids per chunk, 1..10000
  *   POLL_INTERVAL=60                      # seconds to wait when idle or on error; 0 = one-shot
  *
  * Flags:
@@ -62,7 +62,7 @@ import { buildLevels, closes, proofFor, rootOf, sha256d } from "./chunk-proof.js
 // Config
 // ---------------------------------------------------------------------------
 
-const MAX_CHUNK_SIZE = 8000;
+const MAX_CHUNK_SIZE = 10000;
 
 const BTC_RPC_HOST     = process.env.BTC_RPC_HOST     ?? "127.0.0.1";
 const BTC_RPC_PORT     = Number(process.env.BTC_RPC_PORT ?? 8332);

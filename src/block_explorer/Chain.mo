@@ -1744,8 +1744,8 @@ module {
   //
   // Cost: about 16.6K instructions per txid for the verification (measured
   // on mainnet with sha2 0.4, push_body_chunk_insns_verify; 25.5K with sha2
-  // 0.3), plus about 1.3K for decoding the arguments: an 8000-txid chunk
-  // (the uploader's limit) takes about 144M of inspect's 200M, and a chunk
+  // 0.3), plus about 1.3K for decoding the arguments: a 10000-txid chunk
+  // (the uploader's limit) takes about 180M of inspect's 200M, and a chunk
   // of more than about 11000 txids runs out of the budget and is rejected at
   // ingress.
   public func validatePushBodyChunk(
