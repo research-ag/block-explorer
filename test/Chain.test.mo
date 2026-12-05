@@ -27,8 +27,8 @@ import Sha256 "mo:sha2/Sha256";
 
 import Header "mo:btc/Header";
 import Chain "../src/block_explorer/Chain";
-import Bitcoin "mo:mmr/Bitcoin";
-import Prove "mo:mmr/Prove";
+import Bitcoin "mo:merkle/Bitcoin";
+import MerkleTree "mo:merkle/MerkleTree";
 import HeaderValue "../src/block_explorer/HeaderValue";
 
 // --- Test harness ---------------------------------------------------------
@@ -854,7 +854,7 @@ func slice(a : [Blob], lo : Nat, hi : Nat) : [Blob] = Array.tabulate<Blob>(hi - 
 
 // The proof for a chunk of `txids` that ends at leaf m: the peaks to the
 // right of leaf m - 1, lowest first (empty for m = n).
-func proofFor(txids : [Blob], m : Nat) : [Blob] = Prove.rightPeaks(Bitcoin.levels(txids), m);
+func proofFor(txids : [Blob], m : Nat) : [Blob] = MerkleTree.rightPeaks(Bitcoin.merkleTree(txids), m);
 
 // Upload a chunk [lo, hi) of `b` with the proof for the leaves after it; the
 // coinbase goes with the chunk at offset 0.
@@ -1067,7 +1067,7 @@ suite(
           case (#ok ok) assert ok.complete and ok.offset == 2;
           case _ assert false;
         };
-        assert c.chunkTree.hasher.size() == 22;
+        assert c.chunkVerifier.tree.hasher.size() == 22;
       },
     );
 
