@@ -7,8 +7,9 @@ and the mempool that comes after. Long scripts are stored with the buddy
 allocator, which [buddy-alloc-spec.md](buddy-alloc-spec.md) specifies.
 
 Status: design decided 2026-12-05. Stage 1 was reviewed twice, on
-2026-12-05 and 2026-12-06, and both reviews are folded in. Not
-implemented. Measurements are in Appendix A, and the model of access paths
+2026-12-05 and 2026-12-06, and both reviews are folded in. It is built
+in seven steps, 1a to 1g (see "Stage 1 in steps"); 1a started on
+2026-12-06. Measurements are in Appendix A, and the model of access paths
 and page counts in Appendix B.
 
 ## Overview
@@ -233,7 +234,7 @@ in about 2^48 hashes, hours on a GPU, and pay to both. So:
 The links need `Map` to expose leaf indexes, as `Enumeration` already
 does. `Map.get` already takes a key and `Map.insert` returns a `Bool`
 (Map.mo), so the additions get new names rather than a breaking release
-(names to settle in build step 2):
+(names to settle in step 1a):
 - `insertLeaf` and `lookupLeaf`, which return the leaf index;
 - `valueAt` and `setValueAt` by leaf index; `setValueAt` overwrites the
   value;
@@ -356,8 +357,9 @@ canonical blocks made:
   - **Each applied block adds a log.** The oldest leaves the window once
     the block is more than 100 deep: its pending long scripts are freed,
     then the log is discarded.
-  - **`floor`** is the height of the last block that left the window, and
-    the snapshot height at first. It's set before that block's first
+  - **`floor`** is the height of the last block that left the window. At
+    first it is the newest applied block at the upgrade that switches the
+    log on (step 1e). It's set before that block's first
     free: a block counts as gone from the moment its drop starts. The set
     can undo down to `floor` and no further. After an undo c is lower but
     `floor` isn't, so the window is then shorter than 100.
@@ -499,10 +501,11 @@ canonical blocks made:
 ## Block uploads and the mempool (decided)
 
 **The chain path never takes transactions from the mempool.** Every
-transaction of every block after the snapshot (see "Initial fill" below)
-is uploaded in full, with its witness, by a dedicated body uploader. The
-UTXO set, the block statistics and the raw-transaction buffer of the last
-100 blocks are built only from these uploads. The mempool is a separate,
+transaction of every block above the start height (see "Stage 1 in
+steps" under "Implementation stages") is uploaded in full, with its
+witness, by a dedicated body uploader. The UTXO set, the block
+statistics and the raw-transaction buffer of the last 100 blocks are
+built only from these uploads. The mempool is a separate,
 optional view: it can be dropped, rebuilt or never built without affecting
 chain state, and the uploader stays stateless.
 
@@ -588,8 +591,8 @@ end, and every state mid-block is a real prefix of the block. The
 alternative, applying the transactions we already have in the mempool
 first, no longer applies.
 
-**Exact sizes.** For every block after the snapshot: total size, size
-without witnesses and weight, kept in the per-block record. So Esplora's
+**Exact sizes.** For every block above the start height: total size,
+size without witnesses and weight, kept in the per-block record. So Esplora's
 block `size` and `weight` are exact. Each transaction's vsize is computed
 while it's applied and goes into the block's fee-rate statistics; it isn't
 kept, except implicitly in the raw buffer for 100 blocks.
@@ -610,7 +613,7 @@ kept, except implicitly in the raw buffer for 100 blocks.
     that raw transactions use. Not measured here yet.
 
   Everything that hashes raw bytes is sized at 130 until calibration (see
-  the build order under "Implementation stages").
+  step 1a under "Implementation stages").
 
 **Raw-transaction chunks (decided):**
 - **Encoding:** a list of entries, one blob per transaction. A
@@ -1121,8 +1124,9 @@ against it is open; it would make each new version raise the fee.
 
 The header trie's 80-byte value has no room left: it is the raw header,
 with the 32-byte prev_hash window reused for F, height, cumulative work,
-first-seen time and the coinbase's end offset. So every block after the
-snapshot gets a fixed-size record in its own Region:
+first-seen time and the coinbase's end offset. So every block above the
+start height H₀, where step 1b begins (see "Stage 1 in steps"), gets a
+fixed-size record in its own Region:
 
 | Field | Bytes |
 |---|---|
@@ -1137,10 +1141,14 @@ snapshot gets a fixed-size record in its own Region:
 | Inputs spent, cumulative | 5 |
 | **Total** | **122** |
 
-- **Addressing:** record i belongs to height snapshot + 1 + i. About
+- **Addressing:** record i belongs to height H₀ + 1 + i. About
   6.4 MB a year.
+- **The fee fields need the set:** total fees and the fee-rate
+  statistics come from the inputs' amounts. They are zero, and not
+  served, for blocks at or below the snapshot height S, and for every
+  block until step 1d. The other fields need only the block itself.
 - **Cumulative counts (decided):** the outputs and inputs of every block
-  from the snapshot up to the end of this one, like `coinbaseEnd` in the
+  from H₀ + 1 up to the end of this one, like `coinbaseEnd` in the
   header value.
   - **A block's own counts** are the difference to the previous record (0
     before the first).
@@ -1169,8 +1177,8 @@ snapshot gets a fixed-size record in its own Region:
 - **Weight is redundant (open):** BIP141 defines a block's weight as
   3 × size without witnesses + total size, so the 4-byte field could be
   dropped.
-- **Written** when stage 3 completes the block, so the number of records
-  is the stage-3 cursor. W and the reserved value come from stage 2 and
+- **Written** when stage 3 completes the block, so H₀ plus the number
+  of records is the newest applied block. W and the reserved value come from stage 2 and
   wait in the block's in-progress state until then.
 - **Blocks without a witness commitment** get zero in both witness
   fields. Zero can't mean "absent", because the reserved value is
@@ -1189,7 +1197,8 @@ snapshot gets a fixed-size record in its own Region:
     `feeRange`).
   - The coinbase's `/hex` and `/raw`.
 
-**Coinbases before the snapshot** get no record and no backfill. Their
+**Coinbases at or below the start height** get no record and no
+backfill. Their
 `/hex` and `/raw` are rebuilt from fixed knowledge:
 - **No witness:** pre-activation blocks (below 481,824) and the
   post-activation blocks without a commitment. Their stored bytes are
@@ -1197,7 +1206,7 @@ snapshot gets a fixed-size record in its own Region:
 - **Reserved value zero:** every committed coinbase, except 36 whose
   value is `[P2Pool]` four times in ASCII (`5b5032506f6f6c5d` × 4).
 - **Where that comes from:** a scan of a Bitcoin Core node on
-  2026-11-24, up to height 977,357, which covers every snapshot height up
+  2026-11-24, up to height 977,357, which covers every start height up
   to that. The 36 heights become a constant in the code. The scan
   recorded only their count and range (483,802 to 955,609), so the exact
   list still has to be extracted.
@@ -1250,8 +1259,9 @@ Region, kept forever:
 ## Initial fill (decided)
 
 Load a UTXO snapshot of our own making, then replay every later block in
-full. Block sizes, fee statistics and the cumulative counts exist only
-for the replayed blocks.
+full. Fee statistics exist only for the replayed blocks. Block sizes and
+the cumulative counts exist from the start height H₀ on, which is at or
+below the snapshot height (see "Stage 1 in steps").
 - **Our own snapshot, not Core's assumeutxo:**
   - **Any height:** not tied to Core's assumeutxo heights.
   - **A format made for loading:** full scripts, without Core's
@@ -1294,7 +1304,7 @@ for the replayed blocks.
   - **Result:** about 2,250 coins a chunk, about 72,000 chunks.
   - **Fixed after calibration,** not before: the chunking is part of the
     published format and pinned with the root, so the constants can't
-    change once a snapshot is published (step 1 of the build order).
+    change once a snapshot is published (the calibration of step 1a).
   - A transaction's coins may span chunks; a chunk repeats the header of
     the transaction it starts in.
 - **Trust:** there is no independent value to check the snapshot against,
@@ -1346,8 +1356,8 @@ for the replayed blocks.
   the tip on 2026-12-04 (978,780), it would be about 13,800 blocks,
   roughly 20–25 GB of full blocks.
 - **Old coinbases:** the 2026-11-24 scan behind the 36 P2Pool heights
-  went up to 977,357. A snapshot above that height needs the scan
-  extended up to it.
+  went up to 977,357. The start height H₀ will be above that, so the
+  scan has to be extended up to H₀.
 
 ## Implementation stages (decided)
 
@@ -1394,9 +1404,10 @@ statistics from blocks alone.
   - **Uploads:**
     - Stages 2 and 3 as above: the four entry forms, and big
       transactions back to front, which needs SHA-256 resumable from a
-      midstate. sha2 0.4's `Digest` exposes `state` and the block
-      counter, so this works through internals today; sha2 gets a
-      public `fromMidstate(words, bytesDone)`.
+      midstate. sha2 0.4's `Digest` is a plain record: the canister
+      sets its `state` words and the buffer's block counter itself, and
+      reads `state` at a block boundary. No change to sha2 is needed
+      (decided 2026-12-06).
     - The commitment extractor next to `Coinbases.witnessCommitted`.
     - `continue_stage3()` and the "what's expected next" query.
     - Every check of an `inspect` repeated in its update.
@@ -1422,18 +1433,20 @@ statistics from blocks alone.
     per-transaction log offsets.
   - **Storage:**
     - the UTXO and address maps, with the stable-trie additions;
-    - the buddy-alloc package for long scripts (0.1.0, no merging). It
-      is still to be written, from `docs/buddy-alloc-impl-spec.md`: on
-      2026-12-06 research-ag/buddy-alloc holds only that spec;
+    - the buddy-alloc package for long scripts: branch
+      `initial-package-16` (0.1.0, a fixed 16-byte unit, no merging).
+      It is written but still local on 2026-12-06; research-ag/buddy-alloc
+      shows only the spec until it is pushed;
     - the raw-transaction buffer of the last 100 blocks;
     - the per-block record.
   - **`Chain.txidAtIndex`** returns (txid, height).
   - **The initial fill:** the converter, the loader and the pinned root.
-  - **Before the upgrade:** an IC canister snapshot, so a failed
-    stage-1 upgrade can be rolled back.
+  - **Before each step's upgrade:** an IC canister snapshot, so a
+    failed upgrade can be rolled back.
 - **Routes it unlocks:**
-  - In `/block/:hash`: `size` and `weight`, plus mempool.space-style fee
-    fields, for blocks after the snapshot.
+  - In `/block/:hash`: `size` and `weight` for blocks above the start
+    height, and mempool.space-style fee fields for blocks above the
+    snapshot height.
   - Coinbase `/hex` and `/raw` for every block.
   - For the last 100 blocks:
     - `/tx/:txid/hex` and `/raw`;
@@ -1472,9 +1485,34 @@ statistics from blocks alone.
     one message (see "A reorg too deep for one push");
   - dropping the txid hash from the update for segwit transactions.
 
-**Stage 1's build-and-test order (from the reviews of 2026-12-05 and
-2026-12-06):**
-1. **Calibrate first.** On PocketIC, measure:
+**Stage 1 in steps (decided 2026-12-06).** Stage 1 is built and deployed
+in seven steps. Five of them end in a mainnet deployment that can be
+checked on its own. The tests listed with each step come from the
+reviews of 2026-12-05 and 2026-12-06.
+
+| Step | What's built | What it delivers |
+|---|---|---|
+| 1a Groundwork | Calibration, the stable-trie leaf-index API, buddy-alloc's release, the pure codecs | Nothing deployed |
+| 1b Raw blocks | The wtxid and raw-transaction uploads, checked and stored but applied to nothing | Hex and raw routes for the last 100 blocks, coinbase hex for every block, exact block size and weight |
+| 1c The set, offline | The set's core, applying a block, the converter and the loader | Nothing deployed; the end-to-end comparison passes |
+| 1d The set on mainnet, unused | The load and the catch-up, without an undo log | Only `status`; the set is compared with a node's |
+| 1e The undo log | The log and the reorg rules | The set follows the tip through reorgs |
+| 1f Routes | Address queries, outspends, block fee fields | The routes that read the set |
+| 1g Recent spent outputs | The deletion index, script disassembly | `/tx/:txid` and `/block/:hash/txs` for the last 100 blocks |
+
+**Why this order:**
+- **The upload path runs on mainnet first** (1b), before anything depends
+  on it: `inspect`'s limits, the pieces of big transactions, the real
+  upload rate. It holds no state that can go wrong for good.
+- **The undo log comes after the first load** (1d). It's the most
+  intricate part, and by then the load has confirmed the cost model and
+  the set's correctness. Adding it needs no reload, because the maps'
+  formats don't depend on it.
+- **Routes read the set last,** once it has been compared with a node's
+  set and follows the tip.
+
+**1a. Groundwork.** No canister change.
+1. **Calibrate.** On PocketIC, measure:
    - stable-trie `Map` insert, lookup and delete at realistic size, tens
      of millions of keys under a 4^14 root;
    - sha2's streaming cost per byte (88 or 130, see "Hashing");
@@ -1495,8 +1533,10 @@ statistics from blocks alone.
    Test that indexes stay stable across deletes, last-in-first-out reuse
    and resize. Release it, bump it in mops, and check
    `--stable-compatible` against the deployed `.most`.
-3. **buddy-alloc.** Implement it from `docs/buddy-alloc-impl-spec.md`,
-   with its tests and benchmark, and release 0.1.0. Step 6 depends on
+3. **buddy-alloc.** The package is written: branch `initial-package-16`
+   (0.1.0, a fixed 16-byte unit), still local and unpushed on
+   2026-12-06. Review it against `docs/buddy-alloc-impl-spec.md`, with
+   its tests and benchmark, then push and release it. Step 1c depends on
    it.
 4. **Pure codecs:** the transaction parser (BIP144, rejecting non-minimal
    CompactSize), the classifier and type byte with a byte-for-byte round
@@ -1504,78 +1544,154 @@ statistics from blocks alone.
    bech32 and bech32m, script disassembly. Test with Core's vectors and a
    sample of distinct scripts from a dump: every class, invalid-key P2PK,
    the empty script, 10,000 and 10,001 bytes.
-5. **The converter,** early because it's an offline tool. Its join of
+
+**1b. Raw blocks.** The wtxid upload and the raw-transaction upload of
+"Block uploads" (its stages 2 and 3), complete except that stage 3
+applies nothing: no set exists yet.
+- **The start height H₀** is pinned by this step's upgrade, at a block
+  whose txids and coinbase are stored. Raw uploads and per-block records
+  begin at H₀ + 1.
+- **What stage 3 does with a transaction:** it checks it against its
+  hashes, parses it for sizes and counts, and writes it to the raw
+  buffer. At the block's end it writes the per-block record, without the
+  fee fields (see "Per-block record").
+- **The chunk limit** has only its per-byte term, so `inspect`'s 1.4 MB
+  cap is what limits a chunk. A block takes about 2 calls.
+- **Nothing is ever pending:** there is no `continue_stage3()` yet, and
+  "expected next" answers only `#wtxids`, `#raw` and `#waiting`.
+- **Reorgs:** there is nothing to undo. When the newest stored block is
+  no longer canonical, the next stage-2 or stage-3 call drops the records
+  down to the fork point. Stage 2 and 3 state is keyed by block hash from
+  the start.
+- **Built in three increments:** the wtxid upload, whole transactions,
+  then the pieces for transactions over 1 MiB. It can be deployed after
+  the second. Until the third is deployed, a block with a transaction
+  over 1 MiB stops stage 3, which is harmless while nothing is applied.
+- **The uploaders** on the DAppNode for both upload stages.
+- **Tests:**
+  - **Fixtures:** block 774,628, a block without a commitment, a block
+    with a P2Pool reserved value.
+  - **Hostile cases:**
+    - a tail for a transaction of at most P bytes, a piece that isn't
+      the fixed cut, 64-byte pieces;
+    - level-1 merkle nodes sent as wtxids, a first wtxid that isn't
+      zero;
+    - a coinbase witness in a non-minimal encoding;
+    - two uploaders racing on every form.
+  - **Parity:** every case `inspect` rejects, the update rejects too
+    when called directly.
+  - **Reorgs:** A → B and A → B → A, with a block partly uploaded.
+- **Routes:** `/tx/:txid/hex` and `/raw`, and `/block/:hash/raw`, for the
+  last 100 blocks; coinbase `/hex` and `/raw` for every block; `size` and
+  `weight` in `/block/:hash` for blocks above H₀; a first `status`, with
+  the newest stored block, the block in progress and its cursor.
+
+**1c. The set, offline.** Nothing is deployed. Everything is built and
+tested with `mops test` and on PocketIC:
+1. **The converter,** early because it's an offline tool. Its join of
    112M txids, and the BIP30 coin, can be tested against the live
    canister's txids long before the loader exists. Its chunk formula is
-   fixed only after step 1.
-6. **The UTXO-set core:** both UTXO maps, the large-amount map, both
-   address maps, the lists, probing, buddy-alloc.
+   fixed only after 1a's calibration.
+2. **The UTXO-set core,** in this order: the UTXO maps and the
+   large-amount map, the address maps and the lists, probing, then long
+   scripts in buddy-alloc.
    - **Against a reference model:** a plain map of outpoint → (amount,
      script).
    - **Forced collisions:** the address-key function is injectable, for
      example 1 byte.
    - **An invariant checker:** lists sorted and symmetric, counts and
      balances right, no probe gaps.
-7. **The undo log,** with Probed records. Property tests:
-   - apply then undo gives an identical full dump, with links resolved
-     to keys;
-   - undo, then apply the same block again, gives the same dump as
-     applying it once;
-   - undo steps stop only between inputs and outputs.
-
-   Cover create and spend in one block, delete and re-create, pending
-   frees, partly applied blocks and transactions, and the collision case
-   under "Undo log".
-8. **The block engine:** the cursor, `continue_stage3()`, the per-block
-   accumulators and record, the three checks and the invalid-block flag,
-   one cost estimator shared by `inspect` and the update, budgeted window
-   drops.
+3. **The block engine,** without the undo log: the cursor,
+   `continue_stage3()` for transactions over the limit, the per-block
+   accumulators and the record's fee fields, the three checks, one cost
+   estimator shared by `inspect` and the update. Until 1e a failed check
+   halts the set (see 1d).
    - **Blocks:** mainnet blocks and synthetic worst cases: 24K inputs,
      111K outputs, 100 scripts of 10 KB, a block emptying 24K multisig
      addresses.
-   - **Parity:** every case `inspect` rejects, the update rejects too
-     when called directly.
-9. **Uploads:** stage 2 (commitment extraction, W and the reserved
-   value, wtxid chunks), stage 3's four entry forms with midstate resume,
-   the raw buffer and its index, the "expected next" query.
-   - **Fixtures:** block 774,628, a block without a commitment, a block
-     with a P2Pool reserved value.
-   - **Hostile cases:**
-     - a tail for a transaction of at most P bytes, a piece that isn't
-       the fixed cut, 64-byte pieces;
-     - level-1 merkle nodes sent as wtxids, a first wtxid that isn't
-       zero;
-     - a coinbase witness in a non-minimal encoding;
-     - two uploaders racing on every form.
-10. **Reorgs in Chain.mo:** the `undoing` mark, the transition rule, the
-    halt check after `storeAndMaybeReorg`, the route gating. Synthetic
-    sequences:
-    - A → B;
-    - A → B → A, with the switch back in the middle of a block's undo;
-    - a reorg during a partly applied transaction;
-    - a reorg below the window, and a second reorg below a window that
-      an undo has shortened;
-    - a deep reorg with full-size blocks, to find where the push traps.
-11. **The snapshot:** loader, pinned root and count, chunks in index
-    order, proofs checked in the update.
-    - **Choose the network first.** Chain.mo is mainnet only: the header
-      rules, `isCompressedBodyHeight` (heights 91,722 and 91,842 would be
-      skipped on signet and testnet4 too) and `Coinbases.SEGWIT_HEIGHT`.
-      The test needs a regtest chain with a test build, or these three
-      made parameters.
-    - **End to end:** a snapshot at h, replay to h + k, then compare the
-      canister's set with `dumptxoutset` at h + k, by outpoint, amount
-      and script. This is the decisive test.
-12. **Routes:** Esplora conformance against blockstream.info samples, as
-    in test/Esplora.test.mo: address, scripthash, UTXO paging, `/tx` and
-    `/hex` for the last 100 blocks, outspends, block size, weight and
-    fees, coinbase hex. Also outspends and address answers for
-    transactions above the newest applied block and during a block, and
-    `/block/:hash` for a fork block.
-13. **Mainnet:** the DAppNode uploaders for stages 2 and 3 and for the
-    snapshot; a canister snapshot before the upgrade; the load and the
-    catch-up; then a comparison with a node's `dumptxoutset` at a later
-    height.
+   - **Parity,** as in 1b, for the new rejections.
+4. **The loader:** the pinned root and count, chunks in index order,
+   proofs checked in the update.
+5. **End to end:** a snapshot at h, replay to h + k, then compare the
+   canister's set with `dumptxoutset` at h + k, by outpoint, amount and
+   script. This is the decisive test.
+   - **Choose the network first.** Chain.mo is mainnet only: the header
+     rules, `isCompressedBodyHeight` (heights 91,722 and 91,842 would be
+     skipped on signet and testnet4 too) and `Coinbases.SEGWIT_HEIGHT`.
+     The test needs a regtest chain with a test build, or these three
+     made parameters.
+
+**1d. The set on mainnet, unused.** The snapshot load and the catch-up,
+with stage 3 applying blocks, but no undo log and no route that reads the
+set.
+- **The upgrade** pins the root, the chunk count, and the snapshot's
+  height S and block hash. S is at or above H₀, so every replayed block
+  has a record slot. An IC canister snapshot is taken first.
+- **Stage 3 starts again at S.** The records above S are dropped, and the
+  catch-up writes them again, now with fee fields. So the blocks from
+  S + 1 up are uploaded a second time.
+- **1b's routes fall behind** for a few days, during the load and the
+  catch-up: stage 3 waits while the set loads, and then replays from S.
+- **Without a log,** four interim rules hold until 1e:
+  - **Stage 3 stays 6 blocks behind the tip.** It accepts a block only
+    when 6 headers are above it; until then "expected next" says
+    `#waiting` with the reason `#depth`. The raw buffer follows stage 3,
+    so 1b's routes lag by the same 6 blocks.
+  - **A reorg that displaces an applied block, or the block in progress,
+    halts the set.** With the lag, that takes a reorg of 6 blocks or
+    more. A halt means a reload: about 150T cycles (about $200) and a few
+    days.
+  - **A failed check halts too,** since the block can't be undone.
+  - **Long scripts are freed at once,** because there is no window.
+- **Routes:** only `status`.
+- **The comparison:** at a height h above S, the canister's set is
+  compared with our node's `dumptxoutset` at h, by outpoint, amount and
+  script. How the canister's set is read out, as a paged dump or a
+  digest, is open.
+
+**1e. The undo log.** Everything under "Undo log" except the deletion
+index: the records, the per-block log header, the window and `floor`,
+late frees, the `undoing` mark, the transition rule, the halt check
+against `floor`, and `continue_stage3()` for undo steps and frees. A
+failed check now undoes its block and flags it (`#invalidBlock`).
+- **The log header has each transaction's start offset from the
+  beginning,** so 1g needs no new log format.
+- **At the upgrade** the window is empty and `floor` is the newest
+  applied block. The 6-block lag ends there: the blocks stage 3 then
+  applies up to the tip are all logged, so a reorg among them can be
+  undone.
+- **Tests of the log.** Property tests:
+  - apply then undo gives an identical full dump, with links resolved
+    to keys;
+  - undo, then apply the same block again, gives the same dump as
+    applying it once;
+  - undo steps stop only between inputs and outputs.
+
+  Cover create and spend in one block, delete and re-create, pending
+  frees, partly applied blocks and transactions, and the collision case
+  under "Undo log".
+- **Tests of reorgs in Chain.mo.** Synthetic sequences:
+  - A → B;
+  - A → B → A, with the switch back in the middle of a block's undo;
+  - a reorg during a partly applied transaction;
+  - a reorg below the window, and a second reorg below a window that
+    an undo has shortened;
+  - a deep reorg with full-size blocks, to find where the push traps.
+
+**1f. Routes.** The routes that read the set, with their gating
+(loading, in transition, halted):
+- the address and scripthash routes: balance, UTXO count, UTXO lists;
+- `/tx/:txid/outspend(s)`, as far as stage 1 goes;
+- the fee fields of `/block/:hash`, for blocks above S.
+- **Tests:** Esplora conformance against blockstream.info samples, as in
+  test/Esplora.test.mo. Also outspends and address answers for
+  transactions above the newest applied block and during a block, and
+  `/block/:hash` for a fork block.
+
+**1g. Recent spent outputs.** The deletion index, and with it `/tx/:txid`
+and `/block/:hash/txs` for the last 100 blocks, with their spent outputs,
+script disassembly and address encoding. The index covers the blocks
+applied after this step's upgrade, so it is complete 100 blocks later.
 
 **Stage 2: the mempool.** Everything that needs a script interpreter:
 - the upload endpoint, batches of about 300 transactions per call or a
