@@ -6,17 +6,29 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `81e630b568080c8d5ec6663c3f49783d4a2fa13e` (`81e630b`, PR #18) |
-| date | 2026-11-26 |
+| commit | `e1f9ed474f55190087793957fe691492b2d2fabd` (`e1f9ed4`, branch `mmr-head`, draft PR #20) |
+| date | 2026-11-29 |
 | canister upgraded | block_explorer only (header_fetcher and frontend unchanged) |
-| module hash | `0x94af1ad5e93e54a7b9db4bf28923ed389c0c51570c5ef151fa6ef5e66eb51811` |
-| moc | 2.2.4 (core 2.7.0, sha2 0.3.4) |
+| module hash | `0x01065c80d6030b17c21d1e076e45a74bb32fd245272fd920fe4beac585e32f78` |
+| moc | 2.2.4 (core 2.7.0, sha2 0.4.0, merkle `74fe77f`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
 
-> Stable layout is **unchanged** from the previous deploy (`c69e7e0`,
+> Stable layout **changed** from the previous deploy (`81e630b`, module hash
+> `0x94af1ad5…1811`). A migration ran (`Migration.mo`, to be removed):
+> merkle (mmr's `initial-package`, `74fe77f`) and sha2 0.4.0 replaced
+> `chain.chunkTree : Peaks.Peaks` with `chain.chunkVerifier :
+> Chunks.Verifier` (one verifier, created `#idle`, reset per upload) and
+> dropped the verifier from `BodyChunks`. The hashers of the tree went from
+> sha2 0.3's `[var Nat16]` (16 words) to sha2 0.4's `[var Nat32]` (8 words).
+> The old verifiers were dropped. The migration refuses to run during a
+> chunked upload; `txid_tip` offset was 0 at the upgrade, so it ran.
+> `block_explorer.most` lists the migration input (`in chain : OldState`).
+>
+> Before that, `81e630b`'s stable layout was **unchanged** from the deploy
+> before it (`c69e7e0`,
 > 2026-11-23, module hash `0xd6b7695e…4126`). sha2 0.3.4 only speeds up the
 > compressor's Ch and Maj; the `Hasher` is still `[var Nat16]`. No migration
 > ran, and `block_explorer.most` differs only in the hashed suffixes of the
@@ -40,15 +52,16 @@ every deploy (the git history of this directory is the deploy log).
   this package's stable type. An earlier bump of it changed the trie's
   on-disk layout and caused a `Memory-incompatible program upgrade` trap.
   Bump it only with a migration plan.
-- `mmr` (GitHub, pinned commit): `chunkTree` is a `Peaks.Peaks` and the
-  verifier of an upload in progress a `Chunks.Verifier`. mmr declares these
-  shapes part of its interface and lists a change to one as "Breaking (stored
-  state)" in its CHANGELOG: check that before bumping it.
+- `merkle` (GitHub `research-ag/mmr`, pinned commit): `chunkVerifier` is a
+  `Chunks.Verifier` (its `tree` a `Peaks.Tree`, its `state` carrying a
+  `Reject`). merkle declares these shapes part of its interface and lists a
+  change to one as "Breaking (stored state)" in its CHANGELOG: check that
+  before bumping it.
 - `enumeration` 0.3.1: `uploaders.enum` persists as its `BlobEnumeration`.
   0.3.0 changed the tree's node layout (listed as "Breaking (stable type)"
   in its CHANGELOG) and needed a migration: check that before bumping it.
-- `sha2` 0.3.4: its `Hasher` (`[var Nat16]` of length 16) sits inside
-  `Peaks.Peaks`, so its representation is part of the stable layout too.
+- `sha2` 0.4.0: its `Hasher` (`[var Nat32]` of length 8) sits inside
+  `Peaks.Tree`, so its representation is part of the stable layout too.
 - `heaviest-chain` (`./packages/heaviest-chain`): `forks` persists as its
   `ForkStore`.
 

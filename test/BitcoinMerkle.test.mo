@@ -15,7 +15,8 @@ import Nat "mo:core/Nat";
 import Sha256 "mo:sha2/Sha256";
 
 import Header "mo:btc/Header";
-import Bitcoin "mo:mmr/Bitcoin";
+import Bitcoin "mo:merkle/Bitcoin";
+import Peaks "mo:merkle/Peaks";
 
 // Decode BE-hex hashes to the internal-LE `[Blob]` shape `Bitcoin.merkleRoot` consumes.
 func leTxids(beHexes : [Text]) : [Blob] =

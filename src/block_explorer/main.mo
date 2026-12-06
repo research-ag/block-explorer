@@ -86,7 +86,7 @@ actor BlockExplorer {
   transient let pushBodyInsnsExit = tracker.newGauge("push_body_insns_exit", [], []);
 
   // The same three counters for push_body_chunk, the middle one across the
-  // chunk's verifyChunk (its Merkle work; with an empty proof a full root
+  // chunk's Chunks.advance (its Merkle work; with an empty proof a full root
   // check, comparable with push_body_insns_merkle). Exit minus entry minus
   // verify is then mostly the txid trie inserts. Plus the chunk's txid
   // count, to read the counters per txid.
@@ -345,7 +345,7 @@ actor BlockExplorer {
   // Chunked upload of the canonical body at the txid tip (see txid_tip):
   // the block's txids in order, each chunk verified on arrival against the
   // header's Merkle root with `proof`, the proof for the leaves after the
-  // chunk (mmr's Prove.rightPeaks; empty for the last chunk).
+  // chunk (merkle's MerkleTree.rightPeaks; empty for the last chunk).
   // `start` is #coinbase_tx (the raw witness-stripped coinbase) for the
   // first chunk, which starts at offset 0, and #offset (> 0, the txid tip's
   // offset) for every later chunk. A whole body in one chunk with an empty
@@ -366,7 +366,7 @@ actor BlockExplorer {
   };
 
   // Closure for Chain.pushBodyChunkWithObserver: the instruction delta across
-  // verifyChunk (see onMerkleInsns).
+  // Chunks.advance (see onMerkleInsns).
   func onVerifyInsns(delta : Nat64) { pushBodyChunkInsnsVerify.update(delta.toNat()) };
 
   // Batched upload; processes entries in order, stopping at the first
@@ -618,9 +618,10 @@ actor BlockExplorer {
   //                                    against the Merkle root (Chunks,
   //                                    equal-sibling checks included, so
   //                                    mutated bodies too). Unlike push_body
-  //                                    this fits: ~140M for a 5000-txid
-  //                                    chunk; chunks over ~7000 txids exceed
-  //                                    the budget and are rejected.
+  //                                    this fits: ~180M for a 10000-txid
+  //                                    chunk (the uploader's limit); chunks
+  //                                    over ~11000 txids exceed the budget
+  //                                    and are rejected.
   //   push_coinbases_backfill        — Chain.validatePushCoinbasesBackfillFirst.
   //   push_fork_coinbase             — Chain.validatePushForkCoinbase.
   //   set_cycles_per_call            — controller-only (match real check).
