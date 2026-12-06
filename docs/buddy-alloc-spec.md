@@ -66,13 +66,16 @@ module BuddyAlloc {
   public type State;                                 // section 4
 
   public func new() : State;
-  public func alloc(s : State, size : Nat) : Ptr;    // size >= 1; traps if the Region can't grow
-  public func free(s : State, p : Ptr, size : Nat);  // size: exactly what was passed to alloc
-  public func offset(p : Ptr) : Nat64;               // byte offset in the Region = p * 16
-  public func region(s : State) : Region;            // for Region.loadBlob / storeBlob at offset(p)
-  public func stats(s : State) : Stats;              // section 4, for metrics
+  public func alloc(self : State, size : Nat) : Ptr;    // size >= 1; traps if the Region can't grow
+  public func free(self : State, p : Ptr, size : Nat);  // size: exactly what was passed to alloc
+  public func offset(p : Ptr) : Nat64;                  // byte offset in the Region = p * 16
+  public func region(self : State) : Region;            // for Region.loadBlob / storeBlob at offset(p)
+  public func stats(self : State) : Stats;              // section 4, for metrics
 }
 ```
+
+The first parameter is named `self` so that calls can use dot notation
+(`state.alloc(size)`).
 
 - The caller reads and writes its bytes directly in the Region at `offset(p)`,
   within the first `size` bytes of the block.
