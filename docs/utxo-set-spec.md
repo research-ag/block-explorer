@@ -116,7 +116,7 @@ scripthash Esplora uses. Collisions are handled by probing (below).
 | 3 | P2WSH: `00 20 <32>` | the 32-byte hash |
 | 4 | P2TR: `51 20 <32>` | the 32-byte key |
 | 5, 6 | P2PK, compressed key: `21 02 <32> ac` and `21 03 <32> ac` | the x-coordinate |
-| 7–39 | any other script of 0–32 bytes (for example P2A anchors); its length is the type − 7 | the script, zero-padded |
+| 7–39 | any other script of 0–32 bytes (almost all `OP_12` witness programs today, see Appendix A); its length is the type − 7 | the script, zero-padded |
 | 40 | any other script of 33–10,000 bytes: bare multisig, uncompressed P2PK, non-standard | allocator pointer (4) and length (2), the rest zero |
 
 - **Types 0–2** go in the first address map, all others in the second. 41
@@ -1418,6 +1418,37 @@ Scripts by how many UTXOs they hold:
 | 1,000–9,999 | 7,293 | 0.01% | 16,133,793 | 9.96% |
 | 10,000–99,999 | 311 | <0.01% | 6,590,183 | 4.07% |
 | 100,000 and more | 18 | <0.01% | 4,737,089 | 2.92% |
+
+### Short scripts without a template, height 978,982
+
+Measured on 2026-12-06 with `dumptxoutset` on the same node (block
+`000000000000000000016b2d57c581176c0109ae98449d675ca33f83266ec8d4`):
+the scripts of 0–32 bytes that match no template, which become address
+types 7–39 and are zero-padded to 32 bytes.
+
+| Length | Distinct scripts | UTXOs |
+|---|--:|--:|
+| 0–16 B | 146 | 11,670 |
+| 17–20 B | 5,576 | 5,621 |
+| 21–23 B | 48,445 | 48,702 |
+| 24–29 B | 5,529 | 5,635 |
+| 30–32 B | 25,046 | 25,058 |
+| **Total** | **84,742** | **96,686** |
+
+- **What they are:** 84,276 (99.4%) are `OP_12` followed by one push of
+  6–30 bytes, mostly 16–30: segwit version-12 witness programs, `bc1v…`
+  addresses. What creates them is unknown. They make the peaks at 21–23
+  and 30–32 bytes.
+- **The largest:** the one-byte `51` (`OP_TRUE`), 11,173 UTXOs on one
+  script.
+- **The rest:** a few hundred, mostly witness programs of other versions
+  or lengths (version 1 with a 2-, 10-, 19- or 20-byte program;
+  versions 2, 3 and 14–16), a 6-byte `736372697074` ("script" in ASCII)
+  with 182 UTXOs, and malformed P2PKH lookalikes.
+- **No P2A anchors** (`51 02 4e73`) are in the set; they are normally
+  spent at once.
+- **Padding:** 2.10 MB of script in 2.71 MB of payload slots, so about
+  0.6 MB of zeros.
 
 ### Address churn, blocks 974,848 to 978,879
 
