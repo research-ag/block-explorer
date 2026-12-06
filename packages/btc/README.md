@@ -56,6 +56,10 @@ pure: no state.
   (Core's `IsWitnessProgram`); builders `p2pkh`, `p2sh`, `witness`, `p2pk`.
 - **Disassembly**: `asm`, byte for byte Esplora's `scriptpubkey_asm`
   (rust-bitcoin 0.32's formatter, truncated pushes included).
+- **Esplora's type names**: `esploraType`, Esplora's `scriptpubkey_type`
+  ("empty", "op_return", "p2pk", "p2pkh", "p2sh", "v0_p2wpkh", "v0_p2wsh",
+  "v1_p2tr", "unknown"); `isP2pk` is its P2PK test (any 33- or 65-byte
+  push, then OP_CHECKSIG).
 
 ### `Address`, `Base58`, `Bech32`
 

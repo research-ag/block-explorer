@@ -77,6 +77,14 @@ module {
     s.size() == 35 and s[0] == 0x21 and (s[1] == 0x02 or s[1] == 0x03) and s[34] == OP_CHECKSIG;
   };
 
+  // `21 <33> ac` or `41 <65> ac`: P2PK as rust-bitcoin 0.32's `is_p2pk`,
+  // any bytes as the key. (Core's `Solver` also wants a key prefix that
+  // fits the length: 02/03 for 33 bytes, 04/06/07 for 65.)
+  public func isP2pk(s : Blob) : Bool {
+    let n = s.size();
+    (n == 35 and s[0] == 0x21 and s[34] == OP_CHECKSIG) or (n == 67 and s[0] == 0x41 and s[66] == OP_CHECKSIG);
+  };
+
   // Core's `IsWitnessProgram`: a version opcode (OP_0, OP_1 … OP_16) and a
   // single push of 2 to 40 bytes, nothing else. (version 0–16, program).
   // Version 0 programs other than 20 or 32 bytes are witness programs too,
@@ -119,6 +127,33 @@ module {
   public func p2pk(key : Blob) : Blob {
     assert key.size() >= 1 and key.size() <= 75;
     Bytes.concat([[key.size().toNat8()].toBlob(), key, "\ac"]);
+  };
+
+  // ---------------------------------------------------------------------
+  // Esplora's type names.
+  // ---------------------------------------------------------------------
+
+  // Esplora's `scriptpubkey_type` (electrs, rest.rs, `TxOutValue::new`),
+  // the first that applies:
+  //   "empty"       the empty script;
+  //   "op_return"   OP_RETURN first, any length;
+  //   "p2pk"        `isP2pk` (the key isn't checked);
+  //   "p2pkh", "p2sh", "v0_p2wpkh", "v0_p2wsh", "v1_p2tr"  the templates;
+  //   "unknown"     everything else: bare multisig, P2A, other witness
+  //                 programs, scripts over 10,000 bytes.
+  // electrs also names "provably_unspendable", behind a second OP_RETURN
+  // test that never fires, and "fee", for Liquid only; neither occurs.
+  public func esploraType(script : Blob) : Text {
+    let n = script.size();
+    if (n == 0) return "empty";
+    if (script[0] == OP_RETURN) return "op_return";
+    if (isP2pk(script)) return "p2pk";
+    if (isP2pkh(script)) return "p2pkh";
+    if (isP2sh(script)) return "p2sh";
+    if (isP2wpkh(script)) return "v0_p2wpkh";
+    if (isP2wsh(script)) return "v0_p2wsh";
+    if (isP2tr(script)) return "v1_p2tr";
+    "unknown";
   };
 
   // ---------------------------------------------------------------------

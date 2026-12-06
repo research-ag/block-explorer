@@ -10,7 +10,7 @@ import Text "mo:core/Text";
 
 import Header "../src/Header";
 import Script "../src/Script";
-import F "fixtures/Scripts";
+import S "fixtures/Scripts";
 
 func hex(b : Blob) : Text = Header.bytesToHex(b);
 func unhex(t : Text) : Blob = Header.hexToBlob(t);
@@ -159,22 +159,22 @@ suite(
     test(
       "output scripts match blockstream.info's scriptpubkey_asm",
       func() {
-        for (o in F.ESPLORA_OUTPUTS.values()) expect.text(Script.asm(unhex(o.script))).equal(o.asm);
+        for (o in S.ESPLORA_OUTPUTS.values()) expect.text(Script.asm(unhex(o.script))).equal(o.asm);
       },
     );
 
     test(
       "scriptSigs and witness scripts match blockstream.info",
       func() {
-        for ((s, a) in F.ESPLORA_SCRIPTSIGS.values()) expect.text(Script.asm(unhex(s))).equal(a);
-        for ((s, a) in F.ESPLORA_WITNESS_SCRIPTS.values()) expect.text(Script.asm(unhex(s))).equal(a);
+        for ((s, a) in S.ESPLORA_SCRIPTSIGS.values()) expect.text(Script.asm(unhex(s))).equal(a);
+        for ((s, a) in S.ESPLORA_WITNESS_SCRIPTS.values()) expect.text(Script.asm(unhex(s))).equal(a);
       },
     );
 
     test(
       "rust-bitcoin's script_asm vectors, truncated pushes included",
       func() {
-        for ((s, a) in F.RUST_BITCOIN.values()) expect.text(Script.asm(unhex(s))).equal(a);
+        for ((s, a) in S.RUST_BITCOIN.values()) expect.text(Script.asm(unhex(s))).equal(a);
       },
     );
 
@@ -217,6 +217,74 @@ suite(
           ("ff", "OP_INVALIDOPCODE"),
         ];
         for ((s, a) in cases.values()) expect.text(Script.asm(unhex(s))).equal(a);
+      },
+    );
+  },
+);
+
+suite(
+  "Script.esploraType",
+  func() {
+    test(
+      "output scripts match blockstream.info's scriptpubkey_type",
+      func() {
+        for (o in S.ESPLORA_OUTPUTS.values()) {
+          expect.text(o.script # ": " # Script.esploraType(unhex(o.script))).equal(o.script # ": " # o.esploraType);
+        };
+      },
+    );
+
+    test(
+      "every name, the order of the tests, and the edges",
+      func() {
+        let k33 = "02" # H32;
+        let k65 = "04" # H32 # H32;
+        let cases : [(Text, Text)] = [
+          ("", "empty"),
+          ("6a", "op_return"),
+          ("6a" # "21" # k33 # "ac", "op_return"),
+          ("21" # k33 # "ac", "p2pk"),
+          ("21" # "04" # H32 # "ac", "p2pk"), // any 33 bytes: the key isn't checked
+          ("21" # "ff" # H32 # "ac", "p2pk"),
+          ("41" # k65 # "ac", "p2pk"),
+          ("41" # "02" # H32 # H32 # "ac", "p2pk"),
+          ("21" # k33 # "ad", "unknown"), // OP_CHECKSIGVERIFY
+          ("21" # k33, "unknown"),
+          ("20" # H32 # "ac", "unknown"), // 32-byte key
+          ("76a914" # H20 # "88ac", "p2pkh"),
+          ("a914" # H20 # "87", "p2sh"),
+          ("0014" # H20, "v0_p2wpkh"),
+          ("0020" # H32, "v0_p2wsh"),
+          ("5120" # H32, "v1_p2tr"),
+          ("0015" # H20 # "00", "unknown"), // witness v0, 21 bytes
+          ("5220" # H32, "unknown"), // witness v2
+          ("51024e73", "unknown"), // P2A
+          ("51" # "21" # k33 # "51ae", "unknown"), // bare multisig
+          ("51", "unknown"),
+          ("00", "unknown"),
+          ("bb", "unknown"), // OP_RETURN_187 isn't OP_RETURN
+          ("50", "unknown"), // OP_RESERVED
+        ];
+        for ((s, want) in cases.values()) {
+          expect.text(s # ": " # Script.esploraType(unhex(s))).equal(s # ": " # want);
+        };
+        expect.text(Script.esploraType(filled(10_001, 0x00))).equal("unknown");
+        expect.text(Script.esploraType(filled(10_001, 0x6a))).equal("op_return");
+      },
+    );
+
+    test(
+      "isP2pk takes any key; isP2pkCompressed only 02 and 03",
+      func() {
+        for (s in ["21" # "02" # H32 # "ac", "21" # "03" # H32 # "ac"].values()) {
+          assert Script.isP2pk(unhex(s)) and Script.isP2pkCompressed(unhex(s));
+        };
+        for (s in ["21" # "04" # H32 # "ac", "21" # "00" # H32 # "ac", "41" # "04" # H32 # H32 # "ac"].values()) {
+          assert Script.isP2pk(unhex(s)) and not Script.isP2pkCompressed(unhex(s));
+        };
+        for (s in ["", "ac", "21" # "02" # H32, "21" # "02" # H32 # "acac", "41" # "04" # H32 # H32 # "00ac", "41" # "04" # H32 # "ac"].values()) {
+          assert not Script.isP2pk(unhex(s));
+        };
       },
     );
   },
