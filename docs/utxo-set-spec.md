@@ -6,7 +6,8 @@ that feed it, the per-block and per-transaction records, the initial fill,
 and the mempool that comes after. Long scripts are stored with the buddy
 allocator, which [buddy-alloc-spec.md](buddy-alloc-spec.md) specifies.
 
-Status: design decided 2026-12-05, and stage 1 reviewed the same day. Not
+Status: design decided 2026-12-05. Stage 1 was reviewed twice, on
+2026-12-05 and 2026-12-06, and both reviews are folded in. Not
 implemented. Measurements are in Appendix A, and the model of access paths
 and page counts in Appendix B.
 
@@ -172,7 +173,8 @@ in about 2^48 hashes, hours on a GPU, and pay to both. So:
   long scripts the bytes in the allocator.
 - **On a mismatch it probes:** key i is the first 12 bytes of
   SHA-256(scripthash ‖ i), with i one byte, for i = 1, 2, … It stops at a
-  match or an absent key.
+  match or an absent key. Past i = 255 it traps; that can't be reached,
+  since a chain of two collisions already costs far more than 2^48.
 - **An insert sets the probed flag** on every record it passes. A probed
   record is never deleted: at count 0 it stays, empty. So no probe sequence
   ever has a gap.
@@ -220,17 +222,24 @@ in about 2^48 hashes, hours on a GPU, and pay to both. So:
 - **While the set is in transition** after a reorg, or halted, these
   routes answer "unavailable" (see "Reorgs" under the undo log).
 - **They lag the header tip** by the stage-3 cursor, thousands of blocks
-  during the catch-up. A status route reports the newest applied block.
+  during the catch-up. A status route reports the newest applied block,
+  and the block in progress with its cursor.
+- **Between the calls of one block** (about 10), they see the newest
+  applied block plus a prefix of the next. The routes' documentation says
+  so.
 
 ## stable-trie additions
 
 The links need `Map` to expose leaf indexes, as `Enumeration` already
-does:
-- `insert` and `lookup` return the leaf index;
-- `get` and `put` work by leaf index; `put` overwrites the value;
-- `getKey` by leaf index, public. Today it's internal. Undo logs the keys
-  of an entry's neighbors and address, and a listing returns each entry's
-  outpoint, so both read keys by index.
+does. `Map.get` already takes a key and `Map.insert` returns a `Bool`
+(Map.mo), so the additions get new names rather than a breaking release
+(names to settle in build step 2):
+- `insertLeaf` and `lookupLeaf`, which return the leaf index;
+- `valueAt` and `setValueAt` by leaf index; `setValueAt` overwrites the
+  value;
+- `keyAt` by leaf index, public. Today `getKey` is internal. Undo logs the
+  keys of an entry's neighbors and address, and a listing returns each
+  entry's outpoint, so both read keys by index.
 
 A leaf index stays valid while its entry lives (checked in stable-trie
 0.2.0's `internal/trie.mo`):
@@ -340,19 +349,28 @@ canonical blocks made:
     any input is found without a scan (see "Spent outputs of recent
     transactions" below);
   - the block's pending long-script frees.
-- **Window:** the last 100 blocks stage 3 applied, heights c − 99 to c,
-  where c is the newest applied block. It's measured from the stage-3
-  cursor, not the header tip, so during the catch-up it lies far below
-  the tip.
+- **Window:** the logs of the last blocks stage 3 applied, at most 100:
+  heights `floor` + 1 to c, where c is the newest applied block. It's
+  measured from the stage-3 cursor, not the header tip, so during the
+  catch-up it lies far below the tip.
   - **Each applied block adds a log.** The oldest leaves the window once
     the block is more than 100 deep: its pending long scripts are freed,
     then the log is discarded.
+  - **`floor`** is the height of the last block that left the window, and
+    the snapshot height at first. It's set before that block's first
+    free: a block counts as gone from the moment its drop starts. The set
+    can undo down to `floor` and no further. After an undo c is lower but
+    `floor` isn't, so the window is then shorter than 100.
   - **Drops are budgeted:** a free is one page write, about 160K
     instructions. A block that empties many bare-multisig addresses
     (Stamps and Counterparty use them heavily) can leave up to about 24K
-    frees, about 3.8B. So drops run in stage-3 calls, from a cursor over
-    the pending frees, and count against the call's cost estimate. A call
-    spends its budget on pending frees first, then on new transactions.
+    frees, about 3.8B. So frees run from a cursor:
+    - the call that completes a block does as many as fit under 1.8B, by
+      the instruction counter, not by an estimate;
+    - while any are left, uploads are rejected and "expected next" is
+      `#continue`; `continue_stage3()` calls do the rest (see "Calls that
+      bring no bytes"). Normally there are few frees and none are left.
+
     Header pushes never drop logs.
 - **Per-block counters** (fees, sizes) are stored per block and are simply
   dropped on undo.
@@ -366,9 +384,17 @@ canonical blocks made:
     of the first "Address deleted K" after t within the window, or else
     the live record at K. A key can't change owner without a logged
     deletion, and probed records are never deleted.
-  - **An index of in-window deletions,** key → log positions, on the heap:
-    about 370K entries (3,700 per block). It's updated as logs are added,
-    undone and dropped.
+  - **An index of in-window deletions,** key → log positions: about 370K
+    entries (3,700 per block), at most 24K for one block. It's kept flat,
+    like the log, not as a map of small objects:
+    - **per block,** one byte buffer of (key, log offset) pairs, 16 B
+      each, sorted by key when the block completes;
+    - **the block in progress** keeps one sorted run per call, and they
+      are merged at its end;
+    - **a lookup** binary-searches the block of t, then each later block
+      in order, and takes the first hit;
+    - **sorting and merging** count in the call's cost (under 50M for 24K
+      entries). Undoing or dropping a block discards its buffer.
   - **Finding an input's record:** the transaction's start offset in its
     block's log, then its inputs' Removed records in input order. Every
     input logs exactly one Removed record; Address deleted records follow
@@ -388,35 +414,66 @@ canonical blocks made:
   - **The rule:** stage 3 compares the newest applied block's hash, kept
     in its log, with the canonical hash at that height. While they
     differ, or the chain no longer reaches that height, it undoes that
-    block, newest first. It applies a block only when they match. This
-    covers:
-    - **another reorg during the undo:** the rule is checked again at
-      every step;
-    - **a reorg back (A → B → A):** the undo stops where the blocks are
-      canonical again, and the undone blocks are applied again;
+    block, newest first. It applies a block only when they match. The
+    newest applied block can be one that is only partly applied.
+  - **A block is undone whole.** The rule is evaluated only between
+    blocks, never inside one:
+    - **The mark:** a persistent `undoing` field holds the hash of the
+      block being undone. A stage-2 or stage-3 call sets it when it
+      first finds the newest applied block not canonical, before it
+      changes anything else. That includes dropping a partly applied
+      block's wtxids or cursor.
+    - **A marked block is undone to its start,** whatever the chain does
+      meanwhile. Then the mark is cleared and the rule is evaluated
+      again.
+    - **Why:** a block can't be finished from the middle of its undo. Its
+      accumulators and wtxids are gone, and an undo step can stop where
+      the forward path never does. Without the mark, a switch back
+      (A → B → A) after one undo step would make the half-undone block
+      look canonical again, and stage 3 would build on it.
+  - **What the rule then covers:**
+    - **another reorg during the undo:** the marked block is finished
+      first, then the rule decides again;
+    - **a reorg back (A → B → A):** the undo stops at the first block
+      boundary where the newest applied block is canonical again, and the
+      undone blocks are applied again;
     - **a partly applied block or transaction:** undone from its partial
       log in the same way.
+  - **No log left:** if the newest applied block isn't canonical and its
+    log is gone (c is at `floor`), the call sets `halted` (see below).
   - **Undo runs in steps:** undoing a block touches about 150K pages
     (Appendix B), several messages' worth. It runs from a cursor inside
-    the log, in stage-3 calls (see "Calls that bring no bytes" under
-    "Block uploads").
-  - **In transition** (the rule finds a mismatch), every route that reads
-    the UTXO set, the address maps, the per-block records or the undo log
-    answers "unavailable": addresses, scripthashes, UTXO lists, outspends,
-    the spent outputs in `/tx`, and block size, weight and fees. The check
-    is one log hash against one header. Header, txid and status routes
-    keep working.
+    the log, in `continue_stage3()` calls (see "Calls that bring no
+    bytes" under "Block uploads"). A step ends only between two inputs or
+    outputs, never between an Address deleted record and its Removed
+    record.
+  - **In transition** means: the mark is set, or the newest applied
+    block's hash isn't canonical. Then every route that reads the UTXO
+    set, the address maps, the per-block records or the undo log answers
+    "unavailable": addresses, scripthashes, UTXO lists, outspends, the
+    spent outputs in `/tx`, and block size, weight and fees. The check is
+    the mark plus one log hash against one header. Header, txid and
+    status routes keep working.
   - **Stage 2 and 3 state is keyed by block hash,** not height: the
     wtxids, W and the reserved value, the in-progress cursor and midstate,
     and the raw-buffer entries. A reorg then can't check one block's bytes
     against another block's hashes.
 - **Reorgs deeper than the window (decided 2026-12-05): halt.** The header
-  chain handles reorgs of any depth, but the set can undo only the blocks
-  in its window.
+  chain's rules handle reorgs of any depth, but the set can undo only the
+  blocks in its window.
   - **When:** after `storeAndMaybeReorg` returns, the push compares the
-    new `ReorgEvent`'s `common_height` with the window. The set can undo
-    down to height max(c − 100, snapshot height). A fork point below that
-    halts.
+    new `ReorgEvent`'s `common_height` with `floor` (see "Window"). A
+    fork point below `floor` halts. Not c − 100: after an undo the window
+    is shorter, and a second reorg could otherwise pass the check and run
+    out of logs.
+  - **A reorg too deep for one push** never gets here. The push truncates
+    and re-indexes every displaced block in one message, about 1–2B
+    instructions each, so past about 20–40 full blocks it exceeds the 40B
+    cap and traps. It's rolled back and refused every time: the explorer
+    stays on the losing branch, keeps answering, and `halted` is never
+    set. This is today's code (`beforeRollback`, one
+    `Enumeration.removeLast` per txid). An incremental rollback would fix
+    it and remove the DTS exception; that's a separate decision (open).
   - **What happens:** the push completes, with the headers stored and the
     chain switched, and sets a persistent `halted` flag. No trap is
     needed, because the check runs after the switch.
@@ -427,8 +484,8 @@ canonical blocks made:
     after any reorg, and a recovery needs the header chain and the txid
     trie current. (First decided: every update and every query traps.)
   - **Status:** a `status` query that never traps reports `halted`,
-    whether the set is in transition, the newest applied block and the
-    stage-3 cursor.
+    whether the set is in transition, the newest applied block, the block
+    in progress and the stage-3 cursor.
   - **Recovery** is manual: an upgrade that rebuilds the set from a new
     snapshot. Regions can't be freed, and neither stable-trie's `Map` nor
     buddy-alloc can be cleared. Open:
@@ -449,6 +506,16 @@ UTXO set, the block statistics and the raw-transaction buffer of the last
 optional view: it can be dropped, rebuilt or never built without affecting
 chain state, and the uploader stays stateless.
 
+**Every update repeats the checks of its `inspect`.** `inspect_message`
+runs only for ingress messages, on one replica. A call from another
+canister never passes through it. So `inspect` only saves cycles, by
+rejecting bad uploads before the canister pays for them. Wherever this
+document says "`inspect` rejects", the update rejects the same message
+too: a wrong or unexpected piece, a chunk over the limit, an upload while
+halted or while `continue` work is pending, a stage-2 chunk too far
+ahead, a snapshot chunk with a bad proof. The existing code already works
+this way (main.mo, `Chain.validate*`).
+
 **Three stages per block.** Merkle proofs cover only hash arrays; raw
 transactions are checked by equality against hashes already stored for
 their position.
@@ -456,8 +523,12 @@ their position.
 1. **Txids** (the existing chunked body upload, unchanged): verified
    against the header's merkle root and added to the txid trie. The
    coinbase is stored witness-stripped, as today.
-2. **Wtxids:** the same chunked upload and the same chunk verifier as the
-   txids, with the witness root W as the root.
+2. **Wtxids:** the same chunked upload as the txids, with the witness
+   root W as the root.
+   - **Its own verifier:** Chain's state has one `chunkVerifier`, for the
+     one txid upload in progress. Stage 1 runs at the tip while stage 2
+     runs behind it, so stage 2 gets a second instance, and its upload in
+     progress is keyed by block hash.
    - **The first chunk carries W and the coinbase's witness reserved
      value.** The canister checks SHA256d(W ‖ reserved value) against the
      commitment in the stored coinbase, and the two values go into the
@@ -470,7 +541,13 @@ their position.
      `coinbaseBackfillCursor` is above the block's height.
    - **The tree** has the same shape as the txid tree. Its leaf count is
      the block's transaction count from stage 1, and the coinbase's wtxid
-     is zero.
+     is zero. Both are checked, because a merkle root alone doesn't prove
+     that the leaves are leaves:
+     - **First chunk:** `wtxids[0]` must be 32 zero bytes. An inner node
+       is never zero, so this fixes the tree's depth. (The txid path does
+       the same with the coinbase.)
+     - **Last chunk:** the count must equal the block's transaction
+       count. Otherwise the upload is dropped and restarts at 0.
    - **Blocks without a witness commitment skip this stage.** They may
      contain no witnesses, so every wtxid equals its txid.
    - **Storage:** the wtxids, 32 B per transaction, are kept on the heap,
@@ -487,6 +564,12 @@ their position.
    - **The coinbase is the exception:** its wtxid is defined as zero, so its
      witness isn't covered by the wtxid tree. It must consist of exactly
      one 32-byte item equal to the reserved value from stage 2.
+     - **Byte for byte:** outside its stripped form, the coinbase's bytes
+       must be exactly the marker and flag `00 01` and the witness
+       `01 20 ‖ reserved value`. No hash covers them, and the stored
+       bytes and the block's exact size depend on them.
+     - **The parser rejects non-minimal CompactSize** everywhere. For
+       other transactions the hashes already force the encoding.
    - **In a block without a commitment,** a transaction with a witness is
      rejected.
 
@@ -545,8 +628,15 @@ kept, except implicitly in the raw buffer for 100 blocks.
     checked against the txid, which is then the only hash.
   - **The update hashes both,** as a second check. Dropping the txid hash
     from the update too would save about a third of its hashing (open).
-  - **At 130 per byte,** `inspect` can hash about 1.5 MB. Pieces and heads
-    of big transactions are capped at about 1.4 MB (about 182M).
+    If the txid hash fails where the wtxid check passed, the block is
+    invalid: the update flags it (`#invalidBlock`, handled as in "Checks
+    that come free" under stage 1) and doesn't trap. A trap would roll
+    back, and the uploader would send the chunk forever.
+  - **At 130 per byte,** `inspect` can hash about 1.5 MB. A message's
+    hashed bytes are capped at about 1.4 MB (about 182M), which leaves
+    about 9% for decoding and parsing, to be confirmed by calibration.
+    The pieces of a big transaction are 1 MiB each (see "Big
+    transactions" below).
   - **Ordinary chunks** stay far below that: applying limits them to
     about 180 KB (see "One round per call" below).
 - **Stages stay separate, and stage 1 may run ahead.**
@@ -609,6 +699,11 @@ are sized for 1.8B, leaving 10% headroom.
 
   The uploader sizes chunks with the same formula, and `inspect` rejects
   a chunk over it. The constants are to be calibrated by measurement.
+  - **Every entry counts,** with its inputs, outputs and bytes: whole
+    transactions, and a head, whose transaction is applied in that call.
+    A tail or a middle piece counts its bytes only.
+  - **`inspect` gets the counts by parsing** each entry, which is part of
+    its 200M.
 - **Per call:** up to about 1,270 inputs or 2,250 outputs.
 - **The largest standard transactions don't fit.** At 100 kvB, about 1,700
   P2TR inputs cost about 2.5B, and about 3,200 P2WPKH outputs about 2.6B.
@@ -616,6 +711,12 @@ are sized for 1.8B, leaving 10% headroom.
   across several calls.
   - **Which:** these large standard ones, and the non-standard ones
     consensus allows, up to about 24K inputs (about 34B) or 111K outputs.
+  - **It ends its chunk:** a transaction whose own estimate is over the
+    limit, whole or as a head, must be the chunk's last entry. It then
+    counts its bytes only, and the entries before it must fit the limit
+    with those bytes. This is the one exception to the limit.
+  - **The call applies what fits,** by the instruction counter, and stops
+    inside the transaction.
   - **The later calls bring no bytes:** they are `continue` calls (see
     "Calls that bring no bytes" below). The transaction's bytes are
     already in the raw buffer, and the call reads them from there.
@@ -623,35 +724,65 @@ are sized for 1.8B, leaving 10% headroom.
     applied block, and undo treats it the same way.
 - **Throughput:** at most one full call per round, about one a second. The
   catch-up of 13,800 blocks then takes about 38 hours. Loading the
-  snapshot takes about 19.5 hours (Appendix B, "Other paths").
+  snapshot takes about 20 hours (Appendix B, "Other paths", plus the
+  chunks' hashing).
+  - **These are lower bounds.** A call must be executed before the next
+    one passes `inspect`, so a single uploader sends in sequence and
+    waits for each answer. Expect 2–3 times as long; measure with today's
+    chunk uploader.
+- **Cycles for stage 1,** at 1 cycle per instruction and 2,000 per
+  ingress byte (13-node subnet):
+  - **The load:** about 130T for 72,000 calls, plus about 22T for 11 GB
+    of ingress.
+  - **The catch-up:** about 245T, plus about 45T of ingress.
+  - **Together:** about 440T, about $600, once.
+  - **After that:** about 3.1T a day, about $4.
 
 **Big transactions, uploaded back to front.** Consensus allows a single
 transaction of nearly 4 MB, and one has been mined: the "Taproot Wizards"
 inscription at height 774,628 is 3,938,383 bytes, of which 94 are not
 witness. That's more than one message. Uploading it front to back would
 let a wrong piece go unnoticed until the end. So it goes back to front,
-and each piece is checked on arrival:
-- **The tail:** the end of the full serialization, the SHA-256 midstate
-  M_k before it (32 bytes, after a multiple of 64 bytes), and the total
-  length L (needed for SHA-256's padding). The canister finishes the hash
-  from M_k, hashes the result once more for the wtxid, and compares it
-  with the stored wtxid at the transaction's position. That
-  authenticates M_k.
-- **Each middle piece:** an earlier midstate M_(i−1) and the bytes between
-  it and M_i. The canister hashes the bytes from M_(i−1) and checks that
-  it arrives at M_i, which authenticates M_(i−1).
+and each piece is checked on arrival.
+
+**The cuts are fixed by the length alone.** The piece size P is 1 MiB
+(1,048,576 bytes, a multiple of 64).
+- **A transaction of at most P bytes comes whole,** always. The coinbase
+  is always whole: its wtxid is zero, so a tail couldn't be checked, and
+  it's under 1 MB anyway.
+- **A longer one, of L bytes, comes in n = ⌈L / P⌉ pieces,** 2 to 4.
+  Piece k is bytes kP to min((k + 1)P, L). Piece 0 is the head, piece
+  n − 1 the tail, and the others are middle pieces.
+- **Why fixed:** if the uploader chose the cuts, one anonymous call could
+  stop stage 3 for good. A "tail" for an ordinary transaction, cut before
+  the end of its outputs, verifies against the wtxid. But then no valid
+  head exists, because the head must hold every input and output, and the
+  cursor never moves again. Free cuts would also allow useless work, such
+  as 64-byte pieces.
+
+**The pieces:**
+- **The tail:** the bytes from (n − 1)P to the end, the SHA-256 midstate
+  before it (32 bytes), and the total length L (needed for SHA-256's
+  padding, and for n). The canister finishes the hash from the midstate,
+  hashes the result once more for the wtxid, and compares it with the
+  stored wtxid at the transaction's position. That authenticates the
+  midstate.
+- **Each middle piece,** k = n − 2 down to 1: the midstate before it and
+  its P bytes. The canister hashes the bytes from that midstate and checks
+  that it arrives at the trusted midstate after the piece. That
+  authenticates the earlier one.
 - **The head:** hashed from SHA-256's standard initial value. Once it
   arrives at the last trusted midstate, every byte is authenticated.
-  - **The head must contain the whole non-witness part** (version,
-    marker, flag, inputs, outputs). That part is at most 1 MB, because
-    weight counts it four times, so it always fits under the 1.4 MB cap.
+  - **The head holds the whole non-witness part before the witnesses**
+    (version, marker, flag, inputs, outputs). That part is under
+    1,000,000 bytes, because weight counts it four times, so it's always
+    inside the first P bytes.
   - **The head call does the rest:** it hashes version, inputs, outputs and
     the locktime (the tail's last 4 bytes) and compares the result with the
     txid at F, parses the inputs and outputs, and applies the transaction.
-    `inspect` hashes only the head's bytes, at most about 182M; the txid
-    hash, up to about 130M more, runs only in the update. Applying
-    continues from a cursor if it exceeds the chunk limit (see "One round
-    per call").
+    `inspect` hashes only the head's bytes, about 136M; the txid hash, up
+    to about 130M more, runs only in the update. Applying continues from
+    a cursor if it exceeds the chunk limit (see "One round per call").
   - **So verification keeps only** the trusted midstate, L and the
     locktime between calls, not the bytes.
 - **The bytes are still kept,** written straight into the raw-transaction
@@ -670,61 +801,75 @@ transaction at position j:
 1. **A raw chunk** carries transactions i … j−1 whole, with j's tail as
    its last entry. Transactions i … j−1 are applied at once, and the
    cursor stops at j.
-2. **Middle pieces,** back to front, one per call. They fill the message,
-   and nothing after j can come before j's head.
+2. **Middle pieces,** back to front, one per call. Nothing after j can
+   come before j's head.
 3. **A raw chunk starting with j's head,** which completes and applies j,
    followed by whole transactions j + 1, … if there is room. It can end
    with the next big transaction's tail.
 
-An entry is a variant with three forms:
+An entry is a variant with four forms:
 
 | Form | Allowed where |
 |---|---|
 | Whole transaction | anywhere |
 | Tail, with its midstate and the total length | only as a chunk's last entry |
+| Middle piece, with its midstate | alone in its call |
 | Head | only as a chunk's first entry |
 
 So a chunk can be [head of j, whole j + 1 … k − 1, tail of k]. A
-transaction that needs only a tail and a head, up to about 2.5 MB, then
-takes no call of its own. The update's budget for a chunk that starts
-with a head counts the head's bytes, plus its non-witness part once more
-(hashed for the txid), plus the whole transactions after it. `inspect`'s
-counts every byte once, at most about 1.4 MB per message.
+transaction of up to 2 MiB needs only a tail and a head, and takes no
+call of its own.
+- **The chunk limit** counts a head like a whole transaction, with its
+  inputs, outputs and bytes, and a tail or middle piece by its bytes
+  (see "One round per call").
+- **`inspect`'s 1.4 MB** counts every byte of the message once. A head
+  or a tail of 1 MiB leaves about 0.35 MB for the other entries.
 
-- **Pieces start on 64-byte boundaries,** because a midstate exists only
-  after whole 64-byte blocks. Only the tail ends anywhere.
 - **The uploader stays stateless:** a query returns what's expected next
   (see "What's expected next" below), so a restarted uploader picks up
   there.
 - **Anyone can call:** a tail is checked against the stored wtxid, each
   piece against the stored midstate, and a piece that isn't the expected
-  one is rejected in `inspect`.
+  one is rejected, in `inspect` and in the update.
+- **Replays:** with no caller gating, a valid expected chunk can be sent
+  many times. Each copy passes `inspect` on a replica that hasn't executed
+  the first one yet, and costs ingress fees (about 2.8B cycles for
+  1.4 MB) before the update rejects it. Stage 1 has this today.
 - **A reorg that displaces the block:** its in-progress state (cursor,
   midstate, L) is keyed by its hash and no longer matches. What it
   applied is undone from its partial log (see "Reorgs" under the undo
   log).
 
 **Calls that bring no bytes.** Some stage-3 work needs no upload:
+- undo steps after a reorg, or of a block that failed a check;
+- pending long-script frees of logs leaving the window;
 - the rest of a transaction over the apply limit, whose bytes are
-  already in the raw buffer;
-- undo steps after a reorg;
-- pending long-script frees of logs leaving the window.
+  already in the raw buffer.
 
-A `continue_stage3()` update does them, in that order of priority:
-undo first, then frees, then the cursor inside a transaction, up to the
-same 1.8B estimate. `inspect` accepts it only when such work is pending.
-Anyone can call it, since it only does work the state already demands.
+A `continue_stage3()` update does them, in that order, up to 1.8B by the
+instruction counter. It's accepted only when such work is pending. While
+any is pending, raw chunks are rejected, and "expected next" says
+`#undo` or `#continue`. Anyone can call it, since it only does work the
+state already demands.
 
-**What's expected next.** A query answers with a variant:
+**What's expected next.** A query answers with a record of two fields,
+because stage 2 may run up to 6 blocks ahead of stage 3 and both can have
+work at once:
 
-| Case | Meaning |
+| `stage2` | Meaning |
 |---|---|
-| `#wtxids { hash; offset }` | stage 2 of block `hash`, from wtxid `offset` |
-| `#raw { hash; pos; byteOffset : ?Nat }` | stage 3 of block `hash`: transaction `pos`, whole, or the piece of it ending at `byteOffset` |
+| `#wtxids { hash; offset }` | block `hash`, from wtxid `offset` |
+| `#waiting { reason }` | `#stage1`: the next block's txids aren't complete; `#coinbase`: its coinbase isn't stored yet; `#ahead`: 6 blocks ahead of stage 3 |
+| `#loading`, `#halted` | as for stage 3 |
+
+| `stage3` | Meaning |
+|---|---|
+| `#raw { hash; pos; piece : ?Nat }` | block `hash`: transaction `pos`, whole, or piece number `piece` of it |
 | `#continue` | a `continue_stage3()` call: frees, or the rest of a transaction |
 | `#undo { hash }` | a `continue_stage3()` call: block `hash` is being undone |
-| `#waiting` | stage 1 of the next block isn't complete yet |
-| `#invalidBlock { hash }` | stage 3 stopped at block `hash`, which failed a check (see stage 1's "Checks that come free") |
+| `#waiting { reason }` | `#stage1` or `#stage2`: the next block's txids or wtxids aren't complete |
+| `#invalidBlock { hash }` | stage 3 stands before block `hash`, which failed a check (see stage 1's "Checks that come free") |
+| `#loading { chunk; count }` | the snapshot load expects chunk number `chunk` of `count` |
 | `#halted` | a reorg went below the window (see the undo log) |
 
 **The raw-transaction buffer.** It serves `/tx/:txid/hex`, `/raw` and
@@ -735,8 +880,12 @@ transactions back to the mempool after a reorg.
   the coinbase included. Average blocks take about 1.6 MB, and 100
   maximum-size blocks 400 MB.
 - **Per-block entries,** on the heap and keyed by block hash: the height,
-  the start offset in the ring, the transaction count, and each
-  transaction's offset (4 B each, about 16 KB a block).
+  the start offset in the ring, the transaction count, each
+  transaction's offset (4 B each, about 16 KB a block), and how many of
+  its transactions are complete.
+- **Only complete transactions are read,** by the routes and later by the
+  mempool's re-entry. A big transaction's slot holds old ring bytes at
+  its front until its head arrives.
 - **A lookup by txid:** the txid trie gives F and the height, the header
   chain the canonical hash at that height, the entry the offset of
   transaction F − F₀, where F₀ is the block's first index.
@@ -748,6 +897,8 @@ transactions back to the mempool after a reorg.
 - **Not truncated on a reorg:** a displaced block's entry stays until the
   ring reaches it, so its transactions can re-enter the mempool
   (stage 2).
+- **A block applied twice** (A → B → A, after its undo) is written again,
+  and its entry then points at the new copy.
 
 **What the mempool is for.** It is not a relay. It shows as much as it
 can capture about pending transactions:
@@ -1029,6 +1180,9 @@ snapshot gets a fixed-size record in its own Region:
   rewritten when the new branch's block completes. The record holds no
   hash, so while the set is in transition its routes answer
   "unavailable" (see "Reorgs" under the undo log).
+- **Fork blocks:** `/block/:hash` for a block off the canonical chain
+  doesn't read the record at its height, which belongs to another block.
+  Its `size`, `weight` and fee fields are left out.
 - **What it serves:**
   - Esplora's block `size` and `weight`.
   - mempool.space-style fee fields (`totalFees`, `medianFee`,
@@ -1129,11 +1283,20 @@ for the replayed blocks.
   would resolve, and the loader accepts the derived height 91,812, which
   matches Chain's Esplora attribution. (`e3bf…:0` is held at 91,880, the
   block that's indexed. The genesis coinbase isn't in Core's set.)
-- **Chunks:** the converter cuts the records into chunks of at most
-  2,300 coins (one call's worth at 0.78M per coin) or 1 MB, whichever
-  comes first. A transaction's coins may span chunks; a chunk repeats the
-  header of the transaction it starts in. The chunking is part of the
-  published format.
+- **Chunks:** the converter cuts the records into chunks by a cost
+  formula, so that each one loads in a single round:
+  coins × 0.78M + bytes × 130 ≤ 1.8B instructions, and at most 1 MB.
+  - **What the terms cover:** the per-coin term is the page touches of
+    one insert plus the script's hash; the per-byte term is the update's
+    SHA-256 over the chunk for the merkle proof. A plain limit of 2,300
+    coins (1.8B / 0.78M) would leave no room for the hashing and run to
+    about 1.85–1.95B.
+  - **Result:** about 2,250 coins a chunk, about 72,000 chunks.
+  - **Fixed after calibration,** not before: the chunking is part of the
+    published format and pinned with the root, so the constants can't
+    change once a snapshot is published (step 1 of the build order).
+  - A transaction's coins may span chunks; a chunk repeats the header of
+    the transaction it starts in.
 - **Trust:** there is no independent value to check the snapshot against,
   so the canister trusts the node that made it. It still checks:
   - **Each transaction's txid** equals `txTrie.get(F)`, and its height
@@ -1141,23 +1304,41 @@ for the replayed blocks.
     reads are sequential, nearly free.
   - **Order:** (F, vout) strictly increasing across the whole load.
 - **The published hash and who may load:**
-  - **The root:** a merkle root over the chunks' SHA-256 hashes, about
-    70,000 leaves.
-  - **The upgrade pins it,** with the snapshot's height and block hash.
-    Loading starts only when the header chain has that hash at that
-    height and stage 1 has reached it.
+  - **The tree** is RFC 6962's merkle tree over the chunks, about 72,000
+    leaves:
+    - a leaf is SHA-256(0x00 ‖ chunk), a node SHA-256(0x01 ‖ left ‖
+      right);
+    - an odd node is carried up, not duplicated;
+    - a proof's length follows from the index and the count, 17 hashes
+      or fewer, and no other length is accepted.
+
+    The prefixes and the fixed length are needed: without them, a 64-byte
+    "chunk" made of two node hashes would verify with a shorter proof.
+  - **The upgrade pins** the root, the chunk count, and the snapshot's
+    height and block hash. Loading starts only when the header chain has
+    that hash at that height and stage 1 has reached it.
+  - **Chunks are accepted in index order only:** the next one, which
+    "expected next" reports as `#loading { chunk; count }`. The order
+    check on (F, vout) then holds across chunks.
+  - **The load ends** when the last chunk (count − 1) is accepted. From
+    then on stage 3 may start, at the snapshot height + 1.
   - **Anyone can upload chunks,** like the other uploads. Each carries
-    its index and a merkle proof (17 hashes), checked in `inspect` against
-    the pinned root. No access control is needed: the trust is in the
-    pinned root, which anyone with a node can recompute with our converter.
+    its index and its merkle proof. No access control is needed: the
+    trust is in the pinned root, which anyone with a node can recompute
+    with our converter.
+  - **The update verifies the proof,** not only `inspect`. A call from
+    another canister never passes `inspect`, so a loader that checked
+    only there would let anyone with a canister load made-up coins into
+    a set that is never checked again.
   - **Not Core's MuHash:** `gettxoutsetinfo muhash` would let anyone check
     without our converter, but the canister would have to compute it,
     with ChaCha20 and a 3072-bit modular multiplication per coin. That's
     unmeasured in Motoko and may be large next to the 0.78M per coin the
     load costs. The converter can still compare its input with Core's
     MuHash, off the chain.
-- **During the load,** about 19.5 hours, the UTXO and address routes
-  answer "loading", and stage 3 waits.
+- **During the load,** about 20 hours or more (see "Throughput" under
+  "One round per call"), the UTXO and address routes answer "loading",
+  and stage 3 waits.
 - **A deeply buried height:** the set can't undo the snapshot block or any
   below it, so the height should be well over 100 blocks below the tip
   when loading.
@@ -1190,23 +1371,35 @@ statistics from blocks alone.
     exactly, or the set drifts from what a full node holds.
 - **Checks that come free:** every spent outpoint is in the set, and a
   coinbase pays at most subsidy plus fees. If one fails, the block is
-  invalid or the set is wrong. Stage 3 then stops at that block and flags
-  it, rather than skipping it. A reorg that replaces the block lets it
-  continue.
+  invalid or the set is wrong. Stage 3 doesn't skip the block:
+  - **It undoes what it applied of the block,** through the `undoing`
+    mark and the block's log, like a reorg's undo. The update doesn't
+    trap: a trap would roll the flag back too.
+  - **It then stands before the block,** with a persistent flag holding
+    the block's hash, and accepts no upload for it. "Expected next" says
+    `#invalidBlock { hash }`, and `status` reports it.
+  - **No route is gated for it:** once the undo is done, the set is the
+    complete set of the block below. During the undo the set is in
+    transition, as in a reorg.
+  - **A reorg that replaces the block** clears the flag and lets stage 3
+    continue.
   - **The coinbase check runs at the block's end,** once every fee is
-    known, so a failure leaves the block applied. Its log is complete,
-    so a reorg undoes it like any other.
+    known. A failure there undoes the whole block, from its complete
+    log.
+  - **A txid hash that fails in the update** is the third such check
+    (see "Verification in `inspect`"), handled the same way.
   - **Both sums count every output,** stored or not (see "Per-block
     record").
 - **Parts:**
   - **Uploads:**
-    - Stages 2 and 3 as above: the three entry forms, and big
+    - Stages 2 and 3 as above: the four entry forms, and big
       transactions back to front, which needs SHA-256 resumable from a
       midstate. sha2 0.4's `Digest` exposes `state` and the block
       counter, so this works through internals today; sha2 gets a
       public `fromMidstate(words, bytesDone)`.
     - The commitment extractor next to `Coinbases.witnessCommitted`.
     - `continue_stage3()` and the "what's expected next" query.
+    - Every check of an `inspect` repeated in its update.
     - Uploaders on the DAppNode for stages 2 and 3 and for the snapshot.
   - **Applying a block:**
     - **For each input:**
@@ -1222,14 +1415,16 @@ statistics from blocks alone.
     - Add up the sizes, the counts, and each transaction's fee and vsize.
     - Write the per-block record at the block's end.
     - Drop logs leaving the window, budgeted.
-  - **Reorgs:** the undo log, the transition rule and the halt check
-    above, with the route gating and a `status` query.
+  - **Reorgs:** the undo log, the `undoing` mark, the transition rule
+    and the halt check against `floor`, with the route gating and a
+    `status` query.
   - **Recent spent outputs:** the in-window deletion index and the
     per-transaction log offsets.
   - **Storage:**
     - the UTXO and address maps, with the stable-trie additions;
-    - the buddy-alloc package (branch `initial-package-16`, 0.1.0, no
-      merging), for long scripts;
+    - the buddy-alloc package for long scripts (0.1.0, no merging). It
+      is still to be written, from `docs/buddy-alloc-impl-spec.md`: on
+      2026-12-06 research-ag/buddy-alloc holds only that spec;
     - the raw-transaction buffer of the last 100 blocks;
     - the per-block record.
   - **`Chain.txidAtIndex`** returns (txid, height).
@@ -1257,37 +1452,63 @@ statistics from blocks alone.
       `vin` or `status`, documented as "not in the UTXO set": spent,
       unspendable, or no such output. `/outspends` answers
       "unavailable", because the output count isn't known.
-  - A `status` route: the newest applied block, the stage-3 cursor, and
-    whether the set is loading, in transition or halted.
+    - **Not applied yet:** the txid trie gives the transaction's height.
+      A transaction above the newest applied block is neither of the
+      two: its outputs aren't in the set yet. It answers "not applied
+      yet", except for the transactions of the block in progress that
+      lie before the cursor. That covers every block of the catch-up
+      while it runs, and afterwards the newest block until stage 3 has
+      applied it.
+  - A `status` route: the newest applied block, the block in progress and
+    its cursor, and whether the set is loading, in transition, halted or
+    standing before an invalid block.
   - The address and scripthash routes of "Address record": balance, UTXO
     count and UTXO lists, no history.
 - **Open in this stage:**
   - the exact list of the 36 P2Pool heights;
   - the fee-rate percentiles (see "Per-block record");
   - recovery after a halt: new Regions or clear APIs;
+  - an incremental rollback in the header push, for reorgs too deep for
+    one message (see "A reorg too deep for one push");
   - dropping the txid hash from the update for segwit transactions.
 
-**Stage 1's build-and-test order (from the 2026-12-05 review):**
+**Stage 1's build-and-test order (from the reviews of 2026-12-05 and
+2026-12-06):**
 1. **Calibrate first.** On PocketIC, measure:
    - stable-trie `Map` insert, lookup and delete at realistic size, tens
      of millions of keys under a 4^14 root;
    - sha2's streaming cost per byte (88 or 130, see "Hashing");
-   - Candid decoding per byte;
-   - `inspect`'s cost for the largest piece and head.
+   - Candid decoding per byte, and of a 1.4 MB blob inside `inspect`
+     together with the parse that counts inputs and outputs;
+   - `inspect`'s cost for the largest piece and head;
+   - `Enumeration.removeLast` and re-insert at the txid trie's size,
+     which bounds a reorg's header push against the 40B cap.
 
-   These fix the chunk formula and the 1.4 MB caps before any upload code
-   depends on them.
-2. **The stable-trie leaf-index API:** insert and lookup return the leaf;
-   key, value and put by leaf. Test that indexes stay stable across
-   deletes, last-in-first-out reuse and resize. Release it, bump it in
-   mops, and check `--stable-compatible` against the deployed `.most`.
-3. **Pure codecs:** the transaction parser (BIP144), the classifier and
-   type byte with a byte-for-byte round trip, `IsUnspendable`, the key mix
-   and its inverse, base58check, bech32 and bech32m, script disassembly.
-   Test with Core's vectors and a sample of distinct scripts from a dump:
-   every class, invalid-key P2PK, the empty script, 10,000 and 10,001
-   bytes.
-4. **The UTXO-set core:** both UTXO maps, the large-amount map, both
+   And on mainnet, with today's chunk uploader: the real rate of uploads
+   sent in sequence.
+
+   These fix both chunk formulas (blocks and snapshot) and the 1.4 MB
+   cap before any upload code or the converter's chunking depends on
+   them.
+2. **The stable-trie leaf-index API.** Settle the names first
+   (`insertLeaf`, `lookupLeaf`, `valueAt`, `setValueAt`, `keyAt` here).
+   Test that indexes stay stable across deletes, last-in-first-out reuse
+   and resize. Release it, bump it in mops, and check
+   `--stable-compatible` against the deployed `.most`.
+3. **buddy-alloc.** Implement it from `docs/buddy-alloc-impl-spec.md`,
+   with its tests and benchmark, and release 0.1.0. Step 6 depends on
+   it.
+4. **Pure codecs:** the transaction parser (BIP144, rejecting non-minimal
+   CompactSize), the classifier and type byte with a byte-for-byte round
+   trip, `IsUnspendable`, the key mix and its inverse, base58check,
+   bech32 and bech32m, script disassembly. Test with Core's vectors and a
+   sample of distinct scripts from a dump: every class, invalid-key P2PK,
+   the empty script, 10,000 and 10,001 bytes.
+5. **The converter,** early because it's an offline tool. Its join of
+   112M txids, and the BIP30 coin, can be tested against the live
+   canister's txids long before the loader exists. Its chunk formula is
+   fixed only after step 1.
+6. **The UTXO-set core:** both UTXO maps, the large-amount map, both
    address maps, the lists, probing, buddy-alloc.
    - **Against a reference model:** a plain map of outpoint → (amount,
      script).
@@ -1295,33 +1516,63 @@ statistics from blocks alone.
      example 1 byte.
    - **An invariant checker:** lists sorted and symmetric, counts and
      balances right, no probe gaps.
-5. **The undo log,** with Probed records. Property test: apply then undo
-   gives an identical full dump, with links resolved to keys. Cover create and spend in one block,
-   delete and re-create, pending frees, partly applied blocks and
-   transactions, and the collision case under "Undo log".
-6. **The block engine:** the cursor, `continue_stage3()`, the per-block
-   accumulators and record, the coinbase check, one cost estimator shared
-   by `inspect` and the update, budgeted window drops. Test with mainnet
-   blocks and synthetic worst cases: 24K inputs, 111K outputs, 100
-   scripts of 10 KB, a block emptying 24K multisig addresses.
-7. **Uploads:** stage 2 (commitment extraction, W and the reserved
+7. **The undo log,** with Probed records. Property tests:
+   - apply then undo gives an identical full dump, with links resolved
+     to keys;
+   - undo, then apply the same block again, gives the same dump as
+     applying it once;
+   - undo steps stop only between inputs and outputs.
+
+   Cover create and spend in one block, delete and re-create, pending
+   frees, partly applied blocks and transactions, and the collision case
+   under "Undo log".
+8. **The block engine:** the cursor, `continue_stage3()`, the per-block
+   accumulators and record, the three checks and the invalid-block flag,
+   one cost estimator shared by `inspect` and the update, budgeted window
+   drops.
+   - **Blocks:** mainnet blocks and synthetic worst cases: 24K inputs,
+     111K outputs, 100 scripts of 10 KB, a block emptying 24K multisig
+     addresses.
+   - **Parity:** every case `inspect` rejects, the update rejects too
+     when called directly.
+9. **Uploads:** stage 2 (commitment extraction, W and the reserved
    value, wtxid chunks), stage 3's four entry forms with midstate resume,
-   the raw buffer and its index, the "expected next" query. Fixtures:
-   block 774,628, a block without a commitment, a block with a P2Pool
-   reserved value.
-8. **Reorgs in Chain.mo:** the transition rule, the halt check after
-   `storeAndMaybeReorg`, the route gating. Synthetic sequences: A → B;
-   A → B → A in the middle of the undo; a reorg during a partly applied
-   transaction; a reorg below the window.
-9. **The snapshot:** converter (with the BIP30 case), loader, pinned
-   root. End to end on regtest, signet or testnet4: a snapshot at h,
-   replay to h + k, then compare the canister's set with `dumptxoutset`
-   at h + k, by outpoint, amount and script. This is the decisive test.
-10. **Routes:** Esplora conformance against blockstream.info samples, as
+   the raw buffer and its index, the "expected next" query.
+   - **Fixtures:** block 774,628, a block without a commitment, a block
+     with a P2Pool reserved value.
+   - **Hostile cases:**
+     - a tail for a transaction of at most P bytes, a piece that isn't
+       the fixed cut, 64-byte pieces;
+     - level-1 merkle nodes sent as wtxids, a first wtxid that isn't
+       zero;
+     - a coinbase witness in a non-minimal encoding;
+     - two uploaders racing on every form.
+10. **Reorgs in Chain.mo:** the `undoing` mark, the transition rule, the
+    halt check after `storeAndMaybeReorg`, the route gating. Synthetic
+    sequences:
+    - A → B;
+    - A → B → A, with the switch back in the middle of a block's undo;
+    - a reorg during a partly applied transaction;
+    - a reorg below the window, and a second reorg below a window that
+      an undo has shortened;
+    - a deep reorg with full-size blocks, to find where the push traps.
+11. **The snapshot:** loader, pinned root and count, chunks in index
+    order, proofs checked in the update.
+    - **Choose the network first.** Chain.mo is mainnet only: the header
+      rules, `isCompressedBodyHeight` (heights 91,722 and 91,842 would be
+      skipped on signet and testnet4 too) and `Coinbases.SEGWIT_HEIGHT`.
+      The test needs a regtest chain with a test build, or these three
+      made parameters.
+    - **End to end:** a snapshot at h, replay to h + k, then compare the
+      canister's set with `dumptxoutset` at h + k, by outpoint, amount
+      and script. This is the decisive test.
+12. **Routes:** Esplora conformance against blockstream.info samples, as
     in test/Esplora.test.mo: address, scripthash, UTXO paging, `/tx` and
     `/hex` for the last 100 blocks, outspends, block size, weight and
-    fees, coinbase hex.
-11. **Mainnet:** the DAppNode uploaders for stages 2 and 3 and for the
+    fees, coinbase hex. Also outspends and address answers for
+    transactions above the newest applied block and during a block, and
+    `/block/:hash` for a fork block.
+13. **Mainnet:** the DAppNode uploaders for stages 2 and 3 and for the
     snapshot; a canister snapshot before the upgrade; the load and the
     catch-up; then a comparison with a node's `dumptxoutset` at a later
     height.
@@ -1600,7 +1851,8 @@ The block's log is replayed in reverse.
 | Removed | Re-insert the entry (2.5); inline's tail pointer is still valid, because tails are freed late. Linked also: find the address by key, re-creating it if deleted (3); find both neighbors by key (2 × 3.5); relink (0–1) | 2.5 | ≈ 13 |
 
 - **Not in the undo:** truncating the block's txids, about 3–4 pages per
-  transaction, so about 11K per block. `Chain.maybeReorg` does it in the
+  transaction, so about 12–16K for a block of 4,050 transactions.
+  `Chain.maybeReorg` does it in the
   header push, with the re-indexing of the new branch: about 1–2B
   instructions per displaced block, on DTS (see "One round per call" under
   "Block uploads"). Dropping the per-block record costs nothing.
@@ -1630,7 +1882,9 @@ The block's log is replayed in reverse.
   - **Calls:** at 80K per page read and 160K per page written, about 0.38M
     per coin inline and 0.78M linked. With single-round calls of 1.8B,
     that's about 34,000 calls (about 9.5 hours at one per round) inline,
-    and about 70,000 (about 19.5 hours) linked.
+    and about 70,000 (about 19.5 hours) linked. Hashing each chunk and
+    each script adds about 3%: about 72,000 calls and 20 hours (see
+    "Initial fill").
 
 ### With address queries: three designs
 
