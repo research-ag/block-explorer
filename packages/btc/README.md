@@ -1,9 +1,9 @@
 # btc
 
 Bitcoin primitives for Motoko. Everything needed to handle block headers and
-verify data against them — with no opinion about how you store anything.
-SPV-oriented today (light-client header validation); the package name leaves
-room for full-node pieces later.
+verify data against them, and to read transactions, output scripts and
+addresses — with no opinion about how you store anything. All modules are
+pure: no state.
 
 ## Modules
 
@@ -29,16 +29,61 @@ room for full-node pieces later.
 - **Byte/hex utilities**: `hexToBlob`, `bytesToHex` (chunked, not
   per-char), `reverse32` (internal LE <-> display BE), `leBytesToNat`.
 
+### `Tx`
+
+- **Parsing**: `parse : Blob -> Result<Tx, Text>` for a raw transaction,
+  BIP144 (with witness) or legacy, by Bitcoin Core's rules: non-minimal
+  CompactSize, counts or lengths above `MAX_SIZE` (2^25), truncation and
+  trailing bytes are errors; a marker with any flag but 01, and a witness
+  flag with only empty witnesses ("superfluous witness record"), too. A
+  `Tx` carries version, inputs, outputs, witness stacks, locktime, and the
+  sizes: `size`, `strippedSize`, `weight`, `vsize`, and `outputsEnd`.
+- **Cheap walk**: `scanHead` counts inputs and outputs and finds where the
+  outputs end, without allocating; it reads only that far, so a prefix
+  will do. Meant for `inspect_message`-style limits on large transactions.
+- **Hashes**: `txid(digest, raw, tx)` hashes the ranges of the
+  serialization without witness (`strippedRanges`) in place; `wtxid`.
+- **CompactSize**: `readCompactSize` (Core's `ReadCompactSize`),
+  `compactSizeBytes`.
+- `isCoinbase`.
+
+### `Script`
+
+- **UTXO-set rule**: `isUnspendable`, Core's `IsUnspendable` exactly
+  (OP_RETURN first, or over `MAX_SCRIPT_SIZE` = 10,000 bytes).
+- **Templates** (byte patterns, no key checks): `isP2pkh`, `isP2sh`,
+  `isP2wpkh`, `isP2wsh`, `isP2tr`, `isP2pkCompressed`; `witnessProgram`
+  (Core's `IsWitnessProgram`); builders `p2pkh`, `p2sh`, `witness`, `p2pk`.
+- **Disassembly**: `asm`, byte for byte Esplora's `scriptpubkey_asm`
+  (rust-bitcoin 0.32's formatter, truncated pushes included).
+- **Esplora's type names**: `esploraType`, Esplora's `scriptpubkey_type`
+  ("empty", "op_return", "p2pk", "p2pkh", "p2sh", "v0_p2wpkh", "v0_p2wsh",
+  "v1_p2tr", "unknown"); `isP2pk` is its P2PK test (any 33- or 65-byte
+  push, then OP_CHECKSIG).
+
+### `Address`, `Base58`, `Bech32`
+
+- `Address.fromScript(network, script)`: Esplora's `scriptpubkey_address`
+  (P2PKH, P2SH, witness programs; null for P2PK, bare multisig and the
+  rest). `Address.toScript(network, address)`: Core's `DecodeDestination`.
+  `Network` holds the prefixes; `MAINNET`, `TESTNET` (also testnet4 and
+  signet) and `REGTEST`.
+- `Base58`: `encode`, `decode`, `encodeCheck`, `decodeCheck` (Core's
+  algorithm; no whitespace skipping, as in rust-bitcoin).
+- `Bech32`: `encode`, `decode` (Bech32 and Bech32m), `convertBits`,
+  `encodeSegwit`, `decodeSegwit` (BIP173, BIP350).
+
 Merkle roots are not in this package: the block explorer uses the `mmr`
 package for them (`mo:mmr/Bitcoin`: roots, the CVE-2012-2459 check, chunked
 verification).
 
 ## Public API
 
-`Header` and `Bytes` are the public surface. `Bytes` holds
-generic little-endian byte helpers (`readLE32`, `writeLE32`, `slice32`) —
-public because consumers that mirror raw headers in their own storage reuse
-them. `src/internal/` (`Hex`) holds generic helpers used only by the
+`Header`, `Tx`, `Script`, `Address`, `Base58`, `Bech32` and `Bytes` are
+the public surface. `Bytes` holds generic little-endian byte helpers
+(`readLE16`, `readLE32`, `readLE64`, `writeLE32`, `slice32`, `slice`,
+`concat`) — public because consumers that mirror raw headers in their own
+storage reuse them. `src/internal/` (`Hex`) holds generic helpers used only by the
 implementation — not part of the package API; don't import it directly.
 
 ## Conventions
