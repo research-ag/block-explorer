@@ -8,9 +8,9 @@ allocator, which [buddy-alloc-spec.md](buddy-alloc-spec.md) specifies.
 
 Status: design decided 2026-12-05. Stage 1 was reviewed twice, on
 2026-12-05 and 2026-12-06, and both reviews are folded in. It is built
-in seven steps, 1a to 1g (see "Stage 1 in steps"); 1a started on
-2026-12-06. Measurements are in Appendix A, and the model of access paths
-and page counts in Appendix B.
+in seven steps, 1a to 1g (see "Stage 1 in steps"). Step 1a was done on
+2026-12-06; its packages stay on their branches. Measurements are in
+Appendix A, and the model of access paths and page counts in Appendix B.
 
 ## Overview
 
@@ -49,11 +49,18 @@ the buddy allocator for long scripts:
 
 | Part | Size | Notes |
 |---|---|---|
-| Key | 6 B | The creating transaction's index F in the txid trie (4 B) + vout (2 B), scrambled with a reversible mix (e.g. multiply by an odd constant mod 2^48) so keys spread like random ones |
+| Key | 6 B | The creating transaction's index F in the txid trie (4 B) + vout (2 B), scrambled with a reversible mix so keys spread like random ones (see "The key mix" below) |
 | Amount | 6 B | The amount in the low 47 bits, the large-amount flag in bit 47 |
 | Address | 4 B | Link to the address record |
 | Previous and next | 4 + 4 B | Links to the neighbors in the address's list |
 
+- **The key mix (settled in step 1a):** x = F + vout × 2^32, multiplied
+  by an odd constant M mod 2^48, and stored big-endian.
+  - **M** is 2^64 / φ cut to the key's width and made odd:
+    `0x9e3779b97f4b` for the 6-byte key, and `0x9e3779b97f4a7d`, mod 2^56,
+    for the 7-byte one. The inverse multiplies by M⁻¹.
+  - **Why big-endian:** stable-trie indexes from a key's first bytes, and
+    only a product's high bits depend on all of x.
 - **Amount:** 47 bits, up to 2^47 − 1 satoshis (about 1,407,374 BTC). No
   output on the main chain has ever held more than 1M BTC. (The 2010
   value-overflow block, with two outputs of 92 billion BTC each, was
@@ -119,13 +126,14 @@ scripthash Esplora uses. Collisions are handled by probing (below).
 | 4 | P2TR: `51 20 <32>` | the 32-byte key |
 | 5, 6 | P2PK, compressed key: `21 02 <32> ac` and `21 03 <32> ac` | the x-coordinate |
 | 7–39 | any other script of 0–32 bytes (almost all `OP_12` witness programs today, see Appendix A); its length is the type − 7 | the script, zero-padded |
-| 40 | any other script of 33–10,000 bytes: bare multisig, uncompressed P2PK, non-standard | allocator pointer (4) and length (2), the rest zero |
+| 40 | any other script of 33–10,000 bytes: bare multisig, uncompressed P2PK, non-standard | allocator pointer (4) and length (2), both little-endian, then 26 zero bytes |
 
 - **Types 0–2** go in the first address map, all others in the second. 41
   of the 128 values are used.
 - **Templates are byte patterns,** not key checks. A P2PK whose key isn't
   on the curve is still type 5 or 6, and a script that matches a template
-  never takes a length type.
+  never takes a length type. A 33-byte push that starts with anything but
+  `02` or `03` matches no template, so that script is long (type 40).
 - **Not stored at all:** OP_RETURN outputs, and scripts over 10,000 bytes
   (they can never be spent). Bitcoin Core leaves both out of its UTXO set
   too.
@@ -232,26 +240,53 @@ in about 2^48 hashes, hours on a GPU, and pay to both. So:
 ## stable-trie additions
 
 The links need `Map` to expose leaf indexes, as `Enumeration` already
-does. `Map.get` already takes a key and `Map.insert` returns a `Bool`
-(Map.mo), so the additions get new names rather than a breaking release
-(names to settle in step 1a):
-- `insertLeaf` and `lookupLeaf`, which return the leaf index;
-- `valueAt` and `setValueAt` by leaf index; `setValueAt` overwrites the
-  value;
-- `keyAt` by leaf index, public. Today `getKey` is internal. Undo logs the
-  keys of an entry's neighbors and address, and a listing returns each
-  entry's outpoint, so both read keys by index.
+does. `Map.get` already takes a key and `Map.insert` returns a `Bool`, so
+the additions have new names and nothing breaks. They are written
+(step 1a) as stable-trie 0.2.1, in
+[research-ag/stable-trie#32](https://github.com/research-ag/stable-trie/pull/32),
+which was open and unpublished on 2026-12-06:
 
-A leaf index stays valid while its entry lives (checked in stable-trie
-0.2.0's `internal/trie.mo`):
+```motoko
+public func insertLeaf(self : Map, key : Blob, value : Blob) : (Bool, Nat);
+public func insertLeafChecked(self : Map, key : Blob, value : Blob)
+  : Result.Result<(Bool, Nat), { #LimitExceeded }>;
+public let lookupLeaf : (self : Map, key : Blob) -> ?(Blob, Nat);
+public func keyAt(self : Map, index : Nat) : Blob;
+public func valueAt(self : Map, index : Nat) : Blob;
+public func setValueAt(self : Map, index : Nat, value : Blob);
+```
+
+- **`insertLeaf`** inserts or overwrites like `insert`, and returns
+  whether the key was new, with the leaf index. An overwritten entry
+  keeps its index.
+- **`lookupLeaf`** returns the value with the leaf index.
+- **`keyAt`** is needed because undo logs the keys of an entry's
+  neighbors and address, and a listing returns each entry's outpoint.
+- **An index out of range traps.** An index whose leaf was removed is
+  not detected: `keyAt` and `valueAt` return a free or reused leaf's
+  bytes, and `setValueAt` would overwrite the entry that reuses the
+  leaf. So the set never keeps a link to a removed entry, and debug
+  builds assert that a followed link's key decodes as expected.
+- **The stored state's type is unchanged:** a persistent actor holding a
+  `Map` gives the same `.most` with 0.2.0 and 0.2.1, and
+  `moc --stable-compatible` passes both ways.
+
+A leaf index stays valid while its entry lives. Step 1a verified this in
+`internal/trie.mo` and pinned it with tests:
 - leaves never move;
 - a removal zeroes the leaf and puts it on a last-in, first-out free list;
 - the pointer-size resize leaves the leaves region untouched and keeps the
   numeric value of every pointer.
 
-Map.mo's doc for `beginResize` mentions a free-list restriction that
-trie.mo doesn't have; fix it with the release. Debug builds assert that a
-followed link's key decodes as expected.
+Two more points:
+- **A link is 4 bytes.** With 4-byte pointers a leaf index is below 2^31.
+  Only a map resized to 5-byte pointers could pass that, once it holds
+  more than 2^31 leaves.
+- **A shrink bug, found on the way:** a pointer-size shrink left old
+  bytes at the end of the nodes region, where later nodes are placed.
+  [research-ag/stable-trie#33](https://github.com/research-ag/stable-trie/pull/33)
+  fixes it, and #32 sits on it. The explorer never shrinks, so its
+  deployed state isn't affected.
 
 ## Sizes at height 978,844
 
@@ -291,8 +326,9 @@ canonical blocks made:
 
   An address's only UTXO has itself as both neighbors.
 - **Keys, not leaf indexes:** a re-inserted entry or a re-created record
-  lands on a new leaf. Leaf indexes saved in the log would go stale, so
-  undo finds neighbors and addresses by key (Appendix B, path 4).
+  takes the leaf on top of the free list. That is its old leaf only if
+  it was the last one removed, so leaf indexes saved in the log could go
+  stale. Undo finds neighbors and addresses by key (Appendix B, path 4).
 - **Order:** records are appended in the order the changes are made, and
   undo replays a block's log in reverse. So whenever a record is undone, the
   set is exactly as it was right after that change:
@@ -469,11 +505,12 @@ canonical blocks made:
     is shorter, and a second reorg could otherwise pass the check and run
     out of logs.
   - **A reorg too deep for one push** never gets here. The push truncates
-    and re-indexes every displaced block in one message, about 1–2B
-    instructions each, so past about 20–40 full blocks it exceeds the 40B
-    cap and traps. It's rolled back and refused every time: the explorer
-    stays on the losing branch, keeps answering, and `halted` is never
-    set. This is today's code (`beforeRollback`, one
+    and re-indexes every displaced block in one message, about 1.8B
+    instructions each (measured in step 1a). Past about 15–21 full blocks
+    it traps: the 40B cap and the 2 GiB limit on stable memory accessed
+    in one message bind at about the same point. It's rolled back and
+    refused every time: the explorer stays on the losing branch, keeps
+    answering, and `halted` is never set. This is today's code (`beforeRollback`, one
     `Enumeration.removeLast` per txid). An incremental rollback would fix
     it and remove the DTS exception; that's a separate decision (open).
   - **What happens:** the push completes, with the headers stored and the
@@ -592,8 +629,8 @@ alternative, applying the transactions we already have in the mempool
 first, no longer applies.
 
 **Exact sizes.** For every block above the start height: total size,
-size without witnesses and weight, kept in the per-block record. So Esplora's
-block `size` and `weight` are exact. Each transaction's vsize is computed
+size without witnesses and weight, kept in the per-block record. So
+Esplora's block `size` and `weight` are exact. Each transaction's vsize is computed
 while it's applied and goes into the block's fee-rate statistics; it isn't
 kept, except implicitly in the raw buffer for 100 blocks.
 
@@ -606,14 +643,13 @@ kept, except implicitly in the raw buffer for 100 blocks.
 - **Calls:** stage 2 adds as many calls per segwit block as the txids
   take. The merkle work it does (about 16.6K instructions per wtxid) would
   otherwise sit in the raw chunks, so the total work is the same.
-- **Hashing:** two figures for sha2 0.4, probably for different paths:
-  - **88 instructions per byte,** measured with the merkle bench: the
-    fixed-length hasher on 64-byte messages, as the merkle work uses it;
-  - **about 130 per byte,** from the sha2 README: the streaming digest
-    that raw transactions use. Not measured here yet.
-
-  Everything that hashes raw bytes is sized at 130 until calibration (see
-  step 1a under "Implementation stages").
+- **Hashing (measured in step 1a, sha2 0.4.0):**
+  - **The streaming `Digest`,** which raw transactions use: 131
+    instructions per byte, plus about 11K per digest and 5.6K more for a
+    double hash.
+  - **The fixed-length `Hasher`,** which the merkle work uses: 11.2K per
+    64-byte message. That's 87.5 per byte compressed, because a 64-byte
+    message takes two blocks. The earlier "88 per byte" was this figure.
 
 **Raw-transaction chunks (decided):**
 - **Encoding:** a list of entries, one blob per transaction. A
@@ -635,13 +671,32 @@ kept, except implicitly in the raw buffer for 100 blocks.
     invalid: the update flags it (`#invalidBlock`, handled as in "Checks
     that come free" under stage 1) and doesn't trap. A trap would roll
     back, and the uploader would send the chunk forever.
-  - **At 130 per byte,** `inspect` can hash about 1.5 MB. A message's
-    hashed bytes are capped at about 1.4 MB (about 182M), which leaves
-    about 9% for decoding and parsing, to be confirmed by calibration.
-    The pieces of a big transaction are 1 MiB each (see "Big
-    transactions" below).
-  - **Ordinary chunks** stay far below that: applying limits them to
-    about 180 KB (see "One round per call" below).
+  - **`inspect`'s own limit is an estimated cost,** at most about 190M
+    (measured in step 1a, see "Calibration" in Appendix A):
+    - 0.42M per message;
+    - 133.5 per byte, for hashing and decoding;
+    - 21K per whole transaction or head, mostly its digest;
+    - about 0.7K per input and per output counted.
+
+    The uploader sizes messages with the same formula. A cap on bytes
+    alone doesn't work, because the per-entry cost makes small
+    transactions dearer: what fits is about 1.03 MB of 521-byte
+    transactions, 0.80 MB of 223-byte ones or 0.47 MB of 82-byte ones.
+    (First assumed: 1.4 MB of hashed bytes.)
+  - **Counting stops early (decided 2026-12-06).** `inspect` counts
+    inputs and outputs only up to the end of the outputs
+    (`Tx.scanHead`). It stops counting a transaction once that
+    transaction's own estimate is over the chunk limit, since such a
+    transaction counts by its bytes only (see "A transaction over the
+    limit" below). Without this, a 1 MiB head with more than about
+    90,000 outputs would go over 200M, and consensus allows about
+    111,000.
+  - **The pieces of a big transaction** are 1 MiB each (see "Big
+    transactions" below). A middle piece or a tail costs 142.5M.
+  - **Ordinary chunks** stay far below the limit: applying limits them
+    to about 180 KB (see "One round per call" below).
+  - **Open:** reusing one `Digest` for all entries would cut the
+    per-entry cost and let more small transactions fit.
 - **Stages stay separate, and stage 1 may run ahead.**
   - **Why separate:** txids alone often fill a call's budget, and knowing
     a block's txids early confirms its mempool transactions sooner.
@@ -663,13 +718,15 @@ slicing (DTS). A round gives a canister about 2B instructions, and chunks
 are sized for 1.8B, leaving 10% headroom.
 - **One exception, already in the code:** a header push that reorgs
   truncates the txid trie and re-indexes the new branch's known bodies,
-  about 1–2B instructions per displaced block at the page model. It runs
+  about 1.8B instructions per displaced block (measured, see
+  "Calibration" in Appendix A). It runs
   inside the push and relies on DTS, under the 40B update cap that
   main.mo's comments track. Reorgs are rare, and the push is the header
   fetcher's, not an upload.
 - **What applying costs (modeled):** 80K instructions per page read and
   160K per page written, each page counted once per message, with the page
-  counts of Appendix B.
+  counts of Appendix B. Step 1a confirmed the rates and the UTXO map's
+  page counts (see "The page model" in Appendix B).
 
   | | Instructions |
   |---|---|
@@ -681,15 +738,16 @@ are sized for 1.8B, leaving 10% headroom.
   inputs and 1.86 stored outputs per transaction.
 
 - **Pages are about 94% of it.** The rest is estimated:
-  - **Hashing** is the largest part. sha2 0.4.0 costs about 130
-    instructions per byte, plus about 13K per hash of a 32-byte value. The
+  - **Hashing** is the largest part. sha2 0.4.0 costs 131 instructions
+    per byte and about 16.5K per double-hashed digest (measured). The
     txid and the wtxid of an average transaction (about 510 bytes, about
-    300 without the witness) cost about 130K. Its outputs' script hashes
-    cost about 30K.
-  - **Parsing, trie code and bookkeeping** make up the rest.
-  - **Even at twice the estimate,** pages would still be about 88%. The
-    uncertain part is the page charge itself, which calibration will
-    settle.
+    300 without the witness) cost about 145K. Its outputs' script hashes
+    cost about 35K.
+  - **Parsing, trie code and bookkeeping** make up the rest. The UTXO
+    map's own work is 1.2–6.8K per operation.
+  - **What is still modeled:** the address maps, the links and the
+    allocator don't exist yet, so their page counts stay modeled until
+    step 1c.
 - **So instructions limit a chunk, not bytes:** about 360 average
   transactions per call (about 180 KB). A recent block, with about 8,000
   inputs and 7,500 outputs (Appendix A, "Address churn"), takes about 10
@@ -697,11 +755,20 @@ are sized for 1.8B, leaving 10% headroom.
 - **The chunk limit is an estimated cost:** at most 1.8B, at
   - 1.42M per input;
   - 0.8M per output;
-  - about 250 per byte: SHA-256 over the full and the stripped form, and
-    the raw buffer.
+  - about 220 per byte: SHA-256 over the full and the stripped form,
+    decoding, and the raw buffer;
+  - about 35K per transaction: its two digests, decoding and parsing.
 
   The uploader sizes chunks with the same formula, and `inspect` rejects
-  a chunk over it. The constants are to be calibrated by measurement.
+  a chunk over it.
+  - **What step 1a settled:** the per-byte and per-transaction terms
+    (first assumed: 250 per byte and nothing per transaction), and the
+    UTXO map's share of the other two. The rest of the per-input and
+    per-output terms stays modeled until step 1c.
+  - **Sized as if every read were charged.** Today a first read of an
+    untouched page is free, which roughly halves an input's real cost.
+    The limit doesn't count on that, since a replica upgrade could end
+    it.
   - **Every entry counts,** with its inputs, outputs and bytes: whole
     transactions, and a head, whose transaction is applied in that call.
     A tail or a middle piece counts its bytes only.
@@ -725,21 +792,28 @@ are sized for 1.8B, leaving 10% headroom.
     already in the raw buffer, and the call reads them from there.
   - **A partly applied transaction** is a real prefix, like a partly
     applied block, and undo treats it the same way.
-- **Throughput:** at most one full call per round, about one a second. The
-  catch-up of 13,800 blocks then takes about 38 hours. Loading the
-  snapshot takes about 20 hours (Appendix B, "Other paths", plus the
-  chunks' hashing).
-  - **These are lower bounds.** A call must be executed before the next
-    one passes `inspect`, so a single uploader sends in sequence and
-    waits for each answer. Expect 2–3 times as long; measure with today's
-    chunk uploader.
-- **Cycles for stage 1,** at 1 cycle per instruction and 2,000 per
+- **Throughput:** one call at a time, about 1.7 s each. A call must be
+  executed before the next one passes `inspect`, so a single uploader
+  sends in sequence and waits for each answer.
+  - **Measured in step 1a:** a median of 1.68 s from submission to
+    acceptance, over 2,737 calls of today's chunk uploader (5th to 95th
+    percentile: 1.23 to 2.61 s).
+  - **The catch-up** of 13,800 blocks, about 138,000 calls, takes about
+    64 hours.
+  - **Loading the snapshot,** about 72,000 calls, takes about 34 hours.
+  - (First assumed: one call per round, about a second, so 38 and 20
+    hours.)
+- **Cycles for stage 1,** at 2 cycles per instruction and 2,000 per
   ingress byte (13-node subnet):
-  - **The load:** about 130T for 72,000 calls, plus about 22T for 11 GB
+  - **Why 2:** the canister is Wasm64, as every moc 2.x canister is, and
+    step 1a measured 2.0 cycles per instruction on PocketIC. The first
+    estimate assumed 1. To be confirmed against the live canister's
+    burn.
+  - **The load:** about 260T for 72,000 calls, plus about 22T for 11 GB
     of ingress.
-  - **The catch-up:** about 245T, plus about 45T of ingress.
-  - **Together:** about 440T, about $600, once.
-  - **After that:** about 3.1T a day, about $4.
+  - **The catch-up:** about 490T, plus about 45T of ingress.
+  - **Together:** about 820T, about $1,100, once.
+  - **After that:** about 5.6T a day, about $8.
 
 **Big transactions, uploaded back to front.** Consensus allows a single
 transaction of nearly 4 MB, and one has been mined: the "Taproot Wizards"
@@ -783,7 +857,7 @@ and each piece is checked on arrival.
   - **The head call does the rest:** it hashes version, inputs, outputs and
     the locktime (the tail's last 4 bytes) and compares the result with the
     txid at F, parses the inputs and outputs, and applies the transaction.
-    `inspect` hashes only the head's bytes, about 136M; the txid hash, up
+    `inspect` hashes only the head's bytes, about 137M; the txid hash, up
     to about 130M more, runs only in the update. Applying continues from
     a cursor if it exceeds the chunk limit (see "One round per call").
   - **So verification keeps only** the trusted midstate, L and the
@@ -825,8 +899,9 @@ call of its own.
 - **The chunk limit** counts a head like a whole transaction, with its
   inputs, outputs and bytes, and a tail or middle piece by its bytes
   (see "One round per call").
-- **`inspect`'s 1.4 MB** counts every byte of the message once. A head
-  or a tail of 1 MiB leaves about 0.35 MB for the other entries.
+- **`inspect`'s limit** of about 190M (see "Verification in `inspect`")
+  leaves about 0.2 MB for the other entries next to a head or a tail of
+  1 MiB.
 
 - **The uploader stays stateless:** a query returns what's expected next
   (see "What's expected next" below), so a restarted uploader picks up
@@ -836,8 +911,8 @@ call of its own.
   one is rejected, in `inspect` and in the update.
 - **Replays:** with no caller gating, a valid expected chunk can be sent
   many times. Each copy passes `inspect` on a replica that hasn't executed
-  the first one yet, and costs ingress fees (about 2.8B cycles for
-  1.4 MB) before the update rejects it. Stage 1 has this today.
+  the first one yet, and costs ingress fees (about 2B cycles for
+  1 MB) before the update rejects it. Stage 1 has this today.
 - **A reorg that displaces the block:** its in-progress state (cursor,
   midstate, L) is keyed by its hash and no longer matches. What it
   applied is undone from its partial log (see "Reorgs" under the undo
@@ -996,7 +1071,10 @@ mempool sync, or a single one through `POST /api/tx`.
   calls.
 
 **Cost.** Figures for a 13-node subnet: 1 cycle per instruction, 1T
-cycles = 1 XDR ≈ $1.37; a 34-node subnet costs 2.6 times as much.
+cycles = 1 XDR ≈ $1.37; a 34-node subnet costs 2.6 times as much. Step
+1a measured 2 cycles per instruction for the Motoko canister, which is
+Wasm64. The figures below still use 1 and are to be redone with the
+mempool's design.
 - **Per transaction in a batch of about 300: about 15M cycles:**
   - 2,000 per byte, about 1.2M for an average 600-byte transaction;
   - about 10M for the update's own work, interpreter and signature hashes
@@ -1178,8 +1256,8 @@ fixed-size record in its own Region:
   3 × size without witnesses + total size, so the 4-byte field could be
   dropped.
 - **Written** when stage 3 completes the block, so H₀ plus the number
-  of records is the newest applied block. W and the reserved value come from stage 2 and
-  wait in the block's in-progress state until then.
+  of records is the newest applied block. W and the reserved value come
+  from stage 2 and wait in the block's in-progress state until then.
 - **Blocks without a witness commitment** get zero in both witness
   fields. Zero can't mean "absent", because the reserved value is
   normally zero. The stored coinbase says whether the block has a
@@ -1302,9 +1380,11 @@ below the snapshot height (see "Stage 1 in steps").
     coins (1.8B / 0.78M) would leave no room for the hashing and run to
     about 1.85–1.95B.
   - **Result:** about 2,250 coins a chunk, about 72,000 chunks.
-  - **Fixed after calibration,** not before: the chunking is part of the
-    published format and pinned with the root, so the constants can't
-    change once a snapshot is published (the calibration of step 1a).
+  - **Fixed before the first snapshot is published,** not earlier: the
+    chunking is part of the published format and pinned with the root,
+    so the constants can't change afterwards. Step 1a confirmed the
+    per-byte term (131 measured) and the UTXO map's share of the
+    per-coin term. The address maps' share is measured in step 1c.
   - A transaction's coins may span chunks; a chunk repeats the header of
     the transaction it starts in.
 - **Trust:** there is no independent value to check the snapshot against,
@@ -1346,7 +1426,7 @@ below the snapshot height (see "Stage 1 in steps").
     unmeasured in Motoko and may be large next to the 0.78M per coin the
     load costs. The converter can still compare its input with Core's
     MuHash, off the chain.
-- **During the load,** about 20 hours or more (see "Throughput" under
+- **During the load,** about 34 hours (see "Throughput" under
   "One round per call"), the UTXO and address routes answer "loading",
   and stage 3 waits.
 - **A deeply buried height:** the set can't undo the snapshot block or any
@@ -1435,8 +1515,8 @@ statistics from blocks alone.
     - the UTXO and address maps, with the stable-trie additions;
     - the buddy-alloc package for long scripts: branch
       `initial-package-16` (0.1.0, a fixed 16-byte unit, no merging).
-      It is written but still local on 2026-12-06; research-ag/buddy-alloc
-      shows only the spec until it is pushed;
+      Reviewed and pushed on 2026-12-06 as research-ag/buddy-alloc#1,
+      and imported by URL from that branch;
     - the raw-transaction buffer of the last 100 blocks;
     - the per-block record.
   - **`Chain.txidAtIndex`** returns (txid, height).
@@ -1511,39 +1591,63 @@ reviews of 2026-12-05 and 2026-12-06.
 - **Routes read the set last,** once it has been compared with a node's
   set and follows the tip.
 
-**1a. Groundwork.** No canister change.
-1. **Calibrate.** On PocketIC, measure:
-   - stable-trie `Map` insert, lookup and delete at realistic size, tens
-     of millions of keys under a 4^14 root;
-   - sha2's streaming cost per byte (88 or 130, see "Hashing");
-   - Candid decoding per byte, and of a 1.4 MB blob inside `inspect`
-     together with the parse that counts inputs and outputs;
-   - `inspect`'s cost for the largest piece and head;
-   - `Enumeration.removeLast` and re-insert at the txid trie's size,
-     which bounds a reorg's header push against the 40B cap.
+**1a. Groundwork.** No canister change. Done on 2026-12-06.
+- **The packages stay on their branches (decided 2026-12-06).** Nothing
+  has to be merged or published first: the explorer imports each one in
+  `mops.toml` by its GitHub URL with the branch, pinned to a commit, as
+  it already does for `merkle`.
 
-   And on mainnet, with today's chunk uploader: the real rate of uploads
-   sent in sequence.
+1. **Calibration.** Measured on PocketIC and from the chunk uploader's
+   log. The results are in "Calibration" in Appendix A and folded into
+   the sections they concern. The bench (`bench/calibration/`) and the
+   full findings (`docs/stage1-calibration.md`) are on branch
+   `claude/stage1a-calibration-bcdb2a`.
+   - **Still modeled:** the address maps, the links and the allocator,
+     which don't exist yet and are measured in step 1c; and tries at
+     mainnet size, which don't fit a 16 GB machine.
+   - **To confirm on mainnet:** the 2 cycles per instruction, and that a
+     first read of untouched pages is free.
+2. **The stable-trie leaf-index API.** Written as stable-trie 0.2.1,
+   with the shrink fix under it (see "stable-trie additions"). Left to
+   do: import its branch in `mops.toml`, and check `--stable-compatible`
+   against the deployed `.most`.
+3. **buddy-alloc.** Branch `initial-package-16` (0.1.0, a fixed 16-byte
+   unit) was reviewed against `docs/buddy-alloc-impl-spec.md` and
+   passed. It is now
+   [research-ag/buddy-alloc#1](https://github.com/research-ag/buddy-alloc/pull/1).
+   - **Confirmed from the code:** a `free` of 64 KiB or less is exactly
+     one 4-byte store, as the cost model assumes. An `alloc` reads the
+     Region at most once and writes nothing when a block of its class is
+     free.
+   - **Left to do:** import its branch in `mops.toml`. Step 1c depends
+     on it.
+4. **Pure codecs.** Written and tested on branch
+   `claude/stage1a-codecs-d92511`, and not wired into the canister:
+   - **In `packages/btc`:** `Tx` (the parser), `Script` (templates,
+     `isUnspendable`, disassembly, Esplora's type names), `Base58`,
+     `Bech32` and `Address`.
+   - **In `src/block_explorer`:** `UtxoKey` (the key mix) and
+     `AddressType` (the type byte).
 
-   These fix both chunk formulas (blocks and snapshot) and the 1.4 MB
-   cap before any upload code or the converter's chunking depends on
-   them.
-2. **The stable-trie leaf-index API.** Settle the names first
-   (`insertLeaf`, `lookupLeaf`, `valueAt`, `setValueAt`, `keyAt` here).
-   Test that indexes stay stable across deletes, last-in-first-out reuse
-   and resize. Release it, bump it in mops, and check
-   `--stable-compatible` against the deployed `.most`.
-3. **buddy-alloc.** The package is written: branch `initial-package-16`
-   (0.1.0, a fixed 16-byte unit), still local and unpushed on
-   2026-12-06. Review it against `docs/buddy-alloc-impl-spec.md`, with
-   its tests and benchmark, then push and release it. Step 1c depends on
-   it.
-4. **Pure codecs:** the transaction parser (BIP144, rejecting non-minimal
-   CompactSize), the classifier and type byte with a byte-for-byte round
-   trip, `IsUnspendable`, the key mix and its inverse, base58check,
-   bech32 and bech32m, script disassembly. Test with Core's vectors and a
-   sample of distinct scripts from a dump: every class, invalid-key P2PK,
-   the empty script, 10,000 and 10,001 bytes.
+   Choices made while building them:
+   - **The parser** rejects non-minimal CompactSize, truncated input,
+     trailing bytes, a flag other than `01`, and a witness serialization
+     whose witnesses are all empty. `Tx.scanHead` counts inputs and
+     outputs without allocating, works on a prefix, and stops at the end
+     of the outputs.
+   - **Addresses and disassembly follow rust-bitcoin 0.32.8,** which
+     Esplora's server uses: P2A has an address, a v0 program of any
+     size but 20 or 32 bytes has none, and base58 decoding skips no
+     whitespace.
+   - **Esplora's `scriptpubkey_type` and the type byte disagree on
+     P2PK,** on purpose. Esplora calls any 33- or 65-byte push followed
+     by `OP_CHECKSIG` `p2pk`, without looking at the key. The type byte
+     takes only 33-byte keys that start with `02` or `03`. Bare multisig
+     is `unknown` to Esplora.
+   - **The network is a parameter** of the address codec: mainnet,
+     testnet and regtest prefixes.
+   - **Not done:** the test on a sample of distinct scripts from a dump.
+     The fixtures are Core's vectors and 23 mainnet outputs.
 
 **1b. Raw blocks.** The wtxid upload and the raw-transaction upload of
 "Block uploads" (its stages 2 and 3), complete except that stage 3
@@ -1555,8 +1659,9 @@ applies nothing: no set exists yet.
   hashes, parses it for sizes and counts, and writes it to the raw
   buffer. At the block's end it writes the per-block record, without the
   fee fields (see "Per-block record").
-- **The chunk limit** has only its per-byte term, so `inspect`'s 1.4 MB
-  cap is what limits a chunk. A block takes about 2 calls.
+- **The chunk limit** has no per-input or per-output term yet, so
+  `inspect`'s limit of about 190M is what bounds a chunk: 0.5 to 1 MB of
+  ordinary transactions. A block takes 2 to 4 calls.
 - **Nothing is ever pending:** there is no `continue_stage3()` yet, and
   "expected next" answers only `#wtxids`, `#raw` and `#waiting`.
 - **Reorgs:** there is nothing to undo. When the newest stored block is
@@ -1639,7 +1744,7 @@ set.
     so 1b's routes lag by the same 6 blocks.
   - **A reorg that displaces an applied block, or the block in progress,
     halts the set.** With the lag, that takes a reorg of 6 blocks or
-    more. A halt means a reload: about 150T cycles (about $200) and a few
+    more. A halt means a reload: about 280T cycles (about $380) and a few
     days.
   - **A failed check halts too,** since the block can't be undone.
   - **Long scripts are freed at once,** because there is no window.
@@ -1841,13 +1946,68 @@ transaction counted.
 - **Emptied and paid again in the same block:** 15% of the records
   created, and 42% for other addresses.
 
+### Calibration, 2026-12-06
+
+Step 1a's measurements, on PocketIC 16.1.0 (moc 2.2.4, Wasm64, wasm-opt
+-O3, sha2 0.4.0, stable-trie 0.2.0) and from the chunk uploader's log.
+The bench and the full findings are on branch
+`claude/stage1a-calibration-bcdb2a` (`bench/calibration/`,
+`docs/stage1-calibration.md`).
+
+| Quantity | Assumed | Measured |
+|---|---|---|
+| Page charge | 80K per 4 KiB page read, 160K written | 80K per 64 KiB page accessed, 160K written; a first read of untouched pages is free |
+| Cycles per instruction | 1 | 2.0 (Wasm64) |
+| UTXO map lookup, pages | 2.64 present, 1.52 absent | 2.49 and 1.51 |
+| UTXO map insert, pages read + written | 2.5 | 0.51 + 2.38 |
+| UTXO map delete, pages read + written | about 2.6 | 0.12 + 2.36 |
+| UTXO map, the trie's own work | not modeled | 1.2–6.8K per operation |
+| sha2 `Digest`, per byte | 130 | 131 |
+| sha2 `Digest`, per hash | about 13K | 10.9K, plus 5.6K for a double hash |
+| sha2 `Hasher`, 64-byte message | 88 per byte | 11.2K, or 87.5 per byte compressed |
+| Candid, a blob argument | not modeled | 6.8 per byte, and 0.9K per element of a `vec blob` |
+| Counting walk over a transaction | not modeled | 1.6K, plus 0.72K per input and 0.64K per output |
+| `inspect`, a 1 MiB middle piece | about 136M | 142.5M |
+| `inspect`, a 1 MiB head | not modeled | 159.7M with 24,000 inputs; over 200M with 111,000 outputs |
+| `inspect`, whole transactions | 1.4 MB | 1.03 MB of 521-byte ones, 0.80 MB of 223-byte ones, 0.47 MB of 82-byte ones |
+| Truncating and re-indexing a block of 4,000 txids | 1–2B | 1.80B, or 2.71B if every read were charged |
+| Displaced blocks per header push | 20–40 | about 21, or about 15 if every read were charged |
+| One upload call in sequence | 1 s | 1.68 s median, over 2,737 calls |
+
+- **How the tries were measured:** tries of mainnet size don't fit a
+  16 GB machine. Smaller tries with the same number of keys per root slot
+  stand in: 10.1M keys over a 4^12 root for the UTXO map, and 23.3M txids
+  over 4^11 for the txid trie. Each operation is priced as if alone in
+  its message.
+- **Not measured:** the address maps, the links and the allocator, which
+  don't exist yet; the real parser, for which a simple walk stood in;
+  deterministic time slicing; and on mainnet, the free first reads and
+  the 2 cycles per instruction.
+
 ## Appendix B: access paths and page counts
 
 A page here is a 4 KiB page of stable memory, counted once per message
 however often it's touched. The IC limits an update message to 2 GiB read
 and 2 GiB written, and a query to 1 GiB read. The numbers are modeled
-(random keys, arity-4 tries below a flat root), not measured. Two designs
-are compared:
+(random keys, arity-4 tries below a flat root).
+
+**The page model, calibrated in step 1a:**
+- **The replica charges per 64 KiB Wasm page:** 80K instructions for a
+  page accessed and 160K for one written, once per message. A random
+  access lands on a page of its own at either size, so the counts below
+  hold for the tries. Sequential data, such as the raw buffer or txids
+  read by index, costs a sixteenth of what a count of 4 KiB pages
+  suggests.
+- **A first read of untouched pages is free today.** It goes through a
+  host call that maps nothing. Only a second touch of a page, and every
+  write, is charged. The costs here don't count on that.
+- **The UTXO map matches the model:** at mainnet density, the lookup of
+  a present key touches 2.49 pages (2.64 modeled for the 4^14 root), and
+  of an absent one 1.51 (1.52). The trie's own work is at most 2% of its
+  page charges.
+- **The 2 GiB limits** are counted in 4 KiB pages.
+
+Two designs are compared:
 - **Linked:** the design above (decided).
 - **Inline:** the earlier layout, without address queries.
   - **Entries:** 33 B: the 6-byte key, 7 bytes of amount and script type,
@@ -1969,7 +2129,7 @@ The block's log is replayed in reverse.
 - **Not in the undo:** truncating the block's txids, about 3–4 pages per
   transaction, so about 12–16K for a block of 4,050 transactions.
   `Chain.maybeReorg` does it in the
-  header push, with the re-indexing of the new branch: about 1–2B
+  header push, with the re-indexing of the new branch: about 1.8B
   instructions per displaced block, on DTS (see "One round per call" under
   "Block uploads"). Dropping the per-block record costs nothing.
 - **A block:** inline about 60K pages, linked about 150K, spread over
@@ -2000,7 +2160,8 @@ The block's log is replayed in reverse.
     that's about 34,000 calls (about 9.5 hours at one per round) inline,
     and about 70,000 (about 19.5 hours) linked. Hashing each chunk and
     each script adds about 3%: about 72,000 calls and 20 hours (see
-    "Initial fill").
+    "Initial fill"). At the measured 1.68 s per call, the linked load
+    takes about 34 hours.
 
 ### With address queries: three designs
 
@@ -2043,8 +2204,8 @@ page written, and 1.8B per call.
   that:
   - **The index designs** add one index-trie operation per record.
   - **Linked** adds two neighbor lookups by key per re-inserted UTXO,
-    because a re-inserted entry lands on a new leaf and the leaf indexes
-    saved in the log go stale.
+    because a re-inserted entry need not get its old leaf back, so the
+    leaf indexes saved in the log could be stale.
   - **Both deduplicated designs** find an address deleted in the block by
     key, for the same reason.
 - **Keeping removed leaves reserved** until their block leaves the window
