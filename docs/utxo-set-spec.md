@@ -1,0 +1,1720 @@
+# UTXO set: specification
+
+The block explorer's chain state beyond headers and txids: the live
+Bitcoin UTXO set with address queries, its undo log, the block uploads
+that feed it, the per-block and per-transaction records, the initial fill,
+and the mempool that comes after. Long scripts are stored with the buddy
+allocator, which [buddy-alloc-spec.md](buddy-alloc-spec.md) specifies.
+
+Status: design decided 2026-12-05, and stage 1 reviewed the same day. Not
+implemented. Measurements are in Appendix A, and the model of access paths
+and page counts in Appendix B.
+
+## Overview
+
+The block explorer will keep the live Bitcoin UTXO set (unspent outputs only,
+no spend graph) and serve address queries from it.
+
+**Design (decided 2026-12-05): the address-linked UTXO set.** Each UTXO entry
+points to an address record that holds the script once. Each address's UTXOs
+form a doubly linked list through their entries. Appendix B compares this
+with the alternatives and gives the page counts of every access path.
+
+Everything is in stable-trie 0.2.0 `Map`s, with the additions below, plus
+the buddy allocator for long scripts:
+
+| Map | Key | Value | Root | Entries at 978,844 |
+|---|---|---|---|---|
+| UTXOs | 6 B | 18 B | 4^14 | 161,967,486 |
+| UTXOs with vout ≥ 65,536 | 7 B | 18 B | 4 | 0 |
+| Large amounts | 7 B | 8 B | 4 | 0 |
+| Addresses with 20-byte payloads | 12 B | 37 B | 4^14 | 50,774,291 |
+| Other addresses | 12 B | 49 B | 4^13 | 9,036,767 |
+
+- **Arity 4 and 4-byte pointers** in every map. A map then holds at most
+  2^31 leaves, so a leaf index fits in 31 bits.
+- **Roots (decided 2026-12-05;** the model is in Appendix B, "Root
+  sizes"):
+  - **UTXOs, 4^14** (1 GiB, like the txid trie's): about one page fewer
+    per lookup than 4^13, for 0.06 GB more. The larger root replaces most
+    internal nodes.
+  - **Addresses with 20-byte payloads, 4^14:** about half a page fewer per
+    lookup than 4^13, for 0.62 GB more, with room to grow.
+  - **Other addresses, 4^13:** about 0.4 page fewer per lookup than 4^12,
+    for 0.17 GB more. 4^14 would buy only another 0.1 page, for 0.8 GB.
+
+## UTXO entry
+
+| Part | Size | Notes |
+|---|---|---|
+| Key | 6 B | The creating transaction's index F in the txid trie (4 B) + vout (2 B), scrambled with a reversible mix (e.g. multiply by an odd constant mod 2^48) so keys spread like random ones |
+| Amount | 6 B | The amount in the low 47 bits, the large-amount flag in bit 47 |
+| Address | 4 B | Link to the address record |
+| Previous and next | 4 + 4 B | Links to the neighbors in the address's list |
+
+- **Amount:** 47 bits, up to 2^47 − 1 satoshis (about 1,407,374 BTC). No
+  output on the main chain has ever held more than 1M BTC. (The 2010
+  value-overflow block, with two outputs of 92 billion BTC each, was
+  orphaned.)
+- **Large amounts:** consensus allows outputs up to 21M BTC, so larger
+  amounts must still work.
+  - **Such an output** sets the flag, and its full 8-byte amount goes into
+    the large-amount map.
+  - **Key:** the outpoint's 7-byte form (F + 3-byte vout, mixed mod 2^56),
+    whichever UTXO map holds the entry.
+  - **Why a flag:** unlike the vout, the amount isn't known before the
+    lookup.
+  - The map stays empty in practice.
+- **Outputs with vout ≥ 65,536** go into the second UTXO map, with the 7-byte
+  key and the same 18-byte value.
+  - **No flag needed:** a lookup knows its vout, so it picks the map from
+    the vout itself.
+  - The map stays empty in practice: the largest vout in the set is 13,106.
+  - **3 bytes always suffice:** a transaction can't reach 2^17 outputs. Its
+    non-witness part is at most 1,000,000 bytes, and an output takes at
+    least 9.
+- **Links** are 4-byte stable-trie leaf indexes (see "stable-trie
+  additions"). Bits 0–30 hold the leaf index and bit 31 the map:
+  - **in the previous, next and oldest links:** set for the vout ≥ 65,536
+    map;
+  - **in the address link:** set for the map of other addresses.
+- **Height and coinbase flag come from F, not stored:** validation needs
+  the creating block's height (coinbase maturity, BIP68 relative
+  locktimes) and whether the output is from a coinbase.
+  - The txid trie keeps each txid's block height as its 3-byte value, and
+    its entries are in index order. So `txTrie.get(F)` returns the txid
+    and the height in one O(1) read.
+  - `Chain.txidAtIndex` will change to return `(txid, height)`; today it
+    drops the height. Its callers are the `txid_at_index` query in
+    main.mo, which can keep its public type, and test/Chain.test.mo.
+  - The output is from a coinbase exactly when F equals its block's first
+    index, read from the header trie at that height
+    (`HeaderValue.firstTxIndexOf`). That is one more O(1) read.
+
+## Address record
+
+**Key:** the first 12 bytes of the script's SHA-256, that is, of the
+scripthash Esplora uses. Collisions are handled by probing (below).
+
+**Value:**
+
+| Field | Bytes |
+|---|---|
+| Type; bit 7 is the probed flag | 1 |
+| Payload | 20 in the first address map, 32 in the other |
+| Oldest UTXO (link); its "previous" link is the newest | 4 |
+| Balance in satoshis | 8 |
+| UTXO count | 4 |
+
+**Types.** The type and the payload give the script back byte for byte:
+
+| Type | Script | Payload |
+|---|---|---|
+| 0 | P2PKH: `76 a9 14 <20> 88 ac` | the 20-byte hash |
+| 1 | P2SH: `a9 14 <20> 87` | the 20-byte hash |
+| 2 | P2WPKH: `00 14 <20>` | the 20-byte hash |
+| 3 | P2WSH: `00 20 <32>` | the 32-byte hash |
+| 4 | P2TR: `51 20 <32>` | the 32-byte key |
+| 5, 6 | P2PK, compressed key: `21 02 <32> ac` and `21 03 <32> ac` | the x-coordinate |
+| 7–39 | any other script of 0–32 bytes (for example P2A anchors); its length is the type − 7 | the script, zero-padded |
+| 40 | any other script of 33–10,000 bytes: bare multisig, uncompressed P2PK, non-standard | allocator pointer (4) and length (2), the rest zero |
+
+- **Types 0–2** go in the first address map, all others in the second. 41
+  of the 128 values are used.
+- **Templates are byte patterns,** not key checks. A P2PK whose key isn't
+  on the curve is still type 5 or 6, and a script that matches a template
+  never takes a length type.
+- **Not stored at all:** OP_RETURN outputs, and scripts over 10,000 bytes
+  (they can never be spent). Bitcoin Core leaves both out of its UTXO set
+  too.
+- **Long scripts** (type 40) go whole into the allocator, once per address.
+  They're allocated when the record is created and freed when it's deleted,
+  late (see the undo log).
+  - **At 978,844:** 2,572,352 distinct long scripts, 267 MB of script in
+    337 MB of blocks.
+  - **The largest allocation** is 10,000 bytes, class 10 (16 KiB). It never
+    makes runs.
+  - **The allocator holds nothing else.** In the earlier layout of the
+    allocator's simulations ([buddy-alloc-spec.md](buddy-alloc-spec.md),
+    Appendix A), it also held 16-byte tails of P2TR and P2WSH
+    scripts. These now fit in the record.
+
+**Lists.** Each address's UTXOs form a circular doubly linked list, sorted
+by outpoint (F, then vout), which is creation order.
+- **Both ends are one read away:** `oldest` points to the smallest, and
+  its previous link is the newest.
+- **Why lists stay sorted:**
+  - New outputs get the largest F, so they go at the newest end.
+  - Undo re-inserts in place.
+  - The snapshot is loaded in txno order.
+  - Stage 3 applies no block of a new branch until every displaced block
+    is undone (see "Reorgs" under the undo log). The txid trie reuses the
+    displaced blocks' F values earlier, in the header push, but no new
+    entry is keyed by them before the undo is done.
+- **Empty records:** a record can have count 0: a probed record, or one
+  that undo re-created and hasn't refilled yet. Its `oldest` link is then
+  undefined, may point at a freed and reused leaf, and is never followed.
+- **Spending a UTXO:**
+  - Remove the entry, and link its neighbors to each other.
+  - Move `oldest` on if it was the oldest.
+  - Subtract from the balance and the count.
+  - Delete the record when its count reaches 0, unless it's probed.
+- **Creating a UTXO:**
+  - Hash the script, and find or insert the record.
+  - Insert the entry. At count 0 it links to itself and becomes `oldest`;
+    otherwise it goes between the newest and the oldest.
+  - Add to the balance and the count.
+
+**Collisions.** Accidental collisions in 12 bytes are negligible: about
+10^-14 at 60M addresses. But anyone can find two scripts with the same key
+in about 2^48 hashes, hours on a GPU, and pay to both. So:
+- **Every find compares the script:** the type and the payload, and for
+  long scripts the bytes in the allocator.
+- **On a mismatch it probes:** key i is the first 12 bytes of
+  SHA-256(scripthash ‖ i), with i one byte, for i = 1, 2, … It stops at a
+  match or an absent key.
+- **An insert sets the probed flag** on every record it passes. A probed
+  record is never deleted: at count 0 it stays, empty. So no probe sequence
+  ever has a gap.
+- **Each flag set is logged** (a Probed record, see the undo log), and
+  undo clears it. Otherwise undo could find a key occupied that the log
+  says is free.
+- **Without an attack this costs nothing,** and each collision costs its
+  maker about 2^48 hashes and two outputs.
+
+**Lookups:**
+- **By address:** the address gives the script, and with it the map.
+- **By scripthash:** every probe key derives from the scripthash, so the
+  lookup follows the same sequence. It searches both maps, and checks that
+  a record's script hashes to the full 32 bytes.
+
+**What it serves:**
+- **`/address/:address` and `/scripthash/:hash`:** the balance and the
+  UTXO count. Esplora's `chain_stats` (funded and spent counts and sums,
+  `tx_count`) and the `/txs` routes need the address history, which the
+  explorer doesn't keep.
+  - **Mapping:** `funded_txo_count` = the UTXO count, `funded_txo_sum` =
+    the balance, `spent_txo_count` = `spent_txo_sum` = 0, and `tx_count`
+    is null. Clients compute the balance as funded − spent, so it comes
+    out right. The route's documentation says so.
+  - **An address with no UTXOs** answers zeros, as Esplora does for an
+    unknown one.
+  - **`mempool_stats`:** zeros until the mempool exists (stage 2).
+- **The scripthash is plain SHA-256 hex,** not reversed as in Electrum.
+  Checked on blockstream.info on 2026-12-05: the genesis address's script
+  answers only in plain order.
+- **`/address/:address/utxo` and `/scripthash/:hash/utxo`:** a walk of the
+  list, newest first, in pages. Esplora has no paging (electrs caps the
+  list, at 500 by default, and errors beyond it), so these are our own
+  parameters:
+  - **Parameters:** `limit` (at most a few hundred, bounded by the query's
+    instruction budget) and `after`, a cursor `txid:vout` from the last
+    item of the previous page.
+  - **Resuming:** one lookup in the UTXO map finds the cursor's entry. Its
+    address link must point to the record being listed, or the cursor is
+    rejected; that catches a cursor from another address. Then the walk
+    continues.
+  - **If that outpoint was spent** in the meantime, the client starts over.
+  - **The largest address** holds 1,533,184 UTXOs, so its full listing
+    takes many pages.
+- **While the set is in transition** after a reorg, or halted, these
+  routes answer "unavailable" (see "Reorgs" under the undo log).
+- **They lag the header tip** by the stage-3 cursor, thousands of blocks
+  during the catch-up. A status route reports the newest applied block.
+
+## stable-trie additions
+
+The links need `Map` to expose leaf indexes, as `Enumeration` already
+does:
+- `insert` and `lookup` return the leaf index;
+- `get` and `put` work by leaf index; `put` overwrites the value;
+- `getKey` by leaf index, public. Today it's internal. Undo logs the keys
+  of an entry's neighbors and address, and a listing returns each entry's
+  outpoint, so both read keys by index.
+
+A leaf index stays valid while its entry lives (checked in stable-trie
+0.2.0's `internal/trie.mo`):
+- leaves never move;
+- a removal zeroes the leaf and puts it on a last-in, first-out free list;
+- the pointer-size resize leaves the leaves region untouched and keeps the
+  numeric value of every pointer.
+
+Map.mo's doc for `beginResize` mentions a free-list restriction that
+trie.mo doesn't have; fix it with the release. Debug builds assert that a
+followed link's key decodes as expected.
+
+## Sizes at height 978,844
+
+| Part | Size |
+|---|---|
+| UTXO map: 24-byte leaves 3.89, root and nodes 1.84 | 5.7 GB |
+| Addresses with 20-byte payloads: 49-byte leaves 2.49, root and nodes 1.17 | 3.7 GB |
+| Other addresses: 61-byte leaves 0.55, root and nodes 0.28 | 0.8 GB |
+| Allocator: long scripts | 0.34 GB |
+| **Total** | **about 10.6 GB** |
+
+The earlier layout, without address queries ("Inline" in Appendix B), came
+to 8.3 GB.
+
+## Undo log (decided)
+
+A reorg must put spent outputs back into the set. But an input names only
+the outpoint it spends. Once the entry is removed, its value, its place in
+its address's list and maybe its address record exist nowhere else. The
+canister therefore keeps a log of the changes each of the last 100
+canonical blocks made:
+
+| Record | Size | Content |
+|---|---|---|
+| Added | 1 + 6 B | Flags; the key of an output the block added |
+| Removed | 1 + 36 B | Flags; the entry's key (6) and amount (6), its address's key (12), and the keys of its previous and next UTXO (6 + 6) |
+| Address deleted | 1 + 45 B | Flags; the record's key (12), type (1) and payload (32) |
+| Probed | 1 + 12 B | Flags; the key of a record whose probed flag an insert set |
+
+- **Flags:**
+  - the record's kind;
+  - which address map;
+  - which keys are 7-byte keys of the vout ≥ 65,536 map (each adds a
+    byte);
+  - a large amount (the amount is then 8 bytes);
+  - whether the entry was its address's oldest.
+
+  An address's only UTXO has itself as both neighbors.
+- **Keys, not leaf indexes:** a re-inserted entry or a re-created record
+  lands on a new leaf. Leaf indexes saved in the log would go stale, so
+  undo finds neighbors and addresses by key (Appendix B, path 4).
+- **Order:** records are appended in the order the changes are made, and
+  undo replays a block's log in reverse. So whenever a record is undone, the
+  set is exactly as it was right after that change:
+  - **Added:** the entry is its address's newest. Undo removes it, unlinks
+    it and subtracts it. It deletes the record if the count reaches 0 and
+    the record isn't probed, and then frees the record's long script at
+    once.
+  - **Removed:** the neighbors in the log are live and adjacent. Undo
+    re-inserts the entry, links it between them, restores `oldest` if it
+    was the oldest, and adds it back.
+  - **Address deleted:** its key is free. A record inserted there later
+    was removed by undoing its Added records, and a probed flag set on it
+    later was cleared by its Probed record. Undo re-creates the record
+    with count 0. The Removed records logged before it, which undo
+    replays next, refill it.
+  - **Probed:** undo clears the record's probed flag. An insert logs it
+    before the Added record of its entry, so the entry is gone by then.
+  - **An output created and spent in the same block** appears as Added
+    followed by Removed, and the reverse replay handles it without a
+    special case.
+  - **Exactness:** apply then undo gives back the same set: every key,
+    amount, address record and flag, and every list in the same order.
+    Leaf indexes and the allocator's layout can differ, so tests compare
+    full dumps with links resolved to keys.
+
+  The case Probed records fix needs one colliding pair A, B with key K0,
+  possibly across three blocks: A's last UTXO is spent and A deleted; an
+  output pays B, which lands at K0; an output pays A again, passes B
+  (setting its flag) and lands at K1. Without the log, undoing B leaves it
+  at K0, probed and empty, and re-creating A finds K0 occupied.
+- **Long scripts are freed late:**
+  - **While the block is in the window,** the long script of an address it
+    deleted stays allocated.
+  - **Undo** re-creates the record with the same pointer, so the log
+    holds no script bytes.
+  - **Undoing a block** drops its pending frees, because the records it
+    re-creates use those scripts again.
+- **Size:**
+  - **Per block:** about 7,500 Added, 8,000 Removed and 3,700
+    Address-deleted records (measured, Appendix A), about 0.52 MB.
+    Probed records need a deliberate collision and don't count.
+  - **For 100 blocks:** about 52 MB.
+  - **Worst case:** a block's non-witness part is at most 1 MB, so it has
+    at most about 24,400 inputs. If each empties its address, that's
+    Removed plus Address deleted, about 83 B per input: about 2 MB per
+    block, and 200 MB if every block in the window were like it.
+- **Storage:** on the heap, but as a few large objects per block, not one
+  per record: each block's log is a list of fixed-size byte chunks (say
+  64 KiB `[var Nat8]`), or all logs share a Region used as a ring. About
+  19K records per block, 1.9M for the window, would otherwise make the
+  incremental GC's work grow with the window.
+- **Per-block header of a log:**
+  - the block's hash (see "Reorgs" below);
+  - each transaction's start offset in the log, so the Removed record of
+    any input is found without a scan (see "Spent outputs of recent
+    transactions" below);
+  - the block's pending long-script frees.
+- **Window:** the last 100 blocks stage 3 applied, heights c − 99 to c,
+  where c is the newest applied block. It's measured from the stage-3
+  cursor, not the header tip, so during the catch-up it lies far below
+  the tip.
+  - **Each applied block adds a log.** The oldest leaves the window once
+    the block is more than 100 deep: its pending long scripts are freed,
+    then the log is discarded.
+  - **Drops are budgeted:** a free is one page write, about 160K
+    instructions. A block that empties many bare-multisig addresses
+    (Stamps and Counterparty use them heavily) can leave up to about 24K
+    frees, about 3.8B. So drops run in stage-3 calls, from a cursor over
+    the pending frees, and count against the call's cost estimate. A call
+    spends its budget on pending frees first, then on new transactions.
+    Header pushes never drop logs.
+- **Per-block counters** (fees, sizes) are stored per block and are simply
+  dropped on undo.
+- **Spent outputs of recent transactions.** `/tx/:txid` and
+  `/block/:hash/txs` show each input's spent output (amount, script,
+  address) for the blocks in the window. The Removed record holds the
+  amount, but it names the address only by its 12-byte key, and by the
+  time of the query that record may be deleted, or its key may hold
+  another, colliding script.
+  - **The rule:** the script for key K at log position t is the payload
+    of the first "Address deleted K" after t within the window, or else
+    the live record at K. A key can't change owner without a logged
+    deletion, and probed records are never deleted.
+  - **An index of in-window deletions,** key → log positions, on the heap:
+    about 370K entries (3,700 per block). It's updated as logs are added,
+    undone and dropped.
+  - **Finding an input's record:** the transaction's start offset in its
+    block's log, then its inputs' Removed records in input order. Every
+    input logs exactly one Removed record; Address deleted records follow
+    their Removed record.
+  - **Long scripts** are still allocated: a deletion's frees wait until
+    its block leaves the window, which is after any earlier block has
+    left it.
+  - **Without the index and the offsets,** a 1,000-input transaction
+    would scan about 370K records per input, far past a query's budget.
+- **Reorgs (decided 2026-12-05, revised after review):**
+  - **The header push switches the chain at once.** `Chain.maybeReorg`
+    truncates the txid trie in `beforeRollback` and re-indexes the new
+    branch's known bodies in `append`, all inside the push. So the
+    displaced blocks' F values are reused at once, while the set still
+    holds the old branch's (F, vout) keys until the undo is done. Undo
+    itself works by key and never reads the txid trie.
+  - **The rule:** stage 3 compares the newest applied block's hash, kept
+    in its log, with the canonical hash at that height. While they
+    differ, or the chain no longer reaches that height, it undoes that
+    block, newest first. It applies a block only when they match. This
+    covers:
+    - **another reorg during the undo:** the rule is checked again at
+      every step;
+    - **a reorg back (A → B → A):** the undo stops where the blocks are
+      canonical again, and the undone blocks are applied again;
+    - **a partly applied block or transaction:** undone from its partial
+      log in the same way.
+  - **Undo runs in steps:** undoing a block touches about 150K pages
+    (Appendix B), several messages' worth. It runs from a cursor inside
+    the log, in stage-3 calls (see "Calls that bring no bytes" under
+    "Block uploads").
+  - **In transition** (the rule finds a mismatch), every route that reads
+    the UTXO set, the address maps, the per-block records or the undo log
+    answers "unavailable": addresses, scripthashes, UTXO lists, outspends,
+    the spent outputs in `/tx`, and block size, weight and fees. The check
+    is one log hash against one header. Header, txid and status routes
+    keep working.
+  - **Stage 2 and 3 state is keyed by block hash,** not height: the
+    wtxids, W and the reserved value, the in-progress cursor and midstate,
+    and the raw-buffer entries. A reorg then can't check one block's bytes
+    against another block's hashes.
+- **Reorgs deeper than the window (decided 2026-12-05): halt.** The header
+  chain handles reorgs of any depth, but the set can undo only the blocks
+  in its window.
+  - **When:** after `storeAndMaybeReorg` returns, the push compares the
+    new `ReorgEvent`'s `common_height` with the window. The set can undo
+    down to height max(c − 100, snapshot height). A fork point below that
+    halts.
+  - **What happens:** the push completes, with the headers stored and the
+    chain switched, and sets a persistent `halted` flag. No trap is
+    needed, because the check runs after the switch.
+  - **Scope (narrowed after review):** `inspect` rejects stage 2 and 3
+    uploads, and every route that reads the set, the undo log or the
+    per-block records answers "halted". Header pushes, stage 1 and the
+    header and txid routes keep running: they stay correct
+    after any reorg, and a recovery needs the header chain and the txid
+    trie current. (First decided: every update and every query traps.)
+  - **Status:** a `status` query that never traps reports `halted`,
+    whether the set is in transition, the newest applied block and the
+    stage-3 cursor.
+  - **Recovery** is manual: an upgrade that rebuilds the set from a new
+    snapshot. Regions can't be freed, and neither stable-trie's `Map` nor
+    buddy-alloc can be cleared. Open:
+    - allocate new Regions, leaving about 10.6 GB unused, about $55 a
+      year; or
+    - add incremental clear APIs to both. Zeroing a 4^14 root alone is
+      about 262K page writes, a few dozen calls.
+  - **Not counted:** a reorg above the last applied block, for example
+    during the catch-up, doesn't touch the set.
+
+## Block uploads and the mempool (decided)
+
+**The chain path never takes transactions from the mempool.** Every
+transaction of every block after the snapshot (see "Initial fill" below)
+is uploaded in full, with its witness, by a dedicated body uploader. The
+UTXO set, the block statistics and the raw-transaction buffer of the last
+100 blocks are built only from these uploads. The mempool is a separate,
+optional view: it can be dropped, rebuilt or never built without affecting
+chain state, and the uploader stays stateless.
+
+**Three stages per block.** Merkle proofs cover only hash arrays; raw
+transactions are checked by equality against hashes already stored for
+their position.
+
+1. **Txids** (the existing chunked body upload, unchanged): verified
+   against the header's merkle root and added to the txid trie. The
+   coinbase is stored witness-stripped, as today.
+2. **Wtxids:** the same chunked upload and the same chunk verifier as the
+   txids, with the witness root W as the root.
+   - **The first chunk carries W and the coinbase's witness reserved
+     value.** The canister checks SHA256d(W ‖ reserved value) against the
+     commitment in the stored coinbase, and the two values go into the
+     per-block record (see "Per-block record" below).
+   - **The commitment** is the 32 bytes after `6a24aa21a9ed` in the
+     coinbase's last output that matches it (BIP141: the highest index
+     wins). `Coinbases.witnessCommitted` only answers yes or no, so it
+     gets a sibling that returns the bytes.
+   - **Precondition:** the block's coinbase is stored, that is,
+     `coinbaseBackfillCursor` is above the block's height.
+   - **The tree** has the same shape as the txid tree. Its leaf count is
+     the block's transaction count from stage 1, and the coinbase's wtxid
+     is zero.
+   - **Blocks without a witness commitment skip this stage.** They may
+     contain no witnesses, so every wtxid equals its txid.
+   - **Storage:** the wtxids, 32 B per transaction, are kept on the heap,
+     keyed by block hash, only until stage 3 has checked the block.
+     Stage 2 runs at most 6 blocks ahead of stage 3, about 0.8 MB at
+     4,050 transactions a block, and `inspect` rejects a stage-2 chunk
+     beyond that. Entries whose block is no longer canonical are dropped
+     by the next stage-2 or stage-3 call. A chunk holds up to about
+     10,000 wtxids, like a txid chunk.
+3. **Raw transactions, with witnesses, in block order:**
+   - **Each transaction is checked by hashing.** Its serialization without
+     witness must hash to the txid at its index F in the trie, and its full
+     serialization to the wtxid stored in stage 2. No proofs.
+   - **The coinbase is the exception:** its wtxid is defined as zero, so its
+     witness isn't covered by the wtxid tree. It must consist of exactly
+     one 32-byte item equal to the reserved value from stage 2.
+   - **In a block without a commitment,** a transaction with a witness is
+     rejected.
+
+**Why W and the reserved value are both kept** in the per-block record:
+- **What they enable:** Esplora's `/tx/:txid/hex` and `/raw` for the
+  coinbase, byte for byte. A client can check both values against the
+  stored coinbase: SHA256d(W ‖ reserved value) must equal the commitment.
+- **Why both, not just W:** from W alone the reserved value can be
+  recovered only when it is zero. So far all but 36 coinbases have zero
+  there, but BIP141 reserves the value for future commitments. If a soft
+  fork ever starts using it, every new coinbase would be non-zero.
+
+**Strict block order.** Stage 3 applies transactions with one cursor over
+the block's positions. The block is complete when the cursor reaches the
+end, and every state mid-block is a real prefix of the block. The
+alternative, applying the transactions we already have in the mempool
+first, no longer applies.
+
+**Exact sizes.** For every block after the snapshot: total size, size
+without witnesses and weight, kept in the per-block record. So Esplora's
+block `size` and `weight` are exact. Each transaction's vsize is computed
+while it's applied and goes into the block's fee-rate statistics; it isn't
+kept, except implicitly in the raw buffer for 100 blocks.
+
+**Cost:**
+- **Upload volume:** every transaction is uploaded twice if the mempool
+  view runs, once into the mempool and once with its block. A full-weight
+  block of 1.6 MB has about 0.8 MB without witnesses and 0.8 MB of
+  witness; 144 blocks a day is roughly 250–300 MB/day. The wtxids add
+  32 B per transaction.
+- **Calls:** stage 2 adds as many calls per segwit block as the txids
+  take. The merkle work it does (about 16.6K instructions per wtxid) would
+  otherwise sit in the raw chunks, so the total work is the same.
+- **Hashing:** two figures for sha2 0.4, probably for different paths:
+  - **88 instructions per byte,** measured with the merkle bench: the
+    fixed-length hasher on 64-byte messages, as the merkle work uses it;
+  - **about 130 per byte,** from the sha2 README: the streaming digest
+    that raw transactions use. Not measured here yet.
+
+  Everything that hashes raw bytes is sized at 130 until calibration (see
+  the build order under "Implementation stages").
+
+**Raw-transaction chunks (decided):**
+- **Encoding:** a list of entries, one blob per transaction. A
+  transaction too big for one message is split (see "Big transactions"
+  below). No proofs.
+- **Verification in `inspect`,** so bad uploads are rejected before the
+  canister pays for them. `inspect` has a hard limit of 200M instructions
+  and no DTS: a message over it is rejected every time, and an uploader
+  whose expected piece is over it is stuck for good. So:
+  - **`inspect` hashes each byte once.** In a block with a witness
+    commitment it checks only the wtxid. The wtxid chain (wtxid, W, the
+    commitment in the coinbase, the txid merkle root) already
+    authenticates every byte, so the txid check can't fail for a valid
+    block there. The coinbase, and blocks without a commitment, are
+    checked against the txid, which is then the only hash.
+  - **The update hashes both,** as a second check. Dropping the txid hash
+    from the update too would save about a third of its hashing (open).
+  - **At 130 per byte,** `inspect` can hash about 1.5 MB. Pieces and heads
+    of big transactions are capped at about 1.4 MB (about 182M).
+  - **Ordinary chunks** stay far below that: applying limits them to
+    about 180 KB (see "One round per call" below).
+- **Stages stay separate, and stage 1 may run ahead.**
+  - **Why separate:** txids alone often fill a call's budget, and knowing
+    a block's txids early confirms its mempool transactions sooner.
+    Uploading only raw transactions would make every block's txids known
+    later.
+  - **Why ahead:** during the catch-up from the snapshot, stage 1 is
+    already at the tip, thousands of blocks ahead. Stages 2 and 3 of a
+    block only need stage 1 of that block to be complete.
+  - **What the lag costs:** blocks whose txids are known but whose raw
+    transactions aren't applied yet leave the UTXO set behind. Outputs
+    those blocks create, from transactions we never had, are unknown to
+    mempool admission. Outpoints they spend still look unspent. So during
+    the lag the mempool can reject a valid transaction, or admit one
+    that's already double-spent and gets evicted as a conflict once
+    stage 3 catches up.
+
+**One round per call (decided).** No call relies on deterministic time
+slicing (DTS). A round gives a canister about 2B instructions, and chunks
+are sized for 1.8B, leaving 10% headroom.
+- **One exception, already in the code:** a header push that reorgs
+  truncates the txid trie and re-indexes the new branch's known bodies,
+  about 1–2B instructions per displaced block at the page model. It runs
+  inside the push and relies on DTS, under the 40B update cap that
+  main.mo's comments track. Reorgs are rare, and the push is the header
+  fetcher's, not an upload.
+- **What applying costs (modeled):** 80K instructions per page read and
+  160K per page written, each page counted once per message, with the page
+  counts of Appendix B.
+
+  | | Instructions |
+  |---|---|
+  | Per input (about 11 pages) | 1.32M |
+  | Per output (about 6–7 pages) | 0.73M |
+  | Per average transaction (2.2 inputs, 2.2 outputs, about 0.3M for everything else) | 4.8M |
+
+  2.2 and 2.2 are conservative: Appendix A's 4,032 blocks average 1.97
+  inputs and 1.86 stored outputs per transaction.
+
+- **Pages are about 94% of it.** The rest is estimated:
+  - **Hashing** is the largest part. sha2 0.4.0 costs about 130
+    instructions per byte, plus about 13K per hash of a 32-byte value. The
+    txid and the wtxid of an average transaction (about 510 bytes, about
+    300 without the witness) cost about 130K. Its outputs' script hashes
+    cost about 30K.
+  - **Parsing, trie code and bookkeeping** make up the rest.
+  - **Even at twice the estimate,** pages would still be about 88%. The
+    uncertain part is the page charge itself, which calibration will
+    settle.
+- **So instructions limit a chunk, not bytes:** about 360 average
+  transactions per call (about 180 KB). A recent block, with about 8,000
+  inputs and 7,500 outputs (Appendix A, "Address churn"), takes about 10
+  calls, so about 1,400 calls a day.
+- **The chunk limit is an estimated cost:** at most 1.8B, at
+  - 1.42M per input;
+  - 0.8M per output;
+  - about 250 per byte: SHA-256 over the full and the stripped form, and
+    the raw buffer.
+
+  The uploader sizes chunks with the same formula, and `inspect` rejects
+  a chunk over it. The constants are to be calibrated by measurement.
+- **Per call:** up to about 1,270 inputs or 2,250 outputs.
+- **The largest standard transactions don't fit.** At 100 kvB, about 1,700
+  P2TR inputs cost about 2.5B, and about 3,200 P2WPKH outputs about 2.6B.
+- **A transaction over the limit** is applied from a cursor inside it,
+  across several calls.
+  - **Which:** these large standard ones, and the non-standard ones
+    consensus allows, up to about 24K inputs (about 34B) or 111K outputs.
+  - **The later calls bring no bytes:** they are `continue` calls (see
+    "Calls that bring no bytes" below). The transaction's bytes are
+    already in the raw buffer, and the call reads them from there.
+  - **A partly applied transaction** is a real prefix, like a partly
+    applied block, and undo treats it the same way.
+- **Throughput:** at most one full call per round, about one a second. The
+  catch-up of 13,800 blocks then takes about 38 hours. Loading the
+  snapshot takes about 19.5 hours (Appendix B, "Other paths").
+
+**Big transactions, uploaded back to front.** Consensus allows a single
+transaction of nearly 4 MB, and one has been mined: the "Taproot Wizards"
+inscription at height 774,628 is 3,938,383 bytes, of which 94 are not
+witness. That's more than one message. Uploading it front to back would
+let a wrong piece go unnoticed until the end. So it goes back to front,
+and each piece is checked on arrival:
+- **The tail:** the end of the full serialization, the SHA-256 midstate
+  M_k before it (32 bytes, after a multiple of 64 bytes), and the total
+  length L (needed for SHA-256's padding). The canister finishes the hash
+  from M_k, hashes the result once more for the wtxid, and compares it
+  with the stored wtxid at the transaction's position. That
+  authenticates M_k.
+- **Each middle piece:** an earlier midstate M_(i−1) and the bytes between
+  it and M_i. The canister hashes the bytes from M_(i−1) and checks that
+  it arrives at M_i, which authenticates M_(i−1).
+- **The head:** hashed from SHA-256's standard initial value. Once it
+  arrives at the last trusted midstate, every byte is authenticated.
+  - **The head must contain the whole non-witness part** (version,
+    marker, flag, inputs, outputs). That part is at most 1 MB, because
+    weight counts it four times, so it always fits under the 1.4 MB cap.
+  - **The head call does the rest:** it hashes version, inputs, outputs and
+    the locktime (the tail's last 4 bytes) and compares the result with the
+    txid at F, parses the inputs and outputs, and applies the transaction.
+    `inspect` hashes only the head's bytes, at most about 182M; the txid
+    hash, up to about 130M more, runs only in the update. Applying
+    continues from a cursor if it exceeds the chunk limit (see "One round
+    per call").
+  - **So verification keeps only** the trusted midstate, L and the
+    locktime between calls, not the bytes.
+- **The bytes are still kept,** written straight into the raw-transaction
+  buffer as they arrive, because the buffer serves `/hex`, `/raw` and
+  `/block/:hash/raw` for recent blocks and feeds displaced transactions
+  back into the mempool after a reorg. A 4 MB transaction is about two
+  average blocks' worth in a buffer of 100 blocks.
+- **A transaction without a witness** is at most 1 MB and is never split.
+- **Why this is safe:** a forged pair of midstate and bytes that lands on
+  an authenticated midstate would be a second preimage for SHA-256's
+  compression function with a chosen starting value. No attack on full
+  SHA-256 is known that comes anywhere near that.
+
+**Interleaving with the block's other transactions,** for a big
+transaction at position j:
+1. **A raw chunk** carries transactions i … j−1 whole, with j's tail as
+   its last entry. Transactions i … j−1 are applied at once, and the
+   cursor stops at j.
+2. **Middle pieces,** back to front, one per call. They fill the message,
+   and nothing after j can come before j's head.
+3. **A raw chunk starting with j's head,** which completes and applies j,
+   followed by whole transactions j + 1, … if there is room. It can end
+   with the next big transaction's tail.
+
+An entry is a variant with three forms:
+
+| Form | Allowed where |
+|---|---|
+| Whole transaction | anywhere |
+| Tail, with its midstate and the total length | only as a chunk's last entry |
+| Head | only as a chunk's first entry |
+
+So a chunk can be [head of j, whole j + 1 … k − 1, tail of k]. A
+transaction that needs only a tail and a head, up to about 2.5 MB, then
+takes no call of its own. The update's budget for a chunk that starts
+with a head counts the head's bytes, plus its non-witness part once more
+(hashed for the txid), plus the whole transactions after it. `inspect`'s
+counts every byte once, at most about 1.4 MB per message.
+
+- **Pieces start on 64-byte boundaries,** because a midstate exists only
+  after whole 64-byte blocks. Only the tail ends anywhere.
+- **The uploader stays stateless:** a query returns what's expected next
+  (see "What's expected next" below), so a restarted uploader picks up
+  there.
+- **Anyone can call:** a tail is checked against the stored wtxid, each
+  piece against the stored midstate, and a piece that isn't the expected
+  one is rejected in `inspect`.
+- **A reorg that displaces the block:** its in-progress state (cursor,
+  midstate, L) is keyed by its hash and no longer matches. What it
+  applied is undone from its partial log (see "Reorgs" under the undo
+  log).
+
+**Calls that bring no bytes.** Some stage-3 work needs no upload:
+- the rest of a transaction over the apply limit, whose bytes are
+  already in the raw buffer;
+- undo steps after a reorg;
+- pending long-script frees of logs leaving the window.
+
+A `continue_stage3()` update does them, in that order of priority:
+undo first, then frees, then the cursor inside a transaction, up to the
+same 1.8B estimate. `inspect` accepts it only when such work is pending.
+Anyone can call it, since it only does work the state already demands.
+
+**What's expected next.** A query answers with a variant:
+
+| Case | Meaning |
+|---|---|
+| `#wtxids { hash; offset }` | stage 2 of block `hash`, from wtxid `offset` |
+| `#raw { hash; pos; byteOffset : ?Nat }` | stage 3 of block `hash`: transaction `pos`, whole, or the piece of it ending at `byteOffset` |
+| `#continue` | a `continue_stage3()` call: frees, or the rest of a transaction |
+| `#undo { hash }` | a `continue_stage3()` call: block `hash` is being undone |
+| `#waiting` | stage 1 of the next block isn't complete yet |
+| `#invalidBlock { hash }` | stage 3 stopped at block `hash`, which failed a check (see stage 1's "Checks that come free") |
+| `#halted` | a reorg went below the window (see the undo log) |
+
+**The raw-transaction buffer.** It serves `/tx/:txid/hex`, `/raw` and
+`/block/:hash/raw` for the last 100 blocks, and gives displaced
+transactions back to the mempool after a reorg.
+- **Storage:** a Region used as a ring of bytes, about 512 MiB, holding
+  each transaction's full serialization with its witness as uploaded,
+  the coinbase included. Average blocks take about 1.6 MB, and 100
+  maximum-size blocks 400 MB.
+- **Per-block entries,** on the heap and keyed by block hash: the height,
+  the start offset in the ring, the transaction count, and each
+  transaction's offset (4 B each, about 16 KB a block).
+- **A lookup by txid:** the txid trie gives F and the height, the header
+  chain the canonical hash at that height, the entry the offset of
+  transaction F − F₀, where F₀ is the block's first index.
+- **Positioned writes:** a big transaction's slot is reserved from its
+  length L when its tail arrives, and the pieces are written at their
+  offsets as they come, back to front.
+- **Eviction** follows the ring: writing over a block's bytes drops its
+  entry. Routes check that the entry is still there.
+- **Not truncated on a reorg:** a displaced block's entry stays until the
+  ring reaches it, so its transactions can re-enter the mempool
+  (stage 2).
+
+**What the mempool is for.** It is not a relay. It shows as much as it
+can capture about pending transactions:
+- when each was first seen, and how long it has been pending;
+- whether and how often it was replaced by fee;
+- whether a double-spend is pending, meaning a conflicting transaction
+  that pays different outputs, not just a fee increase.
+
+So, unlike Bitcoin Core's, it keeps conflicting transactions side by side.
+
+**Admission.** Anyone can upload, and there are no trusted relays. So
+admission checks scripts and signatures. That is also what makes the
+conflict information genuine: only the holder of the keys can create a
+conflicting spend.
+
+**Signature checks (decided 2026-12-05): `inspect` filters, a Rust
+verifier decides.**
+
+**Uploads come in batches:** about 300 transactions per call from the
+mempool sync, or a single one through `POST /api/tx`.
+- **Size limit:** like a chain chunk, a batch has an estimated cost of at
+  most 1.8B instructions, and `inspect` rejects a batch over it.
+- **Order:** a child comes after its parent.
+
+**`inspect` (Motoko) is the spam filter.**
+- **What it checks:**
+  - it parses every transaction;
+  - it checks that every input exists, in the UTXO set, the mempool or
+    earlier in the batch;
+  - it applies the fee rules;
+  - it verifies a sample of signatures: inputs chosen at random across
+    the batch, seeded from the node's time, while their worst-case check
+    count stays at 3 or below.
+
+  An ECDSA or Schnorr check takes about 50M instructions in our Motoko
+  code, and `inspect` has 200M. A rejected message costs nothing.
+- **Worst-case checks per input:**
+  - 1 for a single signature, or a taproot key path;
+  - n for legacy m-of-n `CHECKMULTISIG`, since it may try every key;
+  - the number of non-empty signatures for tapscript's `CHECKSIGADD`.
+- **What the sample buys:**
+  - **The odds:** a batch with a share f of bad signatures passes with a
+    chance of about (1 − f)³.
+  - **A batch of garbage is rejected for free.** Anyone could otherwise
+    cite other people's outputs with made-up signatures and make every
+    message cost us an update and a verifier call.
+  - **Getting through half the time** takes about 80% valid signatures,
+    which needs the keys of the outputs spent.
+  - **For a single transaction** it checks up to its first 3 signatures,
+    as in the earlier design.
+- **What it doesn't buy:** a batch with a few bad transactions usually
+  passes, and costs us the whole update.
+- **It runs on one node, outside consensus.** Since the update verifies
+  every signature, that matters only for spam: a node of the subnet
+  could skip the filter and make us pay for the update and the verifier.
+  What the mempool holds is decided in replicated execution.
+- **Stale state:** the node may be slightly behind, so a transaction whose
+  parent was admitted a moment ago can be rejected. The uploader retries.
+
+**The update verifies every signature, in a Rust canister.**
+- **Collecting the checks:** the Motoko interpreter runs the scripts
+  without waiting for results.
+  - **The rule it relies on:** in a standard transaction, any non-empty
+    signature that fails makes it invalid (NULLFAIL; for tapscript,
+    consensus).
+  - **So:** the interpreter takes an empty signature as a failed check,
+    as Bitcoin Core does. It assumes every other check passes and records
+    it: public key, signature hash, signature.
+- **Multisig goes as one unit:** legacy `CHECKMULTISIG` matches signatures
+  to keys in order, so which key a signature belongs to depends on
+  earlier results. The verifier gets the keys, the signatures and each
+  signature's hash, and does the matching itself.
+- **The verifier gets only the checks:** no transactions, no prevouts. The
+  explorer computes every signature hash itself, from the transaction and
+  the spent outputs in its own UTXO set or mempool.
+- **The verifier** is a stateless Rust canister on the explorer's subnet.
+  - **Speed:** C libsecp256k1 takes about 1.5M instructions per check
+    (`experiments/ecdsa-rust`), about 33 times less than our Motoko code.
+  - **One call** holds up to about 1,000 checks, a batch's worth, so
+    both sides stay within one round.
+- **Admission happens in the callback:**
+  - **Inputs re-checked:** other messages can run during the call, so the
+    callback first re-checks that each transaction's inputs still exist,
+    in the UTXO set or the mempool.
+  - **Per transaction:** it admits each valid transaction in batch order
+    and rejects the rest, including any child of a rejected parent. The
+    reply lists the result for each.
+- **Single uploads can share a call:** the update can queue their checks
+  and send one call per round for all of them, which shares the extra
+  message fees.
+- **Trust:** the explorer accepts verdicts only as replies to its own
+  calls.
+
+**Cost.** Figures for a 13-node subnet: 1 cycle per instruction, 1T
+cycles = 1 XDR ≈ $1.37; a 34-node subnet costs 2.6 times as much.
+- **Per transaction in a batch of about 300: about 15M cycles:**
+  - 2,000 per byte, about 1.2M for an average 600-byte transaction;
+  - about 10M for the update's own work, interpreter and signature hashes
+    included (an estimate, not measured);
+  - about 3.3M in the verifier, at 1.5M per check;
+  - under 0.1M as its share of the per-call fees: ingress 1.2M, the
+    update's base fee 5M, two message executions for the verifier and the
+    callback at 5M each, and the call fees of 260K plus 1,000 per byte.
+- **A single upload: about 31M,** since it pays the per-call fees alone,
+  or about 20M when the update shares the verifier call.
+- **Per day, at 500k transactions,** mostly in batches: about 7.5T cycles,
+  $10.
+- **Comparison:** verifying the same signatures in Motoko in the update
+  would add about 50T cycles ($68) a day.
+- **Latency:** the uploader's call returns 1–2 rounds later.
+- **Hex bodies:** through `POST /api/tx` the body is hex, which doubles
+  the byte fee.
+
+**Rejected alternatives (2026-12-05):**
+- **Everything in Rust:**
+  - **The gain:** `inspect` could verify about 120 signatures.
+  - **Against it:** the chain path would barely gain, since pages are
+    about 94% of its cost. And it means a rewrite, plus moving or
+    re-uploading the mainnet state.
+- **A Rust canister in front:**
+  - **What it would need:** the transactions and every spent output's
+    amount and script, to compute the signature hashes itself. A check
+    alone ties a signature to nothing.
+  - **Claimed prevouts:** its `inspect` can check signatures only against
+    prevouts the uploader claims.
+  - **The hole:** made-up prevouts pass, and each costs a Rust update
+    plus a call to the explorer.
+  - **What closing it takes:** a second UTXO set and the mempool's
+    outputs in Rust, fed every block and every admission.
+- **The verifier serving `inspect`:** the IC allows no inter-canister calls
+  in `inspect_message`.
+
+**Valid spam (open).** Anyone can sign any number of conflicting
+versions of their own spend. Each version that passes `inspect` costs
+about 15M cycles in a batch. The per-group cap bounds storage, not this
+cost. Whether to apply Bitcoin Core's fee rule (below) in `inspect`
+against it is open; it would make each new version raise the fee.
+
+**Conflicts are kept:**
+- **Spent-by map:** outpoint → set of spending transactions, usually
+  one. Transactions linked by shared outpoints form a conflict group.
+- **Each entry holds** its first-seen time, links to the transactions it
+  conflicts with, and a status: pending, replaced, double-spent, or
+  confirmed.
+- **Fee bump or double-spend.** The protocol doesn't distinguish them;
+  any conflicting transaction is a replacement. The outputs tell them
+  apart (a heuristic; batched payments can blur it):
+  - **Fee bump:** every script the earlier transaction paid is still paid
+    at least as much, except one output that shrank (the change).
+  - **Double-spend:** a payee was dropped or is paid less.
+- **Cap per conflict group:** keep the transaction with the highest fee
+  rate plus up to N more with the next-highest. A new conflicting
+  transaction that would rank below all of them in a full group is
+  rejected. N is open.
+- **What counts in the ranking:** only what a miner could take. Within a
+  group, take the transaction with the highest package fee rate, drop
+  everything that conflicts with it, and repeat. In a chain of conflicts
+  (A conflicts with B, B with C, but A not with C), that can count more
+  than one. Transactions not counted, and their descendants, are shown
+  but don't count toward "how many are in front" or the fee advice.
+- **Bitcoin Core's fee rule, for comparison:** Core accepts a replacement
+  only if it pays more in total than everything it evicts (the
+  transactions it conflicts with and their descendants), by at least an
+  increment proportional to its own size. Since every transaction is
+  replaceable (full RBF), that applies to all. It makes each replacement
+  raise what the sender pays if anything is mined, which bounds how much
+  relay traffic a sender gets per satoshi. We don't need it to bound
+  storage, because we keep conflicts anyway and the cap bounds that. It
+  may still be needed against admission cost (see "Valid spam" above).
+  We can use it to label a conflicting transaction that Core nodes would
+  have refused.
+- **A global cap:** a total mempool size, with the lowest package fee
+  rates evicted first. Its value is open.
+
+**Mempool sync, one way (chain → mempool):**
+- **When a block's txids are complete** (stage 1): mark its transactions
+  that are in the mempool as confirmed. They leave the ranking and the fee
+  view at once, but stay stored, with their outputs still available to
+  their children, until stage 3 applies them.
+- **When a block's wtxids are complete** (stage 2): a confirmed mempool
+  transaction whose wtxid differs from the block's can be shown as mined
+  with a different witness.
+- **When a raw transaction is applied** (stage 3):
+  - Remove it from the mempool for good, since its outputs now live in
+    the UTXO set. Its first-seen time and history go into the
+    per-transaction record (see "Per-transaction record" below).
+  - Every other transaction that spends one of the same outpoints, ours
+    or not, is marked as lost (replaced or double-spent), with its
+    descendants. Lost transactions stay visible for a while, then are
+    dropped.
+  - Since the mempool keeps conflicts, this can hit transactions we had
+    as well as ones we never had. Inputs of block transactions we never
+    had are known only from the raw transaction, so this happens in
+    stage 3, not earlier.
+- **After a reorg:** undo the confirmed marks of the displaced blocks.
+  Their transactions are in the raw-transaction buffer, with witnesses, and
+  can re-enter the mempool through the normal admission checks, with their
+  first-seen times restored from the per-transaction record.
+- **The mempool's own rules** (no orphan pool; every transaction's inputs
+  are in the UTXO set or in the mempool; eviction takes the descendants
+  along) only affect the mempool view, not chain state.
+
+**The mempool view:**
+- **Ranking:** by package fee rate (the transaction together with its
+  unconfirmed ancestors) per vbyte, because miners take a low-fee parent
+  together with its high-fee child (CPFP). Only counted transactions take
+  part (see "Conflicts are kept" above).
+  - "How many are in front of a transaction" is the vsize of everything
+    counted with a higher package fee rate.
+  - Fee advice is the fee rate at the boundary of the first 1M vbytes
+    (one block), like mempool.space's projected blocks.
+- **Witness size:** with script checks, a third party can hardly change a
+  transaction's witness size. The taproot annex is covered by the
+  signature, segwit v0 witnesses must leave exactly one stack item, and
+  ECDSA signature tweaks keep the size. If the transaction confirms with a
+  different witness anyway, the block's own upload has the right one; the
+  mempool copy only affected the view.
+
+## Per-block record (decided)
+
+The header trie's 80-byte value has no room left: it is the raw header,
+with the 32-byte prev_hash window reused for F, height, cumulative work,
+first-seen time and the coinbase's end offset. So every block after the
+snapshot gets a fixed-size record in its own Region:
+
+| Field | Bytes |
+|---|---|
+| Total size | 4 |
+| Size without witnesses | 4 |
+| Weight | 4 |
+| Total fees (satoshis) | 8 |
+| Fee-rate statistics, in milli-sat/vB, coinbase excluded: min, 10th, 25th, 50th, 75th and 90th percentile, max | 7 × 4 = 28 |
+| Witness root W | 32 |
+| Witness reserved value | 32 |
+| Outputs created, cumulative | 5 |
+| Inputs spent, cumulative | 5 |
+| **Total** | **122** |
+
+- **Addressing:** record i belongs to height snapshot + 1 + i. About
+  6.4 MB a year.
+- **Cumulative counts (decided):** the outputs and inputs of every block
+  from the snapshot up to the end of this one, like `coinbaseEnd` in the
+  header value.
+  - **A block's own counts** are the difference to the previous record (0
+    before the first).
+  - **What's counted:** all outputs, including unspendable ones, and every
+    input except the coinbase's, which spends nothing.
+  - **Absolute output and input numbers:** the counts give each block's
+    range, so a later Region indexed by output or input number can be
+    addressed from here. Per-transaction offsets would come with such a
+    Region, not before.
+  - **5 bytes each:** 4 bytes would run out in about 9 years, at roughly
+    450M outputs a year.
+  - **Why now:** they can't be added later without uploading the old
+    blocks again, since the raw transactions are kept for only 100
+    blocks.
+- **Fees** sum every output, including the OP_RETURN outputs and the
+  scripts over 10,000 bytes that the set doesn't store. So do the
+  coinbase check and the cumulative output count.
+- **Fee rates** are 4-byte milli-sat/vB, which overflows above about
+  4.29M sat/vB. Transactions in the past have paid more, so the value
+  saturates at 2^32 − 1.
+- **Percentiles (open):** per transaction or weighted by vsize, and plain
+  or effective (with the in-block ancestors, as for CPFP). To match
+  mempool.space's `feeRange`, check how it computes it. Its seven values
+  appear to be the transactions at those positions when sorted by
+  effective fee rate, counted by transaction.
+- **Weight is redundant (open):** BIP141 defines a block's weight as
+  3 × size without witnesses + total size, so the 4-byte field could be
+  dropped.
+- **Written** when stage 3 completes the block, so the number of records
+  is the stage-3 cursor. W and the reserved value come from stage 2 and
+  wait in the block's in-progress state until then.
+- **Blocks without a witness commitment** get zero in both witness
+  fields. Zero can't mean "absent", because the reserved value is
+  normally zero. The stored coinbase says whether the block has a
+  commitment (`Coinbases.witnessCommitted`).
+- **Reorgs:** a record is dropped when its block is undone, and
+  rewritten when the new branch's block completes. The record holds no
+  hash, so while the set is in transition its routes answer
+  "unavailable" (see "Reorgs" under the undo log).
+- **What it serves:**
+  - Esplora's block `size` and `weight`.
+  - mempool.space-style fee fields (`totalFees`, `medianFee`,
+    `feeRange`).
+  - The coinbase's `/hex` and `/raw`.
+
+**Coinbases before the snapshot** get no record and no backfill. Their
+`/hex` and `/raw` are rebuilt from fixed knowledge:
+- **No witness:** pre-activation blocks (below 481,824) and the
+  post-activation blocks without a commitment. Their stored bytes are
+  the whole transaction.
+- **Reserved value zero:** every committed coinbase, except 36 whose
+  value is `[P2Pool]` four times in ASCII (`5b5032506f6f6c5d` × 4).
+- **Where that comes from:** a scan of a Bitcoin Core node on
+  2026-11-24, up to height 977,357, which covers every snapshot height up
+  to that. The 36 heights become a constant in the code. The scan
+  recorded only their count and range (483,802 to 955,609), so the exact
+  list still has to be extracted.
+- **Trust:** without W the canister can't check these values itself.
+  Anyone with a node can.
+- **Superseded:** this replaces the separate Region and the
+  `push_coinbase_witnesses` backfill endpoint of the coinbase-witness
+  design (`docs/coinbase-witness.md` on the branch of
+  [research-ag/block-explorer#17](https://github.com/research-ag/block-explorer/pull/17)).
+
+## Per-transaction record (decided)
+
+Each transaction applied in stage 3 gets a 4-byte record in its own
+Region, kept forever:
+
+| Bytes | Content |
+|---|---|
+| 0–2 | Seconds pending: our first-seen time of the block minus the transaction's first-seen time |
+| 3 | History flags |
+
+- **Addressing:** record i belongs to txno F₀ + i, where F₀ is the F of
+  the first block the Region covers. O(1), dense, and truncated on a
+  reorg together with the txid trie.
+- **Mempool stage only (decided):** the chain stage doesn't write it (see
+  "Implementation stages" below). The Region starts with the mempool, and
+  F₀ is the F of the first block applied after the mempool runs.
+- **Seconds pending:** 3 bytes cover 194 days. The block's first-seen time
+  is already in its header record, so the absolute time is that minus
+  this value.
+  - **Reserved values:** one for "not seen before the block" (the
+    coinbase, and transactions we never had), and one for "pending longer
+    than that".
+  - **Seen only after the block's header arrived:** stored as 0.
+- **History flags (proposal):**
+  - **bits 0–3:** how many earlier versions this transaction replaced,
+    capped at 15;
+  - **bit 4:** it replaced or beat a double-spend (different outputs),
+    not just a fee bump;
+  - **bit 5:** it was mined with a different witness than we first saw;
+  - **bit 6:** it signaled replaceability (BIP125). That's in its inputs'
+    sequence numbers, but the raw transaction is kept only for 100
+    blocks;
+  - **bit 7:** reserved.
+- **Size:** recent blocks average about 4,050 transactions (Appendix A,
+  "Address churn": 16,330,316 in 4,032 blocks), so about 213M a year and
+  about 850 MB a year.
+- **On a reorg:** the displaced transactions' records are copied back into
+  their mempool entries before the Region is truncated.
+
+## Initial fill (decided)
+
+Load a UTXO snapshot of our own making, then replay every later block in
+full. Block sizes, fee statistics and the cumulative counts exist only
+for the replayed blocks.
+- **Our own snapshot, not Core's assumeutxo:**
+  - **Any height:** not tied to Core's assumeutxo heights.
+  - **A format made for loading:** full scripts, without Core's
+    compression, which for an uncompressed P2PK key needs a modular
+    square root to undo.
+  - **No Core hash:** the canister doesn't recompute Core's
+    `hash_serialized`.
+- **Made by our own node:** `dumptxoutset` rolled back to the chosen
+  height, then converted by our script. The rollback option needs Core 28
+  or later; on our 26.2 node it's `invalidateblock` on the block above,
+  the dump, then `reconsiderblock`.
+- **Records,** in (F, vout) order, which the sorted lists need:
+  - **Per transaction:** F (4 B), the txid (32 B), the number of coins;
+  - **per coin:** vout (3 B), amount (8 B), script length (2 B), the
+    script, uncompressed.
+
+  The txid costs about 3.6 GB of upload for 112M transactions, about
+  $10 once, and lets the canister check every F.
+- **The converter's join:** Core's dump is in txid order and gives each
+  coin's height. Sort the coins by height, then walk the blocks: F is the
+  block's first index plus the transaction's position in it. First
+  indexes come from the canister's header values
+  (`HeaderValue.firstTxIndexOf`), not from Core's transaction counts:
+  blocks 91,722 and 91,842 repeat an older coinbase txid (BIP30) and
+  occupy no index (`Chain.isCompressedBodyHeight`).
+- **BIP30's one live coin:** Core holds `d5d27987…88599:0` at height
+  91,842, but the txid trie maps that txid to 91,812's coinbase. The
+  converter keys it by that F, which is also how an input spending it
+  would resolve, and the loader accepts the derived height 91,812, which
+  matches Chain's Esplora attribution. (`e3bf…:0` is held at 91,880, the
+  block that's indexed. The genesis coinbase isn't in Core's set.)
+- **Chunks:** the converter cuts the records into chunks of at most
+  2,300 coins (one call's worth at 0.78M per coin) or 1 MB, whichever
+  comes first. A transaction's coins may span chunks; a chunk repeats the
+  header of the transaction it starts in. The chunking is part of the
+  published format.
+- **Trust:** there is no independent value to check the snapshot against,
+  so the canister trusts the node that made it. It still checks:
+  - **Each transaction's txid** equals `txTrie.get(F)`, and its height
+    is at most the snapshot height. Since the records are in F order, the
+    reads are sequential, nearly free.
+  - **Order:** (F, vout) strictly increasing across the whole load.
+- **The published hash and who may load:**
+  - **The root:** a merkle root over the chunks' SHA-256 hashes, about
+    70,000 leaves.
+  - **The upgrade pins it,** with the snapshot's height and block hash.
+    Loading starts only when the header chain has that hash at that
+    height and stage 1 has reached it.
+  - **Anyone can upload chunks,** like the other uploads. Each carries
+    its index and a merkle proof (17 hashes), checked in `inspect` against
+    the pinned root. No access control is needed: the trust is in the
+    pinned root, which anyone with a node can recompute with our converter.
+  - **Not Core's MuHash:** `gettxoutsetinfo muhash` would let anyone check
+    without our converter, but the canister would have to compute it,
+    with ChaCha20 and a 3072-bit modular multiplication per coin. That's
+    unmeasured in Motoko and may be large next to the 0.78M per coin the
+    load costs. The converter can still compare its input with Core's
+    MuHash, off the chain.
+- **During the load,** about 19.5 hours, the UTXO and address routes
+  answer "loading", and stage 3 waits.
+- **A deeply buried height:** the set can't undo the snapshot block or any
+  below it, so the height should be well over 100 blocks below the tip
+  when loading.
+- **Catch-up:** a recent height keeps the replay short. From 965,000 to
+  the tip on 2026-12-04 (978,780), it would be about 13,800 blocks,
+  roughly 20–25 GB of full blocks.
+- **Old coinbases:** the 2026-11-24 scan behind the 36 P2Pool heights
+  went up to 977,357. A snapshot above that height needs the scan
+  extended up to it.
+
+## Implementation stages (decided)
+
+The chain path takes nothing from the mempool, so it comes first, on its
+own.
+
+**Stage 1: the chain path.** It builds the UTXO set and the block
+statistics from blocks alone.
+- **Trust:**
+  - **Proof of work** vouches for every consensus rule, as for an SPV
+    client: scripts, signatures, amounts, locktimes, weight.
+  - **The data is checked fully:** txids against the merkle root, wtxids
+    against the witness commitment, each raw transaction against both.
+  - **The snapshot** is trusted as above.
+- **No script interpreter and no signature checks.** What it needs
+  instead:
+  - a transaction parser;
+  - a script classifier that matches templates for the type byte;
+  - Core's rule for outputs that never enter the set: a script that
+    starts with `OP_RETURN` or is longer than 10,000 bytes. It must match
+    exactly, or the set drifts from what a full node holds.
+- **Checks that come free:** every spent outpoint is in the set, and a
+  coinbase pays at most subsidy plus fees. If one fails, the block is
+  invalid or the set is wrong. Stage 3 then stops at that block and flags
+  it, rather than skipping it. A reorg that replaces the block lets it
+  continue.
+  - **The coinbase check runs at the block's end,** once every fee is
+    known, so a failure leaves the block applied. Its log is complete,
+    so a reorg undoes it like any other.
+  - **Both sums count every output,** stored or not (see "Per-block
+    record").
+- **Parts:**
+  - **Uploads:**
+    - Stages 2 and 3 as above: the three entry forms, and big
+      transactions back to front, which needs SHA-256 resumable from a
+      midstate. sha2 0.4's `Digest` exposes `state` and the block
+      counter, so this works through internals today; sha2 gets a
+      public `fromMidstate(words, bytesDone)`.
+    - The commitment extractor next to `Coinbases.witnessCommitted`.
+    - `continue_stage3()` and the "what's expected next" query.
+    - Uploaders on the DAppNode for stages 2 and 3 and for the snapshot.
+  - **Applying a block:**
+    - **For each input:**
+      - map the previous txid to its txno through the trie;
+      - remove the entry, unlink it, and update its address, deleting
+        the record at count 0;
+      - log Removed, and Address deleted if the record went.
+    - **For each spendable output:**
+      - classify it, hash its script, and find or insert its address;
+      - log Probed for every flag the insert set;
+      - insert the entry and link it at the newest end;
+      - log Added.
+    - Add up the sizes, the counts, and each transaction's fee and vsize.
+    - Write the per-block record at the block's end.
+    - Drop logs leaving the window, budgeted.
+  - **Reorgs:** the undo log, the transition rule and the halt check
+    above, with the route gating and a `status` query.
+  - **Recent spent outputs:** the in-window deletion index and the
+    per-transaction log offsets.
+  - **Storage:**
+    - the UTXO and address maps, with the stable-trie additions;
+    - the buddy-alloc package (branch `initial-package-16`, 0.1.0, no
+      merging), for long scripts;
+    - the raw-transaction buffer of the last 100 blocks;
+    - the per-block record.
+  - **`Chain.txidAtIndex`** returns (txid, height).
+  - **The initial fill:** the converter, the loader and the pinned root.
+  - **Before the upgrade:** an IC canister snapshot, so a failed
+    stage-1 upgrade can be rolled back.
+- **Routes it unlocks:**
+  - In `/block/:hash`: `size` and `weight`, plus mempool.space-style fee
+    fields, for blocks after the snapshot.
+  - Coinbase `/hex` and `/raw` for every block.
+  - For the last 100 blocks:
+    - `/tx/:txid/hex` and `/raw`;
+    - `/block/:hash/raw`;
+    - `/tx/:txid` and `/block/:hash/txs`, which also need script
+      disassembly and address encoding. The spent outputs they show come
+      from the undo log by the rule in "Spent outputs of recent
+      transactions".
+  - `/tx/:txid/outspend(s)`, only partly: whether an output is unspent,
+    not who spent it.
+    - **Within the window,** the raw transaction gives the output count
+      and which outputs are unspendable. Unspendable ones answer
+      `spent: false`, as Esplora does; a missing vout is not found.
+    - **Older transactions:** an output in the set answers
+      `spent: false`. An absent one answers `spent: true` without `txid`,
+      `vin` or `status`, documented as "not in the UTXO set": spent,
+      unspendable, or no such output. `/outspends` answers
+      "unavailable", because the output count isn't known.
+  - A `status` route: the newest applied block, the stage-3 cursor, and
+    whether the set is loading, in transition or halted.
+  - The address and scripthash routes of "Address record": balance, UTXO
+    count and UTXO lists, no history.
+- **Open in this stage:**
+  - the exact list of the 36 P2Pool heights;
+  - the fee-rate percentiles (see "Per-block record");
+  - recovery after a halt: new Regions or clear APIs;
+  - dropping the txid hash from the update for segwit transactions.
+
+**Stage 1's build-and-test order (from the 2026-12-05 review):**
+1. **Calibrate first.** On PocketIC, measure:
+   - stable-trie `Map` insert, lookup and delete at realistic size, tens
+     of millions of keys under a 4^14 root;
+   - sha2's streaming cost per byte (88 or 130, see "Hashing");
+   - Candid decoding per byte;
+   - `inspect`'s cost for the largest piece and head.
+
+   These fix the chunk formula and the 1.4 MB caps before any upload code
+   depends on them.
+2. **The stable-trie leaf-index API:** insert and lookup return the leaf;
+   key, value and put by leaf. Test that indexes stay stable across
+   deletes, last-in-first-out reuse and resize. Release it, bump it in
+   mops, and check `--stable-compatible` against the deployed `.most`.
+3. **Pure codecs:** the transaction parser (BIP144), the classifier and
+   type byte with a byte-for-byte round trip, `IsUnspendable`, the key mix
+   and its inverse, base58check, bech32 and bech32m, script disassembly.
+   Test with Core's vectors and a sample of distinct scripts from a dump:
+   every class, invalid-key P2PK, the empty script, 10,000 and 10,001
+   bytes.
+4. **The UTXO-set core:** both UTXO maps, the large-amount map, both
+   address maps, the lists, probing, buddy-alloc.
+   - **Against a reference model:** a plain map of outpoint → (amount,
+     script).
+   - **Forced collisions:** the address-key function is injectable, for
+     example 1 byte.
+   - **An invariant checker:** lists sorted and symmetric, counts and
+     balances right, no probe gaps.
+5. **The undo log,** with Probed records. Property test: apply then undo
+   gives an identical full dump, with links resolved to keys. Cover create and spend in one block,
+   delete and re-create, pending frees, partly applied blocks and
+   transactions, and the collision case under "Undo log".
+6. **The block engine:** the cursor, `continue_stage3()`, the per-block
+   accumulators and record, the coinbase check, one cost estimator shared
+   by `inspect` and the update, budgeted window drops. Test with mainnet
+   blocks and synthetic worst cases: 24K inputs, 111K outputs, 100
+   scripts of 10 KB, a block emptying 24K multisig addresses.
+7. **Uploads:** stage 2 (commitment extraction, W and the reserved
+   value, wtxid chunks), stage 3's four entry forms with midstate resume,
+   the raw buffer and its index, the "expected next" query. Fixtures:
+   block 774,628, a block without a commitment, a block with a P2Pool
+   reserved value.
+8. **Reorgs in Chain.mo:** the transition rule, the halt check after
+   `storeAndMaybeReorg`, the route gating. Synthetic sequences: A → B;
+   A → B → A in the middle of the undo; a reorg during a partly applied
+   transaction; a reorg below the window.
+9. **The snapshot:** converter (with the BIP30 case), loader, pinned
+   root. End to end on regtest, signet or testnet4: a snapshot at h,
+   replay to h + k, then compare the canister's set with `dumptxoutset`
+   at h + k, by outpoint, amount and script. This is the decisive test.
+10. **Routes:** Esplora conformance against blockstream.info samples, as
+    in test/Esplora.test.mo: address, scripthash, UTXO paging, `/tx` and
+    `/hex` for the last 100 blocks, outspends, block size, weight and
+    fees, coinbase hex.
+11. **Mainnet:** the DAppNode uploaders for stages 2 and 3 and for the
+    snapshot; a canister snapshot before the upgrade; the load and the
+    catch-up; then a comparison with a node's `dumptxoutset` at a later
+    height.
+
+**Stage 2: the mempool.** Everything that needs a script interpreter:
+- the upload endpoint, batches of about 300 transactions per call or a
+  single one, with the spam filter in `inspect`;
+- the script interpreter, the three signature-hash algorithms, and ECDSA
+  and Schnorr verification in Motoko, for `inspect`;
+- the Rust verifier canister, and admission in the callback of the call
+  to it;
+- conflict groups, ranking, fee advice and the mempool sync;
+- the per-transaction record;
+- `POST /api/tx` through the HTTP upgrade (open).
+
+**Address queries (decided 2026-12-05).** The explorer serves them from
+stage 1 on, with the address-linked UTXO set at the start of this
+section.
+
+## Appendix A: the UTXO set at height 977,370
+
+Measured with `dumptxoutset` on a Bitcoin Core 26.2 node (block
+`000000000000000000010cced745f374c7cc865af0753f0d844cf5a46af9939b`):
+162,749,821 outputs in 112,338,232 transactions.
+
+| Type | Outputs | Share | Script size, each | Script bytes, total |
+|---|---|---|---|---|
+| P2TR | 52,659,494 | 32.4% | 34 B | 1,790,422,796 |
+| P2WPKH | 49,818,326 | 30.6% | 22 B | 1,096,003,172 |
+| P2PKH | 43,231,293 | 26.6% | 25 B | 1,080,782,325 |
+| P2SH | 11,479,821 | 7.1% | 23 B | 264,035,883 |
+| P2WSH | 2,827,691 | 1.7% | 34 B | 96,141,494 |
+| Bare multisig | 2,569,896 | 1.6% | 69–201 B | 268,549,230 |
+| Other witness programs | 97,979 | 0.06% | 4–42 B | 2,603,362 |
+| P2PK, uncompressed key | 34,366 | 0.02% | 67 B | 2,302,522 |
+| P2PK, compressed key | 10,176 | 0.006% | 35 B | 356,160 |
+| P2PK, invalid key | 467 | <0.001% | 35 or 67 B | 31,065 |
+| Other scripts | 20,312 | 0.01% | up to 9,954 B | 433,574 |
+| **Total** | **162,749,821** | **100%** | | **4,601,661,583** |
+
+Outputs whose scripts go to the allocator as long scripts (type 40:
+33 bytes or more, no template), allocated whole. The counts are outputs;
+the totals under "Address record" (267 MB in 337 MB) count distinct
+scripts, at 978,844. Scripts up to 32 bytes without a template are types
+7–39, kept in the record.
+
+| Script | Outputs | Allocation | Class |
+|---|---|---|---|
+| 105 B multisig, 3 compressed keys | 2,339,266 | 105 B | 128 B |
+| 71 B multisig, 2 compressed keys | 132,606 | 71 B | 128 B |
+| 137 B multisig, 2 compressed + 1 uncompressed key | 53,132 | 137 B | 256 B |
+| 67 B P2PK, uncompressed key | 34,366 | 67 B | 128 B |
+| 103 B multisig, 1 compressed + 1 uncompressed key | 26,696 | 103 B | 128 B |
+| 201 B multisig, 3 uncompressed keys | 16,857 | 201 B | 256 B |
+| 69 B multisig, 1 uncompressed key | 752 | 69 B | 128 B |
+| 33–42 B witness programs and other scripts | 21,564 | 33–42 B | 64 B |
+| Rest: invalid-key P2PK that match no template (at most 467; a 35 B one with an `02` or `03` prefix is type 5 or 6), 587 multisig of other sizes, 122 other scripts up to 9,954 B | at most 1,176 | up to 9,954 B | up to 16 KiB |
+
+Other facts from the dump:
+- The largest vout is 13,106; 10.8M outputs have a vout over 255.
+- The dump file is 11.25 GB. Core 26's format stores the full outpoint
+  (36 bytes) with every output, plus a compressed amount and script.
+
+### Distinct scripts at height 978,844
+
+Measured on 2026-12-05 with `dumptxoutset` on the same node (block
+`00000000000000000001718ace6c5251dee5d0bc6d4fbaae1460d879363ec6a1`):
+161,967,486 outputs. Scripts are compared by an 8-byte BLAKE2b of Core's
+compressed form, which is one-to-one with the script. Classes are by the
+payload an address record would hold:
+
+| Class | UTXOs | Distinct scripts | UTXOs per script | Most UTXOs on one script |
+|---|---|---|---|---|
+| 20-byte payload (P2PKH, P2SH, P2WPKH) | 104,109,051 | 50,774,291 | 2.05 | 1,533,184 |
+| 32-byte payload (P2TR, P2WSH, compressed P2PK) | 55,136,427 | 6,379,682 | 8.64 | 233,610 |
+| Other scripts up to 32 B | 96,677 | 84,733 | 1.14 | 11,173 |
+| Longer scripts (multisig, uncompressed P2PK, ...) | 2,625,331 | 2,572,352 | 1.02 | 908 |
+| **Total** | **161,967,486** | **59,811,058** | **2.71** | |
+
+- **Distinct long scripts:** 267,183,461 bytes of script, or 336,846,016 B
+  in power-of-two blocks of at least 16 B.
+- **The ten largest UTXO counts on one script:** 1,533,184, 392,433,
+  372,144, 236,019, 233,610, 215,464, 196,029, 188,267, 180,819, 179,580.
+
+Scripts by how many UTXOs they hold:
+
+| UTXOs per script | Scripts | Share of scripts | UTXOs | Share of UTXOs |
+|---|---|---|---|---|
+| 1 | 51,519,497 | 86.14% | 51,519,497 | 31.81% |
+| 2 | 3,548,642 | 5.93% | 7,097,284 | 4.38% |
+| 3–9 | 3,316,508 | 5.54% | 15,167,903 | 9.36% |
+| 10–99 | 1,300,594 | 2.17% | 32,160,862 | 19.86% |
+| 100–999 | 118,195 | 0.20% | 28,560,875 | 17.63% |
+| 1,000–9,999 | 7,293 | 0.01% | 16,133,793 | 9.96% |
+| 10,000–99,999 | 311 | <0.01% | 6,590,183 | 4.07% |
+| 100,000 and more | 18 | <0.01% | 4,737,089 | 2.92% |
+
+### Address churn, blocks 974,848 to 978,879
+
+Measured on 2026-12-05 over 4,032 blocks (16,330,316 transactions), every
+transaction counted.
+- **Method:** a dump at 978,879 gave each script's UTXO count. The blocks
+  were undone to their start, then replayed in the canister's order: each
+  transaction's inputs, then its outputs. OP_RETURN outputs aren't
+  counted.
+- **Check:** the dump and the blocks agreed; no count went negative.
+
+| Map | Spends | Spends that empty their address | Outputs | Outputs to an address without UTXOs | Of those, emptied earlier in the same block |
+|---|--:|--:|--:|--:|--:|
+| Addresses with 20-byte payloads | 26,430,879 | 11,676,407 (44.2%) | 25,449,078 | 11,577,878 (45.5%) | 906,030 |
+| Other addresses | 5,705,712 | 3,075,277 (53.9%) | 4,876,518 | 3,113,399 (63.8%) | 1,313,171 |
+| **All** | **32,136,591** | **14,751,684 (45.9%)** | **30,325,596** | **14,691,277 (48.4%)** | **2,219,201** |
+
+- **Per block:** 7,970 spends and 7,521 outputs; 3,659 address records
+  deleted and 3,644 created.
+- **Spread over blocks** (10th, 50th and 90th percentile):
+  - spends that empty their address: 11.8%, 51.8%, 67.3%;
+  - outputs to a new address: 10.8%, 56.1%, 67.4%.
+- **Emptied and paid again in the same block:** 15% of the records
+  created, and 42% for other addresses.
+
+## Appendix B: access paths and page counts
+
+A page here is a 4 KiB page of stable memory, counted once per message
+however often it's touched. The IC limits an update message to 2 GiB read
+and 2 GiB written, and a query to 1 GiB read. The numbers are modeled
+(random keys, arity-4 tries below a flat root), not measured. Two designs
+are compared:
+- **Linked:** the design above (decided).
+- **Inline:** the earlier layout, without address queries.
+  - **Entries:** 33 B: the 6-byte key, 7 bytes of amount and script type,
+    and 20 bytes of the script.
+  - **In the allocator:** the 16-byte tails of 32-byte payloads, and the
+    rest of longer scripts.
+
+Sizes at height 978,844, from the counts in Appendix A, with trie nodes at
+10.57 B per leaf:
+
+| Design | Size |
+|---|---|
+| Inline, no address queries | 8.3 GB |
+| Inline plus a separate address index | 13.9 GB |
+| Linked, one address map | 10.2 GB: UTXOs 5.6, addresses 4.3, long scripts 0.34 |
+| Linked, a separate map for 20-byte payloads | 9.6 GB, or 10.6 GB with the larger roots chosen |
+
+The page counts below assume roots of 4^13 for the UTXO map and for one
+address map. The design chose larger ones (see "Root sizes" below), so
+the counts are high by about 0.9 page per UTXO lookup and 0.4–0.5 page
+per address lookup.
+
+### Lookups
+
+A lookup by key reads the root slot, the internal nodes and the leaf,
+typically each on its own page.
+
+| Lookup | Nodes passed | Pages |
+|---|---|---|
+| Txid trie: txid → txno (1.49B keys, root 4^14) | 2.2 | ≈ 4 |
+| UTXO set, present (162M keys, root 4^13 = 256 MiB) | 1.6 | ≈ 3.5 |
+| UTXO set, absent (an insert, or "is it spent?") | 0.8 | ≈ 2.5 |
+| Address map, present (60M keys, root 4^13) | 0.9 | ≈ 3 |
+| Address map, absent (a new address) | 0.3 | ≈ 2 |
+| By index: header by height, txid by txno, UTXO or address by leaf index | 0 | 1 |
+
+- **Root sizes:** see "Root sizes" below.
+- **Txid leaves** are stored in txno order, so one block's txids are
+  neighbors, about 117 per page.
+- **UTXO leaves** are reused last-in, first-out. A transaction's outputs
+  take the leaves its own inputs just freed, which are on pages already
+  touched.
+
+### 1. Looking up an output (txid:vout)
+
+| Step | Structure | Inline | Linked |
+|---|---|---|---|
+| txid → txno, height | txid trie | 4 | 4 |
+| (txno, vout) → entry; absent means spent or never existed | UTXO set | 3.5 | 3.5 |
+| Script: inline, in the entry, with the tail in the allocator for 32-byte types; linked, the address record by index, plus the allocator for long scripts | | 0–1 | 1–2 |
+| Block hash and time | header trie by height | 1 | 1 |
+| **Total** | | **≈ 9** | **≈ 10** |
+
+### 2. Looking up an address (linked only)
+
+| Step | Structure | Pages |
+|---|---|---|
+| Decode the address, build the script, SHA-256 | none | 0 |
+| Script hash → record: balance, count, oldest UTXO | address map | 3 |
+| Per UTXO: follow the link | UTXO leaves | 1 |
+| Per UTXO: txno → txid, height | txid trie by index | ≤ 1, shared within a block |
+| Per UTXO: block hash and time | header trie by height | ≤ 1, shared per block |
+
+- **Balance and count alone:** 3 pages.
+- **A page of 100 UTXOs:** about 200–300 pages, about 1 MB.
+- **Resuming** after the last UTXO key returned: one UTXO-set lookup
+  (3.5 pages), then the walk continues. This matters for the largest
+  address, with 1.5M UTXOs.
+- **A separate index instead:** about 5–6 pages per UTXO, because each
+  index entry needs another lookup in the UTXO set.
+
+### 3. Adding a block (stage 3)
+
+**Per input:**
+
+| Step | Structure | Inline | Linked |
+|---|---|---|---|
+| Previous txid → txno | txid trie | 4 | 4 |
+| Remove the entry: read it, unlink the leaf, free it | UTXO set | 3.5 | 3.5 |
+| Relink the two neighbors, if the address has other UTXOs (54%, measured) | UTXO leaves | none | ≈ 1.1 |
+| Balance and count | address record | none | 1 |
+| Delete the address if its count reaches 0 (46% of spends, measured) | address map | none | ≈ 1.4 |
+| Undo record | heap | 0 | 0 |
+| **Total** | | **≈ 7.5** | **≈ 11** |
+
+**Per output:**
+
+| Step | Structure | Inline | Linked |
+|---|---|---|---|
+| Classify; linked also hashes the script | none | 0 | 0 |
+| Find or insert the address | address map | none | ≈ 2.5 |
+| Insert the entry; the new leaf is usually on a page already touched | UTXO set | 2.5 | 2.5 |
+| Link after the newest: the oldest UTXO and the old newest (0 for a new address) | UTXO leaves | none | ≈ 1 |
+| Allocator: 16-byte tails of 32-byte types (about a third of outputs) for inline; long scripts of new addresses for linked | allocator | ≈ 0.4 | ≈ 0 |
+| **Total** | | **≈ 3** | **≈ 6–7** |
+
+- **Per transaction:** checking its txid by index costs about 0.01 page,
+  since the block's txids are sequential.
+- **Per block:**
+  - the raw buffer, written sequentially: about 400 pages for 1.6 MB;
+  - the per-block record: 1 page.
+- **A block of about 7K inputs and 7K outputs:**
+  - inline: about 75K pages (300 MB);
+  - linked: about 120K pages (490 MB).
+
+  Roughly a third to a half are writes. They are spread over about 5
+  single-round calls inline, or 8.5 linked (see "One round per call" under
+  "Block uploads").
+
+### 4. Undoing a block (reorg)
+
+The block's log is replayed in reverse.
+
+| Record | Steps | Inline | Linked |
+|---|---|---|---|
+| Added | Find and remove the entry (3.5). Linked also: unlink it, as the newest, from the old newest and the oldest (2); update the address (1), deleting it if empty (+3) | 3.5 | ≈ 7 |
+| Removed | Re-insert the entry (2.5); inline's tail pointer is still valid, because tails are freed late. Linked also: find the address by key, re-creating it if deleted (3); find both neighbors by key (2 × 3.5); relink (0–1) | 2.5 | ≈ 13 |
+
+- **Not in the undo:** truncating the block's txids, about 3–4 pages per
+  transaction, so about 11K per block. `Chain.maybeReorg` does it in the
+  header push, with the re-indexing of the new branch: about 1–2B
+  instructions per displaced block, on DTS (see "One round per call" under
+  "Block uploads"). Dropping the per-block record costs nothing.
+- **A block:** inline about 60K pages, linked about 150K, spread over
+  messages by the undo cursor. Reorgs are rare.
+
+### 5. Other paths
+
+- **A block leaving the 100-block window:**
+  - inline frees the late-freed tails, 1 page each, about 2–3K per block;
+  - linked frees only the long scripts of deleted addresses: few
+    normally, but up to about 24K in a block that empties that many
+    multisig addresses, so the frees are budgeted across stage-3 calls
+    ("Window" under "Undo log").
+- **`/tx/:txid/status`:** a txid lookup and the header by height,
+  5 pages.
+- **`/block/:hash/txids`:** a sequential read by index, about 35 pages
+  for 4,050 txids.
+- **Snapshot load, per coin:**
+  - **Sorted by txno:** our snapshot can be sorted by txno and include
+    the txno, so the txid check becomes a sequential read by index,
+    nearly free.
+  - **What remains:** the UTXO insert, about 2.5 pages inline, or about 7
+    linked with the address and the link.
+  - **Over 162M coins:** about 400M page touches inline, about 1.2B
+    linked.
+  - **Calls:** at 80K per page read and 160K per page written, about 0.38M
+    per coin inline and 0.78M linked. With single-round calls of 1.8B,
+    that's about 34,000 calls (about 9.5 hours at one per round) inline,
+    and about 70,000 (about 19.5 hours) linked.
+
+### With address queries: three designs
+
+Inline and linked don't offer the same features: inline has no address
+queries at all. With address queries taken as given, two choices are
+independent:
+1. **Where the script lives:** in every UTXO entry, or once in the
+   address record.
+2. **How an address finds its UTXOs:** a second trie keyed by address
+   (an index), or links inside the UTXO entries.
+
+Three designs result. Costs use 80K instructions per page read, 160K per
+page written, and 1.8B per call.
+
+| | Index, scripts inline | Index, scripts deduplicated | Linked |
+|---|---|---|---|
+| UTXO entry | 33 B (script inline) | 16 B (key, amount, address) | 24 B (key, amount, address, 2 links) |
+| Extra per UTXO | index entry (10 B + trie nodes) | index entry (14 B + trie nodes) | none |
+| Size at 978,844 | 13.9 GB | 12.9 GB | 10.2 GB, or 9.6 with two address maps |
+| Per input / per output | ~1.7M / ~0.9M | 1.54M / 0.85M | 1.32M / 0.73M |
+| Average transactions per call | ~300 | ~320 | ~370 |
+| Address listing, pages per UTXO | ~5–6 | ~4 | ~2–3 |
+| Undo, pages per block (7K inputs, 7K outputs) | ~140K: inverse operations on the UTXO and index tries, the address by script hash | ~130K: the same, with the address found by key if it was deleted | ~150K: inverse operations on the UTXO trie, the neighbors and the address found by key |
+| stable-trie additions | iteration from a key | iteration from a key, access by leaf index | access by leaf index |
+| Can wait until after stage 1 | yes | no | no |
+
+- **The index key** is the address id followed by the UTXO key. In the
+  deduplicated form, its value is the UTXO's leaf index, so listing reads
+  the UTXO entry directly.
+- **Deduplicating always pays** once address queries exist. The address
+  map is needed anyway, with one entry per script, so the script costs
+  little there and leaves each of the 162M UTXO entries.
+- **Links beat an index:**
+  - **Size:** two links (8 B) in the entry replace an index entry of
+    about 14 B plus trie nodes per UTXO.
+  - **Work:** a direct write replaces a trie descent on every input and
+    every output.
+- **Undo costs about the same in all three.** Each does the inverse
+  operations on the UTXO trie and truncates the txid trie. On top of
+  that:
+  - **The index designs** add one index-trie operation per record.
+  - **Linked** adds two neighbor lookups by key per re-inserted UTXO,
+    because a re-inserted entry lands on a new leaf and the leaf indexes
+    saved in the log go stale.
+  - **Both deduplicated designs** find an address deleted in the block by
+    key, for the same reason.
+- **Keeping removed leaves reserved** until their block leaves the window
+  would avoid the lookups by key. The log would shrink to a 4-byte leaf
+  index per spent output. But every new output would then take a leaf
+  freed 100 blocks earlier, on a random page: about one more written page
+  per output on every block, to save work on rare reorgs. Not worth it.
+- **The index's only advantages:**
+  - **Somewhat simpler undo code,** at about the same cost.
+  - **Adding it later,** which only the inline-scripts form allows, and
+    that form loses on every other row.
+- **Per-address arrays** (UTXO leaf indexes in the buddy allocator,
+  removed by swapping with the last) come out no better than links:
+  - about the same size: a position field instead of two links, plus the
+    arrays and their growth slack;
+  - no creation order;
+  - copying megabytes when a hot address's array grows;
+  - the same stale-index problem on undo.
+
+### Root sizes
+
+The same model as above: random keys, arity 4, every node on its own page.
+It matches the live txid trie: 984,604,441 internal nodes for 1,491,717,910
+txids on 2026-12-05, against 985M modeled. Overhead is the root plus the
+16-byte internal nodes; the leaves don't depend on the root.
+
+| Map, keys at 978,844 | Root | Overhead | Pages, present / absent key |
+|---|---|---|---|
+| UTXOs, 162.0M | 4^13 | 1.78 GB | 3.55 / 2.37 |
+| | **4^14 (chosen)** | **1.84 GB** | **2.64 / 1.52** |
+| | 4^15 | 4.54 GB | 2.19 / 1.14 |
+| Addresses with 20-byte payloads, 50.8M | 4^12 | 0.57 GB | 3.72 / 2.54 |
+| | 4^13 | 0.55 GB | 2.76 / 1.62 |
+| | **4^14 (chosen)** | **1.17 GB** | **2.23 / 1.18** |
+| Other addresses, 9.0M | 4^12 | 0.11 GB | 2.59 / 1.47 |
+| | **4^13 (chosen)** | **0.28 GB** | **2.17 / 1.13** |
+| | 4^14 | 1.08 GB | 2.04 / 1.03 |
+| Txids, 1.49B | 4^13 | 17.1 GB | 5.15 / 3.97 |
+| | **4^14 (live)** | **16.8 GB** | **4.15 / 2.97** |
+| | 4^15 | 15.9 GB | 3.16 / 1.98 |
+| | 4^16 | 21.8 GB | 2.41 / 1.32 |
+
+- **Below about one key per slot,** a smaller root saves little or no
+  memory: the extra internal nodes cost about as much as the root slots
+  saved.
+- **The txid trie's root isn't optimal.** 4^15 would be 0.9 GB smaller and
+  save one page per lookup. That's one page per input on the chain path,
+  about 4% of an average transaction's cost.
+  - **Changing it means rebuilding the trie:** 1.49B inserts, roughly 500T
+    cycles (about $700) and 3–4 days of single-round calls, with a second
+    copy of about 68 GB alongside.
+  - **It would pay for itself** in cycles only after decades, so the root
+    stays unless the trie is rebuilt for another reason.
+  - **One such reason:** its 4-byte pointers cap it at 2^31 txids, which
+    it reaches in about 3.1 years at about 213M a year (Appendix A's
+    4,050 per block). F in the UTXO keys is 4 bytes and lasts until
+    2^32.
+
+### Summary
+
+- **Decided (2026-12-05):** the explorer serves address queries, so the
+  design uses linked, the best design for them. It's the smallest, the cheapest
+  to apply and the cheapest to list. Its undo costs about the same as the
+  index designs' but needs a bit more code.
+- **What address queries cost,** comparing inline (none) with linked page
+  by page:
+  - **Lookups of outputs** cost about the same.
+  - **Adding a block** costs about 60% more pages linked: about 11
+    against 7.5 per input, and 6–7 against 3 per output.
+  - **Undo** costs about 2.5 times as much linked, because neighbors and
+    addresses are found by key.
+- **Measured** (Appendix A, "Address churn"): 46% of spends empty their
+  address and 48% of outputs go to a new one, close to the "about half"
+  assumed in the model.

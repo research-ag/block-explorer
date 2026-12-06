@@ -175,8 +175,8 @@ codes and error texts as its electrs backend):
   stored data pins down: 404 rather than bytes other than Esplora's.
   Before activation no witness is allowed, so every coinbase is served,
   including the 13 245 that have a commitment-shaped output anyway. The
-  per-block record of [docs/buddy-alloc-spec.md](docs/buddy-alloc-spec.md)
-  §9 will store the witness.
+  per-block record of [docs/utxo-set-spec.md](docs/utxo-set-spec.md) will
+  store the witness.
 
 A block whose body isn't completely indexed (above the body tip, or mid
 chunked upload) has no txids yet, and its txids count as unconfirmed.
