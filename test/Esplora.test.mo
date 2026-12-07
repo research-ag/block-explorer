@@ -11,7 +11,7 @@
 // independent implementation, electrs's create_merkle_branch_and_root, and
 // its merkleblock-proof against bitcoin-primitives' MerkleBlock (tested
 // there against bitcoind's PartialMerkleTree::ExtractMatches). The JSON writers and
-// the parsing are tested in packages/esplora.
+// the parsing are tested in the esplora package (research-ag/esplora).
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
@@ -569,7 +569,11 @@ suite(
         pushHeader(c, hf);
         pushBody(c, hashOf(hf), f1);
         let fork = be(hashOf(hf));
-        assert ok(c, "/api/block/" # fork # "/status").contains(#text "\"in_best_chain\":false");
+        // Statuses: a fork block keeps its height (electrs, which keeps no
+        // fork blocks, writes null); the tip's next_best is null.
+        expect(c, "/api/block/" # fork # "/status", 200, "{\"in_best_chain\":false,\"height\":1,\"next_best\":null}");
+        expect(c, "/api/block/" # be(hashOf(h1)) # "/status", 200, "{\"in_best_chain\":true,\"height\":1,\"next_best\":null}");
+        expect(c, "/api/block/" # be(g) # "/status", 200, "{\"in_best_chain\":true,\"height\":0,\"next_best\":\"" # be(hashOf(h1)) # "\"}");
         let quoted = f1.txids.map(func(t) = "\"" # be(t) # "\"");
         expect(c, "/api/block/" # fork # "/txids", 200, "[" # quoted.values().join(",") # "]");
         expect(c, "/api/block/" # fork # "/txid/3", 200, be(f1.txids[3]));

@@ -3,7 +3,7 @@
 // to match mempool.space's URL shape (e.g. `https://mempool.space/api/...`).
 // Formats, status codes and error texts follow Blockstream's esplora
 // (API.md) and its electrs backend (src/rest.rs). The formatting is the
-// `esplora` package's (packages/esplora: the records and their JSON,
+// `esplora` package's (research-ag/esplora: the records and their JSON,
 // electrs's error answers, hash and number parsing); this module routes
 // requests over the chain and the raw blocks and builds the records.
 //
@@ -12,7 +12,7 @@
 //   GET /api/blocks/tip/hash              -> text
 //   GET /api/block-height/:height         -> text (canonical hash at height)
 //   GET /api/block/:hash/header           -> text (160-char hex of 80-byte header)
-//   GET /api/block/:hash/status           -> json {in_best_chain, height, next_best?}
+//   GET /api/block/:hash/status           -> json {in_best_chain, height, next_best}
 //   GET /api/block/:hash                  -> json (tx_count once the body is
 //                                            indexed; size and weight once
 //                                            the raw block is stored)
@@ -187,11 +187,13 @@ module {
   };
 
   // `/block/:hash/status`: `next_best` for a canonical block below the tip.
+  // A fork block keeps its height, where electrs (which keeps no fork
+  // blocks) writes null.
   func statusOf(chain : Chain.State, b : Chain.StoredBlock) : Types.BlockStatus {
     let inBestChain = Chain.isOnCanonical(b);
     {
       inBestChain;
-      height = b.height;
+      height = ?b.height;
       nextBest = if (inBestChain) do ? { chain.canonicalChildOf(b)!.hash } else null;
     };
   };
