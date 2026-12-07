@@ -12,7 +12,10 @@ wasmtime = "51.0.0"
 
 [dependencies]
 core = "2.7.0"
-btc = "../btc"
+bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@15869931b26146eab6c8464331e791b6921c218e"
+# bitcoin-primitives needs sha2, and mops does not install the dependencies
+# of a GitHub dependency. The same version as the root mops.toml.
+sha2 = "0.4.0"
 
 [dev-dependencies]
 test = "2.1.2"

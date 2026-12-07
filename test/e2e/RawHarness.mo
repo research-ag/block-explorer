@@ -17,7 +17,7 @@ import Time "mo:core/Time";
 
 import Sha256 "mo:sha2/Sha256";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 
 import Chain "../../src/block_explorer/Chain";
 import Esplora "../../src/block_explorer/Esplora";

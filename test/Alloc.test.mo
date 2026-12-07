@@ -9,7 +9,7 @@ import Principal "mo:core/Principal";
 import Nat32 "mo:core/Nat32";
 
 import Chain "../src/block_explorer/Chain";
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 import HeaderValue "../src/block_explorer/HeaderValue";
 import Sha256 "mo:sha2/Sha256";
 import Headers_ "../src/block_explorer/Headers";
@@ -196,7 +196,7 @@ do {
   measure("mediantimeOf(tip) [lastNTimestamps 11]", 1000, func(_) { ignore c.mediantimeOf(c.tipBlock()) });
   measure("byHashInternal(known)", 1000, func(_) { ignore c.byHashInternal(hash0) });
   measure("validateAgainst      ", 1000, func(_) {
-    ignore Header.validateAgainst(raws[1], Header.bitsOf(raws[1]), parsed0.prev_hash, 0, NOW);
+    ignore Header.validateAgainst(raws[1], 2, Header.bitsOf(raws[1]), parsed0.prev_hash, 0, NOW); // height 2 above the test root
   });
 };
 

@@ -1,3 +1,6 @@
+// Copied from research-ag/bitcoin-primitives test/fixtures/Scripts.mo at
+// a7ce24b, for test/AddressType.test.mo. Do not edit here.
+//
 // Script fixtures. Generated; do not edit by hand.
 //
 // - ESPLORA_OUTPUTS: output scripts of the transactions in Txs.mo and of

@@ -9,8 +9,9 @@ branch `new-index`, `src/rest.rs`) as blockstream.info serves it. The tests
 compare with blockstream.info's answers for real blocks and transactions.
 
 Plain Bitcoin codecs (headers, transactions, scripts, addresses, the
-merkleblock) are in the `btc` package; this one holds only what is
-Esplora's.
+merkleblock) are in the `bitcoin-primitives` package
+([research-ag/bitcoin-primitives](https://github.com/research-ag/bitcoin-primitives));
+this one holds only what is Esplora's.
 
 ## Modules
 

@@ -1,3 +1,6 @@
+// Copied from research-ag/bitcoin-primitives test/fixtures/Txs.mo at
+// a7ce24b, for test/AddressType.test.mo. Do not edit here.
+//
 // Transaction fixtures for Tx.test.mo. Generated; do not edit by hand.
 //
 // - ESPLORA: mainnet transactions, raw bytes from blockstream.info

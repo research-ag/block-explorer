@@ -1635,7 +1635,8 @@ reviews of 2026-12-05 and 2026-12-06.
      on it.
 4. **Pure codecs.** Written and tested on branch
    `claude/stage1a-codecs-d92511`, and not wired into the canister:
-   - **In `packages/btc`:** `Tx` (the parser), `Script` (templates,
+   - **In `packages/btc`** (now the `bitcoin-primitives` package,
+     research-ag/bitcoin-primitives): `Tx` (the parser), `Script` (templates,
      `isUnspendable`, disassembly), `Base58`, `Bech32` and `Address`.
      Esplora's type names, first in `Script`, are now `ScriptType` in
      `packages/esplora`, with the rest of Esplora's formatting.

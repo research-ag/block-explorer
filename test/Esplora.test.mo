@@ -9,8 +9,8 @@
 // Blockstream's esplora's, verbatim but for the height. Synthetic blocks of
 // every size from 1 to 17 check each position's merkle-proof against an
 // independent implementation, electrs's create_merkle_branch_and_root, and
-// its merkleblock-proof against btc's MerkleBlock (tested against bitcoind's
-// PartialMerkleTree::ExtractMatches in packages/btc). The JSON writers and
+// its merkleblock-proof against bitcoin-primitives' MerkleBlock (tested
+// there against bitcoind's PartialMerkleTree::ExtractMatches). The JSON writers and
 // the parsing are tested in packages/esplora.
 
 import { test; suite } "mo:test";
@@ -31,8 +31,8 @@ import Sha256 "mo:sha2/Sha256";
 import Bitcoin "mo:merkle/Bitcoin";
 import MerkleTree "mo:merkle/MerkleTree";
 
-import Header "mo:btc/Header";
-import MerkleBlock "mo:btc/MerkleBlock";
+import Header "mo:bitcoin-primitives/Header";
+import MerkleBlock "mo:bitcoin-primitives/MerkleBlock";
 import Chain "../src/block_explorer/Chain";
 import Coinbases "../src/block_explorer/Coinbases";
 import Esplora "../src/block_explorer/Esplora";

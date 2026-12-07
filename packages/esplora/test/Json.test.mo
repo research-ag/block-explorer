@@ -11,7 +11,7 @@ import Blob "mo:core/Blob";
 import Iter "mo:core/Iter";
 import Text "mo:core/Text";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 
 import Json "../src/Json";
 import Types "../src/Types";

@@ -8,7 +8,7 @@ import Blob "mo:core/Blob";
 import Nat8 "mo:core/Nat8";
 import Text "mo:core/Text";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 
 import ScriptType "../src/ScriptType";
 import F "fixtures/ScriptTypes";

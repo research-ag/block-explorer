@@ -2,11 +2,12 @@
 //
 // The reference is electrs (Blockstream/electrs, branch new-index,
 // src/rest.rs, `TxOutValue::new`) as blockstream.info serves it. The
-// templates are btc's `Script` predicates (byte patterns, no key checks).
+// templates are bitcoin-primitives' `Script` predicates (byte patterns, no
+// key checks).
 
 import Blob "mo:core/Blob";
 
-import Script "mo:btc/Script";
+import Script "mo:bitcoin-primitives/Script";
 
 module {
 

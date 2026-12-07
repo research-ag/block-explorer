@@ -52,7 +52,7 @@ import Chunks "mo:merkle/Chunks";
 import ForkStore "mo:heaviest-chain/ForkStore";
 import Reorg "mo:heaviest-chain/Reorg";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 import HeaderValue "HeaderValue";
 import Coinbases "Coinbases";
 import Headers "Headers";
@@ -950,7 +950,7 @@ module {
     let stamps = lastTimestampsFrom(self, parent.hash, parent.height, parent.isCanonical, if (newHeight < MTP_WINDOW) newHeight else MTP_WINDOW);
     let mtp = Header.medianTimePast(stamps);
 
-    switch (Header.validateParsed(parsed, hash, expectedBits, parsed.prev_hash, mtp, nowSecs)) {
+    switch (Header.validateParsed(parsed, hash, newHeight, expectedBits, parsed.prev_hash, mtp, nowSecs)) {
       case (#err msg) return #err(msg);
       case (#ok()) {};
     };
@@ -996,7 +996,7 @@ module {
     let expectedBits = expectedBitsFor(self, parent, newHeight);
     let stamps = lastTimestampsFrom(self, parent.hash, parent.height, parent.isCanonical, if (newHeight < MTP_WINDOW) newHeight else MTP_WINDOW);
     let mtp = Header.medianTimePast(stamps);
-    switch (Header.validateParsed(parsed, hash, expectedBits, parsed.prev_hash, mtp, nowSecs)) {
+    switch (Header.validateParsed(parsed, hash, newHeight, expectedBits, parsed.prev_hash, mtp, nowSecs)) {
       case (#err msg) #err(msg);
       case (#ok()) #ok(());
     };
