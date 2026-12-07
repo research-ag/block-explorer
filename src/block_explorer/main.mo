@@ -216,6 +216,26 @@ actor BlockExplorer {
     first_seen : Nat32; // unix seconds when first stored
     uploader : Principal; // principal that pushed this header
     coinbase_scriptsig : ?Blob; // 2-100 bytes miner data; null until coinbase stored
+    witness : BlockWitness;
+  };
+
+  // The witness root W (internal byte order) and the witness reserved value,
+  // from the block's raw-upload record. #none when the block has no record:
+  // it isn't canonical, it is at or below the raw start height, or the raw
+  // upload hasn't stored it yet. #uncommitted when the block has a record
+  // but its coinbase carries no witness commitment.
+  public type BlockWitness = {
+    #none;
+    #uncommitted;
+    #committed : { w : Blob; reserved : Blob };
+  };
+
+  // Call raw.sync(chain) first, so the records are the canonical blocks'.
+  func witnessOf(b : Chain.StoredBlock, isCanonical_ : Bool) : BlockWitness {
+    if (not isCanonical_) return #none;
+    let ?r = raw.recordAt(b.height) else return #none;
+    let ?cb = chain.getCanonicalCoinbase(b.height) else return #uncommitted;
+    if (Coinbases.witnessCommitted(cb) == ?true) #committed { w = r.w; reserved = r.reserved } else #uncommitted;
   };
 
   func toBlockInfo(b : Chain.StoredBlock, isCanonical_ : Bool) : BlockInfo {
@@ -240,6 +260,7 @@ actor BlockExplorer {
       first_seen = HeaderValue.firstSeenOf(v);
       uploader = chain.uploaderOf(b.hash);
       coinbase_scriptsig = chain.getScriptSig(b);
+      witness = witnessOf(b, isCanonical_);
     };
   };
 
@@ -874,6 +895,7 @@ actor BlockExplorer {
   };
 
   public query func get_view(height : ?Nat) : async ChainView {
+    raw.sync(chain);
     let tipBlock = chain.tipBlock();
     let h : Nat = switch height {
       case (?x) x;
@@ -895,6 +917,7 @@ actor BlockExplorer {
 
   // Single-block lookup by hash (for the search box).
   public query func get_by_hash(hash_be_hex : Text) : async ?BlockInfo {
+    raw.sync(chain);
     switch (chain.byHashBE(hash_be_hex)) {
       case (?b) ?toBlockInfo(b, Chain.isOnCanonical(b));
       case null null;
@@ -967,6 +990,7 @@ actor BlockExplorer {
   // response sizes bounded. Returns [] for the anonymous principal
   // (we don't track its individual blocks; see Chain.uploaders).
   public query func blocks_by_uploader(p : Principal, offset : Nat, limit : Nat) : async [BlockInfo] {
+    raw.sync(chain);
     let cap : Nat = if (limit > 1000) 1000 else limit;
     let hashes = chain.blocksByUploader(p, offset, cap);
     Array.tabulate<BlockInfo>(
