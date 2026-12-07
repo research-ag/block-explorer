@@ -46,6 +46,11 @@
 // above H0), and is 404 below H0, rather than other bytes than Esplora's.
 // `size` and `weight` come from the per-block record too.
 //
+// A canister's reply is at most 3 MiB, and one over it traps. So a block
+// over about 3 MiB (`/block/:hash/raw`), a transaction over 3 MiB (`/raw`)
+// or over 1.5 MiB (`/hex`, twice the bytes) is a 404 that says so, like
+// bytes the buffer no longer holds.
+//
 // Not implemented (would require full tx / mempool / address data):
 //   /block/:hash/txs[/...], /tx/:txid, /tx/:txid/outspend[s], /address/...,
 //   /scripthash/..., /mempool*, /fee-estimates, /asset/...
@@ -108,6 +113,14 @@ module {
   func json(status : Nat16, body : Text) : Response = bytes(status, "application/json", body.encodeUtf8());
 
   func notFound(msg : Text) : Response = plain(404, msg);
+
+  // The largest body served: a reply is at most 3 MiB (3,145,728 bytes),
+  // headers and Candid included, and one over it traps (IC0504), which the
+  // gateway passes on as a 5xx. 1 KiB is left for the rest of the reply
+  // (about 190 bytes).
+  public let MAX_BODY : Nat = 3_144_704; // 3,145,728 - 1,024
+
+  func tooLarge(what : Text, size : Nat) : Response = notFound(what # " too large to serve: " # size.toText() # " bytes, over the 3 MiB limit of a canister's reply");
   func badRequest(msg : Text) : Response = plain(400, msg);
 
   // Esplora's (electrs's) answers to a malformed hash or number.
@@ -519,7 +532,7 @@ module {
       };
       if (route == "") return json(200, blockJson(chain, raw, b));
       if (route == "raw") return switch (raw.blockBytes(b.hash)) {
-        case (?bytes_) bytes(200, "application/octet-stream", bytes_);
+        case (?bytes_) if (bytes_.size() > MAX_BODY) tooLarge("Raw block", bytes_.size()) else bytes(200, "application/octet-stream", bytes_);
         case null notFound("Raw block not stored (the raw buffer holds about the last 100 blocks)");
       };
       if (route == "header") {
@@ -565,7 +578,12 @@ module {
           case (#ok tx) tx;
           case (#err why) return notFound(why);
         };
-        return if (route == "hex") plain(200, Header.bytesToHex(tx)) else bytes(200, "application/octet-stream", tx);
+        if (route == "hex") {
+          if (2 * tx.size() > MAX_BODY) return tooLarge("Transaction hex", 2 * tx.size());
+          return plain(200, Header.bytesToHex(tx));
+        };
+        if (tx.size() > MAX_BODY) return tooLarge("Raw transaction", tx.size());
+        return bytes(200, "application/octet-stream", tx);
       };
 
       let tree = switch (treeOf(chain, b)) {

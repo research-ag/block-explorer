@@ -36,9 +36,9 @@
  *   CANISTER_ID=<id> IC_URL=http://localhost:8001 BTC_RPC_HOST=... \
  *     node dist/raw-e2e.js 774628 955609 976949-976951
  *
- * Known failure: a reply over 3 MiB traps (IC0504), so /block/:hash/raw of
- * a block over 3 MiB and /tx/:txid/hex of a transaction over 1.5 MiB fail,
- * as in block 774,628.
+ * A body over Esplora.MAX_BODY (a canister's reply is at most 3 MiB) must
+ * be a 404 that says so: /block/:hash/raw of block 774,628, and /tx/:txid/hex
+ * of its 3.9 MB transaction.
  */
 
 import { spawn } from "node:child_process";
@@ -107,6 +107,24 @@ const harnessIdl: IDL.InterfaceFactory = ({ IDL }) => {
 // Checks
 // ---------------------------------------------------------------------------
 
+// Esplora.MAX_BODY: a reply is at most 3 MiB, with 1 KiB for the rest.
+const MAX_BODY = 3_145_728 - 1_024;
+
+type Got = { status: number; body: Uint8Array } | { error: string };
+
+// The route serves `want`, or, when it's over MAX_BODY, a 404 that says so.
+function served(got: Got, want: Uint8Array): boolean {
+  if ("error" in got) return false;
+  if (want.length > MAX_BODY) return got.status === 404 && Buffer.from(got.body).toString().includes("over the 3 MiB limit");
+  return got.status === 200 && equal(got.body, want);
+}
+
+function shown(got: Got): string {
+  if ("error" in got) return `: ${got.error}`;
+  const text = got.status === 200 ? `${got.body.length} bytes` : Buffer.from(got.body).toString().slice(0, 120);
+  return ` [${got.status}: ${text}]`;
+}
+
 let checks = 0;
 const failures: string[] = [];
 function check(ok: boolean, what: string) {
@@ -129,7 +147,7 @@ async function rejected(f: () => Promise<unknown>): Promise<string | null> {
   }
 }
 
-async function get(h: Harness, url: string): Promise<{ status: number; body: Uint8Array } | { error: string }> {
+async function get(h: Harness, url: string): Promise<Got> {
   try {
     const r = await h.http_request({ method: "GET", url, headers: [], body: new Uint8Array(0) });
     return { status: r.status_code, body: Uint8Array.from(r.body) };
@@ -250,8 +268,7 @@ async function runCase(h: Harness, be: _SERVICE, first: number, last: number) {
 
   for (const { height, hashHex, raw, block } of blocks) {
     const r = await get(h, `/api/block/${hashHex}/raw`);
-    check("status" in r && r.status === 200 && equal(r.body, raw),
-      `${height}: /block/:hash/raw is getblock(hash, 0) (${raw.length} bytes)${"error" in r ? `: ${r.error}` : "status" in r ? ` [${r.status}, ${r.body.length} bytes]` : ""}`);
+    check(served(r, raw), `${height}: /block/:hash/raw is getblock(hash, 0) (${raw.length} bytes)${shown(r)}`);
     const v = await btcRpc<{ size: number; weight: number; nTx: number }>("getblock", [hashHex, 1]);
     const j = await get(h, `/api/block/${hashHex}`);
     const json = "status" in j ? JSON.parse(Buffer.from(j.body).toString()) : {};
@@ -263,9 +280,9 @@ async function runCase(h: Harness, be: _SERVICE, first: number, last: number) {
       const txid = displayHex(txs[i].txid);
       const want = await btcRpc<string>("getrawtransaction", [txid, 0, hashHex]);
       const t = await get(h, `/api/tx/${txid}/hex`);
-      const got = "status" in t ? Buffer.from(t.body).toString() : "";
-      check(got === want, `${height}: /tx/:txid/hex of transaction ${i} (${txs[i].raw.length} bytes)` +
-        `${"error" in t ? `: ${t.error}` : got === want ? "" : ` [${"status" in t ? t.status : ""}: ${got.slice(0, 80)}]`}`);
+      check(served(t, Buffer.from(want)), `${height}: /tx/:txid/hex of transaction ${i} (${txs[i].raw.length} bytes)${shown(t)}`);
+      const tr = await get(h, `/api/tx/${txid}/raw`);
+      check(served(tr, txs[i].raw), `${height}: /tx/:txid/raw of transaction ${i}${shown(tr)}`);
       if (i === 0) check(want === toHex(txs[0].raw), `${height}: the coinbase from bitcoind is the block's`);
     }
   }

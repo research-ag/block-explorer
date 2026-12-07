@@ -313,6 +313,32 @@ func midstate(b : Blob, n : Nat) : Blob {
   RawBlocks.midstateOf(d);
 };
 
+// Transaction `pos` of `b`, over P bytes, in pieces: its tail after the
+// whole transactions `before`, its middle pieces, then its head alone.
+func pushSplit(raw : RawBlocks.State, c : Chain.State, b : Blk, pos : Nat, before : [RawBlocks.Entry]) {
+  let tx = b.txs[pos];
+  let L = tx.size();
+  let n = (L + P - 1 : Nat) / P;
+  let tailStart = (n - 1 : Nat) * P;
+  let tail : RawBlocks.Entry = #tail { bytes = slice(tx, tailStart, L - tailStart : Nat); midstate = midstate(tx, tailStart); length = L };
+  ignore get(pushBoth(raw, c, b.hash, pos - before.size() : Nat, cat(before, [tail])));
+  var k = n - 2 : Nat;
+  while (k > 0) {
+    ignore get(pushBoth(raw, c, b.hash, pos, [#middle { bytes = slice(tx, k * P, P); midstate = midstate(tx, k * P) }]));
+    k -= 1;
+  };
+  ignore get(pushBoth(raw, c, b.hash, pos, [#head(slice(tx, 0, P))]));
+};
+
+// A 404 for a body over a canister's 3 MiB reply.
+func tooLarge(r : Esplora.Response) {
+  assert r.status_code == 404;
+  switch (r.body.decodeUtf8()) {
+    case (?t) assert t.contains(#text "over the 3 MiB limit");
+    case null Runtime.trap("not UTF-8");
+  };
+};
+
 // =============================================================================
 
 suite(
@@ -631,6 +657,37 @@ suite(
         assert raw.txBytes(b1.hash, 2) == ?big.full;
         assert raw.blockBytes(b1.hash) == ?serialized(b1);
         ignore checkRecord(raw, 1, b1, 0, 0);
+      },
+    );
+
+    test(
+      "the routes stay under a canister's 3 MiB reply",
+      func() {
+        let (c, g) = newChain();
+        let raw = RawBlocks.newState(0);
+        // segwit(seed, n) is n bytes and a fixed overhead long, for n of 5-byte compactSize.
+        let base = segwit(91, 65_536).full.size() - 65_536 : Nat;
+        let atLimit = segwit(91, Esplora.MAX_BODY - base : Nat);
+        let over = segwit(92, Esplora.MAX_BODY + 1 - base : Nat);
+        assert atLimit.full.size() == Esplora.MAX_BODY and over.full.size() == Esplora.MAX_BODY + 1;
+        let b1 = mkBlock(g, 1, [atLimit, over]);
+        add(c, b1);
+        uploadWtxids(raw, c, b1, 4);
+        pushSplit(raw, c, b1, 1, [#whole(b1.txs[0])]);
+        pushSplit(raw, c, b1, 2, []);
+        assert raw.blockBytes(b1.hash) == ?serialized(b1);
+        ignore checkRecord(raw, 1, b1, 0, 0);
+
+        // /raw: the transaction at the limit, not the one over it, nor the block.
+        let r = http(c, raw, "/api/tx/" # be(b1.txids[1]) # "/raw");
+        assert r.status_code == 200 and r.body == atLimit.full;
+        tooLarge(http(c, raw, "/api/tx/" # be(b1.txids[2]) # "/raw"));
+        tooLarge(http(c, raw, "/api/block/" # be(b1.hash) # "/raw"));
+        // /hex is twice the bytes.
+        tooLarge(http(c, raw, "/api/tx/" # be(b1.txids[1]) # "/hex"));
+        // The coinbase and the block's JSON as before.
+        assert httpText(c, raw, "/api/tx/" # be(b1.txids[0]) # "/hex") == Header.bytesToHex(b1.txs[0]);
+        assert httpText(c, raw, "/api/block/" # be(b1.hash)).contains(#text "\"size\"");
       },
     );
   },
