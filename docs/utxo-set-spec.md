@@ -1007,7 +1007,7 @@ and both can have work at once:
 | `wtxids` | Meaning |
 |---|---|
 | `#wtxids { hash; offset }` | block `hash`, from wtxid `offset` |
-| `#waiting { reason }` | `#txids`: the next block's txids aren't complete; `#coinbase`: its coinbase isn't stored yet; `#ahead`: 6 blocks ahead of the raw upload |
+| `#waiting { reason }` | `#txids`: the next block's txids aren't complete; `#coinbase`: its coinbase isn't stored yet; `#ahead`: 6 blocks ahead of the raw upload, or the raw upload is undoing a block (1e: the newest stored block moves down to the fork point, and the uploads above it wait) |
 | `#loading`, `#halted` | as for `raw` |
 
 | `raw` | Meaning |
@@ -1630,7 +1630,11 @@ statistics from blocks alone.
     starts with `OP_RETURN` or is longer than 10,000 bytes. It must match
     exactly, or the set drifts from what a full node holds.
 - **Checks that come free:** every spent outpoint is in the set, and a
-  coinbase pays at most subsidy plus fees. If one fails, the block is
+  coinbase pays at most subsidy plus fees. Before an output enters the
+  set, its transaction's outputs so far pay at most 21M BTC (Core's
+  `MAX_MONEY`, 1e): this bounds every balance far below its 8 bytes,
+  even within a block that fails later, so the undo can subtract what
+  was added. If one fails, the block is
   invalid or the set is wrong. The raw upload doesn't skip the block:
   - **It undoes what it applied of the block,** through the `undoing`
     mark and the block's log, like a reorg's undo. The update doesn't
@@ -2010,7 +2014,12 @@ reads the set.
     does. `set-compare` checks that the raw upload's newest block is the
     dump's, with no block in progress, before and after the read. A set
     that moved fails the comparison, which is then repeated at a new h;
-    it can't pass at a height other than the dump's.
+    it can't pass at a height other than the dump's. Since 1e, `STOP_AT`
+    doesn't hold a reorg's undo (the raw uploader drives it at
+    `STOP_AT`, as anyone may): `set-compare` also refuses a set whose
+    mark is set (`status.set.log.undoing`), before and after, and fails
+    if `blocks_applied` or `log.blocks_undone` changed during the read
+    (the dump's block undone and applied again).
 
 **Built (2026-12-07), not deployed.**
 - **The code:**
@@ -2179,11 +2188,15 @@ failed check now undoes its block and flags it (`#invalidBlock`).
     floor moves up and a dropped log's frees are queued; a full ring
     drops the oldest logs early; random runs of the set's changes,
     logged and undone in reverse, give the set back (1-byte keys, so
-    probing and Probed records occur).
+    probing and Probed records occur); a probe sequence that comes round
+    to a key again passes its record once (one Probed record).
   - `Reorg`: apply then undo gives the same full dump, and applying again
     the same dump as applying once, each pause between two groups (keys
-    of 12, 2 and 1 bytes); A → B; A → B → A, switching back in the middle
-    of a block's undo; a reorg during a partly applied transaction; a
+    of 12, 2 and 1 bytes), every undo call making progress; A → B; the
+    wtxid upload waiting while a block is undone; one input per undo
+    step (two adjacent Removed records take two); A → B → A, switching
+    back in the middle of a block's undo; a reorg during a partly
+    applied transaction; a
     reorg below the window halts, one at the floor doesn't, also after an
     undo shortened the window; a block that fails a check is undone, and
     a reorg that replaces it lets the raw upload go on; late frees,
@@ -2192,7 +2205,9 @@ failed check now undoes its block and flags it (`#invalidBlock`).
   - `BlockEngineWorst`: the 100 scripts of 10 KB stay allocated while
     their block is in the window; the block emptying 24K multisig
     addresses is undone in 6 calls.
-  - `BlockEngine` and `Snapshot` run through the engine with its log.
+  - `BlockEngine` and `Snapshot` run through the engine with its log;
+    outputs over 21M BTC are flagged before the set adds them, and the
+    block undone (two of 2^63 to one script would wrap its balance).
 - **End to end** (`set-e2e` with `REORG=d`, on a local replica, with
   step 1c's staged data: the snapshot at 979,147, blocks 979,148 to
   979,153). The run applies 979,148, dumps the set, applies the d blocks

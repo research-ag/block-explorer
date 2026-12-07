@@ -160,6 +160,10 @@ module {
   // Subsidy and fee rates.
   // ---------------------------------------------------------------------
 
+  // Bitcoin's bound on amounts (Core's MAX_MONEY, in CheckTransaction):
+  // each output, and a transaction's outputs together, pay at most 21M BTC.
+  public let MAX_MONEY : Nat = 2_100_000_000_000_000;
+
   // The block subsidy at `height`, in satoshis.
   public func subsidy(height : Nat) : Nat {
     let halvings = height / 210_000;
@@ -346,6 +350,13 @@ module {
     while (c.output < io.outputs.size()) {
       if (not budget()) { b.cursor := ?c; return #paused };
       let (amount, script) = io.outputs[c.output];
+      // Before the set adds it: with every amount bounded, a balance stays
+      // far within its 8 bytes, even in a block that fails a check later
+      // (the coinbase is checked at its end), so the set stores what it
+      // adds and the undo can take it off again.
+      if (c.outSum + amount > MAX_MONEY) {
+        return #failed("transaction " # b.applied.toText() # ", output " # c.output.toText() # ": the outputs pay more than 21M BTC");
+      };
       switch (st.set.add(d, f, c.output, amount, script)) {
         case (#added found) {
           if (found.created) for (q in found.passed.values()) if (not q.probed) log.append(l, #probed { key = q.key; other = q.other });

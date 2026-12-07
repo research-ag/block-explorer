@@ -318,5 +318,41 @@ suite(
         assert setRun(1, 4, 300, 20_000, 19_990) > 0; // the log wraps its ring
       },
     );
+
+    test(
+      "a probe sequence that comes round to a key again passes its record once",
+      func() {
+        // 1-byte keys: a P2PKH script whose probes 0 and 1 have the same
+        // key, and another script at that key.
+        let set = UtxoSet.new(UtxoSet.testConfig(1));
+        func p2pkh(seed : Nat) : Blob = Script.p2pkh(Array.tabulate<Nat8>(20, func(i) = if (i < 4) ((seed / 256 ** i) % 256).toNat8() else 7).toBlob());
+        func keyAt(s : Blob, i : Nat) : Blob {
+          D.reset();
+          D.writeBlob(s);
+          set.addressKey(D, D.sum(), i);
+        };
+        var seed = 0;
+        while (keyAt(p2pkh(seed), 0) != keyAt(p2pkh(seed), 1) or keyAt(p2pkh(seed), 2) == keyAt(p2pkh(seed), 0)) seed += 1;
+        let s = p2pkh(seed);
+        var other = seed + 1;
+        while (keyAt(p2pkh(other), 0) != keyAt(s, 0)) other += 1;
+        ignore set.add(D, 0, 0, 1_000, p2pkh(other));
+        let base = M.fullDump(set);
+        let log = UndoLog.new(1, UndoLog.RING_BYTES, 0, B.zero32());
+        let l = UndoLog.open(log, B.fill(32, 1), 1, 1);
+        switch (set.add(D, 1, 0, 2_000, s)) {
+          case (#added found) {
+            assert found.created and found.passed.size() == 1;
+            for (q in found.passed.values()) if (not q.probed) UndoLog.append(log, l, #probed { key = q.key; other = q.other });
+            UndoLog.append(log, l, #added { key = UtxoSet.keyOf(1, 0) });
+          };
+          case (#unspendable) Runtime.trap("unspendable");
+        };
+        M.expectClean(set.check(D));
+        undoAll(set, recordsOf(log, l));
+        M.expectSameDump(M.fullDump(set), base);
+        M.expectClean(set.check(D));
+      },
+    );
   },
 );

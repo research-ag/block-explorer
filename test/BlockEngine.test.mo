@@ -258,6 +258,37 @@ suite(
     );
 
     test(
+      "outputs paying more than 21M BTC: flagged before the set adds them, and undone",
+      func() {
+        // Block 2 of a coinbase alone, paying `payouts`; the reason it
+        // failed.
+        func coinbaseOnly(payouts : [B.Out]) : Text {
+          let w = W.World(12, 0);
+          ignore w.fund(p2wpkh(1));
+          let before = w.dump();
+          w.height += 1;
+          let b = B.mkBlock(D, w.tip, w.height, payouts, [], false);
+          B.add(D, w.chain, b);
+          w.tip := b.hash;
+          let why = B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b.hash, 0, [#whole(b.txs[0].full)], B.steps(1_000)));
+          expectInvalid(w, b.hash, before);
+          why;
+        };
+        let max = BlockEngine.MAX_MONEY;
+        // Two outputs of 2^63 to one script: their balance, 2^64, would
+        // wrap to 0 in its 8 bytes, and the undo couldn't subtract them.
+        assert coinbaseOnly([(2 ** 63, p2wpkh(2)), (2 ** 63, p2wpkh(2))]) == "block 2 failed a check: transaction 0, output 0: the outputs pay more than 21M BTC";
+        assert coinbaseOnly([(max, p2wpkh(2)), (1, p2wpkh(2))]) == "block 2 failed a check: transaction 0, output 1: the outputs pay more than 21M BTC";
+        // At the bound: the coinbase check fails instead, at the end.
+        assert coinbaseOnly([(max - 1 : Nat, p2wpkh(2)), (1, p2wpkh(2))]).contains(#text "the coinbase pays 2100000000000000, more than");
+        // A transaction's outputs are bounded as well, before its inputs
+        // are compared with them.
+        let (w, b, before) = spendBlock(func(c) = [B.tx(D, [(c.txid, 0)], [(1_000, p2wpkh(3)), (max, p2wpkh(3))], null, 0)], func(s) = s, false, null);
+        expectInvalid(w, b.hash, before);
+      },
+    );
+
+    test(
       "a transaction paying out more than its inputs: undone and flagged",
       func() {
         let (w, b, before) = spendBlock(func(c) = [B.tx(D, [(c.txid, 0)], [(c.amount + 1, p2wpkh(3))], null, 0)], func(s) = s, false, null);

@@ -86,6 +86,8 @@ if (!Number.isInteger(REORG) || REORG < 0) {
     console.error(`REORG must be a depth, got ${process.env.REORG}`);
     process.exit(2);
 }
+// UndoLog.WINDOW: the blocks whose logs the set keeps.
+const LOG_WINDOW = 100;
 // load_chunk's types, for a call through PocketRounds.
 const LoadArgs = [IDL.Nat, IDL.Vec(IDL.Nat8), IDL.Vec(IDL.Vec(IDL.Nat8))];
 const LoadRes = IDL.Variant({ ok: IDL.Record({ next: IDL.Nat, count: IDL.Nat, coins: IDL.Nat, complete: IDL.Bool }), err: IDL.Text });
@@ -424,8 +426,14 @@ async function main() {
     const s1 = (await h.set_status())[0];
     check(s1.halted.length === 0, `not halted (${s1.halted[0] ?? ""})`);
     check(s1.blocks_applied === BigInt(tip - height + REORG), `${s1.blocks_applied} blocks applied${REORG ? `, ${REORG} of them twice` : ""}`);
-    check(s1.log.floor === BigInt(height) && s1.log.window === BigInt(tip - height) && s1.log.undoing.length === 0 &&
-        s1.log.blocks_undone === BigInt(REORG) && s1.log.blocks_dropped === 0n && s1.log.pending_frees === 0n, `the undo log: floor ${height}, ${tip - height} blocks in the window, ${REORG} undone (${show(s1.log)})`);
+    // The window keeps the last LOG_WINDOW (UndoLog.WINDOW) blocks: a longer
+    // span drops the oldest logs, and the floor moves up with them. Their
+    // frees are worked before the replay stops (expected_next answers
+    // continue while any are pending).
+    const dropped = Math.max(0, tip - height - LOG_WINDOW);
+    const inWindow = tip - height - dropped;
+    check(s1.log.floor === BigInt(height + dropped) && s1.log.window === BigInt(inWindow) && s1.log.undoing.length === 0 &&
+        s1.log.blocks_undone === BigInt(REORG) && s1.log.blocks_dropped === BigInt(dropped) && s1.log.pending_frees === 0n, `the undo log: floor ${height + dropped}, ${inWindow} blocks in the window, ${dropped} dropped, ${REORG} undone (${show(s1.log)})`);
     console.log(`  ${s1.inputs_applied} inputs, ${s1.outputs_applied} outputs applied; set ${show(s1.set)}`);
     // The fee fields, against the node's (WORK/blockstats.json, written by
     // e2e-prepare): the fees exactly, the seven rates as BlockEngine

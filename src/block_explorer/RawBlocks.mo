@@ -76,6 +76,9 @@
 //     canonical block at `floor` isn't the floor's;
 //   - a failed check undoes what the block applied (the mark) and flags
 //     it (#invalidBlock), without halting;
+//   - while the mark is set, the wtxid upload waits (#waiting #ahead): the
+//     undo moves the newest stored block down to the fork point, and a
+//     wtxid upload started above it would block the ones below;
 //   - pending frees of logs leaving the window: the call that completes a
 //     block does what fits its budget, `continueRaw` the rest (#continue);
 //   - `continueRaw` does undo steps, then frees, then applying.
@@ -654,9 +657,15 @@ module {
   func wtxidsNext(self : State, chain : Chain.State, engine : ?BlockEngine.Engine) : WtxidsNext {
     if (self.halted) return #halted;
     switch engine {
-      case (?{ state = e }) {
+      case (?{ state = e; log }) {
         if (e.halted != null) return #halted;
         if (e.loading()) return #loading { chunk = e.loaded; count = e.pin.count };
+        // While a block is undone (step 1e), the newest stored block moves
+        // down to the fork point: a block above it on the new branch would
+        // be ahead of the blocks below it, whose uploads must come first
+        // (one upload is under way at a time, `w2`). So the wtxid upload
+        // waits for the raw upload, as at AHEAD.
+        if (log.undoing != null) return #waiting { reason = #ahead };
       };
       case null {};
     };

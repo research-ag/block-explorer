@@ -6,11 +6,13 @@
 // Property tests: a block applied and then undone gives back the set's
 // full dump, links resolved to keys; applied again, the same dump as
 // applied once; and an undo step stops only between two inputs or
-// outputs. Then the chain's sequences: A -> B; A -> B -> A, switching back
-// in the middle of a block's undo; a reorg during a partly applied
-// transaction; a reorg below the window, and below a window an undo has
-// shortened; an invalid block that a reorg replaces; and the collision
-// case of the spec's undo log, across three blocks.
+// outputs, every call making progress. Then the chain's sequences:
+// A -> B; the wtxid upload waiting while a block is undone; one input per
+// undo step; A -> B -> A, switching back in the middle of a block's undo;
+// a reorg during a partly applied transaction; a reorg below the window,
+// and below a window an undo has shortened; an invalid block that a reorg
+// replaces; and the collision case of the spec's undo log, across three
+// blocks.
 //
 // The chains are synthetic (no proof of work): a branch with more blocks
 // has more work. A competing branch of headers alone is enough to make the
@@ -29,6 +31,8 @@ import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 
 import Sha256 "mo:sha2/Sha256";
+import Bitcoin "mo:merkle/Bitcoin";
+import MerkleTree "mo:merkle/MerkleTree";
 import BuddyAlloc "mo:buddy-alloc";
 import Script "mo:bitcoin-primitives/Script";
 
@@ -93,13 +97,16 @@ func build(w : W.World, rng : M.Rng, pool : [Blob], maxTx : Nat) : B.Blk {
 };
 
 // Headers alone of `n` empty blocks on block `hash` at `height`: a
-// competing branch. `tag` keeps branches apart.
+// competing branch. `tag` keeps branches apart. Each push syncs the raw
+// upload and the set, as push_header does (main.mo), so the mark is set
+// by the header that makes the switch.
 func headers(w : W.World, hash : Blob, height : Nat, n : Nat, tag : Nat) : [B.Blk] {
   var prev = hash;
   let out = List.empty<B.Blk>();
   for (i in Nat.range(0, n)) {
     let b = B.mkBlock(D, prev, height + 1 + i, [(1 + tag, p2wpkh(900 + tag))], [], false);
     B.addHeader(D, w.chain, b);
+    w.raw.syncSet(w.chain, ?w.eng());
     prev := b.hash;
     out.add(b);
   };
@@ -161,6 +168,19 @@ func checkPause(w : W.World, ends : Map.Map<Blob, Nat64>) {
   if (not UndoLog.startsGroup(k, prev)) Runtime.trap("an undo step stopped inside a group");
 };
 
+// Where the undo stands: the number of logs, and the newest one's end.
+func undoAt(w : W.World) : (Nat, Nat64) = (w.log.count, switch (UndoLog.newest(w.log)) { case (?l) l.end; case null 0 });
+
+// One continue_raw() call of an undo, `perCall` steps: it must pop a log
+// or move the marked log's end down.
+func undoCall(w : W.World, perCall : Nat) {
+  let marked = w.log.undoing;
+  let (n, end) = undoAt(w);
+  ignore B.get(w.raw.continueRaw(w.chain, D, w.eng(), B.steps(perCall)));
+  let (n2, end2) = undoAt(w);
+  if (not (n2 < n or (n2 == n and end2 < end))) Runtime.trap("an undo call made no progress: mark " # debug_show marked # ", end " # end.toText());
+};
+
 // continue_raw() while the raw upload says #undo, `perCall` steps a call,
 // each pause checked (checkPause) with the set's invariants. The calls.
 func undo(w : W.World, perCall : Nat) : Nat {
@@ -169,7 +189,7 @@ func undo(w : W.World, perCall : Nat) : Nat {
   loop {
     switch (w.raw.expectedSet(w.chain, ?w.eng()).raw) {
       case (#undo _) {
-        ignore B.get(w.raw.continueRaw(w.chain, D, w.eng(), B.steps(perCall)));
+        undoCall(w, perCall);
         calls += 1;
         checkPause(w, ends);
         w.checkInvariants();
@@ -234,6 +254,7 @@ func applyUndoRun(keyBytes : Nat, seed : Nat64, blocks : Nat) {
     let m = w.mark();
 
     ignore headers(w, parent.0, parent.1, 2, i);
+    assert w.log.undoing == ?b.hash; // set by the header push
     expectRaw(w, #undo { hash = b.hash });
     ignore undo(w, 1 + rng.below(8));
     M.expectSameDump(w.dump(), before);
@@ -304,6 +325,95 @@ suite(
     );
 
     test(
+      "while a block is undone, the wtxid upload waits: none starts above the fork point",
+      func() {
+        let rng = M.Rng(41);
+        let pool = M.scriptPool(2);
+        let w = funded(12, pool, 4);
+        let fork = w.mark();
+        let atFork = w.dump();
+        let a = List.empty<B.Blk>();
+        for (_ in Nat.range(0, 2)) {
+          let b = build(w, rng, pool, 10);
+          upload(w, b, rng);
+          a.add(b);
+        };
+        // B: three committed blocks of a witness transaction each; the
+        // third, above A's newest, is the switch.
+        w.back(fork);
+        let bs = List.empty<B.Blk>();
+        for (_ in Nat.range(0, 3)) {
+          let c = w.take(0);
+          bs.add(w.blockOf([w.pay([c], [(c.amount - 1_000 : Nat, pool[0])], ?20, 0)], pool[1], true));
+        };
+        let b3 = bs.at(2);
+        expectRaw(w, #undo { hash = a.at(1).hash });
+        // Without the wait, B3 (above A's newest) would be expected now,
+        // and its upload, under way while the undo moves the newest block
+        // down, would give way to B1's and could never go on.
+        assert w.raw.expectedSet(w.chain, ?w.eng()).wtxids == #waiting { reason = #ahead };
+        let first = B.errText(w.raw.pushWtxidsSet(w.chain, D, b3.hash, #first { w = b3.w; reserved = b3.reserved }, [b3.wtxids[0]], Bitcoin.merkleTree(b3.wtxids).rightPeaks(1), true, ?w.eng()));
+        assert first == "the wtxid upload is waiting: #ahead";
+        ignore undo(w, 3);
+        M.expectSameDump(w.dump(), atFork);
+        newestIs(w, (fork.tip, fork.height));
+        switch (w.raw.expectedSet(w.chain, ?w.eng()).wtxids) {
+          case (#wtxids { hash; offset = 0 }) assert hash == bs.at(0).hash;
+          case x Runtime.trap("expected B1's wtxids, not " # debug_show x);
+        };
+        for (b in bs.values()) upload(w, b, rng);
+        w.checkSet();
+        newestIs(w, (b3.hash, b3.height));
+      },
+    );
+
+    test(
+      "an undo step restores one input: two adjacent Removed records take two steps",
+      func() {
+        // Two coins at each of two scripts; a transaction spends one of
+        // each, so neither address is deleted and its records are Removed,
+        // Removed, Added.
+        let w = W.World(12, 0);
+        for (s in [1, 1, 2, 2].values()) ignore w.fund(p2wpkh(s));
+        let before = w.dump();
+        let parent = (w.tip, w.height);
+        let c1 = w.takeWhere(func(x) = x.script == p2wpkh(1), 1);
+        let c2 = w.takeWhere(func(x) = x.script == p2wpkh(2), 1);
+        let ins = [c1[0], c2[0]];
+        let t = w.pay(ins, [(c1[0].amount + c2[0].amount - 1_000 : Nat, p2wpkh(3))], null, 0);
+        let b = w.blockOf([t], p2wpkh(4), false);
+        ignore w.upload(b, 10, 1_000);
+        let l = switch (UndoLog.newest(w.log)) { case (?l) l; case null Runtime.trap("no log") };
+        let recs = recordsOf(w.log, l);
+        // The coinbase's Added; then the transaction's.
+        if (recs.size() != 4) Runtime.trap("records " # debug_show recs);
+        switch (recs[0], recs[1], recs[2], recs[3]) {
+          case (#added _, #removed r1, #removed r2, #added _) {
+            assert UtxoSet.outpointOf(r1.key) == (ins[0].f, ins[0].vout);
+            assert UtxoSet.outpointOf(r2.key) == (ins[1].f, ins[1].vout);
+          };
+          case _ Runtime.trap("records " # debug_show recs);
+        };
+        // The position between the two Removed records, by their sizes.
+        let between = l.start + (UndoLog.encode(recs[0]).size() + UndoLog.encode(recs[1]).size()).toNat64();
+        ignore headers(w, parent.0, parent.1, 2, 3);
+        assert w.log.undoing == ?b.hash;
+        undoCall(w, 1); // the output
+        assert w.engine.set.get(ins[0].f, ins[0].vout) == null and w.engine.set.get(ins[1].f, ins[1].vout) == null;
+        undoCall(w, 1); // the second input alone
+        assert w.engine.set.get(ins[0].f, ins[0].vout) == null;
+        assert w.engine.set.get(ins[1].f, ins[1].vout) != null;
+        switch (UndoLog.newest(w.log)) { case (?l) assert l.end == between; case null assert false };
+        w.checkInvariants();
+        undoCall(w, 1); // the first input
+        assert w.engine.set.get(ins[0].f, ins[0].vout) != null;
+        ignore undo(w, 1); // the coinbase
+        M.expectSameDump(w.dump(), before);
+        newestIs(w, parent);
+      },
+    );
+
+    test(
       "A -> B -> A, switching back in the middle of a block's undo",
       func() {
         for (switchAt in [1, 2].values()) {
@@ -322,13 +432,15 @@ suite(
           let tipA = w.mark();
           w.back(fork);
           ignore headers(w, fork.tip, fork.height, 4, 7);
+          assert w.log.undoing == ?a.at(2).hash; // set by the header push
           // Undo A3 (switchAt 1) or A3 and part of A2 (switchAt 2), then
           // stop in the middle of a block.
           let marked = a.at(3 - switchAt : Nat);
           let ends = endsOf(w.log);
           var calls = 0;
           label steps loop {
-            ignore B.get(w.raw.continueRaw(w.chain, D, w.eng(), B.steps(1)));
+            undoCall(w, 1);
+            checkPause(w, ends);
             calls += 1;
             if (calls > 1_000) Runtime.trap("no pause in the middle of the block");
             if (w.log.undoing == ?marked.hash) switch (UndoLog.newest(w.log)) {
@@ -621,7 +733,7 @@ suite(
         func undoOne() {
           let marked = w.log.undoing;
           while (w.log.undoing == marked) {
-            ignore B.get(w.raw.continueRaw(w.chain, D, w.eng(), B.steps(1)));
+            undoCall(w, 1);
             checkPause(w, ends);
           };
         };

@@ -157,7 +157,7 @@ module {
   };
 
   // What a find of an address record passed: the records whose probed
-  // flag an insert sets (already set when the find succeeded).
+  // flag an insert sets (already set when the find succeeded), each once.
   public type Found = { record : Record; passed : [Record]; created : Bool };
 
   public func new(config : Config) : State {
@@ -418,7 +418,9 @@ module {
         case (?(v, index)) {
           let r = decodeRecord(other, index, key, v);
           if (matches(self, r, c, script)) return ?{ record = r; passed = passed.toArray(); created = false };
-          passed.add(r);
+          // A short key can come round again in the sequence: each record
+          // is passed once (one Probed record each, step 1e).
+          if (passed.all(func(q : Record) : Bool = q.key != key)) passed.add(r);
         };
         case null {
           if (not insert) return null;
