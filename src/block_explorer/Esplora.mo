@@ -42,8 +42,10 @@
 // activation, 481 824, always; from there on where it has no witness
 // commitment output) `/hex` and `/raw` serve it at every height. A coinbase
 // with a commitment has a witness, the 32-byte witness reserved value: it
-// is served once the block's per-block record holds that value (blocks
-// above H0), and is 404 below H0, rather than other bytes than Esplora's.
+// is served with the value from the block's per-block record (blocks above
+// H0), or else with the value a node scan found at that height
+// (Coinbases.knownReserved, up to 979,126), and is 404 where neither has
+// it, rather than other bytes than Esplora's.
 // `size` and `weight` come from the per-block record too.
 //
 // A canister's reply is at most 3 MiB, and one over it traps. So a block
@@ -421,9 +423,10 @@ module {
   };
 
   // The full serialization of the transaction at `pos` in canonical block
-  // `b`: from the raw buffer; for a coinbase also from the stored bytes,
-  // with the witness reserved value from the block's record if it has a
-  // witness commitment.
+  // `b`: from the raw buffer; for a coinbase also from the stored bytes. A
+  // coinbase with a witness commitment gets the witness reserved value from
+  // the block's record, or, for a block without one, from the scan in
+  // Coinbases.knownReserved.
   func rawTx(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock, pos : Nat) : { #ok : Blob; #err : Text } {
     switch (raw.txBytes(b.hash, pos)) {
       case (?tx) return #ok(tx);
@@ -435,10 +438,14 @@ module {
       case null return #err("Raw transaction not stored (the coinbase isn't stored yet)");
     };
     if (Coinbases.isFullSerialization(b.height, cb)) return #ok(cb);
-    switch (raw.recordAt(b.height)) {
-      case (?r) #ok(RawBlocks.coinbaseWithWitness(cb, r.reserved));
-      case null #err("Raw transaction not stored (the coinbase's witness is not stored)");
+    let reserved = switch (raw.recordAt(b.height)) {
+      case (?r) r.reserved;
+      case null switch (Coinbases.knownReserved(b.height)) {
+        case (?r) r;
+        case null return #err("Raw transaction not stored (the coinbase's witness is not stored)");
+      };
     };
+    #ok(RawBlocks.coinbaseWithWitness(cb, reserved));
   };
 
   // ------------------------------------------------------------------

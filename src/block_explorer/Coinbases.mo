@@ -182,6 +182,38 @@ module {
     height < SEGWIT_HEIGHT or witnessCommitted(cb) == ?false;
   };
 
+  // The witness reserved value of mainnet's committed coinbases, for the
+  // blocks that have no per-block record: those at or below the start
+  // height H0 (docs/utxo-set-spec.md, "Coinbases at or below the start
+  // height"). Without the block's W the canister can't check it; anyone
+  // with a node can (scripts/scan-reserved.py).
+  //
+  // Every committed coinbase from segwit activation up to
+  // RESERVED_SCANNED_TO was read from a Bitcoin Core node: up to 977,357 on
+  // 2026-11-24, then up to 979,126 on 2026-12-07, when the tip was 979,132.
+  // All have a zero reserved value except the 36 at P2POOL_HEIGHTS, whose
+  // value is `[P2Pool]` four times in ASCII.
+  public let RESERVED_SCANNED_TO : Nat = 979_126;
+
+  public let P2POOL_RESERVED : Blob = "[P2Pool][P2Pool][P2Pool][P2Pool]";
+
+  // Ascending.
+  public let P2POOL_HEIGHTS : [Nat] = [
+    483_802, 485_919, 495_092, 499_956, 501_946, 508_566, 514_382, 514_940, 515_828,
+    516_592, 519_817, 522_202, 523_089, 523_859, 524_623, 525_343, 525_396, 531_616,
+    532_221, 532_888, 535_946, 541_168, 549_400, 551_795, 558_473, 558_545, 560_340,
+    561_255, 562_667, 615_433, 732_085, 767_471, 785_117, 824_116, 886_688, 955_609,
+  ];
+
+  // The reserved value of the committed coinbase at `height` on mainnet's
+  // chain, from the scan above: null below activation and above
+  // RESERVED_SCANNED_TO.
+  public func knownReserved(height : Nat) : ?Blob {
+    if (height < SEGWIT_HEIGHT or height > RESERVED_SCANNED_TO) return null;
+    for (h in P2POOL_HEIGHTS.values()) if (h == height) return ?P2POOL_RESERVED;
+    ?Array.repeat<Nat8>(0, 32).toBlob();
+  };
+
   // A CompactSize at `off`: (value, bytes taken), or null past the end.
   func compactSize(cb : Blob, off : Nat) : ?(Nat, Nat) {
     if (off >= cb.size()) return null;

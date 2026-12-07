@@ -1286,11 +1286,13 @@ backfill. Their
   the whole transaction.
 - **Reserved value zero:** every committed coinbase, except 36 whose
   value is `[P2Pool]` four times in ASCII (`5b5032506f6f6c5d` × 4).
-- **Where that comes from:** a scan of a Bitcoin Core node on
-  2026-11-24, up to height 977,357, which covers every start height up
-  to that. The 36 heights become a constant in the code. The scan
-  recorded only their count and range (483,802 to 955,609), so the exact
-  list still has to be extracted.
+- **Where that comes from:** scans of a Bitcoin Core node, up to height
+  977,357 on 2026-11-24, then up to 979,126 on 2026-12-07 (tip 979,132).
+  The 36 heights, 483,802 to 955,609, are a constant in the code:
+  `Coinbases.P2POOL_HEIGHTS`, with `RESERVED_SCANNED_TO` = 979,126. Above
+  that height a committed coinbase without a record answers 404.
+  `scripts/scan-reserved.py` repeats the scan, to check the list or to
+  extend it.
 - **Trust:** without W the canister can't check these values itself.
   Anyone with a node can.
 - **Superseded:** this replaces the separate Region and the
@@ -1438,9 +1440,9 @@ below the snapshot height (see "Stage 1 in steps").
 - **Catch-up:** a recent height keeps the replay short. From 965,000 to
   the tip on 2026-12-04 (978,780), it would be about 13,800 blocks,
   roughly 20–25 GB of full blocks.
-- **Old coinbases:** the 2026-11-24 scan behind the 36 P2Pool heights
-  went up to 977,357. The start height H₀ will be above that, so the
-  scan has to be extended up to H₀.
+- **Old coinbases:** the scan behind the 36 P2Pool heights went up to
+  979,126 (2026-12-07). If H₀ ends up above that, the scan has to be
+  extended up to H₀.
 
 ## Implementation stages (decided)
 
@@ -1562,7 +1564,6 @@ statistics from blocks alone.
   - The address and scripthash routes of "Address record": balance, UTXO
     count and UTXO lists, no history.
 - **Open in this stage:**
-  - the exact list of the 36 P2Pool heights;
   - the fee-rate percentiles (see "Per-block record");
   - recovery after a halt: new Regions or clear APIs;
   - an incremental rollback in the header push, for reorgs too deep for
@@ -1695,19 +1696,16 @@ exists yet.
     when called directly.
   - **Reorgs:** A → B and A → B → A, with a block partly uploaded.
 - **Routes:** `/tx/:txid/hex` and `/raw`, and `/block/:hash/raw`, for the
-  last 100 blocks; coinbase `/hex` and `/raw` for every block above H₀ and
-  for every coinbase without a commitment; `size` and `weight` in
-  `/block/:hash` for blocks above H₀; a first `status`, with the newest
-  stored block, the block in progress and its cursor.
-- **Not yet: committed coinbases at or below H₀.** They have no per-block
-  record, so their `/hex` and `/raw` answer 404 until the reserved values
-  of "Coinbases at or below the start height" are in the code. That comes
-  right after this step's deploy, because the deploy pins H₀ and the scan
-  has to reach it:
-  - extract the exact list of the 36 P2Pool heights;
-  - extend the scan from 977,357 up to H₀;
-  - put the heights in the code as a constant, and serve those
-    coinbases with that reserved value or zero.
+  last 100 blocks; coinbase `/hex` and `/raw` for every block; `size` and
+  `weight` in `/block/:hash` for blocks above H₀; a first `status`, with
+  the newest stored block, the block in progress and its cursor.
+- **Committed coinbases at or below H₀** have no per-block record. They
+  get the reserved values of "Coinbases at or below the start height"
+  (`Coinbases.knownReserved`): zero, or `[P2Pool]` × 4 at the 36 P2Pool
+  heights. The scan reached 979,126. The deploy pins H₀ near the bodies
+  tip, so if H₀ is above 979,126, the scan is extended up to H₀ and the
+  constant raised in the next upgrade. Until then the coinbases in
+  between answer 404.
 
 **1c. The set, offline.** Nothing is deployed. Everything is built and
 tested with `mops test` and on PocketIC:
