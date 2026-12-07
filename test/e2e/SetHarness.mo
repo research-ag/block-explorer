@@ -118,11 +118,11 @@ actor SetHarness {
     r;
   };
 
-  // What inspect's check of load_chunk takes, in instructions (admitChunk,
-  // in a query): it must stay under inspect's 200M. The proof isn't in it.
+  // What load_chunk's checks before any hash take, in instructions
+  // (precheckChunk, in a query): what a stray or out-of-order call costs,
+  // since inspect makes no check of load_chunk.
   public query func load_check_cost(index : Nat, chunk : Blob, proof : [Blob]) : async Result.Result<Nat, Text> {
-    ignore proof;
-    let r = theEngine().admitChunk(chain, index, chunk);
+    let r = theEngine().precheckChunk(chain, index, chunk, proof);
     let n = now();
     r.mapOk(func(_) = n);
   };
@@ -262,13 +262,7 @@ actor SetHarness {
         isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, engine, func() = true));
       };
       case (#continue_raw _) raw.expectedSet(chain, engine).raw == #continue_;
-      case (#load_chunk fetch) switch engine {
-        case (?e) {
-          let (index, chunk, _) = fetch();
-          isOk(e.admitChunk(chain, index, chunk));
-        };
-        case null false;
-      };
+      case (#load_chunk _) true;
       case _ true;
     };
   };

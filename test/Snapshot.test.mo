@@ -102,15 +102,15 @@ func seat(w : W.World, pin : Snapshot.Pin) {
   w.raw := RawBlocks.newState(pin.height);
 };
 
-// Chunk `i` as inspect, a check without `full`, and then the update see
-// it: inspect's admitChunk refuses only what the update refuses, with the
-// same error; the check without `full` answers as the update does; nothing
-// changes on #err.
+// Chunk `i` as the checks before any hash, a check without `full`, and
+// then the update see it: precheckChunk refuses only what the update
+// refuses, with the same error; the check without `full` answers as the
+// update does; nothing changes on #err.
 func load(w : W.World, chunks : [Blob], i : Nat, chunk : Blob, proof : [Blob]) : Result.Result<BlockEngine.LoadOk, Text> {
   ignore chunks;
   let e = w.engine;
   let before = (e.loaded, e.lastKey, e.loadedCoins, e.set.stats());
-  let admitted = e.admitChunk(w.chain, i, chunk);
+  let admitted = e.precheckChunk(w.chain, i, chunk, proof);
   let a = e.loadChunk(w.chain, D, i, chunk, proof, false);
   assert (e.loaded, e.lastKey, e.loadedCoins, e.set.stats()) == before;
   let b = e.loadChunk(w.chain, D, i, chunk, proof, true);
@@ -284,6 +284,7 @@ suite(
           let root = Snapshot.rootOf(D, leaves);
           for (m in Nat.range(0, n)) {
             let p = Snapshot.pathOf(D, leaves, m);
+            assert Snapshot.proofLength(m, n) == p.size();
             assert Snapshot.verify(D, root, n, m, chunks[m], p);
             for (x in Nat.range(0, n + 2)) if (x != m) assert not Snapshot.verify(D, root, n, x, chunks[m], p);
             // (Under another count of the same shape for leaf m, the path
@@ -309,6 +310,16 @@ suite(
         assert p0.size() == 17 and Snapshot.verify(D, r, 72_000, 0, B.le(0, 4), p0);
         let pl = Snapshot.pathOf(D, many, 71_999);
         assert pl.size() == 10 and Snapshot.verify(D, r, 72_000, 71_999, B.le(71_999, 4), pl);
+        assert Snapshot.proofLength(0, 72_000) == 17 and Snapshot.proofLength(71_999, 72_000) == 10;
+        // Step 1d's snapshot, 5,687 chunks: 13 hashes or fewer; the lengths
+        // `proofLength` gives are the paths' at a sample of indexes.
+        let pinned = leavesOf(5_687);
+        var most = 0;
+        for (m in Nat.range(0, 5_687)) most := Nat.max(most, Snapshot.proofLength(m, 5_687));
+        assert most == 13 and Snapshot.proofLength(5_687, 5_687) == 0;
+        for (m in [0, 1, 2_047, 4_095, 4_096, 5_119, 5_631, 5_663, 5_679, 5_686].values()) {
+          assert Snapshot.proofLength(m, 5_687) == Snapshot.pathOf(D, pinned, m).size();
+        };
       },
     );
   },
@@ -334,10 +345,17 @@ suite(
         assert B.errText(load(w, chunks, 0, chunks[0], proofOf(chunks, 1))) == "the proof doesn't verify against the pinned root";
         let tampered = Array.tabulate<Nat8>(chunks[0].size(), func(i) = if (i == 45) chunks[0][i] ^ 1 else chunks[0][i]).toBlob();
         assert B.errText(load(w, chunks, 0, tampered, proofOf(chunks, 0))) == "the proof doesn't verify against the pinned root";
-        // inspect doesn't check the proof (its hash is past inspect's limit
-        // for a full chunk); the update does, before anything else.
-        assert w.engine.admitChunk(w.chain, 0, tampered) == #ok;
+        // A tampered chunk passes the checks before the hash; the proof
+        // refuses it, before the chunk is decoded.
+        assert w.engine.precheckChunk(w.chain, 0, tampered, proofOf(chunks, 0)) == #ok;
         assert B.errText(load(w, chunks, 0, "", proofOf(chunks, 0))) == "a chunk is 1 to 2000000 bytes";
+        // A proof of the wrong length, or with a hash of the wrong size, is
+        // refused before anything is hashed.
+        let p0 = proofOf(chunks, 0);
+        let n0 = p0.size();
+        assert B.errText(load(w, chunks, 0, chunks[0], Array.tabulate<Blob>(n0 + 1, func(i) = if (i < n0) p0[i] else p0[0]))) == "chunk 0's proof has " # n0.toText() # " hashes, not " # (n0 + 1).toText();
+        assert B.errText(load(w, chunks, 0, chunks[0], [])) == "chunk 0's proof has " # n0.toText() # " hashes, not 0";
+        assert B.errText(load(w, chunks, 0, chunks[0], Array.tabulate<Blob>(n0, func(i) = if (i == 0) B.fill(31, 1) else p0[i]))) == "a proof's hash is 32 bytes";
 
         loadAll(w, chunks);
         assert B.errText(load(w, chunks, chunks.size(), chunks[0], [])) == "the snapshot is loaded";

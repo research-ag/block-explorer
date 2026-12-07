@@ -1524,40 +1524,33 @@ below the snapshot height (see "Stage 1 in steps").
     that hash at that height and the txid upload has reached it.
   - **Chunks are accepted in index order only:** the next one, which
     "expected next" reports as `#loading { chunk; count }`. The order
-    check on (F, vout) then holds across chunks. While a chunk runs, the
-    next one is refused in `inspect`, so one loader sends in sequence.
+    check on (F, vout) then holds across chunks. A chunk at another index
+    is refused before anything is hashed.
   - **The load ends** when the last chunk (count − 1) is accepted. From
     then on the raw upload may start, at the snapshot height + 1.
   - **Anyone can upload chunks,** like the other uploads. Each carries
     its index and its merkle proof. No access control is needed: the
     trust is in the pinned root, which anyone with a node can recompute
     with our converter.
-  - **The update verifies the proof,** before it decodes anything. A
-    call from another canister never passes `inspect`, so a loader that
-    checked only there would let anyone with a canister load made-up
-    coins into a set that is never checked again.
-  - **`inspect` doesn't (decided in step 1d):** it checks the load's
-    state, the index and the size (`BlockEngine.admitChunk`), not the
-    proof, the txids or the order. The proof's hash alone takes 130
-    instructions a byte, about 260M for a chunk of 2 MB, past
-    `inspect`'s 200M; a chunk's 20,000 or so txid lookups would add more.
-    - **Why not keep the proof there with smaller chunks:** at 1.25 MB
-      the hash fits `inspect`, but
-      - **every chunk would run `inspect` at about 165M of its 200M:** a
-        replica change in how instructions are counted could push it
-        over, and the load would stall until the chunks went through a
-        canister. The update's check has 16B of room under the 40B cap;
-      - **the load would take about 9,000 calls instead of 5,687:** about
-        an hour longer, not more, since the wait after each chunk (see
-        "Throughput" under "One round per call") grows with its coins,
-        not with the calls, and hides the round trip.
-    - **What it costs:** while the load runs, a request with the expected
-      index and a made-up chunk passes `inspect`, and the canister pays
-      for it: about 4B cycles for its 2 MB of ingress and 0.5B for the
-      proof check that refuses it, about $0.006. A block takes at most
-      about two such requests, so a sustained flood would cost about $40
-      an hour and slow the load. After the load `inspect` refuses every
-      chunk again. Accepted for a one-time load of less than a day.
+  - **The update makes every check:**
+    - **before it hashes anything,** it refuses a chunk while no load
+      runs, at another index, of the wrong size, or with a proof of the
+      wrong length (`BlockEngine.precheckChunk`);
+    - **then the proof,** before it decodes the chunk or inserts a coin;
+    - **then each txid and the order.**
+
+    A call from another canister never passes `inspect`, so a loader that
+    checked only there would let anyone with a canister load made-up coins
+    into a set that is never checked again.
+  - **`inspect` makes no check of `load_chunk` (decided in step 1d):**
+    the update's checks are what count. The byte cap is then the ingress
+    limit, 2 MiB a request with the proof and the envelope.
+    - **So a junk call is paid for by the canister:** at most one hash of
+      the chunk, about 260M instructions for a 2 MB one (about 0.5B
+      cycles), and its ingress, about 4B cycles for 2 MB. A call at another
+      index, of the wrong size or with a proof of the wrong length stops
+      before the hash; its checks take about 5M, mostly decoding the
+      request. After the load, every call stops at the first check.
   - **Not Core's MuHash:** `gettxoutsetinfo muhash` would let anyone check
     without our converter, but the canister would have to compute it,
     with ChaCha20 and a 3072-bit modular multiplication per coin. That's
@@ -2006,10 +1999,11 @@ reads the set.
     the engine's `lag` headers are above the next block.
   - `BlockEngine.mo`: `lag` (6 in main.mo, set on every start, so 1e's
     upgrade can end it in code), and the pin and lag in its status.
-    `admitChunk`, the checks before the proof, which are all `inspect`
-    makes of a chunk.
+    `precheckChunk`, what `load_chunk` checks before it hashes anything;
+    `inspect` makes no check of `load_chunk`.
   - `Snapshot.mo`: the cut's constants, `LOAD_LIMIT` 24B and
-    `MAX_CHUNK_BYTES` 2,000,000, for several rounds a chunk.
+    `MAX_CHUNK_BYTES` 2,000,000, for several rounds a chunk;
+    `proofLength`, so a proof of the wrong length fails before any hash.
 - **The upgrade check:** `moc --stable-compatible` against
   `deployed/block_explorer.most` passes. The new signature only adds the
   `engine` var and its types.
@@ -2018,9 +2012,12 @@ reads the set.
   a height above the newest block, with nothing changed), loads, then
   catches up with a lag of 4: `#depth` until enough headers are above
   the next block, and every record above S rewritten with its fees.
-  Every load call also asks `admitChunk`, `inspect`'s check: where it
-  refuses, the update refuses with the same message. A tampered chunk
-  passes it and fails the update's proof check.
+  Every load call also asks `precheckChunk`, the checks before any
+  hash: where it refuses, the update refuses with the same message. A
+  tampered chunk passes it and fails the proof; a proof of the wrong
+  length, or with a hash of the wrong size, is refused before any hash.
+  `proofLength` equals the audit path's length for every leaf of trees of
+  1 to 20 leaves and at sampled leaves of 5,687 (13 at most).
 - **The tools:**
   - `utxo-snapshot.py`: `records` and `cut` for the full set, `sample`
     for smaller sets at the same roots, `digest` for the comparison.
@@ -2059,9 +2056,9 @@ reads the set.
   snapshot, every coin of 1 in 256 scripts (593,930 coins in 23
   chunks), loaded at the mainnet roots on a chain rooted at 979,170,
   each call counted in rounds. The set equals the sample, the invariants
-  hold, and the probes are refused (a raw chunk while loading and a chunk
-  out of order in `inspect`, a tampered chunk by the update's proof
-  check).
+  hold, and the probes are refused: a raw chunk while loading in
+  `inspect`; a chunk out of order and a proof of the wrong length by the
+  update before any hash; a tampered chunk by the proof.
 - **Costs:** Appendix A, "Calibration, step 1d".
 
 **1e. The undo log.** Everything under "Undo log" except the deletion
@@ -2367,9 +2364,9 @@ the published cut, for several rounds a chunk, follows below.
   gauge gives the real figure.
 - **`inspect`** stayed under its 200M on the first cut's chunks: at most
   80M (every 10th chunk of the k = 256 run), mostly the proof's hash and
-  one txid lookup per transaction. For the published cut it checks
-  neither (see "The published hash and who may load" under "Initial
-  fill").
+  one txid lookup per transaction. For the published cut it makes no
+  check of `load_chunk` (see "The published hash and who may load" under
+  "Initial fill").
 - **Kept:** 780K per coin and 130 per byte (see "Initial fill").
 - **The digests** of `utxo-snapshot.py digest` and `set-compare` agree
   on the k = 256 sample's coins in all 65,536 buckets. On the full dump
@@ -2392,7 +2389,7 @@ production configuration.
 | Largest chunk against the formula | 0.17 |
 | Rounds a call, sent as soon as the last answered | 6 (one 7, the first 2, the last 5) |
 | Rounds a call after k idle rounds | max(2, 6 − k) for k = 0 to 8 |
-| `inspect`'s check of a chunk (every 10th) | at most 5.4M |
+| The checks before any hash, what a stray call costs (every 10th) | at most 5.4M |
 | The set against the sample | equal, 593,930 coins; the invariants hold |
 
 - **The rounds of execution:** 2 for a chunk of 3.3B, as DTS's slices of

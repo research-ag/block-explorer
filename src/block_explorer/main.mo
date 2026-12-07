@@ -715,8 +715,9 @@ actor BlockExplorer {
 
   // Step 1d: snapshot chunk `index`, the next one (`expected_next` says
   // #loading), with its proof against the pinned root (Snapshot.verify).
-  // The update makes every check inspect makes, and the proof, the txids
-  // and the order, which inspect doesn't. A chunk runs over several rounds
+  // inspect makes no check of it: the update refuses a wrong index, size
+  // or proof length before it hashes anything (precheckChunk), and checks
+  // the proof before it decodes the chunk. A chunk runs over several rounds
   // (DTS), up to Snapshot.LOAD_LIMIT by the cut's formula: the one-time
   // load is the second exception to "one round per call", after the reorg
   // push.
@@ -855,13 +856,12 @@ actor BlockExplorer {
   //                                    counting inputs and outputs, no
   //                                    parse.
   //   continue_raw                   — `expected_next` says #continue.
-  //   load_chunk                     — BlockEngine.admitChunk: the load's
-  //                                    state, the index and the size. Not
-  //                                    the proof, the txids or the order:
-  //                                    the proof's hash of a 2 MB chunk
-  //                                    alone is past inspect's 200M. The
-  //                                    update checks the proof before
-  //                                    anything else.
+  //   load_chunk                     — accept, no check (step 1d). The
+  //                                    update refuses a wrong index, size
+  //                                    or proof length before it hashes
+  //                                    anything (BlockEngine.precheckChunk),
+  //                                    and the proof before it decodes the
+  //                                    chunk.
   //   push_coinbases_backfill        — Chain.validatePushCoinbasesBackfillFirst.
   //   push_fork_coinbase             — Chain.validatePushForkCoinbase.
   //   http_request, plus all queries — accept (nothing to validate).
@@ -959,13 +959,7 @@ actor BlockExplorer {
         isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, engine, func() = true));
       };
       case (#continue_raw _) raw.expectedSet(chain, engine).raw == #continue_;
-      case (#load_chunk fetch) switch engine {
-        case (?e) {
-          let (index, chunk, _) = fetch();
-          isOk(e.admitChunk(chain, index, chunk));
-        };
-        case null false;
-      };
+      case (#load_chunk _) true;
       case (#push_coinbases_backfill fetch) {
         let (start_height, coinbases) = fetch();
         if (coinbases.size() == 0) return false;

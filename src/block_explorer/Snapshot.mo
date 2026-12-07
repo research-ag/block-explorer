@@ -177,11 +177,31 @@ module {
     };
   };
 
+  // The length of the audit path of leaf `index` of `count`: the hashes
+  // `verify` takes, by its steps without the hashing. 0 for an index past
+  // the count.
+  public func proofLength(index : Nat, count : Nat) : Nat {
+    if (index >= count) return 0;
+    var fn = index;
+    var sn = count - 1 : Nat;
+    var n = 0;
+    while (sn > 0) {
+      if (fn % 2 == 0 and fn == sn) {
+        while (fn % 2 == 0 and fn != 0) { fn /= 2; sn /= 2 };
+      };
+      fn /= 2;
+      sn /= 2;
+      n += 1;
+    };
+    n;
+  };
+
   // Whether `proof` proves `chunk` as leaf `index` of `count` under `root`
   // (RFC 9162, 2.1.3.2). A path of any other length than the one `index`
-  // and `count` fix fails.
+  // and `count` fix fails, before anything is hashed.
   public func verify(d : Sha256.Digest, root : Blob, count : Nat, index : Nat, chunk : Blob, proof : [Blob]) : Bool {
-    if (index >= count) return false;
+    if (index >= count or proof.size() != proofLength(index, count)) return false;
+    for (p in proof.values()) if (p.size() != 32) return false;
     var fn = index;
     var sn = count - 1 : Nat;
     var r = leafHash(d, chunk);

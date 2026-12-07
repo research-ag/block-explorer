@@ -32,7 +32,8 @@
  *
  * Steps: the chain (placeholders below h, the prelude's txids, the root,
  * the headers and bodies above it); the snapshot pinned and loaded, with
- * hostile chunks that inspect or the update must refuse; the replay, as the uploaders
+ * hostile chunks that the update must refuse before it hashes them or
+ * by the proof (inspect makes no check of load_chunk); the replay, as the uploaders
  * would drive it from expected_next (wtxids, raw chunks sized with the
  * set's cost formula, continue_raw); each block's fee fields against the
  * node's; the instructions each call took,
@@ -266,23 +267,27 @@ async function main() {
     check("loading" in e0.raw && e0.raw.loading.chunk === 0n, `expected_next: loading, chunk 0 (${show(e0.raw)})`);
     const b1 = blocks.get(height + 1) ?? root; // a load-only run: the root block itself
     check(await rejected(() => h.push_raw(b1.hash, 0n, [{ whole: b1.txs[0].raw }])), "a raw chunk is rejected while the snapshot loads");
-    // Index 1 first, with a chunk and proof that encode even for a snapshot of
-    // one chunk.
+    // inspect makes no check of load_chunk: the update refuses a chunk out
+    // of order and a proof of the wrong length before it hashes anything, and
+    // a tampered chunk by its proof, before it decodes it. Index 1 first, with
+    // a chunk and proof that encode even for a snapshot of one chunk.
     const one = chunks.length > 1 ? 1 : 0;
-    check(await rejected(() => h.load_chunk(1n, chunks[one], tree.path(one))), "chunk 1 before chunk 0 is rejected");
-    // inspect doesn't check the proof (its hash of a 2 MB chunk is past
-    // inspect's 200M): the update refuses the chunk, before it decodes it.
+    const early = await h.load_chunk(1n, chunks[one], tree.path(one));
+    check("err" in early && early.err === `expects chunk 0 of ${index.count}`, `chunk 1 before chunk 0 is refused (${show(early)})`);
+    const p0 = tree.path(0);
+    const long = await h.load_chunk(0n, chunks[0], [...p0, p0[0] ?? new Uint8Array(32)]);
+    check("err" in long && long.err === `chunk 0's proof has ${p0.length} hashes, not ${p0.length + 1}`, `a proof of the wrong length is refused (${show(long)})`);
     const bad = Uint8Array.from(chunks[0]);
     bad[50] ^= 1;
     const badRes = await h.load_chunk(0n, bad, tree.path(0));
     check("err" in badRes && badRes.err === "the proof doesn't verify against the pinned root", `a chunk with a byte changed is refused (${show(badRes)})`);
     const pocket = POCKETIC ? new PocketRounds(POCKETIC) : null;
     const t0 = Date.now();
-    const inspectLoad = []; // inspect's check (admitChunk, no proof), every 10th chunk
+    const precheck = []; // the checks before any hash (precheckChunk), every 10th chunk
     const loadCalls = [];
     for (let i = 0; i < chunks.length; i += 1) {
         if (i % 10 === 0)
-            inspectLoad.push(Number(must(await h.load_check_cost(BigInt(i), chunks[i], tree.path(i)), `load_check_cost ${i}`)));
+            precheck.push(Number(must(await h.load_check_cost(BigInt(i), chunks[i], tree.path(i)), `load_check_cost ${i}`)));
         const c0 = Date.now();
         let res;
         let rounds = 0;
@@ -394,7 +399,7 @@ async function main() {
     const max = (cs) => cs.reduce((m, c) => Math.max(m, num(c.instructions)), 0);
     const result = {
         load: {
-            calls: load.length, maxInstructions: max(load), perCoin: lf[0], perByte: lf[1], base: lf[2], inspectMax: Math.max(0, ...inspectLoad),
+            calls: load.length, maxInstructions: max(load), perCoin: lf[0], perByte: lf[1], base: lf[2], precheckMax: Math.max(0, ...precheck),
             maxMs: Math.max(0, ...loadCalls.map((c) => c.ms)),
             ...(pocket ? { rounds: loadCalls.map((c) => c.rounds), idle: loadCalls.map((c) => c.idle), maxRounds: Math.max(...loadCalls.map((c) => c.rounds)) } : {}),
         },
@@ -404,11 +409,11 @@ async function main() {
     writeFileSync(join(dir, "costs.json"), show({ ...result, costs }));
     console.log(`\n=== costs ===\n${show(result)}`);
     // The load is the one-time exception to one round per call: a chunk may
-    // take several rounds (DTS) up to the 40B update cap. Its inspect check,
-    // without the proof, must stay far under inspect's 200M. Every call that
-    // runs in normal operation stays within a round's 2B.
+    // take several rounds (DTS) up to the 40B update cap. A stray call costs
+    // the checks before any hash, which must be small. Every call that runs
+    // in normal operation stays within a round's 2B.
     check(max(load) < 40_000_000_000, `every load call stayed under the 40B update cap (the largest ${(max(load) / 1e9).toFixed(1)}B, ${Math.ceil(max(load) / 2e9)} rounds)`);
-    check(Math.max(0, ...inspectLoad) < 200_000_000, "inspect's check of a chunk stayed under 200M instructions");
+    check(Math.max(0, ...precheck) < 20_000_000, `the checks before any hash took under 20M (at most ${(Math.max(0, ...precheck) / 1e6).toFixed(1)}M)`);
     check(max(apply) < 2_000_000_000, "every apply call stayed within a round's 2B instructions");
     // 5. The invariants, paged, and the comparison.
     console.log("\n=== the set against dumptxoutset at the tip ===");

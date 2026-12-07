@@ -17,9 +17,8 @@
  *
  * Stateless, like the uploaders: each step asks `expected_next` which
  * chunk the canister expects (#loading { chunk; count }), and sends that
- * one. A chunk another loader sent first is refused, in inspect or, if both
- * came while the first one ran, in the update, and the next step asks
- * again. A chunk's call runs over several rounds (DTS), and after one the
+ * one. A chunk another loader sent first is refused by the update (inspect
+ * makes no check of load_chunk), and the next step asks again. A chunk's call runs over several rounds (DTS), and after one the
  * canister may wait a few rounds before it runs the next (the replica's
  * heap-delta rate limit): the loader waits for each answer, polling. Once the canister stops saying #loading, the load
  * is done and the loader exits (0). A halted set exits with 1.

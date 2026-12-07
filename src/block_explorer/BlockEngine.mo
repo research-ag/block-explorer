@@ -331,11 +331,12 @@ module {
 
   public type LoadOk = { next : Nat; count : Nat; coins : Nat; complete : Bool };
 
-  // The checks of `loadChunk` that come before the proof: the load's state,
-  // the index and the chunk's size. They are all that inspect makes: the
-  // proof's hash costs 130 instructions a byte, about 260M for a chunk of
-  // 2 MB, past inspect's 200M (step 1d). The update makes every check.
-  public func admitChunk(self : State, chain : Chain.State, index : Nat, chunk : Blob) : Result.Result<(), Text> {
+  // What `loadChunk` checks before it hashes anything: the load's state,
+  // the index, the chunk's size and the proof's length. inspect makes no
+  // check of load_chunk (step 1d), so these bound what a stray or
+  // out-of-order call costs the canister; past them, a call costs at most
+  // the proof's hash, 130 instructions a byte.
+  public func precheckChunk(self : State, chain : Chain.State, index : Nat, chunk : Blob, proof : [Blob]) : Result.Result<(), Text> {
     let pin = self.pin;
     if (not loading(self)) return #err("the snapshot is loaded");
     if (self.halted != null) return #err("halted");
@@ -346,10 +347,13 @@ module {
     };
     if (chain.bodiesHeight() <= pin.height) return #err("the txid upload hasn't reached the snapshot's height");
     if (chunk.size() == 0 or chunk.size() > Snapshot.MAX_CHUNK_BYTES) return #err("a chunk is 1 to " # Snapshot.MAX_CHUNK_BYTES.toText() # " bytes");
+    let n = Snapshot.proofLength(index, pin.count);
+    if (proof.size() != n) return #err("chunk " # index.toText() # "'s proof has " # n.toText() # " hashes, not " # proof.size().toText());
+    for (p in proof.values()) if (p.size() != 32) return #err("a proof's hash is 32 bytes");
     #ok;
   };
 
-  // Accept snapshot chunk `index` with its proof: `admitChunk`, then the
+  // Accept snapshot chunk `index` with its proof: `precheckChunk`, then the
   // proof, before anything is decoded, then each txid and the order. With
   // `full` false it makes every check and changes nothing. Nothing changes
   // unless every check passes. A chunk takes up to Snapshot.LOAD_LIMIT
@@ -357,7 +361,7 @@ module {
   // exception to "one round per call" (step 1d).
   public func loadChunk(self : State, chain : Chain.State, d : Sha256.Digest, index : Nat, chunk : Blob, proof : [Blob], full : Bool) : Result.Result<LoadOk, Text> {
     let pin = self.pin;
-    switch (admitChunk(self, chain, index, chunk)) {
+    switch (precheckChunk(self, chain, index, chunk, proof)) {
       case (#err e) return #err e;
       case (#ok) {};
     };
