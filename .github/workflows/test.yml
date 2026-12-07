@@ -52,6 +52,13 @@ jobs:
           mops install
           mops test
 
+      - name: Test packages/esplora
+        if: ${{ !cancelled() && steps.mops.outcome == 'success' }}
+        working-directory: packages/esplora
+        run: |
+          mops install
+          mops test
+
       - name: Test packages/heaviest-chain
         if: ${{ !cancelled() && steps.mops.outcome == 'success' }}
         working-directory: packages/heaviest-chain

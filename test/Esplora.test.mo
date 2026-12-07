@@ -7,9 +7,11 @@
 // that pairs with itself) and 100005 (1 tx), each pushed as the root of a
 // chain (so at height 0), pin the exact formats: the expected answers are
 // Blockstream's esplora's, verbatim but for the height. Synthetic blocks of
-// every size from 1 to 17 check each position's proofs against independent
-// implementations: electrs's create_merkle_branch_and_root, and bitcoind's
-// PartialMerkleTree::ExtractMatches for the merkleblock.
+// every size from 1 to 17 check each position's merkle-proof against an
+// independent implementation, electrs's create_merkle_branch_and_root, and
+// its merkleblock-proof against btc's MerkleBlock (tested against bitcoind's
+// PartialMerkleTree::ExtractMatches in packages/btc). The JSON writers and
+// the parsing are tested in packages/esplora.
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
@@ -30,6 +32,7 @@ import Bitcoin "mo:merkle/Bitcoin";
 import MerkleTree "mo:merkle/MerkleTree";
 
 import Header "mo:btc/Header";
+import MerkleBlock "mo:btc/MerkleBlock";
 import Chain "../src/block_explorer/Chain";
 import Coinbases "../src/block_explorer/Coinbases";
 import Esplora "../src/block_explorer/Esplora";
@@ -202,64 +205,6 @@ func electrumBranch(txids : [Blob], pos : Nat) : [Blob] {
 func electrumJson(height : Nat, txids : [Blob], pos : Nat) : Text {
   let parts = electrumBranch(txids, pos).map(func(h) = "\"" # be(h) # "\"");
   "{\"block_height\":" # height.toText() # ",\"merkle\":[" # parts.values().join(",") # "],\"pos\":" # pos.toText() # "}";
-};
-
-// bitcoind's CMerkleBlock deserialization and PartialMerkleTree::
-// ExtractMatches: the header, the root the partial tree folds to, and the
-// matched (position, txid) pairs. Traps on malformed input, including
-// unused hashes or flag bytes.
-func extractMerkleBlock(hex : Text) : { header : Blob; root : Blob; matches : [(Nat, Blob)] } {
-  let b = Header.hexToBlob(hex);
-  var at = 0;
-  func byte() : Nat { let v = b[at].toNat(); at += 1; v };
-  func le(k : Nat) : Nat {
-    var v = 0;
-    var m = 1;
-    var i = 0;
-    while (i < k) { v += byte() * m; m *= 256; i += 1 };
-    v;
-  };
-  func compactSize() : Nat {
-    let p = byte();
-    if (p < 0xfd) p else if (p == 0xfd) le(2) else if (p == 0xfe) le(4) else le(8);
-  };
-  func bytes(k : Nat) : Blob {
-    let s = Array.tabulate<Nat8>(k, func(i) = b[at + i]).toBlob();
-    at += k;
-    s;
-  };
-  let header = bytes(80);
-  let n = le(4);
-  let nHashes = compactSize();
-  let hashes = List.empty<Blob>();
-  var i = 0;
-  while (i < nHashes) { hashes.add(bytes(32)); i += 1 };
-  let flagBytes = bytes(compactSize());
-  if (at != b.size()) Runtime.trap("merkleblock: trailing bytes");
-
-  func width(h : Nat) : Nat = (n + 2 ** h - 1) / (2 ** h);
-  var height = 0;
-  while (width(height) > 1) height += 1;
-  var bitsUsed = 0;
-  var hashesUsed = 0;
-  let matches = List.empty<(Nat, Blob)>();
-  func walk(h : Nat, p : Nat) : Blob {
-    let flag = (flagBytes[bitsUsed / 8] >> (bitsUsed % 8).toNat8()) & 1 == 1;
-    bitsUsed += 1;
-    if (h == 0 or not flag) {
-      let hash = hashes.at(hashesUsed);
-      hashesUsed += 1;
-      if (h == 0 and flag) matches.add((p, hash));
-      return hash;
-    };
-    let left = walk(h - 1 : Nat, 2 * p);
-    let right = if (2 * p + 1 < width(h - 1 : Nat)) walk(h - 1 : Nat, 2 * p + 1) else left;
-    dSha(cat(left, right));
-  };
-  let root = walk(height, 0);
-  if (hashesUsed != hashes.size()) Runtime.trap("merkleblock: unused hashes");
-  if ((bitsUsed + 7) / 8 != flagBytes.size()) Runtime.trap("merkleblock: unused flag bytes");
-  { header; root; matches = matches.toArray() };
 };
 
 // --- Real blocks -----------------------------------------------------------
@@ -492,7 +437,7 @@ suite(
   "Esplora: proofs for every position of blocks of 1 to 17 txs",
   func() {
     test(
-      "merkle-proof is electrs's branch; merkleblock-proof extracts to the root and the one txid",
+      "merkle-proof is electrs's branch; merkleblock-proof is MerkleBlock's for the block's header and tree",
       func() {
         let (c, g) = genesisChain();
         var parent = g;
@@ -502,14 +447,12 @@ suite(
           let raw = mkHeader(parent, b.root, height.toNat32());
           pushHeader(c, raw);
           pushBody(c, hashOf(raw), b);
+          let levels = Bitcoin.merkleTree(b.txids).levels;
           for (pos in b.txids.keys()) {
             let t = be(b.txids[pos]);
             expect(c, "/api/tx/" # t # "/merkle-proof", 200, electrumJson(height, b.txids, pos));
             assert Bitcoin.verifyBranch(b.txids[pos], pos, electrumBranch(b.txids, pos), b.root);
-            let m = extractMerkleBlock(ok(c, "/api/tx/" # t # "/merkleblock-proof"));
-            assert m.header == raw;
-            assert m.root == b.root;
-            assert m.matches.size() == 1 and m.matches[0].0 == pos and m.matches[0].1 == b.txids[pos];
+            expect(c, "/api/tx/" # t # "/merkleblock-proof", 200, Header.bytesToHex(MerkleBlock.encode(raw, levels, pos)));
           };
           parent := hashOf(raw);
           height += 1;

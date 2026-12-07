@@ -1635,8 +1635,9 @@ reviews of 2026-12-05 and 2026-12-06.
 4. **Pure codecs.** Written and tested on branch
    `claude/stage1a-codecs-d92511`, and not wired into the canister:
    - **In `packages/btc`:** `Tx` (the parser), `Script` (templates,
-     `isUnspendable`, disassembly, Esplora's type names), `Base58`,
-     `Bech32` and `Address`.
+     `isUnspendable`, disassembly), `Base58`, `Bech32` and `Address`.
+     Esplora's type names, first in `Script`, are now `ScriptType` in
+     `packages/esplora`, with the rest of Esplora's formatting.
    - **In `src/block_explorer`:** `UtxoKey` (the key mix) and
      `AddressType` (the type byte).
 
@@ -1815,10 +1816,13 @@ failed check now undoes its block and flags it (`#invalidBlock`).
 - the address and scripthash routes: balance, UTXO count, UTXO lists;
 - `/tx/:txid/outspend(s)`, as far as Stage 1 goes;
 - the fee fields of `/block/:hash`, for blocks above S.
+- **Formatting** (the records and JSON writers for address stats, UTXO
+  lists and outspends) goes in `packages/esplora`; the routes stay in
+  `src/block_explorer/Esplora.mo`.
 - **Tests:** Esplora conformance against blockstream.info samples, as in
-  test/Esplora.test.mo. Also outspends and address answers for
-  transactions above the newest applied block and during a block, and
-  `/block/:hash` for a fork block.
+  test/Esplora.test.mo (routes) and packages/esplora/test (formats).
+  Also outspends and address answers for transactions above the newest
+  applied block and during a block, and `/block/:hash` for a fork block.
 
 **1g. Recent spent outputs.** The deletion index, and with it `/tx/:txid`
 and `/block/:hash/txs` for the last 100 blocks, with their spent outputs,

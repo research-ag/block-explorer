@@ -1,7 +1,7 @@
 [package]
 name = "btc"
 version = "0.1.0"
-description = "Bitcoin primitives for Motoko: header parsing and consensus validation, compact-difficulty math, chain work, median-time-past, retargeting and double-SHA256; BIP144 transaction parsing, output-script templates and disassembly, Base58Check and Bech32(m) addresses. Storage-agnostic."
+description = "Bitcoin primitives for Motoko: header parsing and consensus validation, compact-difficulty math, chain work, median-time-past, retargeting and double-SHA256; BIP144 transaction parsing, output-script templates and disassembly, Base58Check and Bech32(m) addresses; BIP37 merkleblocks. Storage-agnostic."
 repository = "https://github.com/research-ag/block-explorer"
 keywords = ["bitcoin", "spv", "header", "consensus", "transaction", "address"]
 license = "MIT"

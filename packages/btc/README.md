@@ -56,10 +56,9 @@ pure: no state.
   (Core's `IsWitnessProgram`); builders `p2pkh`, `p2sh`, `witness`, `p2pk`.
 - **Disassembly**: `asm`, byte for byte Esplora's `scriptpubkey_asm`
   (rust-bitcoin 0.32's formatter, truncated pushes included).
-- **Esplora's type names**: `esploraType`, Esplora's `scriptpubkey_type`
-  ("empty", "op_return", "p2pk", "p2pkh", "p2sh", "v0_p2wpkh", "v0_p2wsh",
-  "v1_p2tr", "unknown"); `isP2pk` is its P2PK test (any 33- or 65-byte
-  push, then OP_CHECKSIG).
+- `isP2pk`: any 33- or 65-byte push, then OP_CHECKSIG (rust-bitcoin's
+  `is_p2pk`). Esplora's `scriptpubkey_type` names, which use it, are in the
+  `esplora` package (`ScriptType`).
 
 ### `Address`, `Base58`, `Bech32`
 
@@ -73,14 +72,22 @@ pure: no state.
 - `Bech32`: `encode`, `decode` (Bech32 and Bech32m), `convertBits`,
   `encodeSegwit`, `decodeSegwit` (BIP173, BIP350).
 
-Merkle roots are not in this package: the block explorer uses the `mmr`
-package for them (`mo:mmr/Bitcoin`: roots, the CVE-2012-2459 check, chunked
-verification).
+### `MerkleBlock`
+
+- `encode(header, levels, pos)`: bitcoind's merkleblock (CMerkleBlock,
+  BIP37) matching one transaction, as `gettxoutproof` returns it: the
+  header, the tx count and the partial Merkle tree. `levels` is the
+  block's Merkle tree, txids first and the root last, as the `merkle`
+  package's `Bitcoin.merkleTree` builds it.
+
+Merkle trees are not built in this package: the block explorer uses the
+`merkle` package for them (`mo:merkle/Bitcoin`: roots, trees, the
+CVE-2012-2459 check, chunked verification).
 
 ## Public API
 
-`Header`, `Tx`, `Script`, `Address`, `Base58`, `Bech32` and `Bytes` are
-the public surface. `Bytes` holds generic little-endian byte helpers
+`Header`, `Tx`, `Script`, `Address`, `Base58`, `Bech32`, `MerkleBlock`
+and `Bytes` are the public surface. `Bytes` holds generic little-endian byte helpers
 (`readLE16`, `readLE32`, `readLE64`, `writeLE32`, `slice32`, `slice`,
 `concat`) — public because consumers that mirror raw headers in their own
 storage reuse them. `src/internal/` (`Hex`) holds generic helpers used only by the
