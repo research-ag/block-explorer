@@ -349,17 +349,20 @@ actor BlockExplorer {
     r;
   };
 
-  // Loop body of push_headers, also reusable by inspect_message as a true
-  // dry-run. Pushes headers in order, halting at the first rejection. Any
-  // state mutations made from inspect_message's invocation are discarded by
-  // the IC when inspect returns, so calling this from there is safe.
+  // Loop body of push_headers. Pushes headers in order, halting at the
+  // first rejection. After each header that switches the canonical chain
+  // it syncs the raw upload and the set, so that a batch that switches
+  // away and back again still halts the set on the first switch.
   func pushHeadersImpl(headers : [Blob], caller : Principal) : BatchPushResult {
     let now = nowSecs();
     var accepted : Nat = 0;
     var lastErr : ?Text = null;
     label loopH for (h in headers.values()) {
       switch (chain.push(sha, h, now, caller)) {
-        case (#ok _) accepted += 1;
+        case (#ok ok) {
+          accepted += 1;
+          if (ok.reorg_depth > 0) syncAfterHeaders();
+        };
         case (#err msg) { lastErr := ?msg; break loopH };
       };
       if (heapExceeded()) {

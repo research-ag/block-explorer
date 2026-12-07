@@ -1882,7 +1882,10 @@ reads the set.
     halts the set.** With the lag, that takes a reorg of 6 blocks or
     more. The header push that makes the reorg stores the halt, so it
     holds even if the chain switches back. A halt means a reload: about
-    280T cycles (about $380) and a few days.
+    280T cycles (about $380) and a few days, once the code for it exists.
+    `main.mo` creates the engine only while there is none, so an
+    ordinary upgrade can't replace a halted one. Recovery after a halt is
+    still open (new Regions or clear APIs, see "Open in this stage").
   - **A failed check halts too,** since the block can't be undone.
   - **Long scripts are freed at once,** because there is no window.
 - **Routes:** only `status`.
