@@ -399,8 +399,9 @@ suite(
           assert h > prev and h <= Coinbases.RESERVED_SCANNED_TO;
           prev := h;
         };
-        // The scanned block 979,126, in internal byte order.
-        assert Coinbases.RESERVED_SCANNED_HASH == Header.reverse32(Header.hexToBlob("0000000000000000000050ed7e0b1a777c963b41a49031693c3cd74b0965b3d6"));
+        // The scanned block 979,139 (H0), in internal byte order.
+        assert Coinbases.RESERVED_SCANNED_TO == 979_139;
+        assert Coinbases.RESERVED_SCANNED_HASH == Header.reverse32(Header.hexToBlob("00000000000000000001287d9489d031ab9127b2430a421a98efac37aaf7e620"));
         let scanned = ?Coinbases.RESERVED_SCANNED_HASH;
         assert Coinbases.knownReserved(0, scanned) == null;
         assert Coinbases.knownReserved(481_823, scanned) == null;
@@ -409,9 +410,12 @@ suite(
         assert Coinbases.knownReserved(483_802, scanned) == ?p2pool;
         assert Coinbases.knownReserved(483_803, scanned) == ?zero;
         assert Coinbases.knownReserved(955_609, scanned) == ?p2pool;
+        // The former gap, 979,127 to 979,139: all zero.
+        assert Coinbases.knownReserved(979_127, scanned) == ?zero;
+        assert Coinbases.knownReserved(979_130, scanned) == ?zero;
         assert Coinbases.knownReserved(Coinbases.RESERVED_SCANNED_TO, scanned) == ?zero;
         assert Coinbases.knownReserved(Coinbases.RESERVED_SCANNED_TO + 1, scanned) == null;
-        // Another block at 979,126 (a reorg replaced the scanned one), or none
+        // Another block at 979,139 (a reorg replaced the scanned one), or none
         // (the chain is shorter): nothing is known, at any height.
         let other = ?Array.repeat<Nat8>(1, 32).toBlob();
         assert Coinbases.knownReserved(483_802, other) == null;

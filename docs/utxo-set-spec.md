@@ -1287,9 +1287,10 @@ backfill. Their
 - **Reserved value zero:** every committed coinbase, except 36 whose
   value is `[P2Pool]` four times in ASCII (`5b5032506f6f6c5d` × 4).
 - **Where that comes from:** scans of a Bitcoin Core node, up to height
-  977,357 on 2026-11-24, then up to 979,126 on 2026-12-07 (tip 979,132).
+  977,357 on 2026-11-24, then up to 979,126 on 2026-12-07 (tip 979,132),
+  and up to H₀ = 979,139 the same day (tip 979,150).
   The 36 heights, 483,802 to 955,609, are a constant in the code:
-  `Coinbases.P2POOL_HEIGHTS`, with `RESERVED_SCANNED_TO` = 979,126 and
+  `Coinbases.P2POOL_HEIGHTS`, with `RESERVED_SCANNED_TO` = 979,139 and
   `RESERVED_SCANNED_HASH`, the hash of the scanned block at that height.
   `scripts/scan-reserved.py` repeats the scan, to check the list or to
   extend it.
@@ -1445,10 +1446,10 @@ below the snapshot height (see "Stage 1 in steps").
 - **Catch-up:** a recent height keeps the replay short. From 965,000 to
   the tip on 2026-12-04 (978,780), it would be about 13,800 blocks,
   roughly 20–25 GB of full blocks.
-- **Old coinbases:** the scan behind the 36 P2Pool heights went up to
-  979,126 (2026-12-07). If H₀ ends up above that, committed coinbases
-  from 979,127 to H₀ answer 404 until the scan is extended up to H₀ (see
-  step 1b).
+- **Old coinbases:** the scan behind the 36 P2Pool heights reaches
+  H₀ = 979,139 (2026-12-07). So every committed coinbase has its reserved
+  value: from the scan up to H₀, from the per-block record above it (see
+  step 1b's gap, now closed).
 
 ## Implementation stages (decided)
 
@@ -1703,20 +1704,19 @@ exists yet.
     when called directly.
   - **Reorgs:** A → B and A → B → A, with a block partly uploaded.
 - **Routes:** `/tx/:txid/hex` and `/raw`, and `/block/:hash/raw`, for the
-  last 100 blocks; coinbase `/hex` and `/raw` for every block, except
-  for the gap below; `size` and `weight` in `/block/:hash` for blocks
+  last 100 blocks; coinbase `/hex` and `/raw` for every block; `size` and `weight` in `/block/:hash` for blocks
   above H₀; a first `status`, with the newest stored block, the block in
   progress and its cursor.
 - **Committed coinbases at or below H₀** have no per-block record. They
   get the reserved values of "Coinbases at or below the start height"
   (`Coinbases.knownReserved`): zero, or `[P2Pool]` × 4 at the 36 P2Pool
-  heights, while the scanned block 979,126 is canonical.
-- **The gap (decided 2026-12-07):** the deploy pins H₀ near the bodies
-  tip, above 979,126, where the scan ends. The deploy may go out with that
-  gap: committed coinbases from 979,127 to H₀ answer 404. After the
-  deploy, once H₀ is 6 blocks deep, the scan is extended up to H₀, and
-  the next upgrade raises `RESERVED_SCANNED_TO` and
-  `RESERVED_SCANNED_HASH` to close the gap.
+  heights, while the scanned block 979,139 is canonical.
+- **The gap (decided and closed 2026-12-07):** the 1b deploy pinned
+  H₀ = 979,139, above 979,126, where the scan ended then, and went out
+  with that gap: committed coinbases from 979,127 to 979,139 answered 404.
+  Once H₀ was 6 blocks deep, the scan was extended up to H₀ (all 13
+  values zero), and the next upgrade raised `RESERVED_SCANNED_TO` to
+  979,139 and `RESERVED_SCANNED_HASH` to its block, closing the gap.
 
 **1c. The set, offline.** Nothing is deployed. Everything is built and
 tested with `mops test` and on PocketIC:

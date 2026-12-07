@@ -190,7 +190,9 @@ module {
   //
   // Every committed coinbase from segwit activation up to
   // RESERVED_SCANNED_TO was read from a Bitcoin Core node: up to 977,357 on
-  // 2026-11-24, then up to 979,126 on 2026-12-07, when the tip was 979,132.
+  // 2026-11-24, then up to 979,126 on 2026-12-07, when the tip was 979,132,
+  // and up to 979,139 the same day (tip 979,150). That is H0, the raw
+  // uploads' start height: above it every block has a per-block record.
   // All have a zero reserved value except the 36 at P2POOL_HEIGHTS, whose
   // value is `[P2Pool]` four times in ASCII.
   //
@@ -198,11 +200,11 @@ module {
   // RESERVED_SCANNED_HASH at RESERVED_SCANNED_TO. The values hold only while
   // that block is canonical: then every canonical block below it is the
   // scanned one. After a reorg that replaces it they are unknown.
-  public let RESERVED_SCANNED_TO : Nat = 979_126;
+  public let RESERVED_SCANNED_TO : Nat = 979_139;
 
-  // Block 979,126, 0000000000000000000050ed7e0b1a777c963b41a49031693c3cd74b0965b3d6,
+  // Block 979,139, 00000000000000000001287d9489d031ab9127b2430a421a98efac37aaf7e620,
   // in internal byte order.
-  public let RESERVED_SCANNED_HASH : Blob = "\d6\b3\65\09\4b\d7\3c\3c\69\31\90\a4\41\3b\96\7c\77\1a\0b\7e\ed\50\00\00\00\00\00\00\00\00\00\00";
+  public let RESERVED_SCANNED_HASH : Blob = "\20\e6\f7\aa\37\ac\ef\98\1a\42\0a\43\b2\27\91\ab\31\d0\89\94\7d\28\01\00\00\00\00\00\00\00\00\00";
 
   public let P2POOL_RESERVED : Blob = "[P2Pool][P2Pool][P2Pool][P2Pool]";
 
