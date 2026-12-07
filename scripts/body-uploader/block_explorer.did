@@ -65,6 +65,31 @@ type TxLocation =
    canonical_height: opt nat;
    fork_block_hashes_be: vec text;
  };
+type Status__1 = 
+ record {
+   blocks_applied: nat;
+   halted: opt text;
+   in_progress:
+    opt
+     record {
+       applied: nat;
+       hash: blob;
+       height: nat;
+       input: opt nat;
+       output: opt nat;
+       tx_count: nat;
+     };
+   inputs_applied: nat;
+   lag: nat;
+   loaded_coins: nat;
+   loading: opt record {
+                  count: nat;
+                  next: nat;
+                };
+   outputs_applied: nat;
+   pin: Pin;
+   set: Stats;
+ };
 type Status = 
  record {
    buffered_blocks: nat;
@@ -85,8 +110,18 @@ type Status =
                };
    records: nat;
    ring_position: nat64;
+   set: opt Status__1;
    start_height: nat;
    wtxid_blocks: nat;
+ };
+type Stats = 
+ record {
+   addresses20: nat;
+   addressesOther: nat;
+   allocPages: nat;
+   high: nat;
+   large: nat;
+   utxos: nat;
  };
 type StableTrieStats = 
  record {
@@ -133,6 +168,11 @@ type Result_2 =
  variant {
    err: text;
    ok: BatchPushResult;
+ };
+type Result_10 = 
+ variant {
+   err: text;
+   ok: LoadOk;
  };
 type Result_1 = 
  variant {
@@ -197,6 +237,7 @@ type RawNext =
         };
    waiting: record {reason: variant {
                               coinbase;
+                              depth;
                               start;
                               txids;
                               wtxids;
@@ -223,6 +264,20 @@ type PushBodyOk =
    first_tx_index: nat;
    height: nat;
    tx_count: nat;
+ };
+type Pin = 
+ record {
+   count: nat;
+   hash: blob;
+   height: nat;
+   root: blob;
+ };
+type LoadOk = 
+ record {
+   coins: nat;
+   complete: bool;
+   count: nat;
+   next: nat;
  };
 type Fork = 
  record {
@@ -251,6 +306,13 @@ type Entry =
          };
    whole: blob;
  };
+type DumpEntry = 
+ record {
+   amount: nat;
+   script: blob;
+   txid: blob;
+   vout: nat;
+ };
 type CoinbaseBackfillStatus = 
  record {
    canonical_tip: nat;
@@ -262,6 +324,13 @@ type ChunkStart =
  variant {
    coinbase_tx: blob;
    offset: nat;
+ };
+type CheckPage = 
+ record {
+   errs: vec text;
+   flagged: nat;
+   leaves: nat;
+   listed: nat;
  };
 type ChainView = 
  record {
@@ -330,8 +399,17 @@ service : {
   blocks_by_uploader: (p: principal, offset: nat, limit: nat) ->
    (vec BlockInfo) query;
   bodies_next_height: () -> (nat) query;
+  check_page: (other: bool, from: nat, n: nat) -> (CheckPage) query;
+  check_totals: (listed: nat, flagged: nat) -> (vec text) query;
   coinbase_backfill_status: () -> (CoinbaseBackfillStatus) query;
+  continue_raw: () -> (Result_1);
   cycles_balance: () -> (nat) query;
+  dump_page: (high: bool, from: nat, to: nat, max_bytes: nat) ->
+   (record {
+      entries: vec DumpEntry;
+      leaves: nat;
+      next: nat;
+    }) query;
   expected_next: () -> (Expected) query;
   find_tx: (txid_be_hex: text) -> (opt TxView) query;
   get_body: (height: nat) -> (opt BodyInfo) query;
@@ -342,6 +420,7 @@ service : {
   have_hashes: (hashes_be_hex: vec text) -> (vec bool) query;
   header_db_memory_stats: () -> (StableTrieStats) query;
   http_request: (req: Request) -> (Response) query;
+  load_chunk: (index: nat, chunk: blob, proof: vec blob) -> (Result_10);
   lookup_txid: (txid: blob) -> (TxLocation) query;
   push_bodies: (batch: vec record {
                              blob;

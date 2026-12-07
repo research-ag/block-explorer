@@ -60,6 +60,13 @@ Subcommands:
       (OUT/e2e/chunks.bin, index.json, prelude.bin, expected.bin, and the
       dump's block in OUT/blocks).
 
+  digest DUMP OUT [--list B,B,...]
+      The set of a dumptxoutset for the comparison with the canister's
+      (step 1d; body-uploader/src/set-compare.ts reads the canister's): per
+      bucket of coins by the first 2 bytes of the coin's hash, the count
+      and the sum of the hashes, in OUT/digest.json. --list: the coins of
+      those buckets too (OUT/listed.bin), to find the ones that differ.
+
   selftest
       Prints the root of a fixed snapshot, which test/Snapshot.test.mo
       checks too: the two implementations agree on the format and the tree.
@@ -887,6 +894,54 @@ def sample_cmd(args):
 
 
 # ---------------------------------------------------------------------------
+# digest: the set, for the comparison with the canister's (step 1d)
+# ---------------------------------------------------------------------------
+
+DIGEST_BUCKETS = 1 << 16
+
+
+def coin_hash(txid, vout, amount, script):
+    """SHA-256 of txid (internal order), vout (4 LE), amount (8 LE) and the
+    script: the coin as set-compare.ts hashes the canister's dump_page."""
+    return hashlib.sha256(txid + struct.pack("<IQ", vout, amount) + script).digest()
+
+
+def digest_cmd(args):
+    """Per bucket of coins (the first 2 bytes of the coin's hash): the count
+    and the sum of the hashes (little-endian, mod 2^256). Two sets with the
+    same digests are the same set, but for a collision. With --list, the
+    coins of the given buckets too, to find what differs."""
+    os.makedirs(args.out, exist_ok=True)
+    base, count, coins = read_dump(args.dump, lambda _h: True)
+    wanted = {int(b) for b in args.list.split(",")} if args.list else set()
+    listed = open(os.path.join(args.out, "listed.bin"), "wb") if wanted else None
+    counts = [0] * DIGEST_BUCKETS
+    sums = [0] * DIGEST_BUCKETS
+    t0 = time.time()
+    for txid, vout, _height, _cb, amount, script in coins:
+        h = coin_hash(txid, vout, amount, script)
+        b = (h[0] << 8) | h[1]
+        counts[b] += 1
+        sums[b] += int.from_bytes(h, "little")
+        if b in wanted:
+            listed.write(txid + struct.pack("<IQH", vout, amount, len(script)) + script)
+    if listed:
+        listed.close()
+    m = 1 << 256
+    with open(os.path.join(args.out, "digest.json"), "w") as f:
+        json.dump(
+            {
+                "hash": base[::-1].hex(),
+                "coins": count,
+                "listed": sorted(wanted),
+                "buckets": [f"{c}:{s % m:064x}" for c, s in zip(counts, sums)],
+            },
+            f,
+        )
+    log(f"{count:,} coins digested into {DIGEST_BUCKETS:,} buckets, {time.time() - t0:.0f} s")
+
+
+# ---------------------------------------------------------------------------
 # e2e-prepare
 # ---------------------------------------------------------------------------
 
@@ -1019,9 +1074,13 @@ def main():
     m.add_argument("work")
     m.add_argument("out")
     m.add_argument("--every", type=int, required=True)
+    g = sub.add_parser("digest")
+    g.add_argument("dump")
+    g.add_argument("out")
+    g.add_argument("--list")
     sub.add_parser("selftest")
     args = p.parse_args()
-    cmds = {"convert": convert, "e2e-prepare": e2e_prepare, "records": records_cmd, "cut": cut_cmd, "sample": sample_cmd, "selftest": selftest}
+    cmds = {"convert": convert, "e2e-prepare": e2e_prepare, "records": records_cmd, "cut": cut_cmd, "sample": sample_cmd, "digest": digest_cmd, "selftest": selftest}
     cmds[args.cmd](args)
 
 

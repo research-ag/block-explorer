@@ -742,27 +742,27 @@ actor BlockExplorer {
   public type DumpEntry = { txid : Blob; vout : Nat; amount : Nat; script : Blob };
 
   // The live entries of a UTXO map (`high`: the one for vouts of 2^16 and
-  // up) from leaf `from`, until about `max_bytes` (at most 1.5 MB), with
-  // their txids (internal order) from the txid trie. `next` is where the
-  // next page starts; the map is done when `next` is `leaves`. Pages can be
-  // read in any order (UtxoSet.dumpPage).
-  public query func dump_page(high : Bool, from : Nat, max_bytes : Nat) : async { entries : [DumpEntry]; next : Nat; leaves : Nat } {
+  // up) among leaves [from, to), until about `max_bytes` (at most 1.5 MB),
+  // with their txids (internal order) from the txid trie. `next` is where
+  // the next page starts; the range is done when `next` is `to` or
+  // `leaves`. Pages can be read in any order (UtxoSet.dumpPage), so readers
+  // can split the leaves between them.
+  public query func dump_page(high : Bool, from : Nat, to : Nat, max_bytes : Nat) : async { entries : [DumpEntry]; next : Nat; leaves : Nat } {
     let ?e = engine else return { entries = []; next = 0; leaves = 0 };
     let cap = Nat.min(max_bytes, 1_500_000);
+    let leaves = e.set.dumpPage(high, 0, 0).leaves;
+    let end = Nat.min(to, leaves);
     let out = List.empty<DumpEntry>();
     var i = from;
     var bytes = 0;
-    var leaves = 0;
-    label pages loop {
-      let p = e.set.dumpPage(high, i, 64);
-      leaves := p.leaves;
-      for (x in p.entries.values()) {
+    while (i < end and bytes < cap) {
+      let n = Nat.min(64, end - i : Nat);
+      for (x in e.set.dumpPage(high, i, n).entries.values()) {
         let txid = switch (chain.txidAtIndex(x.f)) { case (?(t, _)) t; case null Runtime.trap("no txid at " # x.f.toText()) };
         out.add({ txid; vout = x.vout; amount = x.amount; script = x.script });
         bytes += 50 + x.script.size();
       };
-      i := Nat.min(i + 64, leaves);
-      if (i >= leaves or bytes >= cap) break pages;
+      i += n;
     };
     { entries = out.toArray(); next = i; leaves };
   };
@@ -852,7 +852,7 @@ actor BlockExplorer {
       #coinbase_backfill_status : () -> ();
       #continue_raw : () -> ();
       #cycles_balance : () -> ();
-      #dump_page : () -> (high : Bool, from : Nat, max_bytes : Nat);
+      #dump_page : () -> (high : Bool, from : Nat, to : Nat, max_bytes : Nat);
       #expected_next : () -> ();
       #find_tx : () -> (txid_be_hex : Text);
       #get_body : () -> (height : Nat);
