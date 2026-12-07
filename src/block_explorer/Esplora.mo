@@ -47,9 +47,9 @@
 // with a commitment has a witness, the 32-byte witness reserved value: it
 // is served with the value from the block's per-block record (blocks above
 // H0), or else with the value a node scan found at that height
-// (Coinbases.knownReserved, up to 979,126, while the scanned block 979,126
-// is canonical), and is 404 where neither has it, rather than other bytes
-// than Esplora's.
+// (Coinbases.knownReserved, up to H0 = 979,139, while the scanned block
+// 979,139 is canonical), and is 404 where neither has it (after a reorg
+// below H0), rather than other bytes than Esplora's.
 // `size` and `weight` come from the per-block record too.
 //
 // A canister's reply is at most 3 MiB, and one over it traps. So a block
