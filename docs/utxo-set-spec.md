@@ -1446,10 +1446,13 @@ below the snapshot height (see "Stage 1 in steps").
 - **Catch-up:** a recent height keeps the replay short. From 965,000 to
   the tip on 2026-12-04 (978,780), it would be about 13,800 blocks,
   roughly 20–25 GB of full blocks.
-- **Old coinbases:** the scan behind the 36 P2Pool heights reaches
-  H₀ = 979,139 (2026-12-07). So every committed coinbase has its reserved
-  value: from the scan up to H₀, from the per-block record above it (see
-  step 1b's gap, now closed).
+- **Old coinbases:** the scan behind the 36 P2Pool heights reaches the
+  deployed canister's H₀ = 979,139 (2026-12-07; step 1b's gap, now
+  closed). `RESERVED_SCANNED_TO` must stay at least H₀. A committed
+  coinbase then has its reserved value from the scan up to H₀, while the
+  scanned block at `RESERVED_SCANNED_TO` is canonical, and from the
+  per-block record above H₀, once the raw upload has stored that block.
+  Otherwise it answers 404.
 
 ## Implementation stages (decided)
 
@@ -1705,9 +1708,11 @@ exists yet.
     when called directly.
   - **Reorgs:** A → B and A → B → A, with a block partly uploaded.
 - **Routes:** `/tx/:txid/hex` and `/raw`, and `/block/:hash/raw`, for the
-  last 100 blocks; coinbase `/hex` and `/raw` for every block; `size` and `weight` in `/block/:hash` for blocks
-  above H₀; a first `status`, with the newest stored block, the block in
-  progress and its cursor.
+  last 100 blocks; coinbase `/hex` and `/raw` for every block (with a
+  witness commitment: up to H₀ while the scanned block is canonical,
+  above H₀ once the raw upload has stored the block); `size` and `weight`
+  in `/block/:hash` for blocks above H₀; a first `status`, with the newest
+  stored block, the block in progress and its cursor.
 - **Committed coinbases at or below H₀** have no per-block record. They
   get the reserved values of "Coinbases at or below the start height"
   (`Coinbases.knownReserved`): zero, or `[P2Pool]` × 4 at the 36 P2Pool

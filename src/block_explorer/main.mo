@@ -152,6 +152,7 @@ actor BlockExplorer {
   // and pins the start height H0 there: the newest block whose txids, and
   // so its coinbase, are stored at that moment, but not below segwit
   // activation, where RawBlocks can't go (a fresh install: H0 = 481,824).
+  // Coinbases.RESERVED_SCANNED_TO must be at least H0 (see there).
   let raw : RawBlocks.State = RawBlocks.newState(Nat.max(Coinbases.SEGWIT_HEIGHT, if (chain.bodiesHeight() == 0) 0 else chain.bodiesHeight() - 1 : Nat));
 
   // Chain-level pull values, read from `chain` directly so the metric output
