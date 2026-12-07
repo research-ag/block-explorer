@@ -41,14 +41,22 @@ every deploy (the git history of this directory is the deploy log).
 > - **The load** started at 20:52 UTC: `snapshot-loader` from
 >   `~/raw-uploader` on `~/utxo-1d/work` (`--check` passed: root over
 >   5,687 chunks, and `index.json` is the canister's pin), under nohup,
->   log `~/utxo-1d/loader.log`, pid in `~/utxo-1d/loader.pid`. It runs
->   with `POLL_INTERVAL=1`: after a chunk, a lagging replica's
->   `expected_next` can still name it, the re-send is refused ("expects
->   chunk n+1"), and the default 30 s wait after that halved the rate.
->   Over the first 45 chunks (to 21:00 UTC): 6.9B instructions and 29.5K
->   coins a chunk on average (0.24M a coin; 7.4B at most), about 22B
->   cycles a chunk with the upload and the idle burn, and about 435
->   chunks an hour: about 13 hours and about 120T cycles for the load.
+>   log `~/utxo-1d/loader.log`, pid in `~/utxo-1d/loader.pid`.
+>   - **Re-sends:** after a chunk, a lagging replica's `expected_next`
+>     could still name it, and the re-send was refused ("expects chunk
+>     n+1"), after about 0.6 of the chunks. With the default 30 s wait
+>     after an error that halved the rate, so the loader was restarted
+>     at 20:55 UTC with `POLL_INTERVAL=1`: about 435 chunks an hour.
+>   - **Since 21:04 UTC** the loader runs PR #46's `dist/snapshot-loader.js`
+>     (with `POLL_INTERVAL=5`): it sends the chunk the last update named
+>     and asks the query only at the start and after errors. No re-sends
+>     since, and about 575 chunks an hour (48 chunks in 5 minutes), so the
+>     load ends about 06:45 UTC on 2026-12-08. The previous copy is
+>     `~/raw-uploader/snapshot-loader.js.bak-query`.
+>   - **Measured over the first 45 chunks** (to 21:00 UTC): 6.9B
+>     instructions and 29.5K coins a chunk on average (0.24M a coin; 7.4B
+>     at most), and about 22B cycles a chunk with the upload, the re-sends
+>     and the idle burn: about 120T cycles for the load.
 >
 > Before that, `a694e1f`'s stable layout was **unchanged** from the previous deploy (`37467ac`, module
 > hash `0xe47f1d5d…a447`); no migration ran. #38 (step 1c) adds the UTXO
