@@ -15,10 +15,15 @@
  * the canister's status: a snapshot that isn't the pinned one is never
  * sent.
  *
- * Stateless, like the uploaders: each step asks `expected_next` which
- * chunk the canister expects (#loading { chunk; count }), and sends that
- * one. A chunk another loader sent first is refused by the update (inspect
- * makes no check of load_chunk), and the next step asks again. A chunk's call runs over several rounds (DTS), and after one the
+ * Stateless, like the uploaders: at the start, and after an error, it asks
+ * `expected_next` which chunk the canister expects (#loading { chunk;
+ * count }) and sends that one. After an update it sends the chunk the
+ * update named: the reply's `next`, or the n of a refusal "expects chunk n
+ * of m". It doesn't ask the query again there: a replica a round behind
+ * can still name the chunk just applied, and the re-send is refused and
+ * costs a 2 MB upload. A chunk another loader sent first is refused by the
+ * update (inspect makes no check of load_chunk), and that refusal names
+ * the chunk to send next. A chunk's call runs over several rounds (DTS), and after one the
  * canister may wait a few rounds before it runs the next (the replica's
  * heap-delta rate limit): the loader waits for each answer, polling. Once the canister stops saying #loading, the load
  * is done and the loader exits (0). A halted set exits with 1.
@@ -28,6 +33,8 @@
  *   CANISTER_ID=                          # required
  *   IDENTITY_JSON=                        # path; if unset, anonymous identity
  *   POLL_INTERVAL=30                      # seconds to wait after an error
+ *                                         # (none after a refusal that names
+ *                                         # the expected chunk)
  *
  * Flags:
  *   --check     hash the chunks, check them against index.json and the pin,
@@ -184,31 +191,51 @@ async function main() {
     let sent = 0;
     let coins = 0n;
     const started = Date.now();
+    // The chunk the last update named: its reply's `next`, or the n of a
+    // refusal "expects chunk n of m". An update answers from the replicated
+    // state; `expected_next` is a query, and a replica a round behind can
+    // still name the chunk just applied, whose re-send is refused and costs a
+    // 2 MB upload. null: ask `expected_next`.
+    let named = null;
     while (!shuttingDown) {
         try {
-            const next = (await actor.expected_next()).raw;
-            if ("halted" in next) {
-                logErr("the canister's set is halted");
-                return 1;
+            let i;
+            if (named !== null) {
+                i = named;
+                named = null;
             }
-            if (!("loading" in next)) {
-                log(`the snapshot is loaded (expected next: ${Object.keys(next)[0]}); ${sent} chunks sent by this loader`);
-                return 0;
+            else {
+                const next = (await actor.expected_next()).raw;
+                if ("halted" in next) {
+                    logErr("the canister's set is halted");
+                    return 1;
+                }
+                if (!("loading" in next)) {
+                    log(`the snapshot is loaded (expected next: ${Object.keys(next)[0]}); ${sent} chunks sent by this loader`);
+                    return 0;
+                }
+                i = Number(next.loading.chunk);
+                if (Number(next.loading.count) !== ix.count)
+                    throw new Error(`the canister expects ${next.loading.count} chunks, index.json has ${ix.count}`);
             }
-            const i = Number(next.loading.chunk);
-            if (Number(next.loading.count) !== ix.count)
-                throw new Error(`the canister expects ${next.loading.count} chunks, index.json has ${ix.count}`);
             const chunk = readChunk(fd, ix, i);
             const t = Date.now();
             const r = await actor.load_chunk(BigInt(i), chunk, tree.path(i));
             const ms = Date.now() - t;
             if ("err" in r) {
                 logErr(`chunk ${i} (${chunk.length} bytes, ${ms} ms): ${r.err}`);
+                const m = /^expects chunk (\d+) of (\d+)$/.exec(r.err);
+                if (m !== null && Number(m[2]) === ix.count && Number(m[1]) < ix.count && Number(m[1]) !== i) {
+                    named = Number(m[1]);
+                    continue;
+                }
                 await sleep(POLL_INTERVAL_S * 1000);
                 continue;
             }
             sent += 1;
             coins += r.ok.coins;
+            if (!r.ok.complete && Number(r.ok.next) < ix.count)
+                named = Number(r.ok.next);
             if (sent % 10 === 1 || r.ok.complete) {
                 const rate = sent / ((Date.now() - started) / 1000);
                 const left = (ix.count - Number(r.ok.next)) / rate;
