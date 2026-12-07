@@ -1,0 +1,127 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a PR supersedes the run on its previous head; runs on main
+# are never cancelled.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  motoko:
+    name: Motoko tests and upgrade check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Installs the mops CLI and caches ~/.cache/mops (packages and the
+      # toolchain), keyed on the root mops.toml. The toolchain itself (moc,
+      # wasmtime, wasm-opt) comes from [toolchain] in each mops.toml.
+      - name: Install mops
+        id: mops
+        uses: caffeinelabs/setup-mops@v1
+
+      - name: Install dependencies
+        id: install
+        run: mops install
+
+      - name: Show toolchain versions
+        run: |
+          mops --version
+          "$(mops toolchain bin moc)" --version
+          "$(mops toolchain bin wasmtime)" --version
+          "$(mops toolchain bin wasm-opt)" --version
+
+      # Each check below runs as long as its prerequisites succeeded, so one
+      # failing check does not hide the result of the others.
+
+      - name: Test packages/btc
+        if: ${{ !cancelled() && steps.mops.outcome == 'success' }}
+        working-directory: packages/btc
+        run: |
+          mops install
+          mops test
+
+      - name: Test packages/heaviest-chain
+        if: ${{ !cancelled() && steps.mops.outcome == 'success' }}
+        working-directory: packages/heaviest-chain
+        run: |
+          mops install
+          mops test
+
+      - name: Build block_explorer
+        id: build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: mops build block_explorer
+
+      # deployed/ records what is live on mainnet (see deployed/MANIFEST.md).
+      # A failure here means upgrading the live canister to this commit would
+      # trap with "Memory-incompatible program upgrade", or that deployed/ is
+      # out of date.
+      - name: Check upgrade compatibility with deployed/
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          "$(mops toolchain bin moc)" --stable-compatible \
+            deployed/block_explorer.most .mops/.build/block_explorer.most
+
+      - name: Test (root)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: mops test
+
+  uploaders:
+    name: Uploaders (scripts/body-uploader)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: scripts/body-uploader
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # The DAppNode runs Node 24.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: scripts/body-uploader/package-lock.json
+
+      - run: npm ci
+
+      - name: Compile
+        id: tsc
+        run: npx tsc -p .
+
+      # dist/ is checked in: catch a source change committed without its
+      # rebuilt dist, including a new source file whose output was never added.
+      - name: Check dist/ is up to date
+        if: ${{ !cancelled() && steps.tsc.outcome == 'success' }}
+        run: |
+          git diff --stat --exit-code -- dist
+          untracked=$(git ls-files --others --exclude-standard -- dist)
+          if [ -n "$untracked" ]; then
+            echo "Not committed:"
+            echo "$untracked"
+            exit 1
+          fi
+
+      # Offline self-tests (chunk-proof, and any later *.selftest.ts).
+      - name: Self-tests
+        if: ${{ !cancelled() && steps.tsc.outcome == 'success' }}
+        run: |
+          for f in dist/*.selftest.js; do
+            echo "::group::node $f"
+            node "$f"
+            echo "::endgroup::"
+          done
