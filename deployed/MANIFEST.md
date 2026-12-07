@@ -6,20 +6,36 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `779ae024d6e458c01cb70986d7026ea49ac72f2f` (`779ae02`, `main`, squash of PR #32) |
-| date | 2026-12-07, 11:35 UTC |
-| canister upgraded | block_explorer only (stopped 11:35:13, started 11:35:18); header_fetcher and frontend unchanged |
-| module hash | `0xfbe613f813cfbe07383bd5daac829d2a39f0ba40e2a05c695274c593d7aa9ceb` |
-| moc | 2.2.4 (core 2.7.0, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `1586993`) |
+| commit | `44ead7b044ba8a2e9914860adc15336f8628bb3d` (`44ead7b`, `main`, squash of PR #35) |
+| date | 2026-12-07, 13:35 UTC |
+| canister upgraded | block_explorer only (stopped 13:35:53, started 13:36:00); header_fetcher and frontend unchanged |
+| module hash | `0xa9ec463abda8236f57e2bea76f6359f4c1e07854f202dce10e14140a21feab4c` |
+| moc | 2.2.4 (core 2.7.0, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `1586993`, esplora `coinbase-tx-json@f2a0746`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
 | snapshot before the upgrade | none taken, and none exists: the earlier ones (the newest `00000000000000020000000000c0c6a50101`, 65.4 GiB, 09:10:10 UTC, before the step 1b deploy `eaffb5a`) were deleted on 2026-12-07 |
 
-> Stable layout **unchanged** from the previous deploy (`b98d175`, module
-> hash `0xdaaaf4c5…50c2`): `block_explorer.most` is identical, and no
-> migration ran. #27 moved `packages/btc` to research-ag/bitcoin-primitives
+> Stable layout **unchanged** from the previous deploy (`779ae02`, module
+> hash `0xfbe613f8…9ceb`): `block_explorer.most` is identical, and no
+> migration ran. #34 moved `packages/esplora` to research-ag/esplora, and
+> the tip's `/block/:hash/status` now has `"next_best":null`, as
+> Blockstream's does. #35 adds `GET /api/tx/:txid` for coinbases (the
+> writer is esplora's `Json.tx`, research-ag/esplora#2, pinned by branch
+> commit); other transactions answer 404. Of 158 Esplora answers fetched
+> before and after the upgrade (the 140 of earlier deploys plus 18
+> `/tx/:txid`), only the 18 changed: the 10 coinbases from 404 to 200, each
+> byte for byte Blockstream's JSON (heights 0 to 979,141), and the 8 other
+> transactions' 404 now says why. The raw upload was stalled at 979,163
+> across the upgrade: its first chunk (estimated at 190M) was rejected with
+> IC0522 from 13:33:37, before the stop, until the raw uploader was
+> restarted at 13:48 with chunks bounded at 150M (#39). The block's record
+> then completed at once.
+>
+> Before that, `779ae02`'s stable layout was **unchanged** from the deploy
+> before it (`b98d175`, module hash `0xdaaaf4c5…50c2`): `block_explorer.most`
+> is identical, and no migration ran. #27 moved `packages/btc` to research-ag/bitcoin-primitives
 > (pinned at `main@1586993`), which adds two of Bitcoin Core's header rules
 > for new headers: the version floors of BIP34, BIP66 and BIP65 and the
 > rejection of a negative compact target. #32 changed only comments. Of 140
