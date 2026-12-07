@@ -37,6 +37,23 @@
 // Reorgs: nothing is undone in this step. When the newest stored block is
 // no longer canonical, `sync` drops the records down to the fork point. The
 // buffer keeps the displaced blocks' bytes until the ring reaches them.
+//
+// Step 1c adds the UTXO set (BlockEngine): every entry point has a form
+// that takes `?BlockEngine.State`; the 1b forms pass null and behave as
+// before. With an engine, the raw upload also applies what it stores:
+//   - "stored" is "applied": a block is complete, and gets its record with
+//     the fee fields, once the engine has applied all of it and the
+//     coinbase check has passed;
+//   - a raw chunk must also fit BlockEngine's estimate (APPLY_LIMIT), in
+//     inspect and the update alike, except that a transaction over it on
+//     its own ends its chunk and counts its bytes only;
+//   - a call applies what fits its budget; while transactions are stored
+//     but not applied, raw chunks are rejected and "expected next" says
+//     #continue: `continueRaw` applies them from the buffer;
+//   - while the snapshot loads, both uploads wait (#loading);
+//   - a failed check (a second check here, or one of the engine's) halts
+//     the set, and so does a reorg that displaces an applied block or the
+//     block in progress once applying has begun (no undo log until 1e).
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -58,6 +75,7 @@ import Chunks "mo:merkle/Chunks";
 
 import Tx "mo:bitcoin-primitives/Tx";
 
+import BlockEngine "BlockEngine";
 import Chain "Chain";
 import Coinbases "Coinbases";
 import HeaderValue "HeaderValue";
@@ -231,12 +249,15 @@ module {
   public type WtxidsNext = {
     #wtxids : { hash : Blob; offset : Nat };
     #waiting : { reason : { #start; #txids; #coinbase; #ahead } };
+    #loading : { chunk : Nat; count : Nat };
     #halted;
   };
   public type RawNext = {
     #raw : { hash : Blob; pos : Nat; piece : ?Nat };
+    #continue_;
     #waiting : { reason : { #start; #txids; #coinbase; #wtxids } };
     #invalidBlock : { hash : Blob };
+    #loading : { chunk : Nat; count : Nat };
     #halted;
   };
   public type Expected = { wtxids : WtxidsNext; raw : RawNext };
@@ -258,7 +279,8 @@ module {
     size : Nat;
     strippedSize : Nat;
     weight : Nat;
-    fees : Nat; // zero until the set exists (step 1d)
+    fees : Nat; // zero without the set (until step 1d)
+    feeRates : [Nat]; // min, 10th, 25th, 50th, 75th, 90th percentile, max; milli-sat/vB
     w : Blob;
     reserved : Blob;
     outputsTotal : Nat; // cumulative from H0 + 1
@@ -335,7 +357,7 @@ module {
   };
 
   func txidAt(chain : Chain.State, index : Nat) : Blob = switch (chain.txidAtIndex(index)) {
-    case (?t) t;
+    case (?(t, _)) t;
     case null Runtime.trap("RawBlocks: no txid at index " # index.toText());
   };
 
@@ -437,6 +459,7 @@ module {
     writeLE(buf, 4, r.strippedSize, 4);
     writeLE(buf, 8, r.weight, 4);
     writeLE(buf, 12, r.fees, 8);
+    for (k in r.feeRates.keys()) writeLE(buf, 20 + 4 * k, r.feeRates[k], 4);
     var i = 0;
     while (i < 32) { buf[48 + i] := r.w[i]; buf[80 + i] := r.reserved[i]; i += 1 };
     writeLE(buf, 112, r.outputsTotal, 5);
@@ -449,6 +472,7 @@ module {
     strippedSize = readLE(b, 4, 4);
     weight = readLE(b, 8, 4);
     fees = readLE(b, 12, 8);
+    feeRates = Array.tabulate<Nat>(7, func(k) = readLE(b, 20 + 4 * k, 4));
     w = slice(b, 48, 32);
     reserved = slice(b, 80, 32);
     outputsTotal = readLE(b, 112, 5);
@@ -489,8 +513,40 @@ module {
   // longer canonical, drops the records down to the fork point (below H0 it
   // halts). Drops the block in progress, the invalid flag and the wtxid-upload
   // state of blocks that are no longer canonical or are stored already.
-  public func sync(self : State, chain : Chain.State) {
+  public func sync(self : State, chain : Chain.State) = syncSet(self, chain, null);
+
+  // As `sync`, with the UTXO set: a reorg that displaces the snapshot's
+  // block, an applied block, or the block in progress once applying has
+  // begun, halts it.
+  public func syncSet(self : State, chain : Chain.State, engine : ?BlockEngine.State) {
     if (self.halted) return;
+    switch (engine) {
+      case (?e) {
+        // The snapshot is the set at its block: once another block holds
+        // that height, the snapshot belongs to another chain, whether it is
+        // loaded or not and whether or not a block has been applied on it
+        // since. A load stops there too (loadChunk refuses every chunk),
+        // and the halt says so; going on takes a new pin. While loading, a
+        // header chain short of the height is only waiting.
+        if (e.halted == null) {
+          switch (chain.canonicalAt(e.pin.height)) {
+            case (?b) if (b.hash != e.pin.hash) e.halt("a reorg displaced the snapshot's block");
+            case null if (not e.loading()) e.halt("a reorg displaced the snapshot's block");
+          };
+        };
+        switch (self.newest) {
+          case (?(h, height)) if (height > self.startHeight and not isCanonical(chain, h)) e.halt("a reorg displaced an applied block");
+          case _ {};
+        };
+        switch (e.block) {
+          case (?b) if (not isCanonical(chain, b.hash)) {
+            if (BlockEngine.started(b)) e.halt("a reorg displaced the block being applied") else e.block := null;
+          };
+          case null {};
+        };
+      };
+      case null {};
+    };
     let (hash, _) = switch (self.newest) {
       case (?n) n;
       case null {
@@ -541,8 +597,15 @@ module {
   // What's expected next. Call after `sync`.
   // ---------------------------------------------------------------------
 
-  func wtxidsNext(self : State, chain : Chain.State) : WtxidsNext {
+  func wtxidsNext(self : State, chain : Chain.State, engine : ?BlockEngine.State) : WtxidsNext {
     if (self.halted) return #halted;
+    switch engine {
+      case (?e) {
+        if (e.halted != null) return #halted;
+        if (e.loading()) return #loading { chunk = e.loaded; count = e.pin.count };
+      };
+      case null {};
+    };
     let c = switch (self.newest) { case (?(_, h)) h; case null return #waiting { reason = #start } };
     var h = c + 1;
     while (h <= c + AHEAD) {
@@ -561,11 +624,21 @@ module {
     #waiting { reason = #ahead };
   };
 
-  func rawNext(self : State, chain : Chain.State) : RawNext {
+  func rawNext(self : State, chain : Chain.State, engine : ?BlockEngine.State) : RawNext {
     if (self.halted) return #halted;
+    switch engine {
+      case (?e) {
+        if (e.halted != null) return #halted;
+        if (e.loading()) return #loading { chunk = e.loaded; count = e.pin.count };
+      };
+      case null {};
+    };
     switch (self.invalid) { case (?h) return #invalidBlock { hash = h }; case null {} };
     switch (self.progress) {
-      case (?p) return #raw { hash = p.hash; pos = p.pos; piece = nextPiece(p.big) };
+      case (?p) {
+        if (pending(p, engine)) return #continue_;
+        return #raw { hash = p.hash; pos = p.pos; piece = nextPiece(p.big) };
+      };
       case null {};
     };
     let c = switch (self.newest) { case (?(_, h)) h; case null return #waiting { reason = #start } };
@@ -581,9 +654,21 @@ module {
     };
   };
 
-  public func expected(self : State, chain : Chain.State) : Expected {
-    sync(self, chain);
-    { wtxids = wtxidsNext(self, chain); raw = rawNext(self, chain) };
+  public func expected(self : State, chain : Chain.State) : Expected = expectedSet(self, chain, null);
+
+  public func expectedSet(self : State, chain : Chain.State, engine : ?BlockEngine.State) : Expected {
+    syncSet(self, chain, engine);
+    { wtxids = wtxidsNext(self, chain, engine); raw = rawNext(self, chain, engine) };
+  };
+
+  // Whether the engine has transactions of block `p` to apply that are in
+  // the buffer already.
+  func pending(p : Progress, engine : ?BlockEngine.State) : Bool = switch engine {
+    case (?e) switch (e.block) {
+      case (?b) b.hash == p.hash and (b.applied < p.entry.complete or (b.applied == p.txCount and p.txCount > 0));
+      case null p.entry.complete > 0;
+    };
+    case null false;
   };
 
   public func status(self : State, chain : Chain.State) : Status {
@@ -624,13 +709,26 @@ module {
     wtxids : [Blob],
     proof : [Blob],
     full : Bool,
+  ) : Result.Result<WtxidOk, Text> = pushWtxidsSet(self, chain, d, hash, start, wtxids, proof, full, null);
+
+  public func pushWtxidsSet(
+    self : State,
+    chain : Chain.State,
+    d : Sha256.Digest,
+    hash : Blob,
+    start : WtxidStart,
+    wtxids : [Blob],
+    proof : [Blob],
+    full : Bool,
+    engine : ?BlockEngine.State,
   ) : Result.Result<WtxidOk, Text> {
-    sync(self, chain);
+    syncSet(self, chain, engine);
     if (wtxids.size() == 0) return #err("empty chunk");
-    let (expHash, offset) = switch (wtxidsNext(self, chain)) {
+    let (expHash, offset) = switch (wtxidsNext(self, chain, engine)) {
       case (#wtxids x) (x.hash, x.offset);
       case (#waiting { reason }) return #err("the wtxid upload is waiting: " # debug_show reason);
-      case (#halted) return #err("halted: a reorg went below the start height");
+      case (#loading _) return #err("the snapshot is loading");
+      case (#halted) return #err("halted");
     };
     if (hash != expHash) return #err("the wtxid upload expects another block");
     let b = switch (chain.byHashInternal(hash)) { case (?b) b; case null return #err("unknown block") };
@@ -746,16 +844,36 @@ module {
     pos : Nat,
     entries : [Entry],
     full : Bool,
+  ) : Result.Result<RawOk, Text> = pushRawSet(self, chain, d, hash, pos, entries, full, null, func() = true);
+
+  // As `pushRaw`, applying to the UTXO set of `engine` while `budget()`
+  // allows (see the module's comment).
+  public func pushRawSet(
+    self : State,
+    chain : Chain.State,
+    d : Sha256.Digest,
+    hash : Blob,
+    pos : Nat,
+    entries : [Entry],
+    full : Bool,
+    engine : ?BlockEngine.State,
+    budget : () -> Bool,
   ) : Result.Result<RawOk, Text> {
-    sync(self, chain);
+    syncSet(self, chain, engine);
     if (entries.size() == 0) return #err("empty chunk");
-    let cost = chunkCost(entries);
+    let (cost, applyCost) = switch engine {
+      case (?_) switch (setCosts(entries)) { case (#ok c) c; case (#err e) return #err(e) };
+      case null (chunkCost(entries), 0);
+    };
     if (cost > INSPECT_LIMIT) return #err("the chunk's estimated cost " # cost.toText() # " is over " # INSPECT_LIMIT.toText());
-    switch (rawNext(self, chain)) {
+    if (applyCost > BlockEngine.APPLY_LIMIT) return #err("the chunk's estimated cost of applying " # applyCost.toText() # " is over " # BlockEngine.APPLY_LIMIT.toText());
+    switch (rawNext(self, chain, engine)) {
       case (#raw x) if (x.hash != hash) return #err("the raw upload expects another block");
+      case (#continue_) return #err("continue_raw() work is pending");
       case (#waiting { reason }) return #err("the raw upload is waiting: " # debug_show reason);
       case (#invalidBlock _) return #err("the raw upload stands before a block that failed a check");
-      case (#halted) return #err("halted: a reorg went below the start height");
+      case (#loading _) return #err("the snapshot is loading");
+      case (#halted) return #err("halted");
     };
     // `prefix`: the header and the transaction count, for a block not begun.
     let (p, prefix) : (Progress, ?Blob) = switch (self.progress) {
@@ -901,7 +1019,9 @@ module {
       case (?why) {
         self.invalid := ?hash;
         self.progress := null;
-        return #err("block " # p.height.toText() # " failed a check: " # why);
+        let msg = "block " # p.height.toText() # " failed a check: " # why;
+        switch engine { case (?e) e.halt(msg); case null {} };
+        return #err(msg);
       };
       case null {};
     };
@@ -927,13 +1047,151 @@ module {
     p.inputs := inputs;
     p.outputs := outputs;
     p.entry.complete := i;
-    if (i == p.txCount) complete(self, p);
+    switch engine {
+      case (?e) switch (applyPending(self, chain, d, e, p, budget)) {
+        case (?msg) { evict(self); return #err(msg) };
+        case null {};
+      };
+      case null if (i == p.txCount) complete(self, p, null);
+    };
     evict(self);
-    #ok(ok);
+    #ok(okAfter(self, p, ok));
   };
 
-  // The block is stored: write its record, and move c to it.
-  func complete(self : State, p : Progress) {
+  // The answer after applying: what the call stored, and whether the block
+  // is complete (stored and applied).
+  func okAfter(self : State, p : Progress, ok : RawOk) : RawOk {
+    let done = switch (self.newest) { case (?(h, _)) h == p.hash; case null false };
+    { ok with complete = done };
+  };
+
+  // Apply the stored transactions of block `p` that the engine hasn't, while
+  // `budget()` allows; complete the block when all are applied.
+  //
+  // A failed check halts the set and flags the block, and the call answers
+  // #err with the reason (the halt and the flag stay: the update doesn't
+  // trap). Null when the block is applied or `budget()` paused it.
+  func applyPending(self : State, chain : Chain.State, d : Sha256.Digest, e : BlockEngine.State, p : Progress, budget : () -> Bool) : ?Text {
+    if (e.halted != null) return null;
+    func fail(why : Text) : ?Text {
+      let msg = "block " # p.height.toText() # " failed a check: " # why;
+      e.halt(msg);
+      self.invalid := ?p.hash;
+      ?msg;
+    };
+    let b = e.beginBlock(p.hash, p.height, p.firstTx, p.txCount);
+    while (b.applied < p.entry.complete) {
+      let i = b.applied;
+      let at = p.entry.start + p.entry.offsets[i].toNat64();
+      let size = (p.entry.offsets[i + 1] - p.entry.offsets[i]).toNat();
+      // Up to the end of the outputs, which a head holds.
+      let bytes = ringRead(self, at, Nat.min(size, PIECE));
+      switch (e.applyTx(chain, d, b, bytes, size, budget)) {
+        case (#done) {};
+        case (#paused) return null;
+        case (#failed why) return fail(why);
+      };
+    };
+    if (b.applied == p.txCount) {
+      switch (e.finishBlock(b)) {
+        case (#ok fees) complete(self, p, ?fees);
+        case (#err why) return fail(why);
+      };
+    };
+    null;
+  };
+
+  // A `continue_raw()` call: apply the stored transactions the engine
+  // hasn't, while `budget()` allows. Accepted only when such work is
+  // pending (#continue).
+  public func continueRaw(self : State, chain : Chain.State, d : Sha256.Digest, engine : BlockEngine.State, budget : () -> Bool) : Result.Result<RawOk, Text> {
+    syncSet(self, chain, ?engine);
+    switch (rawNext(self, chain, ?engine)) {
+      case (#continue_) {};
+      case _ return #err("no continue_raw() work is pending");
+    };
+    let p = switch (self.progress) { case (?p) p; case null return #err("no block in progress") };
+    let failed = applyPending(self, chain, d, engine, p, budget);
+    evict(self);
+    switch failed { case (?msg) return #err(msg); case null {} };
+    #ok(okAfter(self, p, { height = p.height; pos = p.pos; piece = nextPiece(p.big); complete = false }));
+  };
+
+  // inspect's estimate (chunkCost plus counting each whole transaction's
+  // and head's inputs and outputs, at the calibrated 0.72K and 0.64K) and
+  // the engine's estimate of applying the chunk. A transaction or head whose
+  // own estimate is over APPLY_LIMIT must end the chunk, and counts its
+  // bytes only. Counting a transaction stops once it is over the limit.
+  func setCosts(entries : [Entry]) : Result.Result<(Nat, Nat), Text> {
+    var inspectCost = chunkCost(entries);
+    var applyCost = 0;
+    let last = entries.size() - 1 : Nat;
+    for (k in entries.keys()) {
+      switch (entries[k]) {
+        case (#whole raw) {
+          let (nIn, nOut, over) = countIO(raw);
+          inspectCost += 720 * nIn + 640 * nOut;
+          let own = BlockEngine.cost(nIn, nOut, raw.size());
+          if (over or own > BlockEngine.APPLY_LIMIT) {
+            if (k != last) return #err("a transaction over the limit of applying ends its chunk");
+            applyCost += BlockEngine.bytesCost(raw.size());
+          } else applyCost += own;
+        };
+        case (#head raw) {
+          let (nIn, nOut, over) = countIO(raw);
+          inspectCost += 720 * nIn + 640 * nOut;
+          let own = BlockEngine.cost(nIn, nOut, raw.size());
+          if (over or own > BlockEngine.APPLY_LIMIT) {
+            if (k != last) return #err("a head over the limit of applying ends its chunk");
+            applyCost += BlockEngine.bytesCost(raw.size());
+          } else applyCost += own;
+        };
+        case (#tail t) applyCost += BlockEngine.bytesCost(t.bytes.size());
+        case (#middle m) applyCost += BlockEngine.bytesCost(m.bytes.size());
+      };
+    };
+    #ok(inspectCost, applyCost);
+  };
+
+  // The inputs and outputs of a transaction or head, counted up to the end
+  // of its outputs, and whether counting stopped because the transaction's
+  // own estimate went over APPLY_LIMIT. Malformed bytes count as far as
+  // they parse: the hash checks reject them anyway.
+  func countIO(raw : Blob) : (Nat, Nat, Bool) {
+    let n = raw.size();
+    if (n < 6) return (0, 0, false);
+    var at = if (raw[4] == 0 and raw[5] == 1) 6 else 4;
+    func cs() : ?Nat = switch (Tx.readCompactSize(raw, at)) {
+      case (#ok(v, k)) { at += k; ?v };
+      case (#err _) null;
+    };
+    let base = BlockEngine.bytesCost(n) + BlockEngine.COST_PER_TX;
+    let ?nIn = cs() else return (0, 0, false);
+    var i = 0;
+    while (i < nIn) {
+      if (base + (i + 1) * BlockEngine.COST_PER_INPUT > BlockEngine.APPLY_LIMIT) return (i, 0, true);
+      at += 36;
+      let ?sl = cs() else return (i, 0, false);
+      at += sl + 4;
+      if (at > n) return (i, 0, false);
+      i += 1;
+    };
+    let ?nOut = cs() else return (nIn, 0, false);
+    i := 0;
+    while (i < nOut) {
+      if (base + nIn * BlockEngine.COST_PER_INPUT + (i + 1) * BlockEngine.COST_PER_OUTPUT > BlockEngine.APPLY_LIMIT) return (nIn, i, true);
+      at += 8;
+      let ?len = cs() else return (nIn, i, false);
+      at += len;
+      if (at > n) return (nIn, i, false);
+      i += 1;
+    };
+    (nIn, nOut, false);
+  };
+
+  // The block is stored (and applied, with an engine): write its record,
+  // with the fee fields when applied, and move c to it.
+  func complete(self : State, p : Progress, fees : ?BlockEngine.Fees) {
     let header = p.entry.offsets[0].toNat();
     let (outputsBefore, inputsBefore) = if (self.recordCount == 0) (0, 0) else {
       let r = loadRecord(self, self.recordCount - 1 : Nat);
@@ -945,7 +1203,8 @@ module {
         size = header + p.size;
         strippedSize = header + p.stripped;
         weight = 3 * (header + p.stripped) + header + p.size;
-        fees = 0;
+        fees = switch fees { case (?f) f.fees; case null 0 };
+        feeRates = switch fees { case (?f) f.rates; case null [0, 0, 0, 0, 0, 0, 0] };
         w = p.w;
         reserved = p.reserved;
         outputsTotal = outputsBefore + p.outputs;

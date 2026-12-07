@@ -614,9 +614,11 @@ suite(
 
         // tx-by-index over the canonical ordering: 0 = genesis coinbase,
         // 1..3 = block 1's three txs.
-        assert c.txidAtIndex(0) == ?genMerkle;
-        assert c.txidAtIndex(1) == ?b1.coinbaseTxid;
-        assert c.txidAtIndex(3) == ?txid(3);
+        assert c.txidAtIndex(0) == ?(genMerkle, 0);
+        assert c.txidAtIndex(1) == ?(b1.coinbaseTxid, 1);
+        assert c.txidAtIndex(3) == ?(txid(3), 1);
+        assert c.txIndexOf(txid(3)) == ?(3, 1);
+        assert c.txIndexOf(b1.coinbaseTxid) == ?(1, 1);
         assert c.txidAtIndex(4) == null;
         // list a block's txids.
         assert c.blockTxids(hashOf(h1), 0, 10) == [b1.coinbaseTxid, txid(2), txid(3)];

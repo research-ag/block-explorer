@@ -113,6 +113,8 @@ export type RawNext = {
       'piece' : [] | [bigint],
     }
   } |
+  { 'loading' : { 'chunk' : bigint, 'count' : bigint } } |
+  { 'continue' : null } |
   { 'invalidBlock' : { 'hash' : Uint8Array | number[] } } |
   { 'halted' : null } |
   {
@@ -230,8 +232,9 @@ export type WtxidStart = {
   } |
   { 'offset' : bigint };
 export type WtxidsNext = {
-    'wtxids' : { 'hash' : Uint8Array | number[], 'offset' : bigint }
+    'loading' : { 'chunk' : bigint, 'count' : bigint }
   } |
+  { 'wtxids' : { 'hash' : Uint8Array | number[], 'offset' : bigint } } |
   { 'halted' : null } |
   {
     'waiting' : {

@@ -27,7 +27,15 @@ sha2 = "0.4.0"
 # package is now named merkle; its repository is still research-ag/mmr.
 merkle = "https://github.com/research-ag/mmr#initial-package@74fe77fda118cc8b12c0738d61e1f6fa6505ad1d"
 promtracker = "1.0.2"
-stable-trie = "0.2.0"
+# The leaf-index API (insertLeaf, lookupLeaf, keyAt, valueAt, setValueAt)
+# that the UTXO set's links need: 0.2.1, not on mops yet. The branch of
+# research-ag/stable-trie#32, which sits on the shrink fix of #33, pinned to
+# a commit. Maps and Enumerations from 0.2.0 read as they are.
+stable-trie = "https://github.com/research-ag/stable-trie#claude/map-leaf-index-572505@f1ddcb0d6cbfef688167273bf1a98a6a0a527d76"
+# Long scripts of the UTXO set's address records. Not on mops yet: branch
+# initial-package-16 (0.1.0, a fixed 16-byte unit) of research-ag/buddy-alloc#1,
+# pinned to a commit.
+buddy-alloc = "https://github.com/research-ag/buddy-alloc#initial-package-16@980917e5d3fa2f9c8bf36b40b4c8562a91b32713"
 enumeration = "0.3.1"
 # Bitcoin codecs and header rules (headers, transactions, scripts, addresses,
 # merkleblocks). Not on mops yet: pinned to a commit of its main branch.

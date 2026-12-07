@@ -747,12 +747,17 @@ are sized for 1.8B, leaving 10% headroom.
   - **Parsing, trie code and bookkeeping** make up the rest. The UTXO
     map's own work is 1.2–6.8K per operation.
   - **What is still modeled:** the address maps, the links and the
-    allocator don't exist yet, so their page counts stay modeled until
-    step 1c.
+    allocator were modeled until step 1c, which measured everything
+    together on its end-to-end run: about 220K per input and 86K per
+    output, a sixth to a ninth of the terms below (Appendix A,
+    "Calibration, step 1c"). That set was sparse, so nearly every page it
+    touched was new; a full set's are not. The terms stay as they are
+    until step 1d measures a full set.
 - **So instructions limit a chunk, not bytes:** about 360 average
   transactions per call (about 180 KB). A recent block, with about 8,000
   inputs and 7,500 outputs (Appendix A, "Address churn"), takes about 10
-  calls, so about 1,400 calls a day.
+  calls, so about 1,400 calls a day. Step 1c's replay took 12.7 calls a
+  block, for blocks of about 8,400 inputs and 10,900 outputs.
 - **The chunk limit is an estimated cost:** at most 1.8B, at
   - 1.42M per input;
   - 0.8M per output;
@@ -764,8 +769,8 @@ are sized for 1.8B, leaving 10% headroom.
   a chunk over it.
   - **What step 1a settled:** the per-byte and per-transaction terms
     (first assumed: 250 per byte and nothing per transaction), and the
-    UTXO map's share of the other two. The rest of the per-input and
-    per-output terms stays modeled until step 1c.
+    UTXO map's share of the other two. Step 1c measured the rest on a
+    sparse set (see "What is still modeled" above).
   - **Sized as if every read were charged.** Today a first read of an
     untouched page is free, which roughly halves an input's real cost.
     The limit doesn't count on that, since a replica upgrade could end
@@ -945,7 +950,7 @@ and both can have work at once:
 | `raw` | Meaning |
 |---|---|
 | `#raw { hash; pos; piece : ?Nat }` | block `hash`: transaction `pos`, whole, or piece number `piece` of it |
-| `#continue` | a `continue_raw()` call: frees, or the rest of a transaction |
+| `#continue` | a `continue_raw()` call: frees, or the rest of a transaction (`#continue_` in Motoko, where `continue` is a keyword; `continue` in Candid) |
 | `#undo { hash }` | a `continue_raw()` call: block `hash` is being undone |
 | `#waiting { reason }` | `#txids` or `#wtxids`: the next block's txids or wtxids aren't complete |
 | `#invalidBlock { hash }` | the raw upload stands before block `hash`, which failed a check (see Stage 1's "Checks that come free") |
@@ -1249,11 +1254,22 @@ fixed-size record in its own Region:
 - **Fee rates** are 4-byte milli-sat/vB, which overflows above about
   4.29M sat/vB. Transactions in the past have paid more, so the value
   saturates at 2^32 − 1.
-- **Percentiles (open):** per transaction or weighted by vsize, and plain
-  or effective (with the in-block ancestors, as for CPFP). To match
-  mempool.space's `feeRange`, check how it computes it. Its seven values
-  appear to be the transactions at those positions when sorted by
-  effective fee rate, counted by transaction.
+- **Percentiles (decided in step 1c):** per transaction, of the plain
+  fee rate: the fee in milli-sat over the vsize, rounded down, where the
+  vsize is the weight over 4, rounded up (`BlockEngine.feeRate`). By
+  nearest rank: the value at rank ⌈q·n / 100⌉ of the n non-coinbase
+  transactions sorted by rate, with min and max at ranks 1 and n. A block
+  of its coinbase alone has seven zeros. (`BlockEngine.percentiles`.)
+  - **Not Core's `getblockstats`:** its `feerate_percentiles` are weighted
+    by weight, and its rates are the fee over weight / 4, not over the
+    vsize. Step 1c's end-to-end test computes the record's seven values
+    from the node's per-transaction fee and vsize instead
+    (`utxo-snapshot.py e2e-prepare`), and checks the fees against
+    `totalfee`.
+  - **Still to check before the fields are served:** mempool.space's
+    `feeRange` appears to use the effective fee rate (with in-block
+    ancestors, as for CPFP). Matching it would change only how each
+    transaction's rate is computed, not the record.
 - **Weight is redundant (open):** BIP141 defines a block's weight as
   3 × size without witnesses + total size, so the 4-byte field could be
   dropped.
@@ -1362,6 +1378,14 @@ below the snapshot height (see "Stage 1 in steps").
   height, then converted by our script. The rollback option needs Core 28
   or later; on our 26.2 node it's `invalidateblock` on the block above,
   the dump, then `reconsiderblock`.
+  - **Or at the tip, with no rollback (step 1c):** S is then the tip at
+    the time of the dump, and the snapshot is published only once S is
+    deep. The live node is never rolled back. Step 1c's dump at 979,153
+    took 2 minutes on 26.2 (161.6M coins, 11.2 GB).
+  - **The converter's cost** (step 1c, on the DAppNode): one pass over
+    the dump, about 110 s; the headers' `nTx`, about 20 s; positions
+    from `getblock`, 7,247 blocks in 15 s with 8 threads. A full
+    snapshot needs every block's positions, which is not yet measured.
 - **Records,** in (F, vout) order, which the sorted lists need:
   - **Per transaction:** F (4 B), the txid (32 B), the number of coins;
   - **per coin:** vout (3 B), amount (8 B), script length (2 B), the
@@ -1371,11 +1395,18 @@ below the snapshot height (see "Stage 1 in steps").
   $10 once, and lets the canister check every F.
 - **The converter's join:** Core's dump is in txid order and gives each
   coin's height. Sort the coins by height, then walk the blocks: F is the
-  block's first index plus the transaction's position in it. First
-  indexes come from the canister's header values
-  (`HeaderValue.firstTxIndexOf`), not from Core's transaction counts:
-  blocks 91,722 and 91,842 repeat an older coinbase txid (BIP30) and
-  occupy no index (`Chain.isCompressedBodyHeight`).
+  block's first index plus the transaction's position in it (the node's
+  `getblock` with verbosity 1).
+  - **First indexes come from the node (decided in step 1c):** the
+    cumulative `nTx` of its headers, less blocks 91,722 and 91,842, which
+    repeat an older coinbase txid (BIP30) and occupy no index
+    (`Chain.isCompressedBodyHeight`). So anyone with a node can recompute
+    the snapshot without the canister.
+  - **Checked against the canister:** `scripts/body-uploader`'s
+    `snapshot-check` compares a sample with the live canister:
+    `txid_at_index(F)` for about 200 transactions, `get_body(h)`'s
+    `first_tx_index` for about 200 heights, and BIP30's coin. Step 1c's
+    run (the dump at 979,153) found no difference.
 - **BIP30's one live coin:** Core holds `d5d27987…88599:0` at height
   91,842, but the txid trie maps that txid to 91,812's coinbase. The
   converter keys it by that F, which is also how an input spending it
@@ -1395,7 +1426,15 @@ below the snapshot height (see "Stage 1 in steps").
     chunking is part of the published format and pinned with the root,
     so the constants can't change afterwards. Step 1a confirmed the
     per-byte term (131 measured) and the UTXO map's share of the
-    per-coin term. The address maps' share is measured in step 1c.
+    per-coin term. Step 1c measured the per-coin term with the address
+    maps' share: 153K and 132 per byte, on a sparse set where nearly
+    every page is new (Appendix A, "Calibration, step 1c"). That is a
+    fifth of the formula, so a chunk of it took 204–390M.
+  - **Still open for step 1d:** whether to lower the per-coin term before
+    publishing. At 780K a snapshot has about 72,000 chunks; at a measured
+    term the chunks would be several times larger and fewer. A full set
+    touches pages that are already written, which the sparse one didn't,
+    so the term needs a measurement on a full-size set first.
   - A transaction's coins may span chunks; a chunk repeats the header of
     the transaction it starts in.
 - **Trust:** there is no independent value to check the snapshot against,
@@ -1626,9 +1665,9 @@ reviews of 2026-12-05 and 2026-12-06.
    - **To confirm on mainnet:** the 2 cycles per instruction, and that a
      first read of untouched pages is free.
 2. **The stable-trie leaf-index API.** Written as stable-trie 0.2.1,
-   with the shrink fix under it (see "stable-trie additions"). Left to
-   do: import its branch in `mops.toml`, and check `--stable-compatible`
-   against the deployed `.most`.
+   with the shrink fix under it (see "stable-trie additions"). Imported
+   by its branch in `mops.toml` in step 1c, and `--stable-compatible`
+   against the deployed `.most` passes.
 3. **buddy-alloc.** Branch `initial-package-16` (0.1.0, a fixed 16-byte
    unit) was reviewed against `docs/buddy-alloc-impl-spec.md` and
    passed. It is now
@@ -1637,8 +1676,7 @@ reviews of 2026-12-05 and 2026-12-06.
      one 4-byte store, as the cost model assumes. An `alloc` reads the
      Region at most once and writes nothing when a block of its class is
      free.
-   - **Left to do:** import its branch in `mops.toml`. Step 1c depends
-     on it.
+   - **Imported** by its branch in `mops.toml` in step 1c.
 4. **Pure codecs.** Written and tested on branch
    `claude/stage1a-codecs-d92511`, and not wired into the canister:
    - **In `packages/btc`** (now the `bitcoin-primitives` package,
@@ -1729,7 +1767,8 @@ exists yet.
   979,139 and `RESERVED_SCANNED_HASH` to its block, closing the gap.
 
 **1c. The set, offline.** Nothing is deployed. Everything is built and
-tested with `mops test` and on PocketIC:
+tested with `mops test` and on PocketIC. Done on 2026-12-07 (see "Done"
+at the end of this step):
 1. **The converter,** early because it's an offline tool. Its join of
    112M txids, and the BIP30 coin, can be tested against the live
    canister's txids long before the loader exists. Its chunk formula is
@@ -1757,11 +1796,51 @@ tested with `mops test` and on PocketIC:
 5. **End to end:** a snapshot at h, replay to h + k, then compare the
    canister's set with `dumptxoutset` at h + k, by outpoint, amount and
    script. This is the decisive test.
-   - **Choose the network first.** Chain.mo is mainnet only: the header
-     rules, `isCompressedBodyHeight` (heights 91,722 and 91,842 would be
-     skipped on signet and testnet4 too) and `Coinbases.SEGWIT_HEIGHT`.
-     The test needs a regtest chain with a test build, or these three
-     made parameters.
+   - **The network: staged mainnet data (decided 2026-12-07).** The test
+     runs on a local replica or PocketIC with mainnet blocks staged from
+     our node, and its chain is rooted at the real height. No regtest, and
+     no network parameters in Chain.mo. `Chain.fromRootHex` roots the
+     header trie at index 0, and index equals height everywhere, so the
+     test build fills the heights below the root with placeholders and
+     seeds the txids the replayed blocks spend, at their real F
+     (test-only functions in Chain.mo). The snapshot may be a subset of
+     the set: the replayed blocks' prevouts and a sample. Step 1d compares
+     the full set.
+
+**Done (2026-12-07).** Nothing is deployed: main.mo passes no engine, so
+the canister behaves as in 1b.
+- **The code:**
+  - `UtxoSet.mo`: the core, with a paged dump and a paged invariant
+    checker;
+  - `BlockEngine.mo`: the cursor, the checks, the fee fields and one
+    cost estimator;
+  - `Snapshot.mo`: the chunk format, the tree and proofs;
+  - RawBlocks' entry points with an engine (`pushRawSet`,
+    `continueRaw`, `expectedSet`).
+- **Tests** (`mops test`):
+  - `UtxoSet`: against a model, with 1-byte keys for collisions;
+  - `BlockEngine`: random spend graphs, the three checks, reorgs, the
+    loader's rejections and parity;
+  - `BlockEngineWorst`: the four worst cases, each applied in chunks
+    the estimate sizes;
+  - `Snapshot`: the format, the tree and proofs, the loader's checks,
+    and the converter's fixed root.
+- **The converter** (`scripts/utxo-snapshot.py`): run on the DAppNode on
+  a dump at 979,153. Its join matched the live canister in all 405 of
+  `snapshot-check`'s checks.
+- **End to end** (`test/e2e/SetHarness.mo`, driven by `set-e2e`):
+  - **The snapshot:** at h = 979,147, 354,846 coins in 156 chunks.
+    These are the coins at 2,027 sampled heights and the 28,226 that
+    blocks 979,148 to 979,153 spend. Loading took about 2 minutes.
+  - **The replay:** the six blocks in 76 calls.
+  - **The fee fields:** equal the node's.
+  - **The set at 979,153:** equals the dump's 353,744 coins, by
+    outpoint, amount and script. None is missing, differs or is extra,
+    and the invariants hold.
+  - **Rejected, as they should be:** a chunk out of order, a tampered
+    chunk, a raw chunk while loading, a tampered raw chunk, and
+    `continue_raw` with nothing pending.
+- **Costs:** Appendix A, "Calibration, step 1c".
 
 **1d. The set on mainnet, unused.** The snapshot load and the catch-up,
 with the raw upload applying blocks, but no undo log and no route that
@@ -1789,8 +1868,13 @@ reads the set.
 - **Routes:** only `status`.
 - **The comparison:** at a height h above S, the canister's set is
   compared with our node's `dumptxoutset` at h, by outpoint, amount and
-  script. How the canister's set is read out, as a paged dump or a
-  digest, is open.
+  script.
+  - **Read out as a paged dump (decided in step 1c):** a query takes
+    leaves [from, from + n) of each UTXO map and returns the live ones
+    (a lookup of the leaf's key finds it at its own index), with each
+    F's txid from the txid trie. No iteration state, so pages can be
+    read in any order (`UtxoSet.dumpPage`; the 1c harness's
+    `dump_page`).
 
 **1e. The undo log.** Everything under "Undo log" except the deletion
 index: the records, the per-block log header, the window and `floor`,
@@ -2025,6 +2109,39 @@ The bench and the full findings are on branch
   don't exist yet; the real parser, for which a simple walk stood in;
   deterministic time slicing; and on mainnet, the free first reads and
   the 2 cycles per instruction.
+
+### Calibration, step 1c (2026-12-07)
+
+Step 1c's end-to-end run, on a local replica (icp-cli 1.9.0, PocketIC
+16.1.0; moc 2.2.4, wasm-opt -O3), with the set's mainnet roots: a
+snapshot of 354,846 coins at 979,147, then blocks 979,148 to 979,153
+(50,243 inputs, 65,612 outputs). Each update records
+`performanceCounter(0)` at its end (`test/e2e/SetHarness.mo`), and
+`set-e2e` fits the terms by least squares.
+
+| Quantity | Modeled | Measured |
+|---|---|---|
+| Loading, per coin, address maps included | 780K | 153K |
+| Loading, per byte | 130 | 132 |
+| A load chunk, about 2,275 coins and 155 KB | at most 1.8B | 204–390M, 0.18–0.22 of the formula |
+| Applying, per input | 1.42M | about 220K |
+| Applying, per output | 0.8M | about 86K |
+| An apply call, sized to the 1.8B estimate | at most 1.8B | 22–326M, 0.12–0.29 of the estimate |
+| Calls per block, about 8,400 inputs and 10,900 outputs | about 10 | 12.7 |
+
+- **A floor, not the mainnet figure:**
+  - **The set was sparse:** 355K coins under roots sized for 161M, so
+    nearly every page an operation touched was new, and a first read of
+    an untouched page is free. A full set's pages are written already.
+  - **Per message:** step 1a priced each operation alone. Here a chunk's
+    operations share pages: leaves are appended, and the txid trie is
+    read in F order.
+- **The apply fit is loose:** inputs, outputs and bytes rise together
+  from call to call, so the split between them is uncertain. The
+  residuals run from −33% to +20%.
+- **What it settles:** the cost formulas hold with a wide margin. No call
+  came near 2B, and none needed `continue_raw`. Lowering the terms waits
+  for a measurement on a full-size set (step 1d).
 
 ## Appendix B: access paths and page counts
 

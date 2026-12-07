@@ -36,6 +36,8 @@ export const idlFactory = ({ IDL }) => {
       'hash' : IDL.Vec(IDL.Nat8),
       'piece' : IDL.Opt(IDL.Nat),
     }),
+    'loading' : IDL.Record({ 'chunk' : IDL.Nat, 'count' : IDL.Nat }),
+    'continue' : IDL.Null,
     'invalidBlock' : IDL.Record({ 'hash' : IDL.Vec(IDL.Nat8) }),
     'halted' : IDL.Null,
     'waiting' : IDL.Record({
@@ -48,6 +50,7 @@ export const idlFactory = ({ IDL }) => {
     }),
   });
   const WtxidsNext = IDL.Variant({
+    'loading' : IDL.Record({ 'chunk' : IDL.Nat, 'count' : IDL.Nat }),
     'wtxids' : IDL.Record({ 'hash' : IDL.Vec(IDL.Nat8), 'offset' : IDL.Nat }),
     'halted' : IDL.Null,
     'waiting' : IDL.Record({
