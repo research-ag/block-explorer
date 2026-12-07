@@ -35,6 +35,7 @@ import Coinbases "../src/block_explorer/Coinbases";
 import Esplora "../src/block_explorer/Esplora";
 import Headers "../src/block_explorer/Headers";
 import HeaderValue "../src/block_explorer/HeaderValue";
+import RawBlocks "../src/block_explorer/RawBlocks";
 
 // --- Harness -------------------------------------------------------------
 
@@ -43,8 +44,13 @@ let NOW : Int = 9_999_999_999;
 let UPLOADER = Principal.fromText("aaaaa-aa");
 let EASY_BITS : Nat32 = 0x1d00ffff;
 
+// No raw blocks here (RawBlocks.test.mo has them): a start height no test
+// chain reaches.
+let NO_RAW = RawBlocks.newState(1_000_000_000);
+
 func get(c : Chain.State, url : Text) : Esplora.Response = Esplora.handle(
   c,
+  NO_RAW,
   func() = "",
   { method = "GET"; url; headers = []; body = "" },
 );
@@ -359,8 +365,8 @@ suite(
         assert j.contains(#text "\"timestamp\":1293625051,\"tx_count\":9,\"merkle_root\":\"2fda58e5959b0ee53c5253da9b9f3c0c739422ae04946966991cf55895287552\"");
         assert ok(c, "/api/blocks/0").contains(#text "\"tx_count\":9,");
         // Not a coinbase: no raw bytes.
-        expect(c, "/api/tx/" # be(txids[4]) # "/hex", 404, "Raw transaction not stored (coinbase transactions only)");
-        expect(c, "/api/tx/" # be(txids[4]) # "/raw", 404, "Raw transaction not stored (coinbase transactions only)");
+        expect(c, "/api/tx/" # be(txids[4]) # "/hex", 404, "Raw transaction not stored (the raw buffer holds about the last 100 blocks)");
+        expect(c, "/api/tx/" # be(txids[4]) # "/raw", 404, "Raw transaction not stored (the raw buffer holds about the last 100 blocks)");
       },
     );
     test(

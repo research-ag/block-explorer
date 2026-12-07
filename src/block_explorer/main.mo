@@ -38,6 +38,7 @@ import HeaderValue "HeaderValue";
 import Headers "Headers";
 import Chain "Chain";
 import Esplora "Esplora";
+import RawBlocks "RawBlocks";
 
 actor BlockExplorer {
 
@@ -170,6 +171,14 @@ actor BlockExplorer {
   if (not chain.initialized) {
     chain.initGenesis(sha, nowSecsNat32(), Principal.fromActor(BlockExplorer));
   };
+
+  // Step 1b of docs/utxo-set-spec.md (see RawBlocks.mo): the wtxid and
+  // raw-transaction uploads, the raw-transaction buffer and the per-block
+  // records. Its own top-level `let`, so Chain.State's stable type doesn't
+  // change. The initializer runs once, on the upgrade that introduces it,
+  // and pins the start height H0 there: the newest block whose txids, and
+  // so its coinbase, are stored at that moment.
+  let raw : RawBlocks.State = RawBlocks.newState(if (chain.bodiesHeight() == 0) 0 else chain.bodiesHeight() - 1 : Nat);
 
   // Chain-level pull values, read from `chain` directly so the metric output
   // is always consistent with what the canister currently sees.
@@ -585,6 +594,48 @@ actor BlockExplorer {
   };
 
   // ---------------------------------------------------------------------
+  // Raw blocks (step 1b, RawBlocks.mo): the wtxid upload and the
+  // raw-transaction upload, block by block from the start height on.
+  // Anyone can call: every chunk is checked against hashes already stored.
+  // `expected_next` says what each upload expects, so the uploaders keep no
+  // state of their own.
+  // ---------------------------------------------------------------------
+
+  // The next wtxid chunk of the block `expected_next` names in `wtxids`:
+  // `start` is #first, with the witness root W and the witness reserved
+  // value, for the chunk at offset 0, and #offset for every later one.
+  // `proof` is the proof for the leaves after the chunk (merkle's
+  // MerkleTree.rightPeaks), empty exactly for the last chunk. Traps on a
+  // chunk the verifier rejects, so the upload stays as it was.
+  public func push_wtxids(
+    block_hash_internal : Blob,
+    start : RawBlocks.WtxidStart,
+    wtxids : [Blob],
+    proof : [Blob],
+  ) : async Result.Result<RawBlocks.WtxidOk, Text> {
+    raw.pushWtxids(chain, sha, block_hash_internal, start, wtxids, proof, true);
+  };
+
+  // The next raw chunk of the block `expected_next` names in `raw`, from
+  // transaction `pos`: whole transactions, or the pieces of one over 1 MiB
+  // (see RawBlocks.Entry). A chunk is at most RawBlocks.INSPECT_LIMIT by
+  // RawBlocks.chunkCost.
+  public func push_raw(
+    block_hash_internal : Blob,
+    pos : Nat,
+    entries : [RawBlocks.Entry],
+  ) : async Result.Result<RawBlocks.RawOk, Text> {
+    raw.pushRaw(chain, sha, block_hash_internal, pos, entries, true);
+  };
+
+  public query func expected_next() : async RawBlocks.Expected = raw.expected(chain);
+
+  // The newest stored block, the block in progress and its cursor, and
+  // whether the uploads are halted or the raw upload stands before an
+  // invalid block.
+  public query func status() : async RawBlocks.Status = raw.status(chain);
+
+  // ---------------------------------------------------------------------
   // Ingress inspection.
   //
   // `canister_inspect_message` runs at the boundary node BEFORE an ingress
@@ -622,6 +673,13 @@ actor BlockExplorer {
   //                                    chunk (the uploader's limit); chunks
   //                                    over ~11000 txids exceed the budget
   //                                    and are rejected.
+  //   push_wtxids                    — RawBlocks.pushWtxids without `full`:
+  //                                    the update's own checks, the chunk
+  //                                    verified against W; its writes are
+  //                                    discarded.
+  //   push_raw                       — RawBlocks.pushRaw without `full`:
+  //                                    one hash per transaction (or piece)
+  //                                    and the cost limit, no parse.
   //   push_coinbases_backfill        — Chain.validatePushCoinbasesBackfillFirst.
   //   push_fork_coinbase             — Chain.validatePushForkCoinbase.
   //   set_cycles_per_call            — controller-only (match real check).
@@ -640,6 +698,7 @@ actor BlockExplorer {
       #block_txids : () -> (block_hash_be_hex : Text, offset : Nat, limit : Nat);
       #coinbase_backfill_status : () -> ();
       #cycles_balance : () -> ();
+      #expected_next : () -> ();
       #find_tx : () -> (txid_be_hex : Text);
       #get_body : () -> (height : Nat);
       #get_by_hash : () -> (hash_be_hex : Text);
@@ -660,9 +719,12 @@ actor BlockExplorer {
       #push_header : () -> (raw_header : Blob);
       #push_header_hex : () -> (raw_hex : Text);
       #push_headers : () -> (headers : [Blob]);
+      #push_raw : () -> (block_hash_internal : Blob, pos : Nat, entries : [RawBlocks.Entry]);
+      #push_wtxids : () -> (block_hash_internal : Blob, start : RawBlocks.WtxidStart, wtxids : [Blob], proof : [Blob]);
       #rehash : () -> (start : Nat, n : Nat);
       #reorg_log : () -> (offset : Nat, limit : Nat);
       #set_cycles_per_call : () -> (n : Nat);
+      #status : () -> ();
       #total_indexed_txids : () -> ();
       #tx_count_of : () -> (height : Nat);
       #tx_count_of_hash : () -> (hash_be_hex : Text);
@@ -705,6 +767,14 @@ actor BlockExplorer {
         if (batch.size() == 0) return false;
         let (hash, txids, cb) = batch[0];
         isOk(chain.validatePushBody(hash, txids, cb));
+      };
+      case (#push_wtxids fetch) {
+        let (hash, start, wtxids, proof) = fetch();
+        isOk(raw.pushWtxids(chain, sha, hash, start, wtxids, proof, false));
+      };
+      case (#push_raw fetch) {
+        let (hash, pos, entries) = fetch();
+        isOk(raw.pushRaw(chain, sha, hash, pos, entries, false));
       };
       case (#push_coinbases_backfill fetch) {
         let (start_height, coinbases) = fetch();
@@ -953,6 +1023,6 @@ actor BlockExplorer {
   // ---------------------------------------------------------------------
 
   public query func http_request(req : Esplora.Request) : async Esplora.Response {
-    Esplora.handle(chain, renderer.renderExposition, req);
+    Esplora.handle(chain, raw, renderer.renderExposition, req);
   };
 };

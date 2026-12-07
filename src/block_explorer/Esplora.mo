@@ -11,9 +11,11 @@
 //   GET /api/block/:hash/header           -> text (160-char hex of 80-byte header)
 //   GET /api/block/:hash/status           -> json {in_best_chain, height, next_best?}
 //   GET /api/block/:hash                  -> json (tx_count once the body is
-//                                            indexed; omits size/weight)
+//                                            indexed; size and weight once
+//                                            the raw block is stored)
 //   GET /api/block/:hash/txids            -> json [txid, ...] in block order
 //   GET /api/block/:hash/txid/:index      -> text (txid at :index)
+//   GET /api/block/:hash/raw              -> bytes (while in the raw buffer)
 //   GET /api/blocks                       -> json (10 latest, descending)
 //   GET /api/blocks/:start_height         -> json (10 ending at start_height, desc)
 //   GET /api/tx/:txid/status              -> json {confirmed, block_height?,
@@ -22,8 +24,8 @@
 //                                            (Electrum's get_merkle)
 //   GET /api/tx/:txid/merkleblock-proof   -> text (hex of bitcoind's merkleblock,
 //                                            as `gettxoutproof`)
-//   GET /api/tx/:txid/hex                 -> text  (coinbase transactions
-//   GET /api/tx/:txid/raw                 -> bytes  without a witness only)
+//   GET /api/tx/:txid/hex                 -> text  (see "Raw transactions"
+//   GET /api/tx/:txid/raw                 -> bytes  below)
 //
 // The tx routes see the canonical chain up to the body tip (the txid
 // index): a txid that isn't there is unconfirmed as far as these routes
@@ -32,18 +34,20 @@
 // are stored. A block whose body isn't indexed yet (above the body tip, or
 // mid-way through a chunked upload) has no txids: 404.
 //
-// Raw transactions aren't stored, except each canonical block's coinbase,
-// without its witness. `/hex` and `/raw` serve a coinbase only where that
-// is its full serialization, byte for byte Esplora's: below segwit
-// activation (481 824) always, from there on where it has no witness
-// commitment output. A coinbase with one there (every block since segwit,
-// in practice) has a witness, the 32-byte witness reserved value, which no
-// stored data pins down: 404, rather than other bytes than Esplora's. The
-// per-block record of docs/utxo-set-spec.md will store it.
+// Raw transactions: the blocks uploaded from the start height H0 on (step
+// 1b, RawBlocks.mo) are in a ring buffer of 512 MiB, about the last 100 to
+// 300 blocks; `/tx/:txid/hex`, `/raw` and `/block/:hash/raw` serve what is
+// still there. Besides, each canonical block's coinbase is stored without
+// its witness. Where that is its full serialization (below segwit
+// activation, 481 824, always; from there on where it has no witness
+// commitment output) `/hex` and `/raw` serve it at every height. A coinbase
+// with a commitment has a witness, the 32-byte witness reserved value: it
+// is served once the block's per-block record holds that value (blocks
+// above H0), and is 404 below H0, rather than other bytes than Esplora's.
+// `size` and `weight` come from the per-block record too.
 //
-// Not implemented (would require full tx / mempool / address / raw block data):
-//   /block/:hash/txs[/...], /block/:hash/raw, /tx/:txid, /tx/:txid/hex and
-//   /raw for non-coinbase txs, /tx/:txid/outspend[s], /address/...,
+// Not implemented (would require full tx / mempool / address data):
+//   /block/:hash/txs[/...], /tx/:txid, /tx/:txid/outspend[s], /address/...,
 //   /scripthash/..., /mempool*, /fee-estimates, /asset/...
 
 import Array "mo:core/Array";
@@ -62,6 +66,7 @@ import MerkleTree "mo:merkle/MerkleTree";
 
 import Chain "Chain";
 import Coinbases "Coinbases";
+import RawBlocks "RawBlocks";
 import Header "mo:btc/Header";
 import HeaderValue "HeaderValue";
 
@@ -201,11 +206,17 @@ module {
 
   func quoted(t : Text) : Text = "\"" # t # "\"";
 
+  // The per-block record of block `b`, if it's canonical and stored.
+  func recordOf(raw : RawBlocks.State, b : Chain.StoredBlock) : ?RawBlocks.Record {
+    if (Chain.isOnCanonical(b)) raw.recordAt(b.height) else null;
+  };
+
   // Render a stored block in Esplora's `/block/:hash` schema, in its field
   // order. `tx_count` appears once the block's body is indexed; `size` and
-  // `weight` never (no stored data gives them, nor could the header verify
-  // them). Genesis (height 0) omits `previousblockhash` to match Esplora.
-  func blockJson(chain : Chain.State, b : Chain.StoredBlock) : Text {
+  // `weight` once its raw transactions are stored (from the per-block
+  // record, so for canonical blocks above the start height only). Genesis
+  // (height 0) omits `previousblockhash` to match Esplora.
+  func blockJson(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock) : Text {
     let v = b.value;
     let bits = HeaderValue.bitsOf(v);
     let target = Header.nBitsToTarget(bits);
@@ -219,6 +230,13 @@ module {
     out #= quoted("timestamp") # ":" # HeaderValue.timeOf(v).toText() # ",";
     switch (chain.txCountOf(b)) {
       case (?n) out #= quoted("tx_count") # ":" # n.toText() # ",";
+      case null {};
+    };
+    switch (recordOf(raw, b)) {
+      case (?r) {
+        out #= quoted("size") # ":" # r.size.toText() # ",";
+        out #= quoted("weight") # ":" # r.weight.toText() # ",";
+      };
       case null {};
     };
     out #= quoted("merkle_root") # ":" # quoted(hashHex(HeaderValue.merkleOf(v))) # ",";
@@ -250,7 +268,7 @@ module {
     out;
   };
 
-  func blocksListJson(chain : Chain.State, startHeight : Nat) : Text {
+  func blocksListJson(chain : Chain.State, raw : RawBlocks.State, startHeight : Nat) : Text {
     let n : Nat = if (startHeight + 1 < 10) startHeight + 1 else 10;
     var out = "[";
     var i : Nat = 0;
@@ -259,7 +277,7 @@ module {
       switch (chain.canonicalAt(h)) {
         case (?b) {
           if (i > 0) out #= ",";
-          out #= blockJson(chain, b);
+          out #= blockJson(chain, raw, b);
         };
         case null {};
       };
@@ -389,6 +407,27 @@ module {
     out.toArray().toBlob();
   };
 
+  // The full serialization of the transaction at `pos` in canonical block
+  // `b`: from the raw buffer; for a coinbase also from the stored bytes,
+  // with the witness reserved value from the block's record if it has a
+  // witness commitment.
+  func rawTx(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock, pos : Nat) : { #ok : Blob; #err : Text } {
+    switch (raw.txBytes(b.hash, pos)) {
+      case (?tx) return #ok(tx);
+      case null {};
+    };
+    if (pos != 0) return #err("Raw transaction not stored (the raw buffer holds about the last 100 blocks)");
+    let cb = switch (chain.getCanonicalCoinbase(b.height)) {
+      case (?cb) cb;
+      case null return #err("Raw transaction not stored (the coinbase isn't stored yet)");
+    };
+    if (Coinbases.isFullSerialization(b.height, cb)) return #ok(cb);
+    switch (raw.recordAt(b.height)) {
+      case (?r) #ok(RawBlocks.coinbaseWithWitness(cb, r.reserved));
+      case null #err("Raw transaction not stored (the coinbase's witness is not stored)");
+    };
+  };
+
   // ------------------------------------------------------------------
   // Router.
   // ------------------------------------------------------------------
@@ -398,11 +437,15 @@ module {
   // thunk avoids the cost when serving Esplora routes.
   public func handle(
     chain : Chain.State,
+    raw : RawBlocks.State,
     metricsBody : () -> Text,
     req : Request,
   ) : Response {
     if (req.method == "OPTIONS") return plain(204, "");
     if (req.method != "GET") return badRequest("method not allowed");
+    // The records must match the header chain (a reorg since the last
+    // upload). In a query what this changes is discarded.
+    raw.sync(chain);
 
     let segs = splitPath(req.url);
 
@@ -436,7 +479,7 @@ module {
         case null return badRequest("invalid height");
       };
       if (start > chain.tipHeight()) return notFound("height out of range");
-      return json(200, blocksListJson(chain, start));
+      return json(200, blocksListJson(chain, raw, start));
     };
 
     // /api/block-height/:height
@@ -456,7 +499,7 @@ module {
       let route = if (p.size() == 2) "" else p[2];
       let known = switch (p.size()) {
         case 2 true;
-        case 3 route == "header" or route == "status" or route == "txids";
+        case 3 route == "header" or route == "status" or route == "txids" or route == "raw";
         case 4 route == "txid";
         case _ false;
       };
@@ -474,7 +517,11 @@ module {
         case (?b) b;
         case null return notFound("Block not found");
       };
-      if (route == "") return json(200, blockJson(chain, b));
+      if (route == "") return json(200, blockJson(chain, raw, b));
+      if (route == "raw") return switch (raw.blockBytes(b.hash)) {
+        case (?bytes_) bytes(200, "application/octet-stream", bytes_);
+        case null notFound("Raw block not stored (the raw buffer holds about the last 100 blocks)");
+      };
       if (route == "header") {
         return plain(200, Header.bytesToHex(Chain.rawHeaderOf(b)));
       };
@@ -514,16 +561,9 @@ module {
       };
 
       if (route == "hex" or route == "raw") {
-        // Only coinbases (position 0) are stored, and only at heights the
-        // coinbase backfill has reached; served only where the stored
-        // (witness-stripped) bytes are the whole transaction.
-        let raw = if (l.position == 0) chain.getCanonicalCoinbase(l.height) else null;
-        let tx = switch (raw) {
-          case (?tx) tx;
-          case null return notFound("Raw transaction not stored (coinbase transactions only)");
-        };
-        if (not Coinbases.isFullSerialization(l.height, tx)) {
-          return notFound("Raw transaction not stored (the coinbase's witness is not stored)");
+        let tx = switch (rawTx(chain, raw, b, l.position)) {
+          case (#ok tx) tx;
+          case (#err why) return notFound(why);
         };
         return if (route == "hex") plain(200, Header.bytesToHex(tx)) else bytes(200, "application/octet-stream", tx);
       };

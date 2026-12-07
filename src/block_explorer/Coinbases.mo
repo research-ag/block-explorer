@@ -220,4 +220,37 @@ module {
     ?committed;
   };
 
+  // The BIP141 witness commitment of a raw witness-stripped coinbase: the
+  // 32 bytes after `6a 24 aa 21 a9 ed` in the last output of that shape
+  // (Core's GetWitnessCommitmentIndex: the highest index wins). Null if no
+  // output has that shape, or if `cb` doesn't parse as `witnessCommitted`
+  // requires. Meaningful only from segwit activation on. Never traps.
+  public func witnessCommitment(cb : Blob) : ?Blob {
+    let n = cb.size();
+    let ?(inputs, s1) = compactSize(cb, 4) else return null;
+    if (inputs != 1) return null;
+    let ?(sigLen, s2) = compactSize(cb, 4 + s1 + 36) else return null;
+    var off = 4 + s1 + 36 + s2 + sigLen + 4;
+    let ?(outputs, s3) = compactSize(cb, off) else return null;
+    off += s3;
+    var at : ?Nat = null;
+    var o = 0;
+    while (o < outputs) {
+      off += 8; // value
+      let ?(scriptLen, s) = compactSize(cb, off) else return null;
+      off += s;
+      if (off + scriptLen > n) return null;
+      if (
+        scriptLen >= 38 and cb[off] == 0x6a and cb[off + 1] == 0x24 and cb[off + 2] == 0xaa and cb[off + 3] == 0x21 and cb[off + 4] == 0xa9 and cb[off + 5] == 0xed
+      ) at := ?(off + 6);
+      off += scriptLen;
+      o += 1;
+    };
+    if (off + 4 != n) return null;
+    switch (at) {
+      case (?p) ?Array.tabulate<Nat8>(32, func(i) = cb[p + i]).toBlob();
+      case null null;
+    };
+  };
+
 };

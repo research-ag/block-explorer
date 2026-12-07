@@ -1,0 +1,978 @@
+// Step 1b of docs/utxo-set-spec.md ("Stage 1 in steps"): the wtxid upload
+// and the raw upload of "Block uploads", with the raw-transaction buffer
+// and the per-block records. The raw upload applies nothing yet: there is
+// no UTXO set. It checks each transaction against its hashes, measures it,
+// and keeps its bytes in the buffer.
+//
+// The state lives beside Chain's (its own top-level `let` in main.mo), so
+// Chain.State's stable type doesn't change. Nothing here writes Chain.
+//
+// Blocks are stored strictly in order, from the start height H0 + 1 on.
+// "Stored" here is what later steps call "applied": the newest stored block
+// is c, the block in progress c + 1. H0 must be at or above segwit
+// activation on mainnet: below it an output shaped like a witness
+// commitment means nothing, and this module would take it for one.
+//
+// The wtxid upload: for each block with a witness commitment, in height
+// order and at most AHEAD blocks above c, the block's wtxids in chunks,
+// verified against the witness root W as the txid upload's txids are against the
+// header's root. The first chunk carries W and the witness reserved value;
+// SHA256d(W ‖ reserved) must be the commitment in the stored coinbase. The
+// wtxids stay on the heap until the raw upload has stored the block.
+//
+// The raw upload: the block's transactions in order, each
+// checked by equality against the hashes already stored for its position.
+// A transaction longer than PIECE bytes comes in fixed pieces, back to
+// front (see Entry).
+//
+// Checks are split as the spec's "Verification in `inspect`" says. The
+// primary check is the one hash `inspect` makes per transaction: the wtxid,
+// or the txid for the coinbase and in blocks without a commitment. A
+// failure rejects the chunk: #err, and nothing changes. The second checks,
+// made by the update alone (the txid, the parse), can fail only for an
+// invalid block: the block is then flagged (`invalid`), and the raw upload stands
+// before it until a reorg replaces it. No trap: it would roll back the flag.
+//
+// Reorgs: nothing is undone in this step. When the newest stored block is
+// no longer canonical, `sync` drops the records down to the fork point. The
+// buffer keeps the displaced blocks' bytes until the ring reaches them.
+
+import Array "mo:core/Array";
+import Blob "mo:core/Blob";
+import List "mo:core/List";
+import Map "mo:core/Map";
+import Nat "mo:core/Nat";
+import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
+import Nat8 "mo:core/Nat8";
+import Region "mo:core/Region";
+import Result "mo:core/Result";
+import Runtime "mo:core/Runtime";
+import VarArray "mo:core/VarArray";
+
+import Sha256 "mo:sha2/Sha256";
+
+import Bitcoin "mo:merkle/Bitcoin";
+import Chunks "mo:merkle/Chunks";
+
+import Tx "mo:btc/Tx";
+
+import Chain "Chain";
+import Coinbases "Coinbases";
+import HeaderValue "HeaderValue";
+
+module {
+
+  // ---------------------------------------------------------------------
+  // Constants.
+  // ---------------------------------------------------------------------
+
+  // The piece size for transactions longer than one message: 1 MiB, a
+  // multiple of 64, so every piece starts on a SHA-256 block boundary.
+  public let PIECE : Nat = 1_048_576;
+
+  // How far the wtxid upload may run ahead of the newest stored block.
+  public let AHEAD : Nat = 6;
+
+  // The raw-transaction buffer: a ring of 512 MiB.
+  public let RING_BYTES : Nat64 = 536_870_912;
+
+  // The per-block record (spec "Per-block record"): 122 bytes, little-endian.
+  public let RECORD_BYTES : Nat = 122;
+
+  // inspect's budget, and its cost model from step 1a's calibration: 0.42M
+  // per message, about 133.5 per byte (hashing and decoding), about 21K per
+  // entry (its digest). A chunk over the estimate is rejected, by inspect
+  // and the update alike, so the uploader sizes chunks with the same
+  // formula (`chunkCost`).
+  public let INSPECT_LIMIT : Nat = 190_000_000;
+  let COST_BASE : Nat = 420_000;
+  let COST_PER_BYTE : Nat = 134;
+  let COST_PER_ENTRY : Nat = 21_000;
+
+  // The deepest wtxid tree, as Chain's txid verifier: 2^20 leaves.
+  let MAX_DEPTH : Nat = 20;
+
+  let PAGE : Nat64 = 65_536;
+  let ZERO32 : Blob = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00";
+
+  // ---------------------------------------------------------------------
+  // Types.
+  // ---------------------------------------------------------------------
+
+  // One entry of a raw chunk (spec "Interleaving"). A transaction of at most
+  // PIECE bytes is always #whole, and so is the coinbase. A longer one, of
+  // L bytes, is cut into n = ceil(L / PIECE) pieces by L alone: piece k is
+  // bytes [k * PIECE, min((k + 1) * PIECE, L)). Piece n - 1 is the #tail,
+  // piece 0 the #head, the others #middle pieces. They come back to front:
+  //   - the tail, with the SHA-256 midstate before it and L, as a chunk's
+  //     last entry; it is checked against the wtxid;
+  //   - each middle piece, with the midstate before it, alone in its call;
+  //     it must arrive at the midstate already trusted;
+  //   - the head, as a chunk's first entry, hashed from the initial value.
+  // A midstate is the 8 state words, big-endian: 32 bytes.
+  public type Entry = {
+    #whole : Blob;
+    #tail : { bytes : Blob; midstate : Blob; length : Nat };
+    #middle : { bytes : Blob; midstate : Blob };
+    #head : Blob;
+  };
+
+  // A block's wtxids, from the wtxid upload. Dropped once the raw upload
+  // has stored the block, or once the block isn't canonical.
+  type Wtxids = {
+    height : Nat;
+    w : Blob; // witness root, internal order
+    reserved : Blob; // witness reserved value
+    txCount : Nat;
+    wtxids : List.List<Blob>; // complete when it has txCount
+  };
+
+  // A block's bytes in the ring: its header and transaction count, then
+  // its transactions, as in a serialized block. Positions are absolute
+  // (bytes written since the ring was created); the ring offset is the
+  // position mod RING_BYTES.
+  type BufEntry = {
+    start : Nat64;
+    // offsets[i]: where transaction i starts, from `start`. offsets[0] is
+    // the length of the header and the count; offsets[i + 1] is set once
+    // transaction i's length is known.
+    offsets : [var Nat32];
+    var complete : Nat; // transactions [0, complete) are in the ring
+  };
+
+  // A transaction longer than PIECE, between its tail and its head.
+  type Big = {
+    length : Nat;
+    next : Nat; // the next piece expected, back to front; 0 is the head
+    trusted : Blob; // the midstate before piece `next + 1`
+    locktime : Blob; // the tail's last 4 bytes
+    slot : Nat64; // absolute position of the transaction's first byte
+  };
+
+  // The block in progress, c + 1.
+  type Progress = {
+    hash : Blob;
+    height : Nat;
+    firstTx : Nat; // the index of its coinbase in the txid trie
+    txCount : Nat;
+    committed : Bool; // the coinbase has a witness commitment
+    w : Blob;
+    reserved : Blob;
+    entry : BufEntry;
+    var pos : Nat; // the next transaction expected
+    var big : ?Big;
+    var size : Nat; // sums over the transactions so far
+    var stripped : Nat;
+    var inputs : Nat; // the coinbase's input isn't counted
+    var outputs : Nat;
+  };
+
+  public type State = {
+    startHeight : Nat; // H0: records start at H0 + 1
+    // The newest stored block c: hash and height. Null until the header
+    // chain reaches H0; the block at H0 is fixed then.
+    var newest : ?(Blob, Nat);
+    var progress : ?Progress;
+    var invalid : ?Blob; // a block that failed a second check
+    var halted : Bool; // a reorg went below H0
+    // The wtxid upload.
+    wtxids : Map.Map<Blob, Wtxids>; // by block hash
+    verifier : Chunks.Verifier;
+    var w2 : ?Blob; // the block whose wtxid upload is under way
+    // The raw-transaction buffer.
+    ringBytes : Nat64; // RING_BYTES; smaller in tests
+    ring : Region.Region;
+    var head : Nat64; // absolute position of the next byte
+    entries : Map.Map<Blob, BufEntry>; // by block hash
+    // The per-block records: record i is height H0 + 1 + i.
+    records : Region.Region;
+    var recordCount : Nat;
+  };
+
+  public func newState(startHeight : Nat) : State = newStateWithRing(startHeight, RING_BYTES);
+
+  // For tests: a ring of `ringBytes`, at least the largest block.
+  public func newStateWithRing(startHeight : Nat, ringBytes : Nat64) : State = {
+    startHeight;
+    var newest = null;
+    var progress = null;
+    var invalid = null;
+    var halted = false;
+    wtxids = Map.empty<Blob, Wtxids>();
+    verifier = Bitcoin.verifier(MAX_DEPTH);
+    var w2 = null;
+    ringBytes;
+    ring = Region.new();
+    var head = 0;
+    entries = Map.empty<Blob, BufEntry>();
+    records = Region.new();
+    var recordCount = 0;
+  };
+
+  // Where a wtxid chunk starts: the first chunk carries W and the reserved
+  // value, every later one its offset (> 0).
+  public type WtxidStart = { #first : { w : Blob; reserved : Blob }; #offset : Nat };
+
+  public type WtxidOk = { height : Nat; offset : Nat; complete : Bool };
+
+  public type RawOk = {
+    height : Nat;
+    pos : Nat; // the next transaction expected (the count once complete)
+    piece : ?Nat; // the next piece of transaction `pos`, if it's split
+    complete : Bool;
+  };
+
+  // What the uploaders should send next (spec "What's expected next").
+  // #start: the header chain hasn't reached the start height yet.
+  public type WtxidsNext = {
+    #wtxids : { hash : Blob; offset : Nat };
+    #waiting : { reason : { #start; #txids; #coinbase; #ahead } };
+    #halted;
+  };
+  public type RawNext = {
+    #raw : { hash : Blob; pos : Nat; piece : ?Nat };
+    #waiting : { reason : { #start; #txids; #coinbase; #wtxids } };
+    #invalidBlock : { hash : Blob };
+    #halted;
+  };
+  public type Expected = { wtxids : WtxidsNext; raw : RawNext };
+
+  public type Status = {
+    start_height : Nat;
+    newest : ?{ hash : Blob; height : Nat };
+    in_progress : ?{ hash : Blob; height : Nat; pos : Nat; piece : ?Nat; tx_count : Nat };
+    invalid_block : ?Blob;
+    halted : Bool;
+    records : Nat;
+    ring_position : Nat64;
+    buffered_blocks : Nat;
+    wtxid_blocks : Nat;
+  };
+
+  // A per-block record, decoded.
+  public type Record = {
+    size : Nat;
+    strippedSize : Nat;
+    weight : Nat;
+    fees : Nat; // zero until the set exists (step 1d)
+    w : Blob;
+    reserved : Blob;
+    outputsTotal : Nat; // cumulative from H0 + 1
+    inputsTotal : Nat;
+  };
+
+  // ---------------------------------------------------------------------
+  // Small helpers.
+  // ---------------------------------------------------------------------
+
+  func dsha(d : Sha256.Digest, b : Blob) : Blob {
+    d.reset();
+    d.writeBlob(b);
+    d.sumDouble();
+  };
+
+  // The parts, copied into one Blob.
+  func join(parts : [Blob]) : Blob {
+    var n = 0;
+    for (p in parts.values()) n += p.size();
+    let out = VarArray.repeat<Nat8>(0, n);
+    var j = 0;
+    for (p in parts.values()) for (byte in p.values()) { out[j] := byte; j += 1 };
+    out.toBlob();
+  };
+
+  func slice(b : Blob, from : Nat, len : Nat) : Blob = Array.tabulate<Nat8>(len, func(i) = b[from + i]).toBlob();
+
+  // The midstate as 32 bytes: the 8 state words, big-endian.
+  public func midstateOf(d : Sha256.Digest) : Blob {
+    Array.tabulate<Nat8>(
+      32,
+      func(i) = ((d.state[i / 4] >> (24 - 8 * (i % 4) : Nat).toNat32()) & 0xff).toNat().toNat8(),
+    ).toBlob();
+  };
+
+  func word(b : Blob, at : Nat) : Nat32 {
+    (b[at].toNat().toNat32() << 24) | (b[at + 1].toNat().toNat32() << 16) | (b[at + 2].toNat().toNat32() << 8) | b[at + 3].toNat().toNat32();
+  };
+
+  // Reset `d` to go on with a message from `midstate`, after `bytesDone`
+  // bytes (a multiple of 64). sha2's Digest is a plain record: the state
+  // words and the block counter are set directly, as step 1a's
+  // calibration does.
+  public func resume(d : Sha256.Digest, midstate : Blob, bytesDone : Nat) {
+    d.reset();
+    var i = 0;
+    while (i < 8) { d.state[i] := word(midstate, 4 * i); i += 1 };
+    d.buffer.i_block := (bytesDone / 64).toNat64();
+  };
+
+  func entryBytes(e : Entry) : Nat = switch e {
+    case (#whole b) b.size();
+    case (#head b) b.size();
+    case (#middle m) m.bytes.size() + 32;
+    case (#tail t) t.bytes.size() + 32;
+  };
+
+  // The estimated cost of a raw chunk in inspect (see INSPECT_LIMIT).
+  public func chunkCost(entries : [Entry]) : Nat {
+    var c = COST_BASE;
+    for (e in entries.values()) c += COST_PER_BYTE * entryBytes(e) + COST_PER_ENTRY;
+    c;
+  };
+
+  func pieceCount(length : Nat) : Nat = (length + PIECE - 1 : Nat) / PIECE;
+
+  func txidAt(chain : Chain.State, index : Nat) : Blob = switch (chain.txidAtIndex(index)) {
+    case (?t) t;
+    case null Runtime.trap("RawBlocks: no txid at index " # index.toText());
+  };
+
+  func isCanonical(chain : Chain.State, hash : Blob) : Bool = switch (chain.byHashInternal(hash)) {
+    case (?b) b.isCanonical;
+    case null false;
+  };
+
+  // The witness commitment of the stored coinbase at `height`.
+  func commitmentAt(chain : Chain.State, height : Nat) : { #missing; #none; #some : Blob } {
+    switch (chain.getCanonicalCoinbase(height)) {
+      case null #missing;
+      case (?cb) switch (Coinbases.witnessCommitment(cb)) {
+        case (?c) #some(c);
+        case null #none;
+      };
+    };
+  };
+
+  func wtxidsComplete(w : Wtxids) : Bool = w.wtxids.size() == w.txCount;
+
+  func nextPiece(big : ?Big) : ?Nat = switch big {
+    case (?g) ?g.next;
+    case null null;
+  };
+
+  // ---------------------------------------------------------------------
+  // The ring.
+  // ---------------------------------------------------------------------
+
+  // Grow the ring's Region to cover ring offsets below `end`.
+  func ensureRing(self : State, end : Nat64) {
+    let want = (end + PAGE - 1) / PAGE;
+    let have = self.ring.size();
+    if (want > have and self.ring.grow(want - have) == 0xffff_ffff_ffff_ffff) {
+      Runtime.trap("RawBlocks: the ring's Region can't grow");
+    };
+  };
+
+  // Write `b` at absolute position `at`, wrapping at the ring's end.
+  func ringWrite(self : State, at : Nat64, b : Blob) {
+    let n = b.size().toNat64();
+    if (n == 0) return;
+    let off = at % self.ringBytes;
+    if (off + n <= self.ringBytes) {
+      ensureRing(self, off + n);
+      self.ring.storeBlob(off, b);
+    } else {
+      let first = self.ringBytes - off;
+      ensureRing(self, self.ringBytes);
+      self.ring.storeBlob(off, slice(b, 0, first.toNat()));
+      self.ring.storeBlob(0, slice(b, first.toNat(), (n - first).toNat()));
+    };
+  };
+
+  func ringRead(self : State, at : Nat64, len : Nat) : Blob {
+    let n = len.toNat64();
+    let off = at % self.ringBytes;
+    if (off + n <= self.ringBytes) return self.ring.loadBlob(off, len);
+    let first = self.ringBytes - off;
+    join([self.ring.loadBlob(off, first.toNat()), self.ring.loadBlob(0, (n - first).toNat())]);
+  };
+
+  // Whether the byte at absolute position `at` is still in the ring.
+  func inRing(self : State, at : Nat64) : Bool = at + self.ringBytes >= self.head;
+
+  // Drop the entries of blocks the ring has begun to overwrite.
+  func evict(self : State) {
+    if (self.head <= self.ringBytes) return;
+    let gone = List.empty<Blob>();
+    for ((h, e) in self.entries.entries()) if (not inRing(self, e.start)) gone.add(h);
+    for (h in gone.values()) self.entries.remove(Blob.compare, h);
+  };
+
+  // ---------------------------------------------------------------------
+  // The per-block records.
+  // ---------------------------------------------------------------------
+  //
+  // Layout (spec "Per-block record"): size 4, stripped size 4, weight 4,
+  // fees 8, fee-rate statistics 28 (zero until step 1d), W 32, reserved
+  // value 32, outputs and inputs so far 5 each.
+
+  func writeLE(buf : [var Nat8], at : Nat, n : Nat, k : Nat) {
+    var x = n;
+    var i = 0;
+    while (i < k) { buf[at + i] := (x % 256).toNat8(); x /= 256; i += 1 };
+  };
+
+  func readLE(b : Blob, at : Nat, k : Nat) : Nat {
+    var x = 0;
+    var i = k;
+    while (i > 0) { i -= 1; x := x * 256 + b[at + i].toNat() };
+    x;
+  };
+
+  func encodeRecord(r : Record) : Blob {
+    let buf = VarArray.repeat<Nat8>(0, RECORD_BYTES);
+    writeLE(buf, 0, r.size, 4);
+    writeLE(buf, 4, r.strippedSize, 4);
+    writeLE(buf, 8, r.weight, 4);
+    writeLE(buf, 12, r.fees, 8);
+    var i = 0;
+    while (i < 32) { buf[48 + i] := r.w[i]; buf[80 + i] := r.reserved[i]; i += 1 };
+    writeLE(buf, 112, r.outputsTotal, 5);
+    writeLE(buf, 117, r.inputsTotal, 5);
+    buf.toBlob();
+  };
+
+  func decodeRecord(b : Blob) : Record = {
+    size = readLE(b, 0, 4);
+    strippedSize = readLE(b, 4, 4);
+    weight = readLE(b, 8, 4);
+    fees = readLE(b, 12, 8);
+    w = slice(b, 48, 32);
+    reserved = slice(b, 80, 32);
+    outputsTotal = readLE(b, 112, 5);
+    inputsTotal = readLE(b, 117, 5);
+  };
+
+  func loadRecord(self : State, i : Nat) : Record = decodeRecord(self.records.loadBlob((i * RECORD_BYTES).toNat64(), RECORD_BYTES));
+
+  func appendRecord(self : State, r : Record) {
+    let off = (self.recordCount * RECORD_BYTES).toNat64();
+    let want = (off + RECORD_BYTES.toNat64() + PAGE - 1) / PAGE;
+    let have = self.records.size();
+    if (want > have and self.records.grow(want - have) == 0xffff_ffff_ffff_ffff) {
+      Runtime.trap("RawBlocks: the records' Region can't grow");
+    };
+    self.records.storeBlob(off, encodeRecord(r));
+    self.recordCount += 1;
+  };
+
+  // The record of the stored block at `height`, if any. After `sync`, the
+  // stored blocks are the canonical ones from H0 + 1 to c.
+  public func recordAt(self : State, height : Nat) : ?Record {
+    if (height <= self.startHeight) return null;
+    let i = height - self.startHeight - 1 : Nat;
+    if (i >= self.recordCount) return null;
+    ?loadRecord(self, i);
+  };
+
+  // ---------------------------------------------------------------------
+  // Reorgs.
+  // ---------------------------------------------------------------------
+
+  // Bring the state in line with the header chain; every entry point calls
+  // it first, queries too (what it changes there is discarded). Fixes the
+  // block at H0 once the chain has one. When the newest stored block is no
+  // longer canonical, drops the records down to the fork point (below H0 it
+  // halts). Drops the block in progress, the invalid flag and the wtxid-upload
+  // state of blocks that are no longer canonical or are stored already.
+  public func sync(self : State, chain : Chain.State) {
+    if (self.halted) return;
+    let (hash, _) = switch (self.newest) {
+      case (?n) n;
+      case null {
+        switch (chain.canonicalAt(self.startHeight)) {
+          case (?b) self.newest := ?(b.hash, b.height);
+          case null {};
+        };
+        return;
+      };
+    };
+    if (not isCanonical(chain, hash)) {
+      // Back to the fork point, through the stored headers.
+      var cur = hash;
+      label walk loop {
+        let b = switch (chain.byHashInternal(cur)) {
+          case (?b) b;
+          case null { self.halted := true; return };
+        };
+        if (b.isCanonical) {
+          if (b.height < self.startHeight) { self.halted := true; return };
+          self.newest := ?(b.hash, b.height);
+          self.recordCount := b.height - self.startHeight;
+          break walk;
+        };
+        cur := b.prevHash;
+      };
+    };
+    let c = switch (self.newest) { case (?(_, h)) h; case null return };
+    switch (self.progress) {
+      case (?p) if (p.height != c + 1 or not isCanonical(chain, p.hash)) self.progress := null;
+      case null {};
+    };
+    switch (self.invalid) {
+      case (?h) if (not isCanonical(chain, h)) self.invalid := null;
+      case null {};
+    };
+    let stale = List.empty<Blob>();
+    for ((h, w) in self.wtxids.entries()) {
+      if (w.height <= c or not isCanonical(chain, h)) stale.add(h);
+    };
+    for (h in stale.values()) {
+      self.wtxids.remove(Blob.compare, h);
+      if (self.w2 == ?h) self.w2 := null;
+    };
+  };
+
+  // ---------------------------------------------------------------------
+  // What's expected next. Call after `sync`.
+  // ---------------------------------------------------------------------
+
+  func wtxidsNext(self : State, chain : Chain.State) : WtxidsNext {
+    if (self.halted) return #halted;
+    let c = switch (self.newest) { case (?(_, h)) h; case null return #waiting { reason = #start } };
+    var h = c + 1;
+    while (h <= c + AHEAD) {
+      if (h >= chain.bodiesHeight()) return #waiting { reason = #txids };
+      let b = switch (chain.canonicalAt(h)) { case (?b) b; case null return #waiting { reason = #txids } };
+      switch (commitmentAt(chain, h)) {
+        case (#missing) return #waiting { reason = #coinbase };
+        case (#none) {};
+        case (#some _) switch (self.wtxids.get(Blob.compare, b.hash)) {
+          case (?w) if (not wtxidsComplete(w)) return #wtxids { hash = b.hash; offset = w.wtxids.size() };
+          case null return #wtxids { hash = b.hash; offset = 0 };
+        };
+      };
+      h += 1;
+    };
+    #waiting { reason = #ahead };
+  };
+
+  func rawNext(self : State, chain : Chain.State) : RawNext {
+    if (self.halted) return #halted;
+    switch (self.invalid) { case (?h) return #invalidBlock { hash = h }; case null {} };
+    switch (self.progress) {
+      case (?p) return #raw { hash = p.hash; pos = p.pos; piece = nextPiece(p.big) };
+      case null {};
+    };
+    let c = switch (self.newest) { case (?(_, h)) h; case null return #waiting { reason = #start } };
+    if (c + 1 >= chain.bodiesHeight()) return #waiting { reason = #txids };
+    let b = switch (chain.canonicalAt(c + 1)) { case (?b) b; case null return #waiting { reason = #txids } };
+    switch (commitmentAt(chain, c + 1)) {
+      case (#missing) #waiting { reason = #coinbase };
+      case (#none) #raw { hash = b.hash; pos = 0; piece = null };
+      case (#some _) switch (self.wtxids.get(Blob.compare, b.hash)) {
+        case (?w) if (wtxidsComplete(w)) #raw { hash = b.hash; pos = 0; piece = null } else #waiting { reason = #wtxids };
+        case null #waiting { reason = #wtxids };
+      };
+    };
+  };
+
+  public func expected(self : State, chain : Chain.State) : Expected {
+    sync(self, chain);
+    { wtxids = wtxidsNext(self, chain); raw = rawNext(self, chain) };
+  };
+
+  public func status(self : State, chain : Chain.State) : Status {
+    sync(self, chain);
+    {
+      start_height = self.startHeight;
+      newest = switch (self.newest) { case (?(h, n)) ?{ hash = h; height = n }; case null null };
+      in_progress = switch (self.progress) {
+        case (?p) ?{ hash = p.hash; height = p.height; pos = p.pos; piece = nextPiece(p.big); tx_count = p.txCount };
+        case null null;
+      };
+      invalid_block = self.invalid;
+      halted = self.halted;
+      records = self.recordCount;
+      ring_position = self.head;
+      buffered_blocks = self.entries.size();
+      wtxid_blocks = self.wtxids.size();
+    };
+  };
+
+  // ---------------------------------------------------------------------
+  // The wtxid upload.
+  // ---------------------------------------------------------------------
+
+  // Accept the next wtxid chunk of the block the wtxid upload expects. `proof` is
+  // the proof for the leaves after the chunk, as for the txid upload's
+  // push_body_chunk: empty exactly for the last chunk. A chunk that fails a
+  // check before the verification returns #err and changes nothing. One
+  // that the verifier rejects traps when `full` (the verifier keeps no
+  // backup, so the trap is what keeps the upload as it was), and returns
+  // #err in inspect (`full` false), whose changes are discarded anyway.
+  public func pushWtxids(
+    self : State,
+    chain : Chain.State,
+    d : Sha256.Digest,
+    hash : Blob,
+    start : WtxidStart,
+    wtxids : [Blob],
+    proof : [Blob],
+    full : Bool,
+  ) : Result.Result<WtxidOk, Text> {
+    sync(self, chain);
+    if (wtxids.size() == 0) return #err("empty chunk");
+    let (expHash, offset) = switch (wtxidsNext(self, chain)) {
+      case (#wtxids x) (x.hash, x.offset);
+      case (#waiting { reason }) return #err("the wtxid upload is waiting: " # debug_show reason);
+      case (#halted) return #err("halted: a reorg went below the start height");
+    };
+    if (hash != expHash) return #err("the wtxid upload expects another block");
+    let b = switch (chain.byHashInternal(hash)) { case (?b) b; case null return #err("unknown block") };
+    let txCount = switch (chain.txCountAt(b.height)) { case (?n) n; case null return #err("txids not complete") };
+    if (offset + wtxids.size() > txCount) return #err("more wtxids than the block has transactions (" # txCount.toText() # ")");
+    let last = offset + wtxids.size() == txCount;
+    if (last != (proof.size() == 0)) return #err("the proof must be empty exactly for the last chunk");
+    let entry : Wtxids = switch (start, self.wtxids.get(Blob.compare, hash)) {
+      case (#offset o, ?w) {
+        if (o != offset) return #err("offset " # o.toText() # ", expected " # offset.toText());
+        w;
+      };
+      case (#first f, null) {
+        if (f.w.size() != 32 or f.reserved.size() != 32) return #err("W and the reserved value are 32 bytes each");
+        let commitment = switch (commitmentAt(chain, b.height)) {
+          case (#some c) c;
+          case _ return #err("the block has no witness commitment");
+        };
+        d.reset();
+        d.writeBlob(f.w);
+        d.writeBlob(f.reserved);
+        if (d.sumDouble() != commitment) return #err("SHA256d(W ‖ reserved) isn't the coinbase's commitment");
+        if (wtxids[0] != ZERO32) return #err("the first wtxid, the coinbase's, must be zero");
+        self.verifier.reset(f.w);
+        let w : Wtxids = { height = b.height; w = f.w; reserved = f.reserved; txCount; wtxids = List.empty<Blob>() };
+        self.wtxids.add(Blob.compare, hash, w);
+        self.w2 := ?hash;
+        w;
+      };
+      case (#first _, ?_) return #err("the first chunk is in already: send offset " # offset.toText());
+      case (#offset _, null) return #err("the first chunk carries W and the reserved value");
+    };
+    if (self.w2 != ?hash) return #err("no wtxid upload under way for this block");
+    if (not self.verifier.advance(wtxids, proof)) {
+      let why = "push_wtxids: chunk rejected: " # debug_show self.verifier.rejection();
+      if (full) Runtime.trap(why) else return #err(why);
+    };
+    for (t in wtxids.values()) entry.wtxids.add(t);
+    if (last) self.w2 := null;
+    #ok({ height = b.height; offset = entry.wtxids.size(); complete = last });
+  };
+
+  // ---------------------------------------------------------------------
+  // The raw upload.
+  // ---------------------------------------------------------------------
+
+  // The block at c + 1, with nothing of it uploaded yet. Its buffer entry
+  // starts at the ring's head, with the header and the transaction count.
+  func begin(self : State, chain : Chain.State, b : Chain.StoredBlock) : Result.Result<Progress, Text> {
+    let txCount = switch (chain.txCountAt(b.height)) { case (?n) n; case null return #err("txids not complete") };
+    let (committed, w, reserved) = switch (commitmentAt(chain, b.height)) {
+      case (#missing) return #err("the coinbase isn't stored yet");
+      case (#none) (false, ZERO32, ZERO32);
+      case (#some _) switch (self.wtxids.get(Blob.compare, b.hash)) {
+        case (?x) if (wtxidsComplete(x)) (true, x.w, x.reserved) else return #err("wtxids not complete");
+        case null return #err("wtxids not complete");
+      };
+    };
+    let offsets = VarArray.repeat<Nat32>(0, txCount + 1);
+    offsets[0] := (80 + Tx.compactSizeBytes(txCount).size()).toNat32();
+    #ok {
+      hash = b.hash;
+      height = b.height;
+      firstTx = HeaderValue.firstTxIndexOf(b.value);
+      txCount;
+      committed;
+      w;
+      reserved;
+      entry = { start = self.head; offsets; var complete = 0 };
+      var pos = 0;
+      var big = null;
+      var size = 0;
+      var stripped = 0;
+      var inputs = 0;
+      var outputs = 0;
+    };
+  };
+
+  // Whether the coinbase's bytes outside its stripped form are exactly the
+  // marker and flag `00 01` and the witness `01 20 ‖ reserved` (spec: the
+  // coinbase's witness is checked byte for byte), given where its outputs
+  // end.
+  func coinbaseWitnessOk(raw : Blob, outputsEnd : Nat, reserved : Blob) : Bool {
+    if (raw.size() != outputsEnd + 34 + 4) return false;
+    if (raw[4] != 0x00 or raw[5] != 0x01) return false;
+    if (raw[outputsEnd] != 0x01 or raw[outputsEnd + 1] != 0x20) return false;
+    var i = 0;
+    while (i < 32) { if (raw[outputsEnd + 2 + i] != reserved[i]) return false; i += 1 };
+    true;
+  };
+
+  // The txid of a transaction whose serialization without witness is the
+  // given ranges of `raw`, then `locktime` if given.
+  func strippedTxid(d : Sha256.Digest, raw : Blob, ranges : [(Nat, Nat)], locktime : ?Blob) : Blob {
+    d.reset();
+    for ((s, e) in ranges.values()) d.writeAccessor(func(i) = raw[i], s, e - s : Nat);
+    switch (locktime) { case (?l) d.writeBlob(l); case null {} };
+    d.sumDouble();
+  };
+
+  // Accept the next raw chunk of the block the raw upload expects, from
+  // transaction `pos` (see Entry for the forms and their order). `full` is
+  // false in inspect: the primary checks only, no parse, no write.
+  //
+  // Nothing changes until every entry has passed its primary check; a chunk
+  // that fails one returns #err. A failed second check (`full` only) flags
+  // the block as invalid, changes nothing else, and returns #err.
+  public func pushRaw(
+    self : State,
+    chain : Chain.State,
+    d : Sha256.Digest,
+    hash : Blob,
+    pos : Nat,
+    entries : [Entry],
+    full : Bool,
+  ) : Result.Result<RawOk, Text> {
+    sync(self, chain);
+    if (entries.size() == 0) return #err("empty chunk");
+    let cost = chunkCost(entries);
+    if (cost > INSPECT_LIMIT) return #err("the chunk's estimated cost " # cost.toText() # " is over " # INSPECT_LIMIT.toText());
+    switch (rawNext(self, chain)) {
+      case (#raw x) if (x.hash != hash) return #err("the raw upload expects another block");
+      case (#waiting { reason }) return #err("the raw upload is waiting: " # debug_show reason);
+      case (#invalidBlock _) return #err("the raw upload stands before a block that failed a check");
+      case (#halted) return #err("halted: a reorg went below the start height");
+    };
+    // `prefix`: the header and the transaction count, for a block not begun.
+    let (p, prefix) : (Progress, ?Blob) = switch (self.progress) {
+      case (?p) (p, null);
+      case null {
+        let b = switch (chain.byHashInternal(hash)) { case (?b) b; case null return #err("unknown block") };
+        switch (begin(self, chain, b)) {
+          case (#ok p) (p, ?join([Chain.rawHeaderOf(b), Tx.compactSizeBytes(p.txCount)]));
+          case (#err e) return #err(e);
+        };
+      };
+    };
+    let fresh = prefix != null;
+    if (pos != p.pos) return #err("pos " # pos.toText() # ", expected " # p.pos.toText());
+
+    let wtxidList : List.List<Blob> = if (p.committed) switch (self.wtxids.get(Blob.compare, hash)) {
+      case (?w) w.wtxids;
+      case null return #err("wtxids missing");
+    } else List.empty<Blob>();
+
+    // The local state, written back once every entry has passed.
+    var i = p.pos;
+    var big = p.big;
+    var head = if (fresh) p.entry.start + p.entry.offsets[0].toNat64() else self.head;
+    var size = p.size;
+    var stripped = p.stripped;
+    var inputs = p.inputs;
+    var outputs = p.outputs;
+    let writes = List.empty<(Nat64, Blob)>();
+    let ends = List.empty<(Nat, Nat64)>(); // (i + 1, where transaction i ends)
+    var invalidWhy : ?Text = null;
+
+    // A second check (`full` only): a failure means an invalid block.
+    func second(ok : Bool, why : Text) { if (not ok and invalidWhy == null) invalidWhy := ?why };
+
+    let last = entries.size() - 1 : Nat;
+    var k = 0;
+    while (k < entries.size() and invalidWhy == null) {
+      if (i >= p.txCount) return #err("more entries than the block has transactions");
+      switch (entries[k], big) {
+        // A middle piece or the head of the split transaction i.
+        case (#middle m, ?g) {
+          if (entries.size() != 1) return #err("a middle piece comes alone");
+          if (g.next == 0) return #err("expected the head, not a middle piece");
+          if (m.bytes.size() != PIECE or m.midstate.size() != 32) return #err("a middle piece is " # PIECE.toText() # " bytes, with a 32-byte midstate");
+          resume(d, m.midstate, g.next * PIECE);
+          d.writeBlob(m.bytes);
+          if (midstateOf(d) != g.trusted) return #err("middle piece " # g.next.toText() # " doesn't arrive at the trusted midstate");
+          writes.add((g.slot + (g.next * PIECE).toNat64(), m.bytes));
+          big := ?{ g with next = g.next - 1 : Nat; trusted = m.midstate };
+        };
+        case (#head h, ?g) {
+          if (k != 0) return #err("a head is a chunk's first entry");
+          if (g.next != 0) return #err("expected piece " # g.next.toText() # ", not the head");
+          if (h.size() != PIECE) return #err("a head is " # PIECE.toText() # " bytes");
+          d.reset();
+          d.writeBlob(h);
+          if (midstateOf(d) != g.trusted) return #err("the head doesn't arrive at the trusted midstate");
+          writes.add((g.slot, h));
+          if (full) switch (Tx.scanHead(h)) {
+            case (#ok s) {
+              // A transaction over PIECE bytes has a witness, and all its
+              // inputs and outputs in the head: its stripped size is at
+              // most 1,000,000 bytes, by the weight limit.
+              second(s.segwit, "transaction " # i.toText() # " is over " # PIECE.toText() # " bytes without a witness");
+              if (s.segwit) second(strippedTxid(d, h, [(0, 4), (6, s.outputsEnd)], ?g.locktime) == txidAt(chain, p.firstTx + i), "the txid of transaction " # i.toText() # " doesn't match");
+              size += g.length;
+              stripped += s.outputsEnd + 2;
+              inputs += s.inputs;
+              outputs += s.outputs;
+            };
+            case (#err why) second(false, "transaction " # i.toText() # " doesn't parse: " # why);
+          };
+          big := null;
+          i += 1;
+        };
+        case (_, ?g) return #err("transaction " # i.toText() # " expects piece " # g.next.toText());
+        case (#middle _, null) return #err("no transaction is split at " # i.toText());
+        case (#head _, null) return #err("no transaction is split at " # i.toText());
+
+        // The start of transaction i: whole, or the tail of a split one.
+        case (#whole raw, null) {
+          if (raw.size() > PIECE) return #err("a transaction over " # PIECE.toText() # " bytes comes in pieces");
+          let isCoinbase = i == 0;
+          if (isCoinbase and p.committed) {
+            // The txid, and the witness byte for byte: its wtxid counts as
+            // zero in the witness tree.
+            let s = switch (Tx.scanHead(raw)) { case (#ok s) s; case (#err why) return #err("the coinbase doesn't parse: " # why) };
+            if (not s.segwit or not coinbaseWitnessOk(raw, s.outputsEnd, p.reserved)) return #err("the coinbase's witness must be the reserved value alone");
+            if (strippedTxid(d, raw, Tx.strippedRanges(true, s.outputsEnd, raw.size()), null) != txidAt(chain, p.firstTx)) return #err("the coinbase's txid doesn't match");
+          } else if (p.committed) {
+            if (dsha(d, raw) != wtxidList.at(i)) return #err("the wtxid of transaction " # i.toText() # " doesn't match");
+          } else {
+            // No commitment: no witness, so the txid is the hash.
+            if (dsha(d, raw) != txidAt(chain, p.firstTx + i)) return #err("the txid of transaction " # i.toText() # " doesn't match");
+          };
+          if (full) switch (Tx.parse(raw)) {
+            case (#ok t) {
+              if (p.committed and not isCoinbase) second(Tx.txid(d, raw, t) == txidAt(chain, p.firstTx + i), "the txid of transaction " # i.toText() # " doesn't match");
+              if (not p.committed) second(not t.segwit, "a witness in a block without a witness commitment");
+              second(isCoinbase == Tx.isCoinbase(t), "transaction " # i.toText() # (if isCoinbase " isn't" else " is") # " a coinbase");
+              size += t.size;
+              stripped += t.strippedSize;
+              if (not isCoinbase) inputs += t.inputs.size();
+              outputs += t.outputs.size();
+            };
+            case (#err why) second(false, "transaction " # i.toText() # " doesn't parse: " # why);
+          };
+          writes.add((head, raw));
+          head += raw.size().toNat64();
+          ends.add((i + 1, head));
+          i += 1;
+        };
+        case (#tail t, null) {
+          if (k != last) return #err("a tail is a chunk's last entry");
+          if (i == 0) return #err("the coinbase comes whole");
+          if (not p.committed) return #err("a transaction over " # PIECE.toText() # " bytes in a block without a witness commitment");
+          if (t.length <= PIECE or t.length > Tx.MAX_SIZE) return #err("a tail's length must be over " # PIECE.toText() # " bytes");
+          let n = pieceCount(t.length);
+          let tailStart = (n - 1 : Nat) * PIECE;
+          if (t.bytes.size() != (t.length - tailStart : Nat) or t.midstate.size() != 32) {
+            return #err("the tail is bytes " # tailStart.toText() # " to " # t.length.toText() # ", with a 32-byte midstate");
+          };
+          if (t.bytes.size() < 4) return #err("the tail is too short for the locktime");
+          resume(d, t.midstate, tailStart);
+          d.writeBlob(t.bytes);
+          if (d.sumDouble() != wtxidList.at(i)) return #err("the tail doesn't hash to the wtxid of transaction " # i.toText());
+          writes.add((head + tailStart.toNat64(), t.bytes));
+          big := ?{
+            length = t.length;
+            next = n - 2 : Nat;
+            trusted = t.midstate;
+            locktime = slice(t.bytes, t.bytes.size() - 4 : Nat, 4);
+            slot = head;
+          };
+          head += t.length.toNat64();
+          ends.add((i + 1, head));
+        };
+      };
+      k += 1;
+    };
+
+    switch (invalidWhy) {
+      case (?why) {
+        self.invalid := ?hash;
+        self.progress := null;
+        return #err("block " # p.height.toText() # " failed a check: " # why);
+      };
+      case null {};
+    };
+    let ok = { height = p.height; pos = i; piece = nextPiece(big); complete = i == p.txCount };
+    if (not full) return #ok(ok);
+
+    // Every entry passed: write back.
+    switch (prefix) {
+      case (?b) {
+        self.progress := ?p;
+        self.entries.add(Blob.compare, hash, p.entry);
+        ringWrite(self, p.entry.start, b);
+      };
+      case null {};
+    };
+    for ((at, b) in writes.values()) ringWrite(self, at, b);
+    for ((j, end) in ends.values()) p.entry.offsets[j] := (end - p.entry.start).toNat32();
+    self.head := head;
+    p.pos := i;
+    p.big := big;
+    p.size := size;
+    p.stripped := stripped;
+    p.inputs := inputs;
+    p.outputs := outputs;
+    p.entry.complete := i;
+    if (i == p.txCount) complete(self, p);
+    evict(self);
+    #ok(ok);
+  };
+
+  // The block is stored: write its record, and move c to it.
+  func complete(self : State, p : Progress) {
+    let header = p.entry.offsets[0].toNat();
+    let (outputsBefore, inputsBefore) = if (self.recordCount == 0) (0, 0) else {
+      let r = loadRecord(self, self.recordCount - 1 : Nat);
+      (r.outputsTotal, r.inputsTotal);
+    };
+    appendRecord(
+      self,
+      {
+        size = header + p.size;
+        strippedSize = header + p.stripped;
+        weight = 3 * (header + p.stripped) + header + p.size;
+        fees = 0;
+        w = p.w;
+        reserved = p.reserved;
+        outputsTotal = outputsBefore + p.outputs;
+        inputsTotal = inputsBefore + p.inputs;
+      },
+    );
+    self.newest := ?(p.hash, p.height);
+    self.progress := null;
+    self.wtxids.remove(Blob.compare, p.hash);
+  };
+
+  // ---------------------------------------------------------------------
+  // Reads, for the routes.
+  // ---------------------------------------------------------------------
+
+  // The raw bytes of transaction `pos` of block `hash`, if they're in the
+  // ring.
+  public func txBytes(self : State, hash : Blob, pos : Nat) : ?Blob {
+    let e = switch (self.entries.get(Blob.compare, hash)) { case (?e) e; case null return null };
+    if (pos >= e.complete) return null;
+    let at = e.start + e.offsets[pos].toNat64();
+    if (not inRing(self, at)) return null;
+    ?ringRead(self, at, (e.offsets[pos + 1] - e.offsets[pos]).toNat());
+  };
+
+  // The serialized block `hash`, if all of it is in the ring.
+  public func blockBytes(self : State, hash : Blob) : ?Blob {
+    let e = switch (self.entries.get(Blob.compare, hash)) { case (?e) e; case null return null };
+    let n = e.offsets.size() - 1 : Nat;
+    if (e.complete < n or not inRing(self, e.start)) return null;
+    ?ringRead(self, e.start, e.offsets[n].toNat());
+  };
+
+  // The full serialization of the stored, witness-stripped coinbase `cb` of
+  // a block with a witness commitment and the reserved value `reserved`:
+  // the marker and flag after the version, the witness before the locktime.
+  public func coinbaseWithWitness(cb : Blob, reserved : Blob) : Blob {
+    let n = cb.size();
+    join([slice(cb, 0, 4), "\00\01", slice(cb, 4, n - 8 : Nat), "\01\20", reserved, slice(cb, n - 4 : Nat, 4)]);
+  };
+
+};
