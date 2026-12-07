@@ -39,7 +39,6 @@
  * can't check a set this size); and the comparison.
  */
 
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -49,6 +48,7 @@ import { IDL } from "@icp-sdk/core/candid";
 import type { Entry } from "../block_explorer.did.js";
 import { type Block, displayHex, equal, parseBlock, rawChunk, strippedBytes, toHex, wtxidChunk } from "./raw-upload.js";
 import { sha256d } from "./chunk-proof.js";
+import { Tree, leafHash } from "./snapshot-tree.js";
 
 const IC_URL = process.env.IC_URL ?? "http://localhost:8001";
 const CANISTER_ID = process.env.CANISTER_ID ?? "";
@@ -99,6 +99,7 @@ interface Harness {
   push_header(raw: Uint8Array): Promise<Res<bigint>>;
   push_body(hash: Uint8Array, txids: Uint8Array[], coinbase: Uint8Array): Promise<Res<bigint>>;
   load_chunk(index: bigint, chunk: Uint8Array, proof: Uint8Array[]): Promise<Res<LoadOk>>;
+  load_check_cost(index: bigint, chunk: Uint8Array, proof: Uint8Array[]): Promise<Res<bigint>>;
   push_wtxids(hash: Uint8Array, start: { first: { w: Uint8Array; reserved: Uint8Array } } | { offset: bigint }, wtxids: Uint8Array[], proof: Uint8Array[]): Promise<Res<unknown>>;
   push_raw(hash: Uint8Array, pos: bigint, entries: Entry[]): Promise<Res<RawOk>>;
   continue_raw(): Promise<Res<RawOk>>;
@@ -159,6 +160,7 @@ const harnessIdl: IDL.InterfaceFactory = ({ IDL }) => {
     push_header: IDL.Func([Bytes], [Res(IDL.Nat)], []),
     push_body: IDL.Func([Bytes, IDL.Vec(Bytes), Bytes], [Res(IDL.Nat)], []),
     load_chunk: IDL.Func([IDL.Nat, Bytes, IDL.Vec(Bytes)], [Res(IDL.Record({ next: IDL.Nat, count: IDL.Nat, coins: IDL.Nat, complete: IDL.Bool }))], []),
+    load_check_cost: IDL.Func([IDL.Nat, Bytes, IDL.Vec(Bytes)], [Res(IDL.Nat)], ["query"]),
     push_wtxids: IDL.Func(
       [Bytes, IDL.Variant({ first: IDL.Record({ w: Bytes, reserved: Bytes }), offset: IDL.Nat }), IDL.Vec(Bytes), IDL.Vec(Bytes)],
       [Res(IDL.Record({ height: IDL.Nat, offset: IDL.Nat, complete: IDL.Bool }))],
@@ -218,43 +220,11 @@ async function rejected(f: () => Promise<unknown>): Promise<boolean> {
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? v.toString() : v instanceof Uint8Array ? toHex(v) : v));
 
 // ---------------------------------------------------------------------------
-// The snapshot tree (RFC 6962), as Snapshot.mo
-// ---------------------------------------------------------------------------
-
-const sha256 = (...parts: Uint8Array[]) => {
-  const h = createHash("sha256");
-  for (const p of parts) h.update(p);
-  return new Uint8Array(h.digest());
-};
-const leafHash = (c: Uint8Array) => sha256(Uint8Array.of(0), c);
-const nodeHash = (l: Uint8Array, r: Uint8Array) => sha256(Uint8Array.of(1), l, r);
-
-function split(n: number): number {
-  let k = 1;
-  while (k * 2 < n) k *= 2;
-  return k;
-}
-
-function treeRoot(leaves: Uint8Array[]): Uint8Array {
-  if (leaves.length === 1) return leaves[0];
-  const k = split(leaves.length);
-  return nodeHash(treeRoot(leaves.slice(0, k)), treeRoot(leaves.slice(k)));
-}
-
-function pathOf(leaves: Uint8Array[], m: number): Uint8Array[] {
-  const n = leaves.length;
-  if (n <= 1) return [];
-  const k = split(n);
-  return m < k
-    ? [...pathOf(leaves.slice(0, k), m), treeRoot(leaves.slice(k))]
-    : [...pathOf(leaves.slice(k), m - k), treeRoot(leaves.slice(0, k))];
-}
-
-// ---------------------------------------------------------------------------
 // Cost fit: least squares
 // ---------------------------------------------------------------------------
 
 function fit(rows: number[][], y: number[]): number[] {
+  if (rows.length === 0) return [];
   const k = rows[0].length;
   const a = Array.from({ length: k }, () => new Array<number>(k + 1).fill(0));
   rows.forEach((r, n) => {
@@ -333,7 +303,8 @@ async function main() {
   const offsets: number[] = index.offsets;
   const chunks = Array.from({ length: index.count }, (_, i) => all.subarray(offsets[i], offsets[i + 1]));
   const leaves = chunks.map(leafHash);
-  const rootHash = treeRoot(leaves);
+  const tree = new Tree(leaves);
+  const rootHash = tree.root();
   check(toHex(rootHash) === index.root, `the chunks hash to the converter's root ${index.root}`);
   await h.pin(rootHash, BigInt(index.count), BigInt(height), root.hash);
   const e0 = await h.expected_next();
@@ -343,13 +314,15 @@ async function main() {
   // Index 1 first, with a chunk and proof that encode even for a snapshot of
   // one chunk.
   const one = chunks.length > 1 ? 1 : 0;
-  check(await rejected(() => h.load_chunk(1n, chunks[one], pathOf(leaves, one))), "chunk 1 before chunk 0 is rejected");
+  check(await rejected(() => h.load_chunk(1n, chunks[one], tree.path(one))), "chunk 1 before chunk 0 is rejected");
   const bad = Uint8Array.from(chunks[0]);
   bad[50] ^= 1;
-  check(await rejected(() => h.load_chunk(0n, bad, pathOf(leaves, 0))), "a chunk with a byte changed is rejected");
+  check(await rejected(() => h.load_chunk(0n, bad, tree.path(0))), "a chunk with a byte changed is rejected");
   const t0 = Date.now();
+  const inspectLoad: number[] = []; // inspect's check, every 10th chunk
   for (let i = 0; i < chunks.length; i += 1) {
-    const ok = must(await h.load_chunk(BigInt(i), chunks[i], pathOf(leaves, i)), `load_chunk ${i}`);
+    if (i % 10 === 0) inspectLoad.push(Number(must(await h.load_check_cost(BigInt(i), chunks[i], tree.path(i)), `load_check_cost ${i}`)));
+    const ok = must(await h.load_chunk(BigInt(i), chunks[i], tree.path(i)), `load_chunk ${i}`);
     if (ok.next !== BigInt(i + 1)) throw new Error(`load_chunk ${i}: next ${ok.next}`);
     if (i % 25 === 0 || ok.complete) console.log(`  chunk ${i}: ${ok.coins} coins${ok.complete ? ", complete" : ""}`);
   }
@@ -441,7 +414,7 @@ async function main() {
   const af = fit(apply.map((c) => [num(c.inputs), num(c.outputs), num(c.bytes), 1]), apply.map((c) => num(c.instructions)));
   const max = (cs: Cost[]) => cs.reduce((m, c) => Math.max(m, num(c.instructions)), 0);
   const result = {
-    load: { calls: load.length, maxInstructions: max(load), perCoin: lf[0], perByte: lf[1], base: lf[2] },
+    load: { calls: load.length, maxInstructions: max(load), perCoin: lf[0], perByte: lf[1], base: lf[2], inspectMax: Math.max(0, ...inspectLoad) },
     apply: { calls: apply.length, maxInstructions: max(apply), perInput: af[0], perOutput: af[1], perByte: af[2], base: af[3] },
     status: s1,
   };

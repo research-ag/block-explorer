@@ -118,6 +118,14 @@ actor SetHarness {
     r;
   };
 
+  // What inspect's check of load_chunk takes, in instructions (the same
+  // check, `full` false, in a query): it must stay under inspect's 200M.
+  public query func load_check_cost(index : Nat, chunk : Blob, proof : [Blob]) : async Result.Result<Nat, Text> {
+    let r = theEngine().loadChunk(chain, sha, index, chunk, proof, false);
+    let n = now();
+    r.mapOk(func(_) = n);
+  };
+
   public func push_wtxids(
     block_hash_internal : Blob,
     start : RawBlocks.WtxidStart,
@@ -224,6 +232,7 @@ actor SetHarness {
       #expected_next : () -> ();
       #fill_placeholders : () -> (Nat, Nat);
       #init_root : () -> (Blob, Nat);
+      #load_check_cost : () -> (Nat, Blob, [Blob]);
       #load_chunk : () -> (Nat, Blob, [Blob]);
       #pin : () -> (Blob, Nat, Nat, Blob);
       #push_body : () -> (Blob, [Blob], Blob);
