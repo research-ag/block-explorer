@@ -6,18 +6,31 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `eaffb5abb34c426ea70c2eec979d40cd4b164239` (`eaffb5a`, `main`, squash of PR #21) |
-| date | 2026-12-07, 09:10 UTC |
-| canister upgraded | block_explorer only (header_fetcher and frontend unchanged) |
-| module hash | `0x9a15e0a173fd5641248a07272cabbf385589e01af387a3a92a193ed63f3c0b7c` |
+| commit | `382495f4f3f985e3ccdadc3b04f21d0af36a432d` (`382495f`, `main`, squash of PR #24, on top of #25 and #26) |
+| date | 2026-12-07, 09:58 UTC |
+| canister upgraded | block_explorer (stopped 09:58:20, started 09:58:26); frontend assets synced (state hash `b8844548…7f11`); header_fetcher unchanged |
+| module hash | `0x89e5f9446244a228115abb8fa4be5fa916cd66cb8f2141a7ca25b75bf6b6faef` |
 | moc | 2.2.4 (core 2.7.0, sha2 0.4.0, merkle `74fe77f`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
-| snapshot before the upgrade | `00000000000000020000000000c0c6a50101` (65.4 GiB, 09:10:10 UTC; the canister was stopped from 09:10:07 to 09:10:27) |
+| snapshot before the upgrade | none taken; the newest is still `00000000000000020000000000c0c6a50101` (65.4 GiB, 09:10:10 UTC, before the step 1b deploy `eaffb5a`) |
 
-> Stable layout **changed** from the previous deploy (`e1f9ed4`, module hash
+> Stable layout **changed** from the previous deploy (`eaffb5a`, module
+> hash `0x9a15e0a1…0b7c`): the stable `cyclesPerCall` was dropped, with
+> `import_next` (#25: block_explorer makes no outgoing calls). A one-off
+> migration (`Migration.mo`, removed since) consumed it; it was still the
+> default 10,000,000,000. `block_explorer.most` is this build's and lists
+> the migration input (`in var cyclesPerCall : Nat`); the build without the
+> migration is stable-compatible with it. Nothing else in the stable layout
+> changed. #24 (packages/esplora) left every Esplora answer the same: 140
+> answers fetched before and after the upgrade matched byte for byte. #25
+> added `BlockInfo.witness` (W and the witness reserved value, from the raw
+> records, from 979,140 on).
+>
+> Before that, `eaffb5a`'s stable layout **changed** from the deploy before
+> it (`e1f9ed4`, module hash
 > `0x01065c80…2f78`): step 1b of `docs/utxo-set-spec.md` adds
 > `stable raw : RawBlocks.State`, the state of the wtxid and raw uploads
 > (the raw buffer, the per-block records, the block in progress). Its

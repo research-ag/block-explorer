@@ -1,4 +1,4 @@
-// Version: 1.0.0
+// Version: 3.0.0
 type Big__597455761 =
   {length : Nat; locktime : Blob; next : Nat; slot : Nat64; trusted : Blob};
 type BlobEnum__494823798 = BlobEnumeration__57647759;
@@ -167,7 +167,7 @@ type Wtxids__163923539 =
     w : Blob;
     wtxids : List__837846721<Blob>
   };
-actor {
+actor ({
   stable chain :
     {
       var bodiesNextHeight : Nat;
@@ -186,7 +186,7 @@ actor {
       uploaders : Uploaders__952700464;
       var workMemo : WorkMemo__1019139925
     };
-  stable var cyclesPerCall : Nat;
+  in var cyclesPerCall : Nat;
   stable raw :
     {
       entries : Map__175655829<Blob, BufEntry__315061345>;
@@ -204,4 +204,40 @@ actor {
       var w2 : ?Blob;
       wtxids : Map__175655829<Blob, Wtxids__163923539>
     }
-};
+}, {
+  stable chain :
+    {
+      var bodiesNextHeight : Nat;
+      var bodyChunks : ?BodyChunks__525190424;
+      chunkVerifier : Verifier__864857947;
+      var coinbaseBackfillCursor : Nat;
+      coinbasesRegion : Store__98599885;
+      var coinbasesRegionSize : Nat64;
+      forks : ForkStore__323451345<ForkBlock__550065393>;
+      headerTrie : Enumeration__286404848;
+      var initialized : Bool;
+      var recentTimes : [Nat32];
+      reorgLog : List__837846721<ReorgEvent__808211227>;
+      var tipWork : Nat;
+      txTrie : Enumeration__286404848;
+      uploaders : Uploaders__952700464;
+      var workMemo : WorkMemo__1019139925
+    };
+  stable raw :
+    {
+      entries : Map__175655829<Blob, BufEntry__315061345>;
+      var halted : Bool;
+      var head : Nat64;
+      var invalid : ?Blob;
+      var newest : ?(Blob, Nat);
+      var progress : ?Progress__583268544;
+      var recordCount : Nat;
+      records : Region__626854913;
+      ring : Region__626854913;
+      ringBytes : Nat64;
+      startHeight : Nat;
+      verifier : Verifier__864857947;
+      var w2 : ?Blob;
+      wtxids : Map__175655829<Blob, Wtxids__163923539>
+    }
+});
