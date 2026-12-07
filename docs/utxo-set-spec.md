@@ -1384,8 +1384,13 @@ below the snapshot height (see "Stage 1 in steps").
     took 2 minutes on 26.2 (161.6M coins, 11.2 GB).
   - **The converter's cost** (step 1c, on the DAppNode): one pass over
     the dump, about 110 s; the headers' `nTx`, about 20 s; positions
-    from `getblock`, 7,247 blocks in 15 s with 8 threads. A full
-    snapshot needs every block's positions, which is not yet measured.
+    from `getblock`, 7,247 blocks in 15 s with 8 threads.
+  - **A full snapshot** (step 1d, `records` and `cut`): 34 minutes for
+    161.6M coins, the dump included. The coins go to files of 1,000
+    heights (258 s), 6 processes sort them with a `getblock` per height
+    (1,381 s), and the cut takes 213 s. Memory stays bounded; the disk
+    holds the dump (11.2 GB), the records (13.3 GB) and the chunks
+    (11.0 GB).
 - **Records,** in (F, vout) order, which the sorted lists need:
   - **Per transaction:** F (4 B), the txid (32 B), the number of coins;
   - **per coin:** vout (3 B), amount (8 B), script length (2 B), the
@@ -1421,7 +1426,8 @@ below the snapshot height (see "Stage 1 in steps").
     SHA-256 over the chunk for the merkle proof. A plain limit of 2,300
     coins (1.8B / 0.78M) would leave no room for the hashing and run to
     about 1.85–1.95B.
-  - **Result:** about 2,250 coins a chunk, about 72,000 chunks.
+  - **Result:** about 2,250 coins a chunk, about 72,000 chunks. Step
+    1d's snapshot at 979,170: 2,281 coins a chunk, 70,837 chunks.
   - **Fixed before the first snapshot is published,** not earlier: the
     chunking is part of the published format and pinned with the root,
     so the constants can't change afterwards. Step 1a confirmed the
@@ -1430,11 +1436,24 @@ below the snapshot height (see "Stage 1 in steps").
     maps' share: 153K and 132 per byte, on a sparse set where nearly
     every page is new (Appendix A, "Calibration, step 1c"). That is a
     fifth of the formula, so a chunk of it took 204–390M.
-  - **Still open for step 1d:** whether to lower the per-coin term before
-    publishing. At 780K a snapshot has about 72,000 chunks; at a measured
-    term the chunks would be several times larger and fewer. A full set
-    touches pages that are already written, which the sparse one didn't,
-    so the term needs a measurement on a full-size set first.
+  - **Kept at 780K (decided in step 1d):** the term is not lowered.
+    - **It is the all-charged price of a load's insert:** about 6–7
+      random 64 KiB pages a coin (Appendix B, "Per output", linked),
+      half of them written, at 80K and 160K. Step 1a's advice stands:
+      size for every access charged, since today's free first reads
+      could end with any replica upgrade, and a chunk sized for them
+      would then run past a round.
+    - **A full set can't be measured off the chain:** it doesn't fit a
+      16 GB machine, and PocketIC on the Mac charges a quarter of
+      mainnet's page price. Step 1d measured address-sampled subsets of
+      the real set at the mainnet roots instead (Appendix A,
+      "Calibration, step 1d"); they bound the work per coin, not the
+      page charges of a full set.
+    - **Larger chunks would save little:** the cycles are the work and
+      the bytes, the same however they are cut, and a chunk that runs
+      past a round only takes longer. The load's gauges
+      (`load_chunk_insns`, `load_chunk_coins`) measure the real term on
+      mainnet as it goes, for the next snapshot.
   - A transaction's coins may span chunks; a chunk repeats the header of
     the transaction it starts in.
 - **Trust:** there is no independent value to check the snapshot against,
@@ -1875,6 +1894,73 @@ reads the set.
     F's txid from the txid trie. No iteration state, so pages can be
     read in any order (`UtxoSet.dumpPage`; the 1c harness's
     `dump_page`).
+  - **Compared by digests (decided in step 1d):** neither side can hold
+    161M coins in memory to compare them one by one. Each side hashes
+    every coin (txid, vout, amount, script) and sums the hashes per
+    bucket of the hash's first 2 bytes, mod 2^256, with a count:
+    `utxo-snapshot.py digest` from the node's dump, `set-compare` from
+    `dump_page`. Equal digests mean equal sets, but for a collision. A
+    bucket that differs is listed coin by coin (`digest --list`).
+  - **The canister stands still at h meanwhile:** the raw uploader's
+    `STOP_AT` = h holds it there, and `set-compare` checks that the raw
+    upload's newest block is the dump's, with no block in progress,
+    before and after the read.
+
+**Built (2026-12-07), not deployed.**
+- **The code:**
+  - `main.mo`: the engine behind `SnapshotPin.PIN` (the snapshot below).
+    The statement after the stable `engine` var creates it on the first
+    start with the pin set and the header chain at or above S, and
+    restarts the raw upload at S (`RawBlocks.restartAt`). If the restart
+    can't be made (the raw upload below S, another block at S, a halted
+    upload), the upgrade traps and the IC rolls it back. New methods:
+    `load_chunk`, `continue_raw`, the set in `status`, and the paged
+    `dump_page` (bounded by a leaf range, so readers can split the
+    leaves), `check_page` and `check_totals`. Gauges for the
+    instructions of `load_chunk` (with its coins and bytes), `push_raw`
+    and `continue_raw`, so the load measures the per-coin term on the
+    full set as it goes.
+  - `RawBlocks.mo`: `restartAt`, and `#waiting #depth` while fewer than
+    the engine's `lag` headers are above the next block.
+  - `BlockEngine.mo`: `lag` (6 in main.mo, set on every start, so 1e's
+    upgrade can end it in code), and the pin and lag in its status.
+- **The upgrade check:** `moc --stable-compatible` against
+  `deployed/block_explorer.most` passes. The new signature only adds the
+  `engine` var and its types.
+- **Tests** (`mops test`): `Snapshot`'s step 1d test stores blocks as
+  1b does, restarts at S (rejecting a height below H₀, another hash, and
+  a height above the newest block, with nothing changed), loads, then
+  catches up with a lag of 4: `#depth` until enough headers are above
+  the next block, and every record above S rewritten with its fees.
+- **The tools:**
+  - `utxo-snapshot.py`: `records` and `cut` for the full set, `sample`
+    for smaller sets at the same roots, `digest` for the comparison.
+  - `body-uploader`: `snapshot-loader` checks the chunks' root against
+    the canister's pin and sends each chunk with its proof (stateless,
+    from `expected_next`); the raw uploader calls `continue_raw`, cuts
+    chunks by the cost of applying when the canister has the set, and
+    holds at `STOP_AT`; `set-compare` reads the set and compares the
+    digests.
+- **The snapshot** (`SnapshotPin.PIN`): our node's `dumptxoutset` at
+  S = 979,170 (`00000000000000000000c531…ec89d43`), 2026-12-07 16:09
+  UTC, 161,598,138 coins of 111,297,063 transactions.
+  - **Cut** into 70,837 chunks of 11,011,578,047 bytes, root
+    `f5135d88fee29eef31f34d89514aa60d034997707258237eaa6a1c39959d97d2`.
+    2,281 coins and 155 KB a chunk on average; the largest is 449 KB,
+    so `inspect`'s hash of a chunk for its proof stays under 60M.
+  - **Checked twice:** `snapshot-tree.ts` gives the same root over
+    `chunks.bin`, and `snapshot-check`'s 404 checks of the join against
+    the live canister pass.
+  - **Made on the DAppNode** in 34 minutes: the dump 131 s, the files
+    by height 258 s, sorting them with 6 processes and a `getblock` per
+    height 1,381 s, the cut 213 s.
+- **End to end, load only** (`set-e2e` on PocketIC): a sample of the
+  snapshot, every coin of 1 in 256 scripts (593,930 coins in 261
+  chunks), loaded at the mainnet roots on a chain rooted at 979,170.
+  The set equals the sample, the invariants hold, and the probes are
+  rejected (a raw chunk while loading, chunks out of order or
+  tampered).
+- **Costs:** Appendix A, "Calibration, step 1d".
 
 **1e. The undo log.** Everything under "Undo log" except the deletion
 index: the records, the per-block log header, the window and `floor`,
@@ -2142,6 +2228,48 @@ snapshot of 354,846 coins at 979,147, then blocks 979,148 to 979,153
 - **What it settles:** the cost formulas hold with a wide margin. No call
   came near 2B, and none needed `continue_raw`. Lowering the terms waits
   for a measurement on a full-size set (step 1d).
+
+### Calibration, step 1d (2026-12-07)
+
+The snapshot at 979,170 (161.6M coins, 70,837 chunks) is too large for a
+local replica: the set doesn't fit a 16 GB machine. So `utxo-snapshot.py
+sample` kept every coin of 1 in k scripts, each address with all its
+coins, and the harness loaded those at the set's mainnet roots
+(`set-e2e`, load only; PocketIC 16.1.0 on the Mac, moc 2.2.5, wasm-opt
+-O3). The chunks are cut as the published ones, about 2,280 coins each.
+
+| Quantity | k = 256 | k = 64, first 280 chunks |
+|---|---|---|
+| Coins (chunks) | 593,930 (261) | 638,455 (280) of 2,600,146 (1,142) |
+| A chunk, median and largest | 332M, 358M | 324M, 373M |
+| Per coin, the chunk less 130 per byte | 136K (129–139K by quarter of the load) | 133K (132–134K) |
+| Largest chunk against the formula | 0.20 | 0.21 |
+| `inspect`'s check of a chunk (every 10th) | at most 80M | not read |
+| The set against the sample | equal, 593,930 coins; the invariants hold | stopped |
+
+- **The k = 64 run was stopped** at 280 chunks, by hand: PocketIC held
+  4.5 GB and kept growing, the Mac's swap was 7 of its 8 GB, and its disk
+  was running low (a first attempt had died at about 240 chunks). A run
+  with k = 16 (9.7M coins) was not tried for the same reason.
+- **The per-coin term doesn't move with the set's size** at these
+  sizes: a chunk's inserts land on pages of their own at either density
+  (random UTXO and address keys), so a chunk shares almost no page
+  between its coins. A full set adds about a level to some paths.
+- **What it means for mainnet:** the Mac charges a quarter of mainnet's
+  page price (step 1a). Reading about 30K of the 133–136K as work (the
+  script's hash, the two inserts, the links), the rest is page charges,
+  so about 0.45M a coin on mainnet today, with first reads free: about
+  1.05B a chunk. With every access charged it comes to the formula's
+  0.78M. These are estimates; the mainnet load's `load_chunk_insns`
+  gauge gives the real figure.
+- **`inspect`** is well inside its 200M: at most 80M a chunk, mostly the
+  proof's hash and one txid lookup per transaction. The largest
+  published chunk is 449 KB, so the hash alone stays under 60M.
+- **Kept:** 780K per coin and 130 per byte (see "Initial fill").
+- **The digests** of `utxo-snapshot.py digest` and `set-compare` agree
+  on the k = 256 sample's coins in all 65,536 buckets. On the full dump
+  the digest takes 401 s on the DAppNode; buckets hold 2,253 to 2,663
+  coins.
 
 ## Appendix B: access paths and page counts
 
