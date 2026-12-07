@@ -9,12 +9,19 @@ import { test; suite; expect } "mo:test";
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Iter "mo:core/Iter";
+import Nat "mo:core/Nat";
+import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 
+import Sha256 "mo:sha2/Sha256";
+
+import Address "mo:bitcoin-primitives/Address";
 import Header "mo:bitcoin-primitives/Header";
+import BitcoinTx "mo:bitcoin-primitives/Tx";
 
 import Json "../src/Json";
 import Types "../src/Types";
+import F "fixtures/CoinbaseTxs";
 
 // Display hex -> internal bytes.
 func internal(hex : Text) : Blob = Header.reverse32(Header.hexToBlob(hex));
@@ -175,6 +182,67 @@ suite(
           expect.text(Json.merkleProof(p)).equal(want);
         };
         expect.text(Json.merkleProof({ blockHeight = 100_005; merkle = []; pos = 0 })).equal(B100005_PROOF);
+      },
+    );
+  },
+);
+
+suite(
+  "Json.tx",
+  func() {
+    let sha = Sha256.new(#sha256);
+
+    // The record for a coinbase of `fixtures/CoinbaseTxs.mo`, its txid
+    // computed from the bytes.
+    func coinbase(height : Nat, blockHash : Text, blockTime : Nat32, hex : Text) : Types.Tx {
+      let raw = Header.hexToBlob(hex);
+      let tx = switch (BitcoinTx.parse(raw)) {
+        case (#ok t) t;
+        case (#err e) Runtime.trap("fixture at " # height.toText() # ": " # e);
+      };
+      {
+        txid = BitcoinTx.txid(sha, raw, tx);
+        tx;
+        fee = 0;
+        status = #confirmed { blockHeight = height; blockHash = internal(blockHash); blockTime };
+      };
+    };
+
+    test(
+      "coinbases are blockstream.info's, byte for byte",
+      func() {
+        for ((height, blockHash, blockTime, hex, want) in F.COINBASES.values()) {
+          expect.text(Json.tx(Address.MAINNET, coinbase(height, blockHash, blockTime, hex))).equal(want);
+        };
+      },
+    );
+
+    test(
+      "an unconfirmed status and a non-coinbase input are written as such",
+      func() {
+        let (height, blockHash, blockTime, hex, _) = F.COINBASES[0];
+        let t = coinbase(height, blockHash, blockTime, hex);
+        let out = Json.tx(Address.MAINNET, { t with status = #unconfirmed });
+        assert out.endsWith(#text ",\"fee\":0,\"status\":{\"confirmed\":false}}");
+        // The same input spending output 0 of a transaction: not a coinbase's.
+        let input = { t.tx.inputs[0] with prevVout = 0 : Nat32 };
+        let other = Json.tx(Address.MAINNET, { t with tx = { t.tx with inputs = [input] } });
+        assert other.contains(#text "\"is_coinbase\":false,");
+        assert not other.contains(#text "\"is_coinbase\":true");
+      },
+    );
+
+    test(
+      "addresses follow the network",
+      func() {
+        // Block 841,235's coinbase pays a P2WPKH and a P2TR output.
+        let ?(height, blockHash, blockTime, hex, _) = F.COINBASES.find(func(c : (Nat, Text, Nat32, Text, Text)) : Bool = c.0 == 841_235) else Runtime.trap("no 841235");
+        let t = coinbase(height, blockHash, blockTime, hex);
+        let main = Json.tx(Address.MAINNET, t);
+        let test_ = Json.tx(Address.TESTNET, t);
+        assert main.contains(#text "\"scriptpubkey_address\":\"bc1");
+        assert not test_.contains(#text "\"scriptpubkey_address\":\"bc1");
+        assert test_.contains(#text "\"scriptpubkey_address\":\"tb1");
       },
     );
   },

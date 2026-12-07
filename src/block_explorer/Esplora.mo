@@ -21,6 +21,8 @@
 //   GET /api/block/:hash/raw              -> bytes (while in the raw buffer)
 //   GET /api/blocks                       -> json (10 latest, descending)
 //   GET /api/blocks/:start_height         -> json (10 ending at start_height, desc)
+//   GET /api/tx/:txid                     -> json (coinbases only: see
+//                                            "Transactions" below)
 //   GET /api/tx/:txid/status              -> json {confirmed, block_height?,
 //                                            block_hash?, block_time?}
 //   GET /api/tx/:txid/merkle-proof        -> json {block_height, merkle, pos}
@@ -52,13 +54,19 @@
 // below H0), rather than other bytes than Esplora's.
 // `size` and `weight` come from the per-block record too.
 //
+// Transactions: `/tx/:txid` is Esplora's transaction JSON (esplora's
+// Json.tx) for a canonical block's coinbase, whenever `/hex` serves it.
+// Other transactions are 404: electrs writes each input's spent output
+// (`prevout`) and the fee, which need the UTXO set.
+//
 // A canister's reply is at most 3 MiB, and one over it traps. So a block
 // over about 3 MiB (`/block/:hash/raw`), a transaction over 3 MiB (`/raw`)
 // or over 1.5 MiB (`/hex`, twice the bytes) is a 404 that says so, like
 // bytes the buffer no longer holds.
 //
 // Not implemented (would require full tx / mempool / address data):
-//   /block/:hash/txs[/...], /tx/:txid, /tx/:txid/outspend[s], /address/...,
+//   /block/:hash/txs[/...], /tx/:txid but for coinbases,
+//   /tx/:txid/outspend[s], /address/...,
 //   /scripthash/..., /mempool*, /fee-estimates, /asset/...
 
 import Blob "mo:core/Blob";
@@ -75,11 +83,14 @@ import Json "mo:esplora/Json";
 import Parse "mo:esplora/Parse";
 import Types "mo:esplora/Types";
 
+import Address "mo:bitcoin-primitives/Address";
+import Header "mo:bitcoin-primitives/Header";
+import MerkleBlock "mo:bitcoin-primitives/MerkleBlock";
+import BitcoinTx "mo:bitcoin-primitives/Tx";
+
 import Chain "Chain";
 import Coinbases "Coinbases";
 import RawBlocks "RawBlocks";
-import Header "mo:bitcoin-primitives/Header";
-import MerkleBlock "mo:bitcoin-primitives/MerkleBlock";
 import HeaderValue "HeaderValue";
 
 module {
@@ -377,6 +388,34 @@ module {
       };
       if (index >= n) return error(#txIndexOutOfRange);
       return plain(200, hashHex(chain.blockTxidsOf(b, index, 1)[0]));
+    };
+
+    // /api/tx/:txid: a coinbase's JSON.
+    if (p[0] == "tx" and p.size() == 2) {
+      let txid = switch (Parse.hash(p[1])) {
+        case (?t) t;
+        case null return error(#invalidHex);
+      };
+      let l = switch (chain.indexedTxLocation(txid)) {
+        case (?l) l;
+        case null return error(#txNotFound);
+      };
+      let b = switch (chain.canonicalAt(l.height)) {
+        case (?b) b;
+        case null return error(#txNotFound);
+      };
+      if (l.position != 0) return notFound("Transaction JSON is served for coinbases only (other transactions need the outputs they spend)");
+      let bytes_ = switch (rawTx(chain, raw, b, 0)) {
+        case (#ok tx) tx;
+        case (#err why) return notFound(why);
+      };
+      let tx = switch (BitcoinTx.parse(bytes_)) {
+        case (#ok t) t;
+        case (#err e) return notFound("Transaction not parsed: " # e);
+      };
+      let body = Json.tx(Address.MAINNET, { txid; tx; fee = 0; status = txStatusOf(chain, ?l) });
+      if (body.size() > MAX_BODY) return tooLarge("Transaction JSON", body.size());
+      return json(200, body);
     };
 
     // /api/tx/:txid/...

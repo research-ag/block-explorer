@@ -1,7 +1,8 @@
 // @testmode wasi
 // Tests for the Esplora HTTP routes (Esplora.handle) that read block bodies:
 // tx_count in the block JSON, /block/:hash/txids and /txid/:index, and
-// /tx/:txid/{status, merkle-proof, merkleblock-proof, hex, raw}.
+// /tx/:txid (coinbases) and /tx/:txid/{status, merkle-proof,
+// merkleblock-proof, hex, raw}.
 //
 // Real mainnet blocks 100002 (9 txs, so every level of its tree has a node
 // that pairs with itself) and 100005 (1 tx), each pushed as the root of a
@@ -170,6 +171,9 @@ func pushBody(c : Chain.State, hash : Blob, b : Body) {
 // genesis header, so its body needs these bytes.
 let GENESIS_COINBASE = Header.hexToBlob("01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000");
 
+// Its `/tx/:txid`, as Blockstream's esplora serves it (fetched 2026-12-07).
+let GENESIS_TX_JSON = "{\"txid\":\"4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b\",\"version\":1,\"locktime\":0,\"vin\":[{\"txid\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"vout\":4294967295,\"prevout\":null,\"scriptsig\":\"04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73\",\"scriptsig_asm\":\"OP_PUSHBYTES_4 ffff001d OP_PUSHBYTES_1 04 OP_PUSHBYTES_69 5468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73\",\"is_coinbase\":true,\"sequence\":4294967295}],\"vout\":[{\"scriptpubkey\":\"4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac\",\"scriptpubkey_asm\":\"OP_PUSHBYTES_65 04678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5f OP_CHECKSIG\",\"scriptpubkey_type\":\"p2pk\",\"value\":5000000000}],\"size\":204,\"weight\":816,\"fee\":0,\"status\":{\"confirmed\":true,\"block_height\":0,\"block_hash\":\"000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f\",\"block_time\":1231006505}}";
+
 // Genesis with its body.
 func genesisChain() : (Chain.State, Blob) {
   let c = Chain.emptyForTest();
@@ -259,6 +263,13 @@ let B481562_HEADER = "02000020caa620b30843e77a705928933477d336915b464b2928a80000
 let B481562_TXIDS_JSON = "[\"17e971cf27814eac3ebbaac64415ac2f5b20e1066f0a6e691248af11260540c7\"]";
 let B481562_ESPLORA_HEX = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff64031a59070090686a0987d6992f1c2055073b8ee48502e60bce27cecf97d9570a93b58dc8421b2107010100000000000000009220000000800068923bec982f425443432f20537570706f7274202f4e59412f0000000000000000000000000000000000000000000002807c814a000000001976a9142c30a6aaac6d96687291475d7d52f4b469f665a688ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000";
 
+// `/tx/:txid` of these blocks' coinbases, as Blockstream's esplora serves
+// them (fetched 2026-12-07).
+let B100002_TX_JSON = "{\"txid\":\"ef1d870d24c85b89d92ad50f4631026f585d6a34e972eaf427475e5d60acf3a3\",\"version\":1,\"locktime\":0,\"vin\":[{\"txid\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"vout\":4294967295,\"prevout\":null,\"scriptsig\":\"044c86041b0146\",\"scriptsig_asm\":\"OP_PUSHBYTES_4 4c86041b OP_PUSHBYTES_1 46\",\"is_coinbase\":true,\"sequence\":4294967295}],\"vout\":[{\"scriptpubkey\":\"4104e18f7afbe4721580e81e8414fc8c24d7cfacf254bb5c7b949450c3e997c2dc1242487a8169507b631eb3771f2b425483fb13102c4eb5d858eef260fe70fbfae0ac\",\"scriptpubkey_asm\":\"OP_PUSHBYTES_65 04e18f7afbe4721580e81e8414fc8c24d7cfacf254bb5c7b949450c3e997c2dc1242487a8169507b631eb3771f2b425483fb13102c4eb5d858eef260fe70fbfae0 OP_CHECKSIG\",\"scriptpubkey_type\":\"p2pk\",\"value\":5000000000}],\"size\":134,\"weight\":536,\"fee\":0,\"status\":{\"confirmed\":true,\"block_height\":100002,\"block_hash\":\"0000000000013b8ab2cd513b0261a14096412195a72a0c4827d229dcc7e0f7af\",\"block_time\":1293625051}}";
+let B100005_TX_JSON = "{\"txid\":\"63194f18be0af63f2c6bc9dc0f777cbefed3d9415c4af83f3ee3a3d669c00cb5\",\"version\":1,\"locktime\":0,\"vin\":[{\"txid\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"vout\":4294967295,\"prevout\":null,\"scriptsig\":\"044c86041b020a02\",\"scriptsig_asm\":\"OP_PUSHBYTES_4 4c86041b OP_PUSHBYTES_2 0a02\",\"is_coinbase\":true,\"sequence\":4294967295}],\"vout\":[{\"scriptpubkey\":\"4104ecd3229b0571c3be876feaac0442a9f13c5a572742927af1dc623353ecf8c202225f64868137a18cdd85cbbb4c74fbccfd4f49639cf1bdc94a5672bb15ad5d4cac\",\"scriptpubkey_asm\":\"OP_PUSHBYTES_65 04ecd3229b0571c3be876feaac0442a9f13c5a572742927af1dc623353ecf8c202225f64868137a18cdd85cbbb4c74fbccfd4f49639cf1bdc94a5672bb15ad5d4c OP_CHECKSIG\",\"scriptpubkey_type\":\"p2pk\",\"value\":5000000000}],\"size\":135,\"weight\":540,\"fee\":0,\"status\":{\"confirmed\":true,\"block_height\":100005,\"block_hash\":\"000000000000dab0130bbcc991d3d7ae6b81aa6f50a798888dfe62337458dc45\",\"block_time\":1293625703}}";
+let B500342_TX_JSON = "{\"txid\":\"5ca642b251feb14597ef27f2bbdd168c69c940673652993f8a4349c8888e0508\",\"version\":1,\"locktime\":0,\"vin\":[{\"txid\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"vout\":4294967295,\"prevout\":null,\"scriptsig\":\"0376a2071a2f5669614254432f4d696e6564206279206c7a6f7a313233342f2cfabe6d6da6d88f687bb14bcc0ebb42353875893e6e650aadd4f3c06645522a40c278ccb7010000000000000012d329f872eed68c722d5fafa8ed97dc000000\",\"scriptsig_asm\":\"OP_PUSHBYTES_3 76a207 OP_PUSHBYTES_26 2f5669614254432f4d696e6564206279206c7a6f7a313233342f OP_PUSHBYTES_44 fabe6d6da6d88f687bb14bcc0ebb42353875893e6e650aadd4f3c06645522a40c278ccb70100000000000000 OP_PUSHBYTES_18 d329f872eed68c722d5fafa8ed97dc000000\",\"is_coinbase\":true,\"sequence\":4294967295}],\"vout\":[{\"scriptpubkey\":\"76a914536ffa992491508dca0354e52f32a3a7a679a53a88ac\",\"scriptpubkey_asm\":\"OP_DUP OP_HASH160 OP_PUSHBYTES_20 536ffa992491508dca0354e52f32a3a7a679a53a OP_EQUALVERIFY OP_CHECKSIG\",\"scriptpubkey_type\":\"p2pkh\",\"scriptpubkey_address\":\"18cBEMRxXHqzWWCxZNtU91F5sbUNKhL5PX\",\"value\":1250000000}],\"size\":180,\"weight\":720,\"fee\":0,\"status\":{\"confirmed\":true,\"block_height\":500342,\"block_hash\":\"0000000000000000007737d223c2e28b36b1a1d9c8f038453137e8195b0b6e26\",\"block_time\":1513825329}}";
+let B481562_TX_JSON = "{\"txid\":\"17e971cf27814eac3ebbaac64415ac2f5b20e1066f0a6e691248af11260540c7\",\"version\":1,\"locktime\":0,\"vin\":[{\"txid\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"vout\":4294967295,\"prevout\":null,\"scriptsig\":\"031a59070090686a0987d6992f1c2055073b8ee48502e60bce27cecf97d9570a93b58dc8421b2107010100000000000000009220000000800068923bec982f425443432f20537570706f7274202f4e59412f000000000000000000000000000000000000\",\"scriptsig_asm\":\"OP_PUSHBYTES_3 1a5907 OP_0 OP_ABS OP_ENDIF OP_RETURN OP_PUSHBYTES_9 87d6992f1c2055073b OP_2DIV OP_RETURN_228 OP_OR OP_PUSHBYTES_2 e60b OP_RETURN_206 OP_PUSHBYTES_39 cecf97d9570a93b58dc8421b2107010100000000000000009220000000800068923bec982f4254 OP_PUSHBYTES_67 <push past end>\",\"is_coinbase\":true,\"sequence\":0}],\"vout\":[{\"scriptpubkey\":\"76a9142c30a6aaac6d96687291475d7d52f4b469f665a688ac\",\"scriptpubkey_asm\":\"OP_DUP OP_HASH160 OP_PUSHBYTES_20 2c30a6aaac6d96687291475d7d52f4b469f665a6 OP_EQUALVERIFY OP_CHECKSIG\",\"scriptpubkey_type\":\"p2pkh\",\"scriptpubkey_address\":\"152f1muMCNa7goXYhYAQC61hxEgGacmncB\",\"value\":1250000000},{\"scriptpubkey\":\"6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9\",\"scriptpubkey_asm\":\"OP_RETURN OP_PUSHBYTES_36 aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9\",\"scriptpubkey_type\":\"op_return\",\"value\":0}],\"size\":232,\"weight\":928,\"fee\":0,\"status\":{\"confirmed\":true,\"block_height\":481562,\"block_hash\":\"000000000000000000bfe32018f94b3b7ff68049f1108becc55a5bde364bd45c\",\"block_time\":1503357453}}";
+
 // A chain rooted at a real block (at height 0) with its body.
 func realChain(headerHex : Text, txidsJson : Text, coinbaseHex : Text) : (Chain.State, [Blob]) {
   let c = Chain.fromRootHex(headerHex, Headers.KEY_SIZE);
@@ -345,6 +356,27 @@ suite(
         expect(c2, "/api/block/" # B481562_HASH # "/txids", 200, B481562_TXIDS_JSON);
         expect(c2, "/api/tx/" # cb2 # "/hex", 200, B481562_ESPLORA_HEX);
         assert get(c2, "/api/tx/" # cb2 # "/raw").body == Header.hexToBlob(B481562_ESPLORA_HEX);
+      },
+    );
+    test(
+      "/tx/:txid: coinbases are Blockstream's JSON; other transactions, unknown txids and bad hex are not",
+      func() {
+        for ((header, txidsJson, coinbaseHex, want, height) in [
+          (B100002_HEADER, B100002_TXIDS_JSON, B100002_COINBASE, B100002_TX_JSON, "100002"),
+          (B100005_HEADER, B100005_TXIDS_JSON, B100005_COINBASE, B100005_TX_JSON, "100005"),
+          (B500342_HEADER, B500342_TXIDS_JSON, B500342_ESPLORA_HEX, B500342_TX_JSON, "500342"),
+          (B481562_HEADER, B481562_TXIDS_JSON, B481562_ESPLORA_HEX, B481562_TX_JSON, "481562"),
+        ].values()) {
+          let (c, txids) = realChain(header, txidsJson, coinbaseHex);
+          let r = get(c, "/api/tx/" # be(txids[0]));
+          assert contentType(r) == "application/json";
+          expect(c, "/api/tx/" # be(txids[0]), 200, atHeight0(want, height));
+        };
+        let (c, txids) = realChain(B100002_HEADER, B100002_TXIDS_JSON, B100002_COINBASE);
+        expect(c, "/api/tx/" # be(txids[4]), 404, "Transaction JSON is served for coinbases only (other transactions need the outputs they spend)");
+        expect(c, "/api/tx/" # be(tx(424242)), 404, "Transaction not found");
+        expect(c, "/api/tx/" # be(txids[0]).toUpper(), 200, atHeight0(B100002_TX_JSON, "100002"));
+        expect(c, "/api/tx/zz", 400, "Invalid hex string");
       },
     );
     test(
@@ -613,7 +645,11 @@ suite(
         expect(c, "/api/tx/" # unknown # "/merkleblock-proof", 404, "Transaction not found or is unconfirmed");
         expect(c, "/api/tx/" # unknown # "/hex", 404, "Transaction not found");
         expect(c, "/api/tx/" # unknown # "/raw", 404, "Transaction not found");
-        expect(c, "/api/tx/" # unknown, 404, "not found");
+        expect(c, "/api/tx/abc", 400, "Invalid hex string");
+        expect(c, "/api/tx/" # nonHex, 400, "Invalid hex string");
+        expect(c, "/api/tx/" # unknown, 404, "Transaction not found");
+        // Genesis's coinbase, at its real height 0: Blockstream's JSON verbatim.
+        expect(c, "/api/tx/" # be(dSha(GENESIS_COINBASE)), 200, GENESIS_TX_JSON);
         expect(c, "/api/tx/" # unknown # "/outspends", 404, "not found");
       },
     );

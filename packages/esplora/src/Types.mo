@@ -1,7 +1,8 @@
 // What Esplora's routes return, as plain records: a block
 // (`/block/:hash`, `/blocks`), a block's status (`/block/:hash/status`), a
-// transaction's status (`/tx/:txid/status`) and a Merkle proof
-// (`/tx/:txid/merkle-proof`). `Json` writes them in Esplora's form.
+// transaction (`/tx/:txid`, for a coinbase), its status
+// (`/tx/:txid/status`) and a Merkle proof (`/tx/:txid/merkle-proof`).
+// `Json` writes them in Esplora's form.
 //
 // The reference is electrs (Blockstream/electrs, branch new-index,
 // src/rest.rs) as blockstream.info serves it. Fields are named after
@@ -9,6 +10,8 @@
 //
 // All hashes are 32 bytes in Bitcoin's internal byte order; the writers
 // turn them into display hex.
+
+import BitcoinTx "mo:bitcoin-primitives/Tx";
 
 module {
 
@@ -48,6 +51,24 @@ module {
   public type TxStatus = {
     #unconfirmed;
     #confirmed : { blockHeight : Nat; blockHash : Blob; blockTime : Nat32 };
+  };
+
+  // `/tx/:txid`, electrs's TransactionValue: the transaction as
+  // bitcoin-primitives parses it (`Tx.parse`), its txid, its fee and its
+  // status. `Json.tx` derives the rest: each script's disassembly, an
+  // output's `scriptpubkey_type` and address, whether an input is a
+  // coinbase's.
+  //
+  // For a coinbase only, for now: its input spends nothing, so its
+  // `prevout` is null and its fee 0. For any other transaction electrs
+  // writes each input's spent output as `prevout` (and, for P2SH and P2WSH
+  // spends, the inner scripts), and the fee from the spent amounts; that
+  // needs the spent outputs, which this record doesn't carry yet.
+  public type Tx = {
+    txid : Blob;
+    tx : BitcoinTx.Tx;
+    fee : Nat;
+    status : TxStatus;
   };
 
   // `/tx/:txid/merkle-proof`, Electrum's `blockchain.transaction.get_merkle`:

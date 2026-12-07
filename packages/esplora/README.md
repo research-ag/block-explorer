@@ -18,15 +18,22 @@ this one holds only what is Esplora's.
 ### `Types`
 
 Plain records for what Esplora returns: `Block` (`/block/:hash`,
-`/blocks`), `BlockStatus`, `TxStatus`, `MerkleProof`. Fields are named
+`/blocks`), `BlockStatus`, `Tx` (`/tx/:txid`: a transaction as
+bitcoin-primitives' `Tx.parse` gives it, with its txid, fee and status;
+for a coinbase only, for now), `TxStatus`, `MerkleProof`. Fields are named
 after Esplora's, in lowerCamelCase. Hashes are 32 bytes in internal byte
 order.
 
 ### `Json`
 
 The writers, in electrs's field order and number formats: `block`,
-`blocks`, `blockStatus`, `txStatus`, `merkleProof`, and `difficulty` (from
-the compact target, 8 decimals). `txids` writes `["<txid>",...]` straight
+`blocks`, `blockStatus`, `tx`, `txStatus`, `merkleProof`, and
+`difficulty` (from the compact target, 8 decimals). `tx` derives
+each script's disassembly (bitcoin-primitives' `Script.asm`), each
+output's `scriptpubkey_type` (`ScriptType.of`) and address (on the
+network given), and each input's `is_coinbase`; its tests are 20
+coinbases chosen to cover every output type and disassembly case a
+coinbase has had. `txids` writes `["<txid>",...]` straight
 into one byte buffer of its exact size, as a block can have over 10,000.
 
 ### `Parse`, `Errors`

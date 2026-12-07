@@ -150,8 +150,8 @@ codes and error texts as its electrs backend):
 - `GET /api/block-height/:height` → canonical hash.
 - `GET /api/block/:hash` / `:hash/header` / `:hash/status` — Esplora
   schema. `tx_count` appears once the block's body is indexed; `size`
-  and `weight` are omitted (not stored, and the header couldn't verify
-  them).
+  and `weight` once the raw upload has stored the block (above the start
+  height H₀), omitted before.
 - `GET /api/block/:hash/txids` (JSON array, block order) and
   `/api/block/:hash/txid/:index` (text) — canonical and fork blocks
   whose body is stored; 404 otherwise.
@@ -162,16 +162,20 @@ codes and error texts as its electrs backend):
 - `GET /api/tx/:txid/merkle-proof` (Electrum's `get_merkle`:
   `{block_height, merkle, pos}`) and `/api/tx/:txid/merkleblock-proof`
   (bitcoind's `gettxoutproof` hex), computed from the block's txids.
-- `GET /api/tx/:txid/hex` / `/raw` — coinbase transactions without a
-  witness only, byte for byte Esplora's. The coinbase is stored
-  witness-stripped. From segwit activation (height 481 824) on, one with
-  a witness commitment output (every block since, in practice) has a
-  witness, the 32-byte witness reserved value, which isn't stored and no
-  stored data pins down: 404 rather than bytes other than Esplora's.
-  Before activation no witness is allowed, so every coinbase is served,
-  including the 13 245 that have a commitment-shaped output anyway. The
-  per-block record of [docs/utxo-set-spec.md](docs/utxo-set-spec.md) will
-  store the witness.
+- `GET /api/tx/:txid/hex` / `/raw` — byte for byte Esplora's: any
+  transaction while the raw buffer holds its block (about the last 100
+  to 300 blocks), and every canonical block's coinbase. The coinbase is
+  stored witness-stripped; one with a witness commitment output (from
+  segwit activation, height 481 824, on) gets its witness, the 32-byte
+  reserved value, from the block's per-block record or a node scan (the
+  rule is in the header of
+  [src/block_explorer/Esplora.mo](src/block_explorer/Esplora.mo)), and
+  is 404 rather than other bytes than Esplora's where neither has it.
+- `GET /api/tx/:txid` — Esplora's transaction JSON (`vin`, `vout` with
+  disassembly, script types and addresses, `size`, `weight`, `fee`,
+  `status`), byte for byte, for a canonical block's coinbase whenever
+  `/hex` serves it. Other transactions are 404: their inputs' spent
+  outputs (`prevout`) and fee need the UTXO set.
 
 A block whose body isn't completely indexed (above the body tip, or mid
 chunked upload) has no txids yet, and its txids count as unconfirmed.
