@@ -1,7 +1,8 @@
 // The block engine of step 1c (docs/utxo-set-spec.md, "Implementation
 // stages", 1c.3), and the snapshot loader (1c.4): what applies blocks and
-// snapshot chunks to the UTXO set. No undo log yet (step 1e), so a failed
-// check halts the set, as step 1d's interim rules say.
+// snapshot chunks to the UTXO set. Step 1e adds the undo log (UndoLog):
+// every change applying makes is logged, a block is undone from its log
+// (`undoStep`), and long scripts are freed late (`freeStep`).
 //
 // The raw upload (RawBlocks) drives it. RawBlocks checks each transaction
 // against its hashes and writes it to the raw buffer; this module applies
@@ -24,7 +25,20 @@
 //      end;
 //   3. the txid hash, which RawBlocks makes in the update.
 // Applying also finds a transaction whose outputs exceed its inputs; that
-// fails like the first two. A failure halts the set: `halted` holds why.
+// fails like the first two. Since step 1e a failure undoes what the block
+// applied and flags it (RawBlocks); `halted` holds why the set halted: a
+// reorg below the window or one that displaced the snapshot's block.
+//
+// The undo log (step 1e): the engine's stable type can't gain a field
+// without a migration, which must not rewrite or walk the set, so the log
+// is a stable value of its own (UndoLog.State) and `Engine` pairs the two.
+// Applying logs each change as it makes it: per input a Removed record,
+// then an Address deleted record if its address went; per stored output
+// the Probed records of the flags its insert set, then an Added record. A
+// deleted record's long script stays allocated until its block's log
+// leaves the window. Undo replays the newest log in reverse, one input or
+// output at a time (`undoStep`), so the set is exactly as it was right
+// after each change when that change is undone.
 //
 // One cost estimator, `cost`, serves `inspect` and the update alike: a raw
 // chunk over APPLY_LIMIT is rejected by both (RawBlocks).
@@ -44,6 +58,7 @@ import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
 import Nat8 "mo:core/Nat8";
 import Result "mo:core/Result";
+import Runtime "mo:core/Runtime";
 import VarArray "mo:core/VarArray";
 
 import Sha256 "mo:sha2/Sha256";
@@ -53,6 +68,7 @@ import Tx "mo:bitcoin-primitives/Tx";
 
 import Chain "Chain";
 import Snapshot "Snapshot";
+import UndoLog "UndoLog";
 import UtxoSet "UtxoSet";
 
 module {
@@ -106,15 +122,19 @@ module {
     var loaded : Nat; // snapshot chunks accepted
     var lastKey : ?(Nat, Nat); // the last (F, vout) loaded
     var loadedCoins : Nat;
-    var halted : ?Text; // a failed check, or a reorg below an applied block
+    var halted : ?Text; // a reorg below the window (1d: also a failed check)
     var block : ?Block;
     var blocks : Nat; // blocks applied
     var inputs : Nat; // inputs applied (spent), ever
     var outputs : Nat; // outputs applied (stored or not), ever
     // Step 1d's interim rule, until the undo log (1e): the raw upload takes
-    // a block only when this many headers are above it. 0: no lag (tests).
+    // a block only when this many headers are above it. 0: no lag (1e on).
     var lag : Nat;
   };
+
+  // The engine with its undo log (step 1e): two stable values, paired for
+  // each call.
+  public type Engine = { state : State; log : UndoLog.State };
 
   public func new(config : UtxoSet.Config, pin : Snapshot.Pin) : State = {
     set = UtxoSet.new(config);
@@ -234,9 +254,14 @@ module {
   // ---------------------------------------------------------------------
 
   // The block at `height` starts; its transactions come from F `firstTx`.
-  public func beginBlock(self : State, hash : Blob, height : Nat, firstTx : Nat, txCount : Nat) : Block {
-    switch (self.block) {
-      case (?b) if (b.hash == hash) return b;
+  // Its log opens with it. A block in progress is only ever left by
+  // completing it or undoing it.
+  public func beginBlock(self : Engine, hash : Blob, height : Nat, firstTx : Nat, txCount : Nat) : Block {
+    switch (self.state.block) {
+      case (?b) {
+        if (b.hash == hash) return b;
+        Runtime.trap("BlockEngine: block " # height.toText() # " begins while another is in progress");
+      };
       case null {};
     };
     let b : Block = {
@@ -250,13 +275,15 @@ module {
       var coinbaseOut = 0;
       rates = List.empty<Nat32>();
     };
-    self.block := ?b;
+    ignore UndoLog.open(self.log, hash, height, txCount);
+    self.state.block := ?b;
     b;
   };
 
-  // Whether the block in progress has changed the set: a reorg that
-  // displaces it then halts the set (until 1e). A cursor at input 0 and
-  // output 0 is a pause before the first step, which changed nothing.
+  // Whether the block in progress has changed the set (step 1d: a reorg
+  // that displaced it then halted the set; 1e's upgrade requires that no
+  // block has). A cursor at input 0 and output 0 is a pause before the first
+  // step, which changed nothing.
   public func started(b : Block) : Bool = b.applied > 0 or (
     switch (b.cursor) {
       case (?c) c.input > 0 or c.output > 0;
@@ -264,19 +291,35 @@ module {
     }
   );
 
+  // The log of block `b`, the newest.
+  func logOf(self : Engine, b : Block) : UndoLog.BlockLog {
+    switch (UndoLog.newest(self.log)) {
+      case (?l) if (l.hash == b.hash) return l;
+      case null {};
+    };
+    Runtime.trap("BlockEngine: the newest log isn't block " # b.height.toText() # "'s");
+  };
+
   public type Step = { #done; #paused; #failed : Text };
 
   // Apply transaction `b.applied` of block `b`, from its cursor, while
   // `budget()` allows. `raw` is the transaction, or its head when it's over
   // 1 MiB: everything up to the end of its outputs; `size` its full
-  // length. #paused leaves the cursor in it.
-  public func applyTx(self : State, chain : Chain.State, d : Sha256.Digest, b : Block, raw : Blob, size : Nat, budget : () -> Bool) : Step {
+  // length. #paused leaves the cursor in it. Every change is logged as it's
+  // made; a failure leaves the changes made so far, logged, for the undo.
+  public func applyTx(self : Engine, chain : Chain.State, d : Sha256.Digest, b : Block, raw : Blob, size : Nat, budget : () -> Bool) : Step {
+    let st = self.state;
+    let log = self.log;
+    let l = logOf(self, b);
     let ?io = parseIO(raw) else return #failed("transaction " # b.applied.toText() # " doesn't parse");
     let f = b.firstTx + b.applied;
     let isCoinbase = b.applied == 0;
     var c = switch (b.cursor) {
       case (?c) c;
-      case null ({ input = 0; output = 0; inSum = 0; outSum = 0 } : Cursor);
+      case null {
+        UndoLog.beginTx(log, l, b.applied);
+        ({ input = 0; output = 0; inSum = 0; outSum = 0 } : Cursor);
+      };
     };
     if (not isCoinbase) {
       while (c.input < io.inputs.size()) {
@@ -285,19 +328,33 @@ module {
         let ?(pf, _) = chain.txIndexOf(txid) else {
           return #failed("transaction " # b.applied.toText() # ", input " # c.input.toText() # ": no such transaction");
         };
-        let ?spent = self.set.spend(pf, vout) else {
+        let ?spent = st.set.spendLate(pf, vout) else {
           return #failed("transaction " # b.applied.toText() # ", input " # c.input.toText() # ": the outpoint isn't in the set");
         };
+        UndoLog.append(log, l, #removed { key = spent.key; amount = spent.amount; address = spent.addressKey; other = spent.other; prev = spent.prev; next = spent.next; oldest = spent.oldest });
+        if (spent.deleted) {
+          UndoLog.append(log, l, #deleted { key = spent.addressKey; other = spent.other; typ = spent.typ; payload = spent.payload });
+          switch (UtxoSet.longScript(spent.typ, spent.payload)) {
+            case (?(p, n)) l.frees.add(UndoLog.packFree(p, n));
+            case null {};
+          };
+        };
         c := { c with input = c.input + 1; inSum = c.inSum + spent.amount };
-        self.inputs += 1;
+        st.inputs += 1;
       };
     };
     while (c.output < io.outputs.size()) {
       if (not budget()) { b.cursor := ?c; return #paused };
       let (amount, script) = io.outputs[c.output];
-      ignore self.set.add(d, f, c.output, amount, script);
+      switch (st.set.add(d, f, c.output, amount, script)) {
+        case (#added found) {
+          if (found.created) for (q in found.passed.values()) if (not q.probed) UndoLog.append(log, l, #probed { key = q.key; other = q.other });
+          UndoLog.append(log, l, #added { key = UtxoSet.keyOf(f, c.output) });
+        };
+        case (#unspendable) {};
+      };
       c := { c with output = c.output + 1; outSum = c.outSum + amount };
-      self.outputs += 1;
+      st.outputs += 1;
     };
     if (isCoinbase) {
       b.coinbaseOut := c.outSum;
@@ -317,12 +374,102 @@ module {
   // The fee fields of a block applied whole, after the coinbase check.
   public type Fees = { fees : Nat; rates : [Nat] };
 
-  public func finishBlock(self : State, b : Block) : Result.Result<Fees, Text> {
+  // The block is applied whole: the coinbase check, then the block is
+  // complete, and logs beyond the window leave it (their frees are queued
+  // for `freeStep`). On #err nothing changes: the caller undoes the block.
+  public func finishBlock(self : Engine, b : Block) : Result.Result<Fees, Text> {
     let max = subsidy(b.height) + b.fees;
     if (b.coinbaseOut > max) return #err("the coinbase pays " # b.coinbaseOut.toText() # ", more than the subsidy and fees, " # max.toText());
-    self.block := null;
-    self.blocks += 1;
+    self.state.block := null;
+    self.state.blocks += 1;
+    UndoLog.trim(self.log);
     #ok { fees = b.fees; rates = percentiles(b.rates.toArray()) };
+  };
+
+  // ---------------------------------------------------------------------
+  // Undo (step 1e).
+  // ---------------------------------------------------------------------
+
+  // The changes of one group of records, undone in reverse.
+  func undoRecords(self : Engine, records : [UndoLog.Record]) {
+    let set = self.state.set;
+    var i = records.size();
+    while (i > 0) {
+      i -= 1;
+      switch (records[i]) {
+        case (#added { key }) set.unadd(key);
+        case (#removed r) set.unspend(r.key, r.amount, r.address, r.other, r.prev, r.next, r.oldest);
+        case (#deleted r) set.recreate(r.other, r.key, r.typ, r.payload);
+        case (#probed r) set.unprobe(r.other, r.key);
+      };
+    };
+  };
+
+  public type UndoStep = { #paused; #done : UndoLog.BlockLog };
+
+  // Undo the marked block, the newest log, from its end, while `budget()`
+  // allows: one input or output (a group of records) at a time, so a step
+  // ends only between two of them. #done once its log is empty: the log is
+  // popped, and a block in progress is dropped. The caller clears the mark.
+  public func undoStep(self : Engine, budget : () -> Bool) : UndoStep {
+    let log = self.log;
+    let l = switch (UndoLog.newest(log)) {
+      case (?l) l;
+      case null Runtime.trap("BlockEngine: an undo without a log");
+    };
+    if (log.undoing != ?l.hash) Runtime.trap("BlockEngine: the mark isn't on the newest log");
+    while (l.end > l.start) {
+      // The transaction of the last record, and its records' groups.
+      var t = l.begun;
+      while (t > 1 and l.start + l.txStarts[t - 1 : Nat].toNat64() >= l.end) t -= 1;
+      let from = l.start + l.txStarts[t - 1 : Nat].toNat64();
+      let groups = List.empty<Nat64>();
+      var pos = from;
+      var prev : ?Nat8 = null;
+      while (pos < l.end) {
+        let (kind, n) = UndoLog.peek(log, pos);
+        if (UndoLog.startsGroup(kind, prev)) groups.add(pos);
+        prev := ?kind;
+        pos += n.toNat64();
+      };
+      if (pos != l.end) Runtime.trap("BlockEngine: a log's records overrun its end");
+      var g = groups.size();
+      while (g > 0) {
+        if (not budget()) return #paused;
+        g -= 1;
+        let gs = groups.at(g);
+        let records = List.empty<UndoLog.Record>();
+        var at = gs;
+        while (at < l.end) {
+          let (r, n) = UndoLog.read(log, at);
+          records.add(r);
+          at += n.toNat64();
+        };
+        undoRecords(self, records.toArray());
+        l.end := gs;
+        log.head := gs;
+      };
+    };
+    let popped = UndoLog.pop(log);
+    switch (self.state.block) {
+      case (?b) if (b.hash == popped.hash) self.state.block := null;
+      case null {};
+    };
+    log.undone += 1;
+    #done(popped);
+  };
+
+  // Free pending long scripts of logs that left the window, while
+  // `budget()` allows. Whether none is left.
+  public func freeStep(self : Engine, budget : () -> Bool) : Bool {
+    while (UndoLog.pendingFrees(self.log) > 0) {
+      if (not budget()) return false;
+      switch (UndoLog.nextFree(self.log)) {
+        case (?(p, n)) self.state.set.free(p, n);
+        case null {};
+      };
+    };
+    true;
   };
 
   // ---------------------------------------------------------------------
@@ -408,6 +555,7 @@ module {
   public type Status = {
     pin : Snapshot.Pin;
     lag : Nat;
+    log : UndoLog.Status;
     loading : ?{ next : Nat; count : Nat };
     loaded_coins : Nat;
     halted : ?Text;
@@ -418,9 +566,12 @@ module {
     set : UtxoSet.Stats;
   };
 
-  public func status(self : State) : Status = {
+  public func status(engine : Engine) : Status {
+    let self = engine.state;
+    {
     pin = self.pin;
     lag = self.lag;
+    log = UndoLog.status(engine.log);
     loading = if (loading(self)) ?{ next = self.loaded; count = self.pin.count } else null;
     loaded_coins = self.loadedCoins;
     halted = self.halted;
@@ -439,6 +590,7 @@ module {
       case null null;
     };
     set = self.set.stats();
+    };
   };
 
 };

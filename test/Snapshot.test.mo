@@ -98,7 +98,7 @@ func pinOf(w : W.World, chunks : [Blob]) : Snapshot.Pin {
 // The world's engine and raw upload, anew, for a snapshot `pin` at the
 // world's height.
 func seat(w : W.World, pin : Snapshot.Pin) {
-  w.engine := BlockEngine.new(UtxoSet.testConfig(12), pin);
+  w.seat(BlockEngine.new(UtxoSet.testConfig(12), pin), pin.height, pin.hash);
   w.raw := RawBlocks.newState(pin.height);
 };
 
@@ -130,7 +130,7 @@ func proofOf(chunks : [Blob], i : Nat) : [Blob] = Snapshot.pathOf(D, chunks.map<
 
 func loadAll(w : W.World, chunks : [Blob]) {
   for (i in chunks.keys()) {
-    assert w.raw.expectedSet(w.chain, ?w.engine).raw == #loading { chunk = i; count = chunks.size() };
+    assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #loading { chunk = i; count = chunks.size() };
     let ok = B.get(load(w, chunks, i, chunks[i], proofOf(chunks, i)));
     assert ok.next == i + 1 and ok.count == chunks.size() and ok.complete == (i + 1 == chunks.size());
   };
@@ -361,7 +361,7 @@ suite(
         assert B.errText(load(w, chunks, chunks.size(), chunks[0], [])) == "the snapshot is loaded";
         assert w.engine.loadedCoins == w.model.size();
         w.checkSet();
-        switch (w.raw.expectedSet(w.chain, ?w.engine).raw) { case (#waiting { reason = #txids }) {}; case (x) Runtime.trap(debug_show x) };
+        switch (w.raw.expectedSet(w.chain, ?w.eng()).raw) { case (#waiting { reason = #txids }) {}; case (x) Runtime.trap(debug_show x) };
 
         replay(w, rng, pool, 10);
         w.checkSet();
@@ -386,7 +386,7 @@ suite(
           let n = if (mode == 0) 1 else chunks.size();
           for (i in Nat.range(0, n)) ignore B.get(load(w, chunks, i, chunks[i], proofOf(chunks, i)));
           if (mode == 2) {
-            w.raw.syncSet(w.chain, ?w.engine);
+            w.raw.syncSet(w.chain, ?w.eng());
             assert w.raw.newest != null;
           } else assert w.raw.newest == null;
           let parent = switch (w.chain.canonicalAt(pin.height - 1 : Nat)) {
@@ -397,7 +397,7 @@ suite(
           let y = B.mkBlock(D, x.hash, pin.height + 1, [(1, p2wpkh(9))], [], false);
           B.addHeader(D, w.chain, x);
           B.addHeader(D, w.chain, y);
-          assert w.raw.expectedSet(w.chain, ?w.engine).raw == #halted;
+          assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #halted;
           assert w.engine.halted == ?"a reorg displaced the snapshot's block";
           if (mode == 0) assert B.errText(load(w, chunks, 1, chunks[1], proofOf(chunks, 1))) == "halted";
         };
@@ -460,7 +460,7 @@ suite(
         assert firstErr(w, { pin with hash = B.fill(32, 3) }, good) == "the header chain has another block at the snapshot's height";
         assert firstErr(w, { pin with height = 100 }, good) == "the header chain hasn't reached the snapshot's height";
         // Only waiting: no halt while the headers are short of the height.
-        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #loading { chunk = 0; count = good.size() };
+        assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #loading { chunk = 0; count = good.size() };
         assert w.engine.halted == null;
 
         // Halted.
@@ -517,20 +517,20 @@ suite(
         assert w.raw.status(w.chain).records == 4;
         assert w.raw.recordAt(7) == null;
         assert w.record(6).fees == 0;
-        w.engine := BlockEngine.new(UtxoSet.testConfig(12), pin);
+        w.seat(BlockEngine.new(UtxoSet.testConfig(12), pin), pin.height, pin.hash);
         w.engine.lag := 4;
 
         loadAll(w, chunks);
         // Block 7 needs 4 headers above it; the tip, 10, is one short.
-        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #waiting { reason = #depth };
+        assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #waiting { reason = #depth };
         let b7 = above[0].0;
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.engine, b7.hash, 0, b7.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000))) == "the raw upload is waiting: #depth";
+        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b7.hash, 0, b7.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000))) == "the raw upload is waiting: #depth";
         let more = historyBlocks(w, rng, pool, 1); // 11
-        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #raw { hash = b7.hash; pos = 0; piece = null };
+        assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #raw { hash = b7.hash; pos = 0; piece = null };
         ignore w.upload(b7, 3, 5);
         w.notHalted();
         // And block 8 waits for 12.
-        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #waiting { reason = #depth };
+        assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #waiting { reason = #depth };
 
         // The rest without a lag; each record has its fees now.
         w.engine.lag := 0;
@@ -540,7 +540,7 @@ suite(
         for ((b, fees) in above.values()) assert w.record(b.height).fees == fees;
         assert w.record(11).fees == more[0].1;
         assert w.raw.status(w.chain).records == 9;
-        let st = w.engine.status();
+        let st = BlockEngine.status(w.eng());
         assert st.lag == 0 and st.pin == pin and st.blocks_applied == 5;
         w.checkSet();
       },
