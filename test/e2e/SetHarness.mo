@@ -118,6 +118,15 @@ actor SetHarness {
     r;
   };
 
+  // What load_chunk's checks before any hash take, in instructions
+  // (precheckChunk, in a query): what a stray or out-of-order call costs,
+  // since inspect makes no check of load_chunk.
+  public query func load_check_cost(index : Nat, chunk : Blob, proof : [Blob]) : async Result.Result<Nat, Text> {
+    let r = theEngine().precheckChunk(chain, index, chunk, proof);
+    let n = now();
+    r.mapOk(func(_) = n);
+  };
+
   public func push_wtxids(
     block_hash_internal : Blob,
     start : RawBlocks.WtxidStart,
@@ -196,10 +205,12 @@ actor SetHarness {
   };
 
   // The set's invariants (UtxoSet.checkRecords), over leaves
-  // [from, from + n) of one record map: the violations, at most 50 a page.
-  // A query: it reads only, and its limit is above an update's.
-  public query func check_page(other : Bool, from : Nat, n : Nat) : async UtxoSet.CheckPage {
-    theEngine().set.checkRecords(sha, other, from, n);
+  // [from, from + n) of one record map, going on with `walk`, at most
+  // UtxoSet.CHECK_BUDGET units of work, as block_explorer's check_page: the
+  // violations, at most 50 a page, and where the next page starts. A query:
+  // it reads only, and its limit is above an update's.
+  public query func check_page(other : Bool, from : Nat, n : Nat, walk : ?UtxoSet.Walk) : async UtxoSet.CheckPage {
+    theEngine().set.checkRecords(sha, other, from, n, walk, UtxoSet.CHECK_BUDGET);
   };
 
   // The totals over all pages (UtxoSet.checkTotals).
@@ -216,7 +227,7 @@ actor SetHarness {
     caller : Principal;
     arg : Blob;
     msg : {
-      #check_page : () -> (Bool, Nat, Nat);
+      #check_page : () -> (Bool, Nat, Nat, ?UtxoSet.Walk);
       #check_totals : () -> (Nat, Nat);
       #continue_raw : () -> ();
       #costs_from : () -> Nat;
@@ -224,6 +235,7 @@ actor SetHarness {
       #expected_next : () -> ();
       #fill_placeholders : () -> (Nat, Nat);
       #init_root : () -> (Blob, Nat);
+      #load_check_cost : () -> (Nat, Blob, [Blob]);
       #load_chunk : () -> (Nat, Blob, [Blob]);
       #pin : () -> (Blob, Nat, Nat, Blob);
       #push_body : () -> (Blob, [Blob], Blob);
@@ -250,13 +262,7 @@ actor SetHarness {
         isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, engine, func() = true));
       };
       case (#continue_raw _) raw.expectedSet(chain, engine).raw == #continue_;
-      case (#load_chunk fetch) switch engine {
-        case (?e) {
-          let (index, chunk, proof) = fetch();
-          isOk(e.loadChunk(chain, sha, index, chunk, proof, false));
-        };
-        case null false;
-      };
+      case (#load_chunk _) true;
       case _ true;
     };
   };

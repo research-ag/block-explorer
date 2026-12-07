@@ -15,6 +15,14 @@
  * first, or that a reorg made stale, is rejected in inspect, and the next
  * step asks again.
  *
+ * With the UTXO set (step 1d of docs/utxo-set-spec.md), the canister
+ * applies each block as its raw transactions come in: chunks are cut so
+ * that applying them fits a call too (rawChunk's `withSet`), a block that
+ * a call's budget leaves unfinished goes on with `continue_raw` (expected
+ * next: #continue), and both uploads wait while the snapshot loads
+ * (#loading) and while fewer than 6 headers are above the next block
+ * (#waiting #depth).
+ *
  * Environment variables (all optional with shown defaults):
  *   BTC_RPC_HOST=127.0.0.1
  *   BTC_RPC_PORT=8332
@@ -26,6 +34,9 @@
  *   WTXID_CHUNK_SIZE=10000                # wtxids per chunk, 1..10000
  *   POLL_INTERVAL=30                      # seconds to wait when idle or on error
  *   UPLOADS=wtxids,raw                    # which loops to run
+ *   STOP_AT=                              # a height: the raw upload stores no
+ *                                         # block above it (to compare the
+ *                                         # set with a node's dump there)
  *
  * Flags:
  *   --once         one step of each loop, then exit
@@ -42,7 +53,7 @@ import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 import { idlFactory } from "../block_explorer.did.js";
 import type { _SERVICE, WtxidStart } from "../block_explorer.did.js";
 
-import { type Block, MAX_WTXID_CHUNK, displayHex, parseBlock, rawChunk, wtxidChunk } from "./raw-upload.js";
+import { type Block, CHUNK_COST_TARGET, MAX_WTXID_CHUNK, displayHex, parseBlock, rawChunk, wtxidChunk } from "./raw-upload.js";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -60,12 +71,17 @@ const IDENTITY_JSON   = process.env.IDENTITY_JSON   ?? "";
 const WTXID_CHUNK_SIZE = Number(process.env.WTXID_CHUNK_SIZE ?? MAX_WTXID_CHUNK);
 const POLL_INTERVAL_S  = Number(process.env.POLL_INTERVAL ?? 30);
 const UPLOADS          = (process.env.UPLOADS ?? "wtxids,raw").split(",").map((s) => s.trim()).filter((s) => s !== "");
+const STOP_AT          = process.env.STOP_AT ? Number(process.env.STOP_AT) : null;
 const DRY_RUN          = process.argv.includes("--dry-run");
 const ONCE             = process.argv.includes("--once");
 const UNTIL_IDLE       = process.argv.includes("--until-idle");
 
 if (!Number.isInteger(WTXID_CHUNK_SIZE) || WTXID_CHUNK_SIZE < 1 || WTXID_CHUNK_SIZE > MAX_WTXID_CHUNK) {
   console.error(`WTXID_CHUNK_SIZE must be an integer in 1..${MAX_WTXID_CHUNK}, got ${process.env.WTXID_CHUNK_SIZE}`);
+  process.exit(2);
+}
+if (STOP_AT !== null && (!Number.isInteger(STOP_AT) || STOP_AT < 0)) {
+  console.error(`STOP_AT must be a height, got ${process.env.STOP_AT}`);
   process.exit(2);
 }
 if (UPLOADS.length === 0 || UPLOADS.some((u) => u !== "wtxids" && u !== "raw")) {
@@ -183,6 +199,20 @@ function waiting(loop: string, what: string): Outcome {
 
 let wtxidBlocks = 0;
 let rawBlocks = 0;
+let continues = 0;
+
+// Whether the canister has the UTXO set (status().set), asked again every
+// 10 minutes: with it, raw chunks must fit the cost of applying too.
+const SET_RECHECK_MS = 10 * 60_000;
+let setKnown: { has: boolean; at: number } | null = null;
+async function hasSet(actor: _SERVICE): Promise<boolean> {
+  if (setKnown === null || Date.now() - setKnown.at > SET_RECHECK_MS) {
+    const has = (await actor.status()).set.length > 0;
+    if (setKnown === null || setKnown.has !== has) log(`raw: the canister ${has ? "has" : "has no"} UTXO set`);
+    setKnown = { has, at: Date.now() };
+  }
+  return setKnown.has;
+}
 
 async function stepWtxids(actor: _SERVICE): Promise<Outcome> {
   const next = (await actor.expected_next()).wtxids;
@@ -229,21 +259,42 @@ async function stepRaw(actor: _SERVICE): Promise<Outcome> {
     logErr(`raw: block ${displayHex(Uint8Array.from(next.invalidBlock.hash))} failed a check on the canister; waiting for a reorg`);
     return "error";
   }
-  if ("waiting" in next) return waiting("raw", Object.keys(next.waiting.reason)[0]);
+  if ("waiting" in next) {
+    const reason = Object.keys(next.waiting.reason)[0];
+    return waiting("raw", reason === "depth" ? "depth (fewer than 6 headers above the next block)" : reason);
+  }
   if ("loading" in next) return waiting("raw", `the UTXO snapshot loads (chunk ${next.loading.chunk} of ${next.loading.count})`);
   if ("continue" in next) {
-    // Only a canister with the UTXO set says this (step 1d), and it then
-    // has continue_raw, which this uploader doesn't call yet.
-    logErr("raw: the canister expects continue_raw, which this uploader doesn't send yet (step 1d)");
-    return "error";
+    // The block's bytes are stored; applying it goes on (step 1d).
+    lastWait.delete("raw");
+    if (DRY_RUN) {
+      log("raw: dry run: would call continue_raw");
+      return "work";
+    }
+    const t0 = Date.now();
+    const r = await actor.continue_raw();
+    const ms = Date.now() - t0;
+    if ("err" in r) {
+      logErr(`raw: continue_raw (${ms} ms): ${r.err}`);
+      return "error";
+    }
+    continues += 1;
+    if (r.ok.complete) rawBlocks += 1;
+    log(`raw: continue_raw height=${r.ok.height}${r.ok.complete ? " complete" : ""} (${ms} ms) | blocks since start: ${rawBlocks}, continue_raw calls: ${continues}`);
+    return "work";
   }
-  lastWait.delete("raw");
 
   const hash = Uint8Array.from(next.raw.hash);
   const pos = Number(next.raw.pos);
   const piece = next.raw.piece.length === 0 ? null : Number(next.raw.piece[0]);
+  if (STOP_AT !== null && pos === 0 && piece === null) {
+    const newest = (await actor.status()).newest[0];
+    if (newest !== undefined && Number(newest.height) >= STOP_AT) return waiting("raw", `STOP_AT: block ${STOP_AT} is stored`);
+  }
+  lastWait.delete("raw");
+
   const block = await loadBlock(hash);
-  const chunk = rawChunk(block, pos, piece);
+  const chunk = rawChunk(block, pos, piece, CHUNK_COST_TARGET, await hasSet(actor));
   const n = block.txs.length;
   const kinds = chunk.entries.map((e) => Object.keys(e)[0]);
   const shape = kinds.every((k) => k === "whole") ? `${kinds.length} whole` : kinds.join(",");
@@ -330,6 +381,7 @@ async function main(): Promise<number> {
   log(`raw-uploader starting: ${UPLOADS.join(" and ")} (stateless${DRY_RUN ? ", DRY RUN" : ""})`);
   log(`  bitcoind = ${BTC_RPC_HOST}:${BTC_RPC_PORT}`);
   log(`  canister = ${CANISTER_ID} via ${IC_URL}`);
+  if (STOP_AT !== null) log(`  STOP_AT  = ${STOP_AT}: no raw block above it`);
   installSignalHandlers();
   const actor = await makeActor();
   const steps: [string, Step][] = [];

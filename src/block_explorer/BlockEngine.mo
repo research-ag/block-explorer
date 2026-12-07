@@ -111,6 +111,9 @@ module {
     var blocks : Nat; // blocks applied
     var inputs : Nat; // inputs applied (spent), ever
     var outputs : Nat; // outputs applied (stored or not), ever
+    // Step 1d's interim rule, until the undo log (1e): the raw upload takes
+    // a block only when this many headers are above it. 0: no lag (tests).
+    var lag : Nat;
   };
 
   public func new(config : UtxoSet.Config, pin : Snapshot.Pin) : State = {
@@ -124,6 +127,7 @@ module {
     var blocks = 0;
     var inputs = 0;
     var outputs = 0;
+    var lag = 0;
   };
 
   public func loading(self : State) : Bool = self.loaded < self.pin.count;
@@ -327,10 +331,12 @@ module {
 
   public type LoadOk = { next : Nat; count : Nat; coins : Nat; complete : Bool };
 
-  // Accept snapshot chunk `index` with its proof. `full` is false in
-  // inspect: the same checks, no change. Nothing changes unless every check
-  // passes.
-  public func loadChunk(self : State, chain : Chain.State, d : Sha256.Digest, index : Nat, chunk : Blob, proof : [Blob], full : Bool) : Result.Result<LoadOk, Text> {
+  // What `loadChunk` checks before it hashes anything: the load's state,
+  // the index, the chunk's size and the proof's length. inspect makes no
+  // check of load_chunk (step 1d), so these bound what a stray or
+  // out-of-order call costs the canister; past them, a call costs at most
+  // the proof's hash, 130 instructions a byte.
+  public func precheckChunk(self : State, chain : Chain.State, index : Nat, chunk : Blob, proof : [Blob]) : Result.Result<(), Text> {
     let pin = self.pin;
     if (not loading(self)) return #err("the snapshot is loaded");
     if (self.halted != null) return #err("halted");
@@ -341,6 +347,24 @@ module {
     };
     if (chain.bodiesHeight() <= pin.height) return #err("the txid upload hasn't reached the snapshot's height");
     if (chunk.size() == 0 or chunk.size() > Snapshot.MAX_CHUNK_BYTES) return #err("a chunk is 1 to " # Snapshot.MAX_CHUNK_BYTES.toText() # " bytes");
+    let n = Snapshot.proofLength(index, pin.count);
+    if (proof.size() != n) return #err("chunk " # index.toText() # "'s proof has " # n.toText() # " hashes, not " # proof.size().toText());
+    for (p in proof.values()) if (p.size() != 32) return #err("a proof's hash is 32 bytes");
+    #ok;
+  };
+
+  // Accept snapshot chunk `index` with its proof: `precheckChunk`, then the
+  // proof, before anything is decoded, then each txid and the order. With
+  // `full` false it makes every check and changes nothing. Nothing changes
+  // unless every check passes. A chunk takes up to Snapshot.LOAD_LIMIT
+  // instructions, over several rounds (DTS): the one-time load is an
+  // exception to "one round per call" (step 1d).
+  public func loadChunk(self : State, chain : Chain.State, d : Sha256.Digest, index : Nat, chunk : Blob, proof : [Blob], full : Bool) : Result.Result<LoadOk, Text> {
+    let pin = self.pin;
+    switch (precheckChunk(self, chain, index, chunk, proof)) {
+      case (#err e) return #err e;
+      case (#ok) {};
+    };
     if (not Snapshot.verify(d, pin.root, pin.count, index, chunk, proof)) return #err("the proof doesn't verify against the pinned root");
     let groups = switch (Snapshot.decodeChunk(chunk)) {
       case (#ok g) g;
@@ -382,6 +406,8 @@ module {
   // ---------------------------------------------------------------------
 
   public type Status = {
+    pin : Snapshot.Pin;
+    lag : Nat;
     loading : ?{ next : Nat; count : Nat };
     loaded_coins : Nat;
     halted : ?Text;
@@ -393,6 +419,8 @@ module {
   };
 
   public func status(self : State) : Status = {
+    pin = self.pin;
+    lag = self.lag;
     loading = if (loading(self)) ?{ next = self.loaded; count = self.pin.count } else null;
     loaded_coins = self.loadedCoins;
     halted = self.halted;

@@ -16,6 +16,7 @@ import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Cycles "mo:core/Cycles";
 import Int "mo:core/Int";
+import List "mo:core/List";
 import Nat "mo:core/Nat";
 import Nat64 "mo:core/Nat64";
 import Nat32 "mo:core/Nat32";
@@ -34,10 +35,13 @@ import StableTrie "mo:stable-trie/Enumeration";
 import Header "mo:bitcoin-primitives/Header";
 import HeaderValue "HeaderValue";
 import Headers "Headers";
+import BlockEngine "BlockEngine";
 import Chain "Chain";
 import Coinbases "Coinbases";
 import Esplora "Esplora";
 import RawBlocks "RawBlocks";
+import SnapshotPin "SnapshotPin";
+import UtxoSet "UtxoSet";
 
 actor BlockExplorer {
 
@@ -94,6 +98,15 @@ actor BlockExplorer {
   transient let pushBodyChunkInsnsVerify = tracker.newGauge("push_body_chunk_insns_verify", [], []);
   transient let pushBodyChunkInsnsExit = tracker.newGauge("push_body_chunk_insns_exit", [], []);
   transient let pushBodyChunkTxids = tracker.newGauge("push_body_chunk_txids", [], []);
+
+  // Step 1d: the instructions of each accepted load_chunk (with its coins
+  // and bytes, to read the per-coin term off the full set as it loads), and
+  // of each push_raw and continue_raw with the set.
+  transient let loadChunkInsns = tracker.newGauge("load_chunk_insns", [], []);
+  transient let loadChunkCoins = tracker.newGauge("load_chunk_coins", [], []);
+  transient let loadChunkBytes = tracker.newGauge("load_chunk_bytes", [], []);
+  transient let pushRawInsns = tracker.newGauge("push_raw_insns", [], []);
+  transient let continueRawInsns = tracker.newGauge("continue_raw_insns", [], []);
 
   // Stop processing further batch entries once the heap reaches this size.
   // Headroom below the 4 GB wasm32 ceiling for the response, the GC and the
@@ -155,6 +168,41 @@ actor BlockExplorer {
   // Coinbases.RESERVED_SCANNED_TO must be at least H0 (see there).
   let raw : RawBlocks.State = RawBlocks.newState(Nat.max(Coinbases.SEGWIT_HEIGHT, if (chain.bodiesHeight() == 0) 0 else chain.bodiesHeight() - 1 : Nat));
 
+  // Step 1d of docs/utxo-set-spec.md: the UTXO set on mainnet, unused (no
+  // route reads it). The block engine (BlockEngine.mo) with the set's
+  // mainnet roots, the snapshot SnapshotPin.PIN pinned, loaded chunk by
+  // chunk (load_chunk), then the raw upload applying every block above the
+  // snapshot's height S. Null until then: the canister behaves as in 1b.
+  //
+  // Created by the statement below, which runs on every start: when a pin
+  // is set and the header chain has reached S, so a fresh install stays as
+  // in 1b. Creating it restarts the raw upload at S (RawBlocks.restartAt):
+  // the records above S are dropped and the catch-up writes them again,
+  // with the fee fields. If the restart can't be made (the raw upload below
+  // S, or another block at S), the upgrade traps and the IC rolls it back.
+  // A stable `var`, so that a reload after a halt can replace it.
+  var engine : ?BlockEngine.State = null;
+
+  // Until the undo log (1e): the raw upload takes a block only once this
+  // many headers are above it, so a reorg of fewer blocks displaces nothing
+  // applied. Set on every start, so 1e's upgrade ends the lag in the code.
+  transient let RAW_LAG : Nat = 6;
+
+  switch (engine, SnapshotPin.PIN) {
+    case (null, ?pin) if (chain.tipHeight() >= pin.height) {
+      switch (raw.restartAt(chain, pin.height, pin.hash)) {
+        case (#ok) engine := ?BlockEngine.new(UtxoSet.MAINNET, pin);
+        case (#err e) Runtime.trap("the snapshot's pin: " # e);
+      };
+    };
+    case _ {};
+  };
+  switch engine { case (?e) e.lag := RAW_LAG; case null {} };
+
+  // A raw call's budget for applying: the instructions of the message so
+  // far, against BlockEngine.APPLY_LIMIT.
+  func budget() : Bool = Prim.performanceCounter(0) < BlockEngine.APPLY_LIMIT.toNat64();
+
   // Chain-level pull values, read from `chain` directly so the metric output
   // is always consistent with what the canister currently sees.
   renderer.addValue(PT.newValue("headers_total", [], func() = chain.size()));
@@ -169,6 +217,15 @@ actor BlockExplorer {
   // Heap data-structure stats: fork-store sizes and reorg history
   // (chain_fork_* / chain_reorg_* families), computed once per scrape.
   renderer.addValue(chain.heapStatsValue());
+  // The UTXO set (step 1d): chunks loaded, coins, blocks applied, halted.
+  func engineValue(f : BlockEngine.State -> Nat) : () -> Nat = func() = switch engine {
+    case (?e) f(e);
+    case null 0;
+  };
+  renderer.addValue(PT.newValue("set_chunks_loaded", [], engineValue(func(e) = e.loaded)));
+  renderer.addValue(PT.newValue("set_utxos", [], engineValue(func(e) = e.set.utxos.size() + e.set.utxosHigh.size())));
+  renderer.addValue(PT.newValue("set_blocks_applied", [], engineValue(func(e) = e.blocks)));
+  renderer.addValue(PT.newValue("set_halted", [], engineValue(func(e) = if (e.halted == null) 0 else 1)));
 
   // ---------------------------------------------------------------------
   // Candid-facing types & projections.
@@ -257,9 +314,20 @@ actor BlockExplorer {
   // ingress message limit).
   transient let MAX_PUSH_BATCH : Nat = 20_000;
 
+  // A reorg reaches the raw upload and the UTXO set in the header push
+  // that makes it: a halt it causes (a displaced snapshot block, applied
+  // block or block in progress) is stored there and holds, even if the
+  // chain switches back before the next raw call. Without this it would
+  // be stored only by a raw call that gets past inspect, which refuses
+  // them once the set is halted, and status would report a halt that
+  // nothing keeps.
+  func syncAfterHeaders() = raw.syncSet(chain, engine);
+
   // Standard single push: raw 80-byte header in, raw hash out.
   public shared ({ caller }) func push_header(raw_header : Blob) : async Result.Result<Chain.PushOk, Text> {
-    chain.push(sha, raw_header, nowSecs(), caller);
+    let r = chain.push(sha, raw_header, nowSecs(), caller);
+    syncAfterHeaders();
+    r;
   };
 
   // Hex convenience wrapper (single only): hex header in, hex hash out.
@@ -271,25 +339,30 @@ actor BlockExplorer {
   };
 
   public shared ({ caller }) func push_header_hex(raw_hex : Text) : async Result.Result<PushOkHex, Text> {
-    chain.push(sha, Header.hexToBlob(raw_hex), nowSecs(), caller).mapOk(func(ok) = {
+    let r = chain.push(sha, Header.hexToBlob(raw_hex), nowSecs(), caller).mapOk(func(ok) = {
         height = ok.height;
         hash_be_hex = Header.bytesToHex(Header.reverse32(ok.hash));
         is_canonical = ok.is_canonical;
         reorg_depth = ok.reorg_depth;
       }, );
+    syncAfterHeaders();
+    r;
   };
 
-  // Loop body of push_headers, also reusable by inspect_message as a true
-  // dry-run. Pushes headers in order, halting at the first rejection. Any
-  // state mutations made from inspect_message's invocation are discarded by
-  // the IC when inspect returns, so calling this from there is safe.
+  // Loop body of push_headers. Pushes headers in order, halting at the
+  // first rejection. After each header that switches the canonical chain
+  // it syncs the raw upload and the set, so that a batch that switches
+  // away and back again still halts the set on the first switch.
   func pushHeadersImpl(headers : [Blob], caller : Principal) : BatchPushResult {
     let now = nowSecs();
     var accepted : Nat = 0;
     var lastErr : ?Text = null;
     label loopH for (h in headers.values()) {
       switch (chain.push(sha, h, now, caller)) {
-        case (#ok _) accepted += 1;
+        case (#ok ok) {
+          accepted += 1;
+          if (ok.reorg_depth > 0) syncAfterHeaders();
+        };
         case (#err msg) { lastErr := ?msg; break loopH };
       };
       if (heapExceeded()) {
@@ -310,7 +383,9 @@ actor BlockExplorer {
   // rejection and reports how many were accepted plus the error message.
   public shared ({ caller }) func push_headers(headers : [Blob]) : async Result.Result<BatchPushResult, Text> {
     if (headers.size() > MAX_PUSH_BATCH) return #err("batch too large: max " # debug_show MAX_PUSH_BATCH # " headers per call");
-    #ok(pushHeadersImpl(headers, caller));
+    let r = pushHeadersImpl(headers, caller);
+    syncAfterHeaders();
+    #ok(r);
   };
 
   // ---------------------------------------------------------------------
@@ -609,27 +684,129 @@ actor BlockExplorer {
     wtxids : [Blob],
     proof : [Blob],
   ) : async Result.Result<RawBlocks.WtxidOk, Text> {
-    raw.pushWtxids(chain, sha, block_hash_internal, start, wtxids, proof, true);
+    raw.pushWtxidsSet(chain, sha, block_hash_internal, start, wtxids, proof, true, engine);
   };
 
   // The next raw chunk of the block `expected_next` names in `raw`, from
   // transaction `pos`: whole transactions, or the pieces of one over 1 MiB
   // (see RawBlocks.Entry). A chunk is at most RawBlocks.INSPECT_LIMIT by
-  // RawBlocks.chunkCost.
+  // RawBlocks.chunkCost, and, with the UTXO set, at most
+  // BlockEngine.APPLY_LIMIT by the cost of applying it. The call applies
+  // what fits its budget; `continue_raw` does the rest.
   public func push_raw(
     block_hash_internal : Blob,
     pos : Nat,
     entries : [RawBlocks.Entry],
   ) : async Result.Result<RawBlocks.RawOk, Text> {
-    raw.pushRaw(chain, sha, block_hash_internal, pos, entries, true);
+    let r = raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, engine, budget);
+    switch engine { case (?_) pushRawInsns.update(Prim.performanceCounter(0).toNat()); case null {} };
+    r;
   };
 
-  public query func expected_next() : async RawBlocks.Expected = raw.expected(chain);
+  // Step 1d: work the raw upload has pending that needs no bytes, while
+  // `expected_next` says #continue: the rest of a block or a transaction
+  // whose bytes are stored but not applied, up to the call's budget.
+  public func continue_raw() : async Result.Result<RawBlocks.RawOk, Text> {
+    let ?e = engine else return #err("no UTXO set");
+    let r = raw.continueRaw(chain, sha, e, budget);
+    continueRawInsns.update(Prim.performanceCounter(0).toNat());
+    r;
+  };
+
+  // Step 1d: snapshot chunk `index`, the next one (`expected_next` says
+  // #loading), with its proof against the pinned root (Snapshot.verify).
+  // inspect makes no check of it: the update refuses a wrong index, size
+  // or proof length before it hashes anything (precheckChunk), and checks
+  // the proof before it decodes the chunk. A chunk runs over several rounds
+  // (DTS), up to Snapshot.LOAD_LIMIT by the cut's formula: the one-time
+  // load is the second exception to "one round per call", after the reorg
+  // push.
+  public func load_chunk(index : Nat, chunk : Blob, proof : [Blob]) : async Result.Result<BlockEngine.LoadOk, Text> {
+    let ?e = engine else return #err("no UTXO set");
+    let r = e.loadChunk(chain, sha, index, chunk, proof, true);
+    switch r {
+      case (#ok ok) {
+        loadChunkInsns.update(Prim.performanceCounter(0).toNat());
+        loadChunkCoins.update(ok.coins);
+        loadChunkBytes.update(chunk.size());
+      };
+      case (#err _) {};
+    };
+    r;
+  };
+
+  public query func expected_next() : async RawBlocks.Expected = raw.expectedSet(chain, engine);
 
   // The newest stored block, the block in progress and its cursor, and
   // whether the uploads are halted or the raw upload stands before an
-  // invalid block.
-  public query func status() : async RawBlocks.Status = raw.status(chain);
+  // invalid block; with the UTXO set (step 1d), its pin, whether it loads,
+  // whether it halted and why, the block being applied and its cursor, and
+  // the maps' sizes. With the set, the newest stored block is the newest
+  // applied one.
+  public type Status = RawBlocks.Status and { set : ?BlockEngine.Status };
+
+  public query func status() : async Status {
+    raw.syncSet(chain, engine);
+    {
+      raw.status(chain) with set = switch engine {
+        case (?e) ?e.status();
+        case null null;
+      }
+    };
+  };
+
+  // ---------------------------------------------------------------------
+  // The UTXO set read out, for step 1d's comparison with a node's
+  // dumptxoutset (no route reads the set yet). Queries: anyone can call.
+  // The set is a set at one height only while `status` shows no block in
+  // progress; a reader pages it while the raw upload stands still.
+  // ---------------------------------------------------------------------
+
+  public type DumpEntry = { txid : Blob; vout : Nat; amount : Nat; script : Blob };
+
+  // The live entries of a UTXO map (`high`: the one for vouts of 2^16 and
+  // up) among leaves [from, to), until about `max_bytes` (at most 1.5 MB)
+  // or 16,384 leaves scanned, live or not, with their txids (internal
+  // order) from the txid trie. `next` is where the next page starts; the
+  // range is done when `next` is `to` or `leaves`. Pages can be read in any
+  // order (UtxoSet.dumpPage), so readers can split the leaves between them.
+  public query func dump_page(high : Bool, from : Nat, to : Nat, max_bytes : Nat) : async { entries : [DumpEntry]; next : Nat; leaves : Nat } {
+    let ?e = engine else return { entries = []; next = 0; leaves = 0 };
+    let cap = Nat.min(max_bytes, 1_500_000);
+    let leaves = e.set.dumpPage(high, 0, 0).leaves;
+    let end = Nat.min(Nat.min(to, leaves), from + 16_384);
+    let out = List.empty<DumpEntry>();
+    var i = from;
+    var bytes = 0;
+    while (i < end and bytes < cap) {
+      let n = Nat.min(64, end - i : Nat);
+      for (x in e.set.dumpPage(high, i, n).entries.values()) {
+        let txid = switch (chain.txidAtIndex(x.f)) { case (?(t, _)) t; case null Runtime.trap("no txid at " # x.f.toText()) };
+        out.add({ txid; vout = x.vout; amount = x.amount; script = x.script });
+        bytes += 50 + x.script.size();
+      };
+      i += n;
+    };
+    { entries = out.toArray(); next = i; leaves };
+  };
+
+  // The set's invariants (UtxoSet.checkRecords) over leaves [from, from +
+  // n) of one address map (`other`: the map of other scripts), n at most
+  // 20,000, going on with `walk` from the page before: the violations, at
+  // most 50 a page, the counts check_totals sums, and where the next page
+  // starts (`next`, `walk`). A page does at most UtxoSet.CHECK_BUDGET units
+  // of work (a leaf, a coin of a list), so a script with millions of coins
+  // takes several pages.
+  public query func check_page(other : Bool, from : Nat, n : Nat, walk : ?UtxoSet.Walk) : async UtxoSet.CheckPage {
+    let ?e = engine else return { errs = ["no UTXO set"]; listed = 0; flagged = 0; leaves = 0; next = from; walk = null };
+    e.set.checkRecords(sha, other, from, Nat.min(n, 20_000), walk, UtxoSet.CHECK_BUDGET);
+  };
+
+  // The totals over all of check_page's pages (UtxoSet.checkTotals).
+  public query func check_totals(listed : Nat, flagged : Nat) : async [Text] {
+    let ?e = engine else return ["no UTXO set"];
+    e.set.checkTotals(listed, flagged);
+  };
 
   // ---------------------------------------------------------------------
   // Ingress inspection.
@@ -673,9 +850,18 @@ actor BlockExplorer {
   //                                    the update's own checks, the chunk
   //                                    verified against W; its writes are
   //                                    discarded.
-  //   push_raw                       — RawBlocks.pushRaw without `full`:
+  //   push_raw                       — RawBlocks.pushRawSet without `full`:
   //                                    one hash per transaction (or piece)
-  //                                    and the cost limit, no parse.
+  //                                    and the cost limits, with the set
+  //                                    counting inputs and outputs, no
+  //                                    parse.
+  //   continue_raw                   — `expected_next` says #continue.
+  //   load_chunk                     — accept, no check (step 1d). The
+  //                                    update refuses a wrong index, size
+  //                                    or proof length before it hashes
+  //                                    anything (BlockEngine.precheckChunk),
+  //                                    and the proof before it decodes the
+  //                                    chunk.
   //   push_coinbases_backfill        — Chain.validatePushCoinbasesBackfillFirst.
   //   push_fork_coinbase             — Chain.validatePushForkCoinbase.
   //   http_request, plus all queries — accept (nothing to validate).
@@ -690,8 +876,12 @@ actor BlockExplorer {
       #blocks_by_uploader : () -> (p : Principal, offset : Nat, limit : Nat);
       #bodies_next_height : () -> ();
       #block_txids : () -> (block_hash_be_hex : Text, offset : Nat, limit : Nat);
+      #check_page : () -> (other : Bool, from : Nat, n : Nat, walk : ?UtxoSet.Walk);
+      #check_totals : () -> (listed : Nat, flagged : Nat);
       #coinbase_backfill_status : () -> ();
+      #continue_raw : () -> ();
       #cycles_balance : () -> ();
+      #dump_page : () -> (high : Bool, from : Nat, to : Nat, max_bytes : Nat);
       #expected_next : () -> ();
       #find_tx : () -> (txid_be_hex : Text);
       #get_body : () -> (height : Nat);
@@ -702,6 +892,7 @@ actor BlockExplorer {
       #have_hashes : () -> (hashes_be_hex : [Text]);
       #header_db_memory_stats : () -> ();
       #http_request : () -> (req : Esplora.Request);
+      #load_chunk : () -> (index : Nat, chunk : Blob, proof : [Blob]);
       #lookup_txid : () -> (txid : Blob);
       #push_bodies : () -> (batch : [(Blob, [Blob], Blob)]);
       #push_body : () -> (block_hash_internal : Blob, txids : [Blob], coinbase_tx : Blob);
@@ -761,12 +952,14 @@ actor BlockExplorer {
       };
       case (#push_wtxids fetch) {
         let (hash, start, wtxids, proof) = fetch();
-        isOk(raw.pushWtxids(chain, sha, hash, start, wtxids, proof, false));
+        isOk(raw.pushWtxidsSet(chain, sha, hash, start, wtxids, proof, false, engine));
       };
       case (#push_raw fetch) {
         let (hash, pos, entries) = fetch();
-        isOk(raw.pushRaw(chain, sha, hash, pos, entries, false));
+        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, engine, func() = true));
       };
+      case (#continue_raw _) raw.expectedSet(chain, engine).raw == #continue_;
+      case (#load_chunk _) true;
       case (#push_coinbases_backfill fetch) {
         let (start_height, coinbases) = fetch();
         if (coinbases.size() == 0) return false;
@@ -948,6 +1141,13 @@ actor BlockExplorer {
   // ---------------------------------------------------------------------
 
   public query func http_request(req : Esplora.Request) : async Esplora.Response {
+    // The set-aware sync first, as in status(): a reorg's halt is stored
+    // only at the next raw call, and Esplora.handle's own sync doesn't know
+    // the set, so on a reorg of an applied block it would roll the records
+    // back to the fork point unseen and the metrics would read no halt.
+    // After this one it finds nothing to do. In a query: kept for this
+    // response only.
+    raw.syncSet(chain, engine);
     Esplora.handle(chain, raw, renderer.renderExposition, req);
   };
 };

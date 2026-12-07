@@ -37,6 +37,36 @@ Subcommands:
       seven fee rates in milli-sat/vB, computed here from the node's
       per-transaction fee and vsize as BlockEngine.percentiles does).
 
+  records DUMP WORK [--workers N] [--span H] [--reuse-buckets]
+      Every coin of the dump (step 1d), in (F, vout) order, in
+      WORK/records.bin, with WORK/records.json (the dump's block, the coin
+      and transaction counts, samples for snapshot-check). Memory stays
+      bounded: the coins go to files by height (H heights each, default
+      1,000), and N processes (default 6) sort one file each, with the
+      positions from the node's getblock (verbosity 1) of every block that
+      holds a coin. --reuse-buckets: run again from the files by height of
+      a run that stopped while sorting.
+
+  cut WORK [--per-coin X]
+      The chunks of WORK/records.bin: WORK/chunks.bin and WORK/index.json
+      (records.json's fields, the root, the count and each chunk's offset).
+      --per-coin replaces Snapshot.mo's COST_PER_COIN, to see what another
+      cut would give; the published cut is Snapshot.mo's.
+
+  sample WORK OUT --every K
+      A smaller set for PocketIC (step 1d's measurement): every coin of the
+      scripts whose SHA-256 is 0 mod K, so each address keeps all its coins,
+      rebased at the dump's height, in the layout set-e2e reads
+      (OUT/e2e/chunks.bin, index.json, prelude.bin, expected.bin, and the
+      dump's block in OUT/blocks).
+
+  digest DUMP OUT [--list B,B,...]
+      The set of a dumptxoutset for the comparison with the canister's
+      (step 1d; body-uploader/src/set-compare.ts reads the canister's): per
+      bucket of coins by the first 2 bytes of the coin's hash, the count
+      and the sum of the hashes, in OUT/digest.json. --list: the coins of
+      those buckets too (OUT/listed.bin), to find the ones that differ.
+
   selftest
       Prints the root of a fixed snapshot, which test/Snapshot.test.mo
       checks too: the two implementations agree on the format and the tree.
@@ -50,7 +80,10 @@ import concurrent.futures
 import hashlib
 import json
 import mmap
+import multiprocessing
 import os
+import resource
+import shutil
 import struct
 import sys
 import time
@@ -61,8 +94,8 @@ from decimal import Decimal
 # Snapshot.mo's constants: the cut is part of the format.
 COST_PER_COIN = 780_000
 COST_PER_BYTE = 130
-LOAD_LIMIT = 1_800_000_000
-MAX_CHUNK_BYTES = 1_000_000
+LOAD_LIMIT = 24_000_000_000
+MAX_CHUNK_BYTES = 2_000_000
 MAX_SCRIPT = 10_000
 MAX_VOUT = 0xFF_FFFF
 
@@ -351,37 +384,59 @@ def f_of(coin, first, pos):
 # ---------------------------------------------------------------------------
 
 
-def cut(records):
-    """Chunks of records (F, txid, vout, amount, script), sorted by (F,
-    vout), each within the load limit and MAX_CHUNK_BYTES. A transaction's
-    coins may span chunks; each chunk starts a group for it."""
-    chunks = []
-    buf = bytearray()
-    coins = 0
-    group = None  # [F, the offset of its count field, its coin count]
-    i = 0
-    while i < len(records):
-        f, txid, vout, amount, script = records[i]
+class Cutter:
+    """Cuts records (F, txid, vout, amount, script), which come sorted by
+    (F, vout), into chunks, each within the load limit and MAX_CHUNK_BYTES,
+    and hands each chunk to `emit`. A transaction's coins may span chunks;
+    each chunk starts a group for it."""
+
+    def __init__(self, emit, per_coin=COST_PER_COIN):
+        self.emit = emit
+        self.per_coin = per_coin
+        self.buf = bytearray()
+        self.coins = 0
+        self.group = None  # [F, the offset of its count field, its coin count]
+        self.last = None
+
+    def add(self, f, txid, vout, amount, script):
         assert vout <= MAX_VOUT and len(script) <= MAX_SCRIPT
-        new_group = group is None or group[0] != f
-        add = (39 if new_group else 0) + 13 + len(script)
-        if coins > 0 and ((coins + 1) * COST_PER_COIN + (len(buf) + add) * COST_PER_BYTE > LOAD_LIMIT or len(buf) + add > MAX_CHUNK_BYTES):
-            fix_count(buf, group)
-            chunks.append(bytes(buf))
-            buf, coins, group = bytearray(), 0, None
-            continue
+        assert self.last is None or self.last < (f, vout), f"not in (F, vout) order at {f}:{vout}"
+        self.last = (f, vout)
+        while True:
+            new_group = self.group is None or self.group[0] != f
+            add = (39 if new_group else 0) + 13 + len(script)
+            n = len(self.buf) + add
+            if self.coins > 0 and ((self.coins + 1) * self.per_coin + n * COST_PER_BYTE > LOAD_LIMIT or n > MAX_CHUNK_BYTES):
+                self._flush()
+                continue
+            break
         if new_group:
-            fix_count(buf, group)
-            buf += struct.pack("<I", f) + txid
-            group = [f, len(buf), 0]
-            buf += b"\x00\x00\x00"
-        buf += vout.to_bytes(3, "little") + amount.to_bytes(8, "little") + len(script).to_bytes(2, "little") + script
-        group[2] += 1
-        coins += 1
-        i += 1
-    if coins:
-        fix_count(buf, group)
-        chunks.append(bytes(buf))
+            fix_count(self.buf, self.group)
+            self.buf += struct.pack("<I", f) + txid
+            self.group = [f, len(self.buf), 0]
+            self.buf += b"\x00\x00\x00"
+        self.buf += vout.to_bytes(3, "little") + amount.to_bytes(8, "little") + len(script).to_bytes(2, "little") + script
+        self.group[2] += 1
+        self.coins += 1
+
+    def _flush(self):
+        fix_count(self.buf, self.group)
+        self.emit(bytes(self.buf))
+        self.buf, self.coins, self.group = bytearray(), 0, None
+
+    def finish(self):
+        if self.coins:
+            self._flush()
+
+
+def cut(records, per_coin=COST_PER_COIN):
+    """The chunks of records (F, txid, vout, amount, script), sorted by (F,
+    vout), as a list (see Cutter)."""
+    chunks = []
+    c = Cutter(chunks.append, per_coin)
+    for r in records:
+        c.add(*r)
+    c.finish()
     return chunks
 
 
@@ -541,6 +596,361 @@ def convert(args):
 
 
 # ---------------------------------------------------------------------------
+# records, cut, sample: the full set (step 1d)
+# ---------------------------------------------------------------------------
+#
+# A bucket file holds the coins of `span` heights, in the dump's order:
+#   height u32, vout u32, amount u64, script length u16, txid (32), script.
+# records.bin holds every coin in (F, vout) order:
+#   F u32, vout u32, amount u64, height u32, script length u16, txid (32),
+#   script.
+# Little-endian. The height is the coin's, as Core holds it (BIP30's coin:
+# 91,842).
+
+BUCKET = struct.Struct("<IIQH")
+RECORD = struct.Struct("<IIQIH")
+
+# Set in the parent before the workers fork: the dump chain's block hashes
+# (internal order), transaction counts and first indexes, the work dir.
+_CHAIN = {}
+
+
+def read_records(path):
+    """(F, vout, amount, height, txid, script) of a records file, in order."""
+    if os.path.getsize(path) == 0:
+        return
+    with open(path, "rb") as fh:
+        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        pos, size, head = 0, len(mm), RECORD.size
+        while pos < size:
+            if pos + head > size:
+                raise SystemExit(f"{path}: a truncated record at byte {pos:,}")
+            f, vout, amount, height, slen = RECORD.unpack_from(mm, pos)
+            end = pos + head + 32 + slen
+            if end > size:
+                raise SystemExit(f"{path}: a truncated record at byte {pos:,}")
+            txid = mm[pos + head : pos + head + 32]
+            script = mm[pos + head + 32 : end]
+            pos = end
+            yield f, vout, amount, height, txid, script
+
+
+def bucketize(dump, work, span):
+    """The dump's coins into WORK/buckets/<n>.bin by height // span. Returns
+    the dump's block hash (internal order) and coin count."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, max(soft, 4096)), hard))
+    d = os.path.join(work, "buckets")
+    os.makedirs(d, exist_ok=True)
+    base, count, coins = read_dump(dump, lambda h: True)
+    files, bufs = {}, {}
+
+    def flush(b):
+        files[b].write(bufs[b])
+        bufs[b] = bytearray()
+
+    t0 = time.time()
+    for txid, vout, height, _cb, amount, script in coins:
+        b = height // span
+        buf = bufs.get(b)
+        if buf is None:
+            files[b] = open(os.path.join(d, f"{b}.bin"), "wb")
+            buf = bufs[b] = bytearray()
+        buf += BUCKET.pack(height, vout, amount, len(script))
+        buf += txid
+        buf += script
+        if len(buf) >= 1 << 20:
+            flush(b)
+    for b in files:
+        flush(b)
+        files[b].close()
+    log(f"  {count:,} coins in {len(files):,} files by height, {time.time() - t0:.0f} s")
+    return base, count
+
+
+def sort_bucket(b):
+    """Worker: bucket `b`'s coins with their F, sorted by (F, vout), into
+    WORK/sorted/<b>.bin. Returns (b, coins, transactions, sampled
+    transactions, BIP30's coin). A SystemExit would kill the worker and hang
+    the pool, so every failure is raised as a RuntimeError."""
+    try:
+        return _sort_bucket(b)
+    except BaseException as e:
+        raise RuntimeError(f"file {b}: {e}") from None
+
+
+def _sort_bucket(b):
+    hashes, ntx, first, work = _CHAIN["hashes"], _CHAIN["ntx"], _CHAIN["first"], _CHAIN["work"]
+    with open(os.path.join(work, "buckets", f"{b}.bin"), "rb") as fh:
+        data = fh.read()
+    entries = []  # (F placeholder, vout, offset, height, txid)
+    by_height = {}
+    pos, n, head = 0, len(data), BUCKET.size
+    while pos < n:
+        if pos + head > n:
+            raise SystemExit(f"bucket {b}: a truncated record at byte {pos:,}")
+        height, vout, _amount, slen = BUCKET.unpack_from(data, pos)
+        if pos + head + 32 + slen > n:
+            raise SystemExit(f"bucket {b}: a truncated record at byte {pos:,}")
+        txid = data[pos + head : pos + head + 32]
+        entries.append((height, txid, vout, pos))
+        by_height.setdefault(height, set()).add(txid)
+        pos += head + 32 + slen
+    if any(h == BIP30_HELD_AT and t == BIP30_COIN for h, t, _, _ in entries):
+        by_height.setdefault(BIP30_INDEXED_AT, set())
+    rpc = Rpc()
+    pos_of = {}
+    for h in sorted(by_height):
+        blk = rpc.call("getblock", hashes[h][::-1].hex(), 1)
+        if blk["height"] != h or len(blk["tx"]) != ntx[h]:
+            raise SystemExit(f"block {h:,}: getblock disagrees with the headers")
+        idx = {t: i for i, t in enumerate(blk["tx"])}
+        need = by_height[h]
+        pos_of[h] = {t: idx[t[::-1].hex()] for t in need}
+        if h == BIP30_INDEXED_AT:
+            pos_of[h][BIP30_COIN] = idx[BIP30_COIN[::-1].hex()]
+    keyed = []
+    bip30 = None
+    for height, txid, vout, at in entries:
+        f = f_of((txid, vout, height), first, pos_of)
+        if height == BIP30_HELD_AT and txid == BIP30_COIN:
+            bip30 = {"f": f, "vout": vout}
+        keyed.append((f, vout, at, height))
+    keyed.sort()
+    out = bytearray()
+    sample = []
+    last_f = None
+    txs = 0
+    with open(os.path.join(work, "sorted", f"{b}.bin"), "wb") as fh:
+        for i, (f, vout, at, height) in enumerate(keyed):
+            _h, _v, amount, slen = BUCKET.unpack_from(data, at)
+            txid = data[at + head : at + head + 32]
+            out += RECORD.pack(f, vout, amount, height, slen)
+            out += txid
+            out += data[at + head + 32 : at + head + 32 + slen]
+            if f != last_f:
+                txs += 1
+                last_f = f
+                if txs % 5_000 == 1:
+                    tx_height = BIP30_INDEXED_AT if (txid == BIP30_COIN and height == BIP30_HELD_AT) else height
+                    sample.append({"f": f, "txid": txid[::-1].hex(), "height": tx_height})
+            if len(out) >= 1 << 20:
+                fh.write(out)
+                out = bytearray()
+        fh.write(out)
+    return b, len(keyed), txs, sample, bip30
+
+
+def records_cmd(args):
+    rpc = Rpc()
+    work = args.work
+    if BIP30_INDEXED_AT // args.span != BIP30_HELD_AT // args.span:
+        raise SystemExit(f"--span {args.span} parts 91,812 and 91,842, which BIP30's coin needs in one file")
+    os.makedirs(os.path.join(work, "sorted"), exist_ok=True)
+    t0 = time.time()
+    if args.reuse_buckets:
+        # A run that stopped after the files by height were written.
+        with open(args.dump, "rb") as f:
+            head = f.read(40)
+        base, count = head[:32], struct.unpack_from("<Q", head, 32)[0]
+        log(f"reusing the files by height in {work}/buckets")
+    else:
+        log(f"reading {args.dump} into files of {args.span:,} heights")
+        base, count = bucketize(args.dump, work, args.span)
+    t1 = time.time()
+    tip = rpc.call("getblockheader", base[::-1].hex())["height"]
+    log(f"the dump: {count:,} coins at height {tip:,} ({base[::-1].hex()})")
+    hashes, ntx = chain_counts(rpc, tip, base, os.path.join(work, "chain-counts.bin"))
+    first = first_indexes(ntx)
+    _CHAIN.update(hashes=hashes, ntx=ntx, first=first, work=work)
+    buckets = sorted(int(x[:-4]) for x in os.listdir(os.path.join(work, "buckets")))
+    log(f"sorting {len(buckets):,} files with {args.workers} processes")
+    t2 = time.time()
+    coins = txs = 0
+    sample, bip30 = [], None
+    out = os.path.join(work, "records.bin")
+    with open(out, "wb") as dst, multiprocessing.get_context("fork").Pool(args.workers) as pool:
+        for k, (b, c, t, s, x) in enumerate(pool.imap(sort_bucket, buckets)):
+            src = os.path.join(work, "sorted", f"{b}.bin")
+            with open(src, "rb") as fh:
+                shutil.copyfileobj(fh, dst, 1 << 24)
+            os.remove(src)
+            coins += c
+            txs += t
+            sample += s
+            bip30 = bip30 or x
+            if k % 50 == 0 or k == len(buckets) - 1:
+                log(f"  {k + 1:,} of {len(buckets):,} files, heights to {(b + 1) * args.span - 1:,}: {coins:,} coins, {time.time() - t2:.0f} s")
+    if coins != count:
+        raise SystemExit(f"sorted {coins:,} coins, the dump has {count:,}")
+    shutil.rmtree(os.path.join(work, "buckets"))
+    step = max(1, len(sample) // 200)
+    meta = {
+        "tip_height": tip,
+        "tip_hash": base[::-1].hex(),
+        "height": tip,
+        "hash": base[::-1].hex(),
+        "first_index": first[tip],
+        "coins": coins,
+        "transactions": txs,
+        "sample": sample[::step],
+        "first_indexes": {str(h): first[h] for h in range(0, tip + 1, max(1, (tip + 1) // 200))},
+        "seconds": {"bucket": round(t1 - t0), "sort": round(time.time() - t2)},
+    }
+    if bip30:
+        meta["bip30"] = bip30
+    with open(os.path.join(work, "records.json"), "w") as f:
+        json.dump(meta, f, indent=1)
+    log(f"{coins:,} coins of {txs:,} transactions in {out}, {time.time() - t0:.0f} s")
+
+
+def write_chunks(records, out, per_coin):
+    """Cuts `records` (F, txid, vout, amount, script) into OUT/chunks.bin.
+    Returns the root, the count and the offsets."""
+    leaves, offsets = [], [0]
+    with open(os.path.join(out, "chunks.bin"), "wb") as fh:
+
+        def emit(chunk):
+            fh.write(chunk)
+            leaves.append(leaf_hash(chunk))
+            offsets.append(offsets[-1] + len(chunk))
+
+        c = Cutter(emit, per_coin)
+        for r in records:
+            c.add(*r)
+        c.finish()
+    return root_of(leaves), len(leaves), offsets
+
+
+def cut_cmd(args):
+    work = args.work
+    with open(os.path.join(work, "records.json")) as f:
+        meta = json.load(f)
+    t0 = time.time()
+    recs = ((f, txid, vout, amount, script) for f, vout, amount, _h, txid, script in read_records(os.path.join(work, "records.bin")))
+    root, count, offsets = write_chunks(recs, work, args.per_coin)
+    meta.update(
+        {
+            "root": root.hex(),
+            "count": count,
+            "bytes": offsets[-1],
+            "offsets": offsets,
+            "cut": {"per_coin": args.per_coin, "per_byte": COST_PER_BYTE, "limit": LOAD_LIMIT, "max_bytes": MAX_CHUNK_BYTES},
+        }
+    )
+    with open(os.path.join(work, "index.json"), "w") as f:
+        json.dump(meta, f)
+    log(f"{count:,} chunks, {offsets[-1]:,} bytes, root {root.hex()}, {time.time() - t0:.0f} s")
+
+
+def sample_cmd(args):
+    rpc = Rpc()
+    with open(os.path.join(args.work, "records.json")) as f:
+        meta = json.load(f)
+    s = meta["height"]
+    k = args.every
+    out = os.path.join(args.out, "e2e")
+    os.makedirs(out, exist_ok=True)
+    os.makedirs(os.path.join(args.out, "blocks"), exist_ok=True)
+    # The dump's block, whose body the harness pushes as its root's.
+    with open(os.path.join(args.out, "blocks", f"{s}.bin"), "wb") as f:
+        f.write(bytes.fromhex(rpc.call("getblock", meta["hash"], 0)))
+    kept = []
+    seen = {}
+    for f_, vout, amount, height, txid, script in read_records(os.path.join(args.work, "records.bin")):
+        key = bytes(script)
+        x = seen.get(key)
+        if x is None:
+            x = int.from_bytes(hashlib.sha256(key).digest()[:8], "little") % k == 0
+            if len(seen) < 5_000_000:
+                seen[key] = x
+        if x:
+            kept.append((f_, bytes(txid), vout, amount, key, height))
+    log(f"kept {len(kept):,} coins: every coin of 1 in {k} scripts")
+    # Rebased at s, as `convert --rebase s`: the txids below s take 0, 1, ...
+    below = []
+    for r in kept:
+        h = BIP30_INDEXED_AT if (r[1] == BIP30_COIN and r[5] == BIP30_HELD_AT) else r[5]
+        if h < s and (not below or below[-1][0] != r[0]):
+            below.append((r[0], r[1], h))
+    renumber = {f_: i for i, (f_, _, _) in enumerate(below)}
+    offset = meta["first_index"] - len(below)
+    with open(os.path.join(out, "prelude.bin"), "wb") as f:
+        for _, t, h in below:
+            f.write(t + struct.pack("<I", h))
+    recs = [(renumber[r[0]] if r[0] < meta["first_index"] else r[0] - offset, r[1], r[2], r[3], r[4]) for r in kept]
+    root, count, offsets = write_chunks(recs, out, COST_PER_COIN)
+    with open(os.path.join(out, "expected.bin"), "wb") as f:
+        for r in kept:
+            f.write(r[1] + struct.pack("<IQH", r[2], r[3], len(r[4])) + r[4])
+    index = {
+        "tip_height": s,
+        "tip_hash": meta["hash"],
+        "height": s,
+        "hash": meta["hash"],
+        "coins": len(kept),
+        "every": k,
+        "rebase": {"root_height": s, "prelude": len(below), "offset": offset},
+        "root": root.hex(),
+        "count": count,
+        "bytes": offsets[-1],
+        "offsets": offsets,
+        "expected": len(kept),
+    }
+    with open(os.path.join(out, "index.json"), "w") as f:
+        json.dump(index, f)
+    log(f"{count:,} chunks, {offsets[-1]:,} bytes, {len(below):,} txids below {s:,}, root {root.hex()}")
+
+
+# ---------------------------------------------------------------------------
+# digest: the set, for the comparison with the canister's (step 1d)
+# ---------------------------------------------------------------------------
+
+DIGEST_BUCKETS = 1 << 16
+
+
+def coin_hash(txid, vout, amount, script):
+    """SHA-256 of txid (internal order), vout (4 LE), amount (8 LE) and the
+    script: the coin as set-compare.ts hashes the canister's dump_page."""
+    return hashlib.sha256(txid + struct.pack("<IQ", vout, amount) + script).digest()
+
+
+def digest_cmd(args):
+    """Per bucket of coins (the first 2 bytes of the coin's hash): the count
+    and the sum of the hashes (little-endian, mod 2^256). Two sets with the
+    same digests are the same set, but for a collision. With --list, the
+    coins of the given buckets too, to find what differs."""
+    os.makedirs(args.out, exist_ok=True)
+    base, count, coins = read_dump(args.dump, lambda _h: True)
+    wanted = {int(b) for b in args.list.split(",")} if args.list else set()
+    listed = open(os.path.join(args.out, "listed.bin"), "wb") if wanted else None
+    counts = [0] * DIGEST_BUCKETS
+    sums = [0] * DIGEST_BUCKETS
+    t0 = time.time()
+    for txid, vout, _height, _cb, amount, script in coins:
+        h = coin_hash(txid, vout, amount, script)
+        b = (h[0] << 8) | h[1]
+        counts[b] += 1
+        sums[b] += int.from_bytes(h, "little")
+        if b in wanted:
+            listed.write(txid + struct.pack("<IQH", vout, amount, len(script)) + script)
+    if listed:
+        listed.close()
+    m = 1 << 256
+    with open(os.path.join(args.out, "digest.json"), "w") as f:
+        json.dump(
+            {
+                "hash": base[::-1].hex(),
+                "coins": count,
+                "listed": sorted(wanted),
+                "buckets": [f"{c}:{s % m:064x}" for c, s in zip(counts, sums)],
+            },
+            f,
+        )
+    log(f"{count:,} coins digested into {DIGEST_BUCKETS:,} buckets, {time.time() - t0:.0f} s")
+
+
+# ---------------------------------------------------------------------------
 # e2e-prepare
 # ---------------------------------------------------------------------------
 
@@ -626,6 +1036,31 @@ def selftest(_args):
     recs = [(f, t, v, a, s) for f, t, cs in groups for v, a, s in cs]
     assert cut(recs) == [encode_groups(groups)]
     assert root.hex() == "f16da504e5a9d6a457cc798a43e15209a8fc4afdb303e4f112fd7d7cea2804ec", root.hex()
+    # A cut by coins: each chunk ends where one more coin would pass the
+    # limit, and a transaction's coins span chunks with its header repeated.
+    small = cut(recs, per_coin=LOAD_LIMIT // 2)
+    t7 = groups[1][1]
+    assert small == [encode_groups(groups[:1])] + [encode_groups([(7, t7, [c])]) for c in groups[1][2]], "a cut of one coin a chunk"
+    two = cut(recs, per_coin=LOAD_LIMIT // 3)
+    assert two == [encode_groups([groups[0], (7, t7, groups[1][2][:1])]), encode_groups([(7, t7, groups[1][2][1:])])], "a cut of two coins a chunk"
+    # The records file reads back what was written.
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "records.bin")
+        with open(path, "wb") as f:
+            for fi, t, v, a, sc in recs:
+                f.write(RECORD.pack(fi, v, a, 100 + fi, len(sc)) + t + sc)
+        back = [(fi, bytes(t), v, a, bytes(sc)) for fi, v, a, _h, t, sc in read_records(path)]
+        assert back == recs, back
+        # A file cut short within its last record is refused, not read as a
+        # shorter script.
+        with open(path, "r+b") as f:
+            f.truncate(os.path.getsize(path) - 1)
+        try:
+            list(read_records(path))
+            raise AssertionError("a truncated record was read")
+        except SystemExit as e:
+            assert "truncated" in str(e), e
     print(root.hex())
 
 
@@ -644,9 +1079,27 @@ def main():
     e.add_argument("out")
     e.add_argument("--height", type=int, required=True)
     e.add_argument("--tip", type=int, required=True)
+    r = sub.add_parser("records")
+    r.add_argument("dump")
+    r.add_argument("work")
+    r.add_argument("--workers", type=int, default=6)
+    r.add_argument("--span", type=int, default=1_000)
+    r.add_argument("--reuse-buckets", action="store_true")
+    k = sub.add_parser("cut")
+    k.add_argument("work")
+    k.add_argument("--per-coin", type=int, default=COST_PER_COIN)
+    m = sub.add_parser("sample")
+    m.add_argument("work")
+    m.add_argument("out")
+    m.add_argument("--every", type=int, required=True)
+    g = sub.add_parser("digest")
+    g.add_argument("dump")
+    g.add_argument("out")
+    g.add_argument("--list")
     sub.add_parser("selftest")
     args = p.parse_args()
-    {"convert": convert, "e2e-prepare": e2e_prepare, "selftest": selftest}[args.cmd](args)
+    cmds = {"convert": convert, "e2e-prepare": e2e_prepare, "records": records_cmd, "cut": cut_cmd, "sample": sample_cmd, "digest": digest_cmd, "selftest": selftest}
+    cmds[args.cmd](args)
 
 
 if __name__ == "__main__":

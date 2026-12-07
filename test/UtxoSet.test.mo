@@ -339,22 +339,39 @@ suite(
           if (rng.chance(4)) { ignore set.spend(f, 0); ignore model.spend(f, 0) };
           f += 1;
         };
+        // Pages of 5 leaves, and pages cut by a budget, down to one unit a
+        // page: a list walk that runs out of budget goes on in the next
+        // page, and the sums come out the same.
         var listed = 0;
         var flagged = 0;
-        var pages = 0;
-        for (other in [false, true].values()) {
-          var from = 0;
-          label paging loop {
-            let p = set.checkRecords(D, other, from, 5);
-            M.expectClean(p.errs);
-            listed += p.listed;
-            flagged += p.flagged;
-            pages += 1;
-            from += 5;
-            if (from >= p.leaves) break paging;
+        for (budget in [1_000_000, 1, 2, 3, 7].values()) {
+          var l = 0;
+          var fl = 0;
+          var pages = 0;
+          var resumed = 0;
+          for (other in [false, true].values()) {
+            var from = 0;
+            var walk : ?UtxoSet.Walk = null;
+            label paging loop {
+              let p = set.checkRecords(D, other, from, 5, walk, budget);
+              M.expectClean(p.errs);
+              assert p.next > from or p.walk != null;
+              l += p.listed;
+              fl += p.flagged;
+              pages += 1;
+              if (p.walk != null) resumed += 1;
+              from := p.next;
+              walk := p.walk;
+              if (from >= p.leaves) break paging;
+            };
+          };
+          assert pages > 10;
+          if (budget < 1_000) assert resumed > 0 else assert resumed == 0;
+          if (budget == 1_000_000) { listed := l; flagged := fl } else {
+            assert l == listed;
+            assert fl == flagged;
           };
         };
-        assert pages > 10;
         assert listed == model.size();
         assert flagged == set.stats().large and flagged > 0;
         M.expectClean(set.checkTotals(listed, flagged));

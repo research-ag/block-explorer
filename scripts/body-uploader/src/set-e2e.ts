@@ -26,11 +26,14 @@
  *   CANISTER_ID=<id> IC_URL=http://localhost:8001 node dist/set-e2e.js WORK
  *
  * (NO_FEE_ORACLE=1 runs without WORK/blockstats.json, the fee fields then
- * not compared.)
+ * not compared. POCKETIC=http://localhost:<port>/instances/<id> counts the
+ * rounds each load call takes, with that PocketIC instance ticked by hand:
+ * see pocketic-rounds.ts.)
  *
  * Steps: the chain (placeholders below h, the prelude's txids, the root,
  * the headers and bodies above it); the snapshot pinned and loaded, with
- * hostile chunks that inspect must reject; the replay, as the uploaders
+ * hostile chunks that the update must refuse before it hashes them or
+ * by the proof (inspect makes no check of load_chunk); the replay, as the uploaders
  * would drive it from expected_next (wtxids, raw chunks sized with the
  * set's cost formula, continue_raw); each block's fee fields against the
  * node's; the instructions each call took,
@@ -39,16 +42,18 @@
  * can't check a set this size); and the comparison.
  */
 
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { Actor, AnonymousIdentity, HttpAgent, RejectError } from "@icp-sdk/core/agent";
 import { IDL } from "@icp-sdk/core/candid";
+import { Principal } from "@icp-sdk/core/principal";
 
 import type { Entry } from "../block_explorer.did.js";
 import { type Block, displayHex, equal, parseBlock, rawChunk, strippedBytes, toHex, wtxidChunk } from "./raw-upload.js";
 import { sha256d } from "./chunk-proof.js";
+import { Tree, leafHash } from "./snapshot-tree.js";
+import { PocketRounds } from "./pocketic-rounds.js";
 
 const IC_URL = process.env.IC_URL ?? "http://localhost:8001";
 const CANISTER_ID = process.env.CANISTER_ID ?? "";
@@ -57,14 +62,17 @@ if (!CANISTER_ID || !WORK) {
   console.error("usage: CANISTER_ID=<harness> node dist/set-e2e.js WORK");
   process.exit(2);
 }
-// The fee fields are compared with WORK/blockstats.json (e2e-prepare writes
-// it); a run without it fails, unless NO_FEE_ORACLE=1 skips the comparison.
+// The fee fields of the replayed blocks are compared with
+// WORK/blockstats.json (e2e-prepare writes it); a run with blocks to replay
+// and without it fails before it starts, unless NO_FEE_ORACLE=1 skips the
+// comparison. A load-only run needs none.
 const noFeeOracle = process.env.NO_FEE_ORACLE === "1";
+// POCKETIC=http://localhost:<port>/instances/<id>: each load call counted in
+// rounds on that PocketIC instance, ticked by hand (pocketic-rounds.ts).
+const POCKETIC = process.env.POCKETIC ?? "";
+// POCKETIC_IDLE=0,2,4: the rounds ticked before each load call, in turn.
+const IDLE = (process.env.POCKETIC_IDLE ?? "0").split(",").map(Number);
 const statsFile = join(WORK, "blockstats.json");
-if (!noFeeOracle && !existsSync(statsFile)) {
-  console.error(`${statsFile} is missing: utxo-snapshot.py e2e-prepare writes it (NO_FEE_ORACLE=1 skips the fee comparison)`);
-  process.exit(2);
-}
 
 // ---------------------------------------------------------------------------
 // The harness
@@ -75,6 +83,8 @@ type RawOk = { height: bigint; pos: bigint; piece: [] | [bigint]; complete: bool
 type LoadOk = { next: bigint; count: bigint; coins: bigint; complete: boolean };
 type Cost = { method: string; instructions: bigint; inputs: bigint; outputs: bigint; bytes: bigint; coins: bigint };
 type DumpEntry = { txid: Uint8Array | number[]; vout: bigint; amount: bigint; script: Uint8Array | number[] };
+// Where a check page that ran out of budget within a list goes on.
+type Walk = { link: number; walked: bigint; sum: bigint; last: [] | [[bigint, bigint]] };
 type Expected = {
   wtxids: { wtxids: { hash: Uint8Array; offset: bigint } } | { waiting: unknown } | { loading: unknown } | { halted: null };
   raw: { raw: { hash: Uint8Array; pos: bigint; piece: [] | [bigint] } } | { continue: null } | { waiting: unknown } |
@@ -99,6 +109,7 @@ interface Harness {
   push_header(raw: Uint8Array): Promise<Res<bigint>>;
   push_body(hash: Uint8Array, txids: Uint8Array[], coinbase: Uint8Array): Promise<Res<bigint>>;
   load_chunk(index: bigint, chunk: Uint8Array, proof: Uint8Array[]): Promise<Res<LoadOk>>;
+  load_check_cost(index: bigint, chunk: Uint8Array, proof: Uint8Array[]): Promise<Res<bigint>>;
   push_wtxids(hash: Uint8Array, start: { first: { w: Uint8Array; reserved: Uint8Array } } | { offset: bigint }, wtxids: Uint8Array[], proof: Uint8Array[]): Promise<Res<unknown>>;
   push_raw(hash: Uint8Array, pos: bigint, entries: Entry[]): Promise<Res<RawOk>>;
   continue_raw(): Promise<Res<RawOk>>;
@@ -107,9 +118,13 @@ interface Harness {
   costs_from(from: bigint): Promise<Cost[]>;
   dump_page(high: boolean, from: bigint, maxBytes: bigint): Promise<{ entries: DumpEntry[]; next: bigint; leaves: bigint }>;
   record_at(height: bigint): Promise<[] | [{ fees: bigint; feeRates: bigint[] }]>;
-  check_page(other: boolean, from: bigint, n: bigint): Promise<{ errs: string[]; listed: bigint; flagged: bigint; leaves: bigint }>;
+  check_page(other: boolean, from: bigint, n: bigint, walk: [] | [Walk]): Promise<{ errs: string[]; listed: bigint; flagged: bigint; leaves: bigint; next: bigint; walk: [] | [Walk] }>;
   check_totals(listed: bigint, flagged: bigint): Promise<string[]>;
 }
+
+// load_chunk's types, for a call through PocketRounds.
+const LoadArgs = [IDL.Nat, IDL.Vec(IDL.Nat8), IDL.Vec(IDL.Vec(IDL.Nat8))];
+const LoadRes = IDL.Variant({ ok: IDL.Record({ next: IDL.Nat, count: IDL.Nat, coins: IDL.Nat, complete: IDL.Bool }), err: IDL.Text });
 
 const harnessIdl: IDL.InterfaceFactory = ({ IDL }) => {
   const Bytes = IDL.Vec(IDL.Nat8);
@@ -150,6 +165,7 @@ const harnessIdl: IDL.InterfaceFactory = ({ IDL }) => {
   });
   const Cost = IDL.Record({ method: IDL.Text, instructions: IDL.Nat, inputs: IDL.Nat, outputs: IDL.Nat, bytes: IDL.Nat, coins: IDL.Nat });
   const DumpEntry = IDL.Record({ txid: Bytes, vout: IDL.Nat, amount: IDL.Nat, script: Bytes });
+  const Walk = IDL.Record({ link: IDL.Nat32, walked: IDL.Nat, sum: IDL.Nat, last: IDL.Opt(IDL.Tuple(IDL.Nat, IDL.Nat)) });
   return IDL.Service({
     reset: IDL.Func([], [], []),
     fill_placeholders: IDL.Func([IDL.Nat, IDL.Nat], [IDL.Nat], []),
@@ -159,6 +175,7 @@ const harnessIdl: IDL.InterfaceFactory = ({ IDL }) => {
     push_header: IDL.Func([Bytes], [Res(IDL.Nat)], []),
     push_body: IDL.Func([Bytes, IDL.Vec(Bytes), Bytes], [Res(IDL.Nat)], []),
     load_chunk: IDL.Func([IDL.Nat, Bytes, IDL.Vec(Bytes)], [Res(IDL.Record({ next: IDL.Nat, count: IDL.Nat, coins: IDL.Nat, complete: IDL.Bool }))], []),
+    load_check_cost: IDL.Func([IDL.Nat, Bytes, IDL.Vec(Bytes)], [Res(IDL.Nat)], ["query"]),
     push_wtxids: IDL.Func(
       [Bytes, IDL.Variant({ first: IDL.Record({ w: Bytes, reserved: Bytes }), offset: IDL.Nat }), IDL.Vec(Bytes), IDL.Vec(Bytes)],
       [Res(IDL.Record({ height: IDL.Nat, offset: IDL.Nat, complete: IDL.Bool }))],
@@ -178,7 +195,11 @@ const harnessIdl: IDL.InterfaceFactory = ({ IDL }) => {
       }))],
       ["query"],
     ),
-    check_page: IDL.Func([IDL.Bool, IDL.Nat, IDL.Nat], [IDL.Record({ errs: IDL.Vec(IDL.Text), listed: IDL.Nat, flagged: IDL.Nat, leaves: IDL.Nat })], ["query"]),
+    check_page: IDL.Func(
+      [IDL.Bool, IDL.Nat, IDL.Nat, IDL.Opt(Walk)],
+      [IDL.Record({ errs: IDL.Vec(IDL.Text), listed: IDL.Nat, flagged: IDL.Nat, leaves: IDL.Nat, next: IDL.Nat, walk: IDL.Opt(Walk) })],
+      ["query"],
+    ),
     check_totals: IDL.Func([IDL.Nat, IDL.Nat], [IDL.Vec(IDL.Text)], ["query"]),
   });
 };
@@ -218,43 +239,11 @@ async function rejected(f: () => Promise<unknown>): Promise<boolean> {
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? v.toString() : v instanceof Uint8Array ? toHex(v) : v));
 
 // ---------------------------------------------------------------------------
-// The snapshot tree (RFC 6962), as Snapshot.mo
-// ---------------------------------------------------------------------------
-
-const sha256 = (...parts: Uint8Array[]) => {
-  const h = createHash("sha256");
-  for (const p of parts) h.update(p);
-  return new Uint8Array(h.digest());
-};
-const leafHash = (c: Uint8Array) => sha256(Uint8Array.of(0), c);
-const nodeHash = (l: Uint8Array, r: Uint8Array) => sha256(Uint8Array.of(1), l, r);
-
-function split(n: number): number {
-  let k = 1;
-  while (k * 2 < n) k *= 2;
-  return k;
-}
-
-function treeRoot(leaves: Uint8Array[]): Uint8Array {
-  if (leaves.length === 1) return leaves[0];
-  const k = split(leaves.length);
-  return nodeHash(treeRoot(leaves.slice(0, k)), treeRoot(leaves.slice(k)));
-}
-
-function pathOf(leaves: Uint8Array[], m: number): Uint8Array[] {
-  const n = leaves.length;
-  if (n <= 1) return [];
-  const k = split(n);
-  return m < k
-    ? [...pathOf(leaves.slice(0, k), m), treeRoot(leaves.slice(k))]
-    : [...pathOf(leaves.slice(k), m - k), treeRoot(leaves.slice(0, k))];
-}
-
-// ---------------------------------------------------------------------------
 // Cost fit: least squares
 // ---------------------------------------------------------------------------
 
 function fit(rows: number[][], y: number[]): number[] {
+  if (rows.length === 0) return [];
   const k = rows[0].length;
   const a = Array.from({ length: k }, () => new Array<number>(k + 1).fill(0));
   rows.forEach((r, n) => {
@@ -290,6 +279,10 @@ async function main() {
   const index = JSON.parse(readFileSync(join(dir, "index.json"), "utf8"));
   const height: number = index.height;
   const tip: number = index.tip_height;
+  if (tip > height && !noFeeOracle && !existsSync(statsFile)) {
+    console.error(`${statsFile} is missing: utxo-snapshot.py e2e-prepare writes it (NO_FEE_ORACLE=1 skips the fee comparison)`);
+    process.exit(2);
+  }
   check(index.rebase?.root_height === height, `the snapshot is rebased at its height ${height}`);
 
   // Blocks h .. T, parsed and checked against their hashes.
@@ -333,25 +326,47 @@ async function main() {
   const offsets: number[] = index.offsets;
   const chunks = Array.from({ length: index.count }, (_, i) => all.subarray(offsets[i], offsets[i + 1]));
   const leaves = chunks.map(leafHash);
-  const rootHash = treeRoot(leaves);
+  const tree = new Tree(leaves);
+  const rootHash = tree.root();
   check(toHex(rootHash) === index.root, `the chunks hash to the converter's root ${index.root}`);
   await h.pin(rootHash, BigInt(index.count), BigInt(height), root.hash);
   const e0 = await h.expected_next();
   check("loading" in e0.raw && e0.raw.loading.chunk === 0n, `expected_next: loading, chunk 0 (${show(e0.raw)})`);
-  const b1 = blocks.get(height + 1)!;
+  const b1 = blocks.get(height + 1) ?? root; // a load-only run: the root block itself
   check(await rejected(() => h.push_raw(b1.hash, 0n, [{ whole: b1.txs[0].raw }])), "a raw chunk is rejected while the snapshot loads");
-  // Index 1 first, with a chunk and proof that encode even for a snapshot of
-  // one chunk.
+  // inspect makes no check of load_chunk: the update refuses a chunk out
+  // of order and a proof of the wrong length before it hashes anything, and
+  // a tampered chunk by its proof, before it decodes it. Index 1 first, with
+  // a chunk and proof that encode even for a snapshot of one chunk.
   const one = chunks.length > 1 ? 1 : 0;
-  check(await rejected(() => h.load_chunk(1n, chunks[one], pathOf(leaves, one))), "chunk 1 before chunk 0 is rejected");
+  const early = await h.load_chunk(1n, chunks[one], tree.path(one));
+  check("err" in early && early.err === `expects chunk 0 of ${index.count}`, `chunk 1 before chunk 0 is refused (${show(early)})`);
+  const p0 = tree.path(0);
+  const long = await h.load_chunk(0n, chunks[0], [...p0, p0[0] ?? new Uint8Array(32)]);
+  check("err" in long && long.err === `chunk 0's proof has ${p0.length} hashes, not ${p0.length + 1}`, `a proof of the wrong length is refused (${show(long)})`);
   const bad = Uint8Array.from(chunks[0]);
   bad[50] ^= 1;
-  check(await rejected(() => h.load_chunk(0n, bad, pathOf(leaves, 0))), "a chunk with a byte changed is rejected");
+  const badRes = await h.load_chunk(0n, bad, tree.path(0));
+  check("err" in badRes && badRes.err === "the proof doesn't verify against the pinned root", `a chunk with a byte changed is refused (${show(badRes)})`);
+  const pocket = POCKETIC ? new PocketRounds(POCKETIC) : null;
   const t0 = Date.now();
+  const precheck: number[] = []; // the checks before any hash (precheckChunk), every 10th chunk
+  const loadCalls: { index: number; ms: number; rounds: number; idle: number }[] = [];
   for (let i = 0; i < chunks.length; i += 1) {
-    const ok = must(await h.load_chunk(BigInt(i), chunks[i], pathOf(leaves, i)), `load_chunk ${i}`);
+    if (i % 10 === 0) precheck.push(Number(must(await h.load_check_cost(BigInt(i), chunks[i], tree.path(i)), `load_check_cost ${i}`)));
+    const c0 = Date.now();
+    let res: Res<LoadOk>;
+    let rounds = 0;
+    const idle = pocket ? IDLE[i % IDLE.length] : 0;
+    if (pocket) {
+      const r = await pocket.call(Principal.fromText(CANISTER_ID), "load_chunk", new Uint8Array(IDL.encode(LoadArgs, [BigInt(i), chunks[i], tree.path(i)])), idle);
+      res = IDL.decode([LoadRes], r.reply)[0] as unknown as Res<LoadOk>;
+      rounds = r.rounds;
+    } else res = await h.load_chunk(BigInt(i), chunks[i], tree.path(i));
+    const ok = must(res, `load_chunk ${i}`);
+    loadCalls.push({ index: i, ms: Date.now() - c0, rounds, idle });
     if (ok.next !== BigInt(i + 1)) throw new Error(`load_chunk ${i}: next ${ok.next}`);
-    if (i % 25 === 0 || ok.complete) console.log(`  chunk ${i}: ${ok.coins} coins${ok.complete ? ", complete" : ""}`);
+    if (i % 25 === 0 || ok.complete) console.log(`  chunk ${i}: ${ok.coins} coins${rounds ? `, ${rounds} rounds` : ""}${ok.complete ? ", complete" : ""}`);
   }
   console.log(`  loaded in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
   const s0 = (await h.set_status())[0]!;
@@ -409,7 +424,8 @@ async function main() {
     throw new Error(`expected_next: ${show(e)}`);
   }
   console.log(`  replayed in ${((Date.now() - t1) / 1000).toFixed(0)} s: ${calls} calls, ${continues} of them continue_raw`);
-  check(hostile && idleContinue, "the replay ran both rejection probes");
+  if (tip > height) check(hostile && idleContinue, "the replay ran both rejection probes");
+  else console.log("  (a load-only run: no blocks above the snapshot to replay)");
   const s1 = (await h.set_status())[0]!;
   check(s1.halted.length === 0, `not halted (${s1.halted[0] ?? ""})`);
   check(s1.blocks_applied === BigInt(tip - height), `${s1.blocks_applied} blocks applied`);
@@ -418,7 +434,7 @@ async function main() {
   // The fee fields, against the node's (WORK/blockstats.json, written by
   // e2e-prepare): the fees exactly, the seven rates as BlockEngine
   // computes them.
-  if (!noFeeOracle) {
+  if (tip > height && !noFeeOracle) {
     const stats: Record<string, { fees: number; fee_rates: number[] }> = JSON.parse(readFileSync(statsFile, "utf8"));
     let same = 0;
     const off: string[] = [];
@@ -430,7 +446,7 @@ async function main() {
       else off.push(`${ht}: ${show(got)} vs the node's ${show(want)}`);
     }
     check(off.length === 0, `the fee fields of ${same} of ${tip - height} blocks equal the node's${off.length ? ": " + off.slice(0, 3).join("; ") : ""}`);
-  } else console.log("  (NO_FEE_ORACLE=1: the fee fields not compared)");
+  } else if (tip > height) console.log("  (NO_FEE_ORACLE=1: the fee fields not compared)");
 
   // 4. Costs.
   const costs = await h.costs_from(0n);
@@ -441,13 +457,23 @@ async function main() {
   const af = fit(apply.map((c) => [num(c.inputs), num(c.outputs), num(c.bytes), 1]), apply.map((c) => num(c.instructions)));
   const max = (cs: Cost[]) => cs.reduce((m, c) => Math.max(m, num(c.instructions)), 0);
   const result = {
-    load: { calls: load.length, maxInstructions: max(load), perCoin: lf[0], perByte: lf[1], base: lf[2] },
+    load: {
+      calls: load.length, maxInstructions: max(load), perCoin: lf[0], perByte: lf[1], base: lf[2], precheckMax: Math.max(0, ...precheck),
+      maxMs: Math.max(0, ...loadCalls.map((c) => c.ms)),
+      ...(pocket ? { rounds: loadCalls.map((c) => c.rounds), idle: loadCalls.map((c) => c.idle), maxRounds: Math.max(...loadCalls.map((c) => c.rounds)) } : {}),
+    },
     apply: { calls: apply.length, maxInstructions: max(apply), perInput: af[0], perOutput: af[1], perByte: af[2], base: af[3] },
     status: s1,
   };
   writeFileSync(join(dir, "costs.json"), show({ ...result, costs }));
   console.log(`\n=== costs ===\n${show(result)}`);
-  check(max(load) < 2_000_000_000 && max(apply) < 2_000_000_000, "every call stayed within a round's 2B instructions");
+  // The load is the one-time exception to one round per call: a chunk may
+  // take several rounds (DTS) up to the 40B update cap. A stray call costs
+  // the checks before any hash, which must be small. Every call that runs
+  // in normal operation stays within a round's 2B.
+  check(max(load) < 40_000_000_000, `every load call stayed under the 40B update cap (the largest ${(max(load) / 1e9).toFixed(1)}B, ${Math.ceil(max(load) / 2e9)} rounds)`);
+  check(Math.max(0, ...precheck) < 20_000_000, `the checks before any hash took under 20M (at most ${(Math.max(0, ...precheck) / 1e6).toFixed(1)}M)`);
+  check(max(apply) < 2_000_000_000, "every apply call stayed within a round's 2B instructions");
 
   // 5. The invariants, paged, and the comparison.
   console.log("\n=== the set against dumptxoutset at the tip ===");
@@ -456,12 +482,17 @@ async function main() {
   let flagged = 0n;
   let records = 0n;
   for (const other of [false, true]) {
-    for (let from = 0n; ; from += 2_000n) {
-      const p = await h.check_page(other, from, 2_000n);
+    let from = 0n;
+    let walk: [] | [Walk] = [];
+    for (;;) {
+      const p = await h.check_page(other, from, 2_000n, walk);
       errs.push(...p.errs);
       listed += p.listed;
       flagged += p.flagged;
-      if (from + 2_000n >= p.leaves) {
+      if (p.leaves > from && p.next <= from && p.walk.length === 0) throw new Error(`check_page(${other}, ${from}) made no progress`);
+      from = p.next;
+      walk = p.walk;
+      if (from >= p.leaves) {
         records += p.leaves;
         break;
       }

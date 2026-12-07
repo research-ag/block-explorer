@@ -56,6 +56,14 @@ export interface ChainView {
   'block' : [] | [BlockInfo],
   'total_blocks' : bigint,
 }
+export interface CheckPage {
+  'errs' : Array<string>,
+  'next' : bigint,
+  'walk' : [] | [Walk],
+  'leaves' : bigint,
+  'flagged' : bigint,
+  'listed' : bigint,
+}
 export type ChunkStart = { 'offset' : bigint } |
   { 'coinbase_tx' : Uint8Array | number[] };
 export interface CoinbaseBackfillStatus {
@@ -63,6 +71,12 @@ export interface CoinbaseBackfillStatus {
   'cursor' : bigint,
   'region_bytes' : bigint,
   'complete' : boolean,
+}
+export interface DumpEntry {
+  'script' : Uint8Array | number[],
+  'txid' : Uint8Array | number[],
+  'vout' : bigint,
+  'amount' : bigint,
 }
 export type Entry = { 'head' : Uint8Array | number[] } |
   {
@@ -86,6 +100,18 @@ export interface Fork {
   'tip_hash_be_hex' : string,
   'length' : bigint,
   'branch_height' : bigint,
+}
+export interface LoadOk {
+  'next' : bigint,
+  'coins' : bigint,
+  'count' : bigint,
+  'complete' : boolean,
+}
+export interface Pin {
+  'height' : bigint,
+  'hash' : Uint8Array | number[],
+  'count' : bigint,
+  'root' : Uint8Array | number[],
 }
 export interface PushBodyOk {
   'height' : bigint,
@@ -122,7 +148,8 @@ export type RawNext = {
       'reason' : { 'txids' : null } |
         { 'start' : null } |
         { 'wtxids' : null } |
-        { 'coinbase' : null },
+        { 'coinbase' : null } |
+        { 'depth' : null },
     }
   };
 export interface RawOk {
@@ -156,6 +183,8 @@ export type Result = { 'ok' : WtxidOk } |
   { 'err' : string };
 export type Result_1 = { 'ok' : RawOk } |
   { 'err' : string };
+export type Result_10 = { 'ok' : LoadOk } |
+  { 'err' : string };
 export type Result_2 = { 'ok' : BatchPushResult } |
   { 'err' : string };
 export type Result_3 = { 'ok' : PushOkHex } |
@@ -177,7 +206,16 @@ export interface StableTrieStats {
   'node_count' : bigint,
   'leaf_count' : bigint,
 }
+export interface Stats {
+  'high' : bigint,
+  'large' : bigint,
+  'addressesOther' : bigint,
+  'utxos' : bigint,
+  'addresses20' : bigint,
+  'allocPages' : bigint,
+}
 export interface Status {
+  'set' : [] | [Status__1],
   'wtxid_blocks' : bigint,
   'start_height' : bigint,
   'buffered_blocks' : bigint,
@@ -195,6 +233,27 @@ export interface Status {
   'invalid_block' : [] | [Uint8Array | number[]],
   'halted' : boolean,
   'ring_position' : bigint,
+}
+export interface Status__1 {
+  'lag' : bigint,
+  'pin' : Pin,
+  'set' : Stats,
+  'loading' : [] | [{ 'next' : bigint, 'count' : bigint }],
+  'outputs_applied' : bigint,
+  'in_progress' : [] | [
+    {
+      'height' : bigint,
+      'output' : [] | [bigint],
+      'hash' : Uint8Array | number[],
+      'applied' : bigint,
+      'tx_count' : bigint,
+      'input' : [] | [bigint],
+    }
+  ],
+  'halted' : [] | [string],
+  'inputs_applied' : bigint,
+  'blocks_applied' : bigint,
+  'loaded_coins' : bigint,
 }
 export interface TxLocation {
   'canonical_height' : [] | [bigint],
@@ -219,6 +278,12 @@ export interface TxidStatus {
 }
 export interface TxidTip { 'height' : bigint, 'offset' : bigint }
 export interface UploaderEntry { 'count' : bigint, 'uploader' : Principal }
+export interface Walk {
+  'sum' : bigint,
+  'last' : [] | [[bigint, bigint]],
+  'link' : number,
+  'walked' : bigint,
+}
 export interface WtxidOk {
   'height' : bigint,
   'offset' : bigint,
@@ -251,8 +316,15 @@ export interface _SERVICE {
     Array<BlockInfo>
   >,
   'bodies_next_height' : ActorMethod<[], bigint>,
+  'check_page' : ActorMethod<[boolean, bigint, bigint, [] | [Walk]], CheckPage>,
+  'check_totals' : ActorMethod<[bigint, bigint], Array<string>>,
   'coinbase_backfill_status' : ActorMethod<[], CoinbaseBackfillStatus>,
+  'continue_raw' : ActorMethod<[], Result_1>,
   'cycles_balance' : ActorMethod<[], bigint>,
+  'dump_page' : ActorMethod<
+    [boolean, bigint, bigint, bigint],
+    { 'next' : bigint, 'entries' : Array<DumpEntry>, 'leaves' : bigint }
+  >,
   'expected_next' : ActorMethod<[], Expected>,
   'find_tx' : ActorMethod<[string], [] | [TxView]>,
   'get_body' : ActorMethod<[bigint], [] | [BodyInfo]>,
@@ -263,6 +335,10 @@ export interface _SERVICE {
   'have_hashes' : ActorMethod<[Array<string>], Array<boolean>>,
   'header_db_memory_stats' : ActorMethod<[], StableTrieStats>,
   'http_request' : ActorMethod<[Request], Response>,
+  'load_chunk' : ActorMethod<
+    [bigint, Uint8Array | number[], Array<Uint8Array | number[]>],
+    Result_10
+  >,
   'lookup_txid' : ActorMethod<[Uint8Array | number[]], TxLocation>,
   'push_bodies' : ActorMethod<
     [

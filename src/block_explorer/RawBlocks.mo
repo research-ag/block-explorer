@@ -54,6 +54,14 @@
 //   - a failed check (a second check here, or one of the engine's) halts
 //     the set, and so does a reorg that displaces an applied block or the
 //     block in progress once applying has begun (no undo log until 1e).
+//
+// Step 1d puts the set on mainnet (main.mo):
+//   - the upgrade restarts the raw upload at the snapshot's height S
+//     (`restartAt`): the records above S are dropped, and the catch-up
+//     writes them again, with the fee fields;
+//   - until the undo log (1e), the raw upload takes a block only when the
+//     engine's `lag` headers are above it (#waiting #depth), so a reorg
+//     must be that deep to displace an applied block.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -255,7 +263,7 @@ module {
   public type RawNext = {
     #raw : { hash : Blob; pos : Nat; piece : ?Nat };
     #continue_;
-    #waiting : { reason : { #start; #txids; #coinbase; #wtxids } };
+    #waiting : { reason : { #start; #txids; #coinbase; #wtxids; #depth } };
     #invalidBlock : { hash : Blob };
     #loading : { chunk : Nat; count : Nat };
     #halted;
@@ -644,6 +652,10 @@ module {
     let c = switch (self.newest) { case (?(_, h)) h; case null return #waiting { reason = #start } };
     if (c + 1 >= chain.bodiesHeight()) return #waiting { reason = #txids };
     let b = switch (chain.canonicalAt(c + 1)) { case (?b) b; case null return #waiting { reason = #txids } };
+    switch engine {
+      case (?e) if (chain.tipHeight() < c + 1 + e.lag) return #waiting { reason = #depth };
+      case null {};
+    };
     switch (commitmentAt(chain, c + 1)) {
       case (#missing) #waiting { reason = #coinbase };
       case (#none) #raw { hash = b.hash; pos = 0; piece = null };
@@ -652,6 +664,37 @@ module {
         case null #waiting { reason = #wtxids };
       };
     };
+  };
+
+  // Step 1d's upgrade: the raw upload starts again above block `hash` at
+  // `height`, the snapshot's (S). The records above S are dropped, and with
+  // them the block in progress, the invalid flag and the wtxid upload's
+  // state; the catch-up uploads those blocks again. The buffer keeps their
+  // bytes until the ring reaches them or the block is uploaded again.
+  //
+  // S must be at or above H0, so that every block above it has a record
+  // slot; at or below the newest stored block, whose records below S are
+  // kept; and canonical, with that hash. Nothing changes on #err.
+  public func restartAt(self : State, chain : Chain.State, height : Nat, hash : Blob) : Result.Result<(), Text> {
+    sync(self, chain);
+    if (self.halted) return #err("the raw upload is halted");
+    if (height < self.startHeight) return #err("the height " # height.toText() # " is below the start height " # self.startHeight.toText());
+    let c = switch (self.newest) {
+      case (?(_, c)) c;
+      case null return #err("the header chain hasn't reached the start height");
+    };
+    if (height > c) return #err("the raw upload is at " # c.toText() # ", below " # height.toText());
+    switch (chain.canonicalAt(height)) {
+      case (?b) if (b.hash != hash) return #err("the canonical block at " # height.toText() # " has another hash");
+      case null return #err("no canonical block at " # height.toText());
+    };
+    self.newest := ?(hash, height);
+    self.recordCount := height - self.startHeight;
+    self.progress := null;
+    self.invalid := null;
+    self.wtxids.clear();
+    self.w2 := null;
+    #ok;
   };
 
   public func expected(self : State, chain : Chain.State) : Expected = expectedSet(self, chain, null);

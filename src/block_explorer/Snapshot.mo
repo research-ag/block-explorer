@@ -33,10 +33,17 @@ module {
   // update's SHA-256 over the chunk for the proof. At most LOAD_LIMIT, and
   // at most MAX_CHUNK_BYTES. Fixed before the first snapshot is published
   // (step 1d): the cut is part of the format, pinned with the root.
+  //
+  // The load is one-time, so it is cut for throughput and a chunk runs
+  // over several rounds (DTS), not one (step 1d). MAX_CHUNK_BYTES keeps a
+  // chunk, its proof and the request within the 2 MiB ingress limit. It
+  // binds in about two thirds of the published chunks, LOAD_LIMIT in the
+  // rest, those of shorter coins. LOAD_LIMIT is 24B, well under the 40B a
+  // call may take, since a chunk past that would trap every time.
   public let COST_PER_COIN : Nat = 780_000;
   public let COST_PER_BYTE : Nat = 130;
-  public let LOAD_LIMIT : Nat = 1_800_000_000;
-  public let MAX_CHUNK_BYTES : Nat = 1_000_000;
+  public let LOAD_LIMIT : Nat = 24_000_000_000;
+  public let MAX_CHUNK_BYTES : Nat = 2_000_000;
 
   public let MAX_SCRIPT : Nat = 10_000; // Core's MAX_SCRIPT_SIZE: longer ones never enter the set
   public let MAX_VOUT : Nat = 0xff_ffff;
@@ -170,11 +177,31 @@ module {
     };
   };
 
+  // The length of the audit path of leaf `index` of `count`: the hashes
+  // `verify` takes, by its steps without the hashing. 0 for an index past
+  // the count.
+  public func proofLength(index : Nat, count : Nat) : Nat {
+    if (index >= count) return 0;
+    var fn = index;
+    var sn = count - 1 : Nat;
+    var n = 0;
+    while (sn > 0) {
+      if (fn % 2 == 0 and fn == sn) {
+        while (fn % 2 == 0 and fn != 0) { fn /= 2; sn /= 2 };
+      };
+      fn /= 2;
+      sn /= 2;
+      n += 1;
+    };
+    n;
+  };
+
   // Whether `proof` proves `chunk` as leaf `index` of `count` under `root`
   // (RFC 9162, 2.1.3.2). A path of any other length than the one `index`
-  // and `count` fix fails.
+  // and `count` fix fails, before anything is hashed.
   public func verify(d : Sha256.Digest, root : Blob, count : Nat, index : Nat, chunk : Blob, proof : [Blob]) : Bool {
-    if (index >= count) return false;
+    if (index >= count or proof.size() != proofLength(index, count)) return false;
+    for (p in proof.values()) if (p.size() != 32) return false;
     var fn = index;
     var sn = count - 1 : Nat;
     var r = leafHash(d, chunk);
