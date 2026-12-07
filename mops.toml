@@ -30,6 +30,7 @@ promtracker = "1.0.2"
 stable-trie = "0.2.0"
 enumeration = "0.3.1"
 btc = "./packages/btc"
+esplora = "./packages/esplora"
 heaviest-chain = "./packages/heaviest-chain"
 
 [dev-dependencies]

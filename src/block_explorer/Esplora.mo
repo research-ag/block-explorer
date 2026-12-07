@@ -2,7 +2,10 @@
 // canister via `http_request`. All routes are mounted under `/api/`
 // to match mempool.space's URL shape (e.g. `https://mempool.space/api/...`).
 // Formats, status codes and error texts follow Blockstream's esplora
-// (API.md) and its electrs backend (src/rest.rs).
+// (API.md) and its electrs backend (src/rest.rs). The formatting is the
+// `esplora` package's (packages/esplora: the records and their JSON,
+// electrs's error answers, hash and number parsing); this module routes
+// requests over the chain and the raw blocks and builds the records.
 //
 // Implemented (from headers, the indexed txids and the stored coinbases):
 //   GET /api/blocks/tip/height            -> text
@@ -58,24 +61,25 @@
 //   /block/:hash/txs[/...], /tx/:txid, /tx/:txid/outspend[s], /address/...,
 //   /scripthash/..., /mempool*, /fee-estimates, /asset/...
 
-import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Iter "mo:core/Iter";
 import List "mo:core/List";
 import Nat "mo:core/Nat";
-import Nat8 "mo:core/Nat8";
-import Nat32 "mo:core/Nat32";
 import Text "mo:core/Text";
-import VarArray "mo:core/VarArray";
-import Prim "mo:⛔";
 
 import Bitcoin "mo:merkle/Bitcoin";
 import MerkleTree "mo:merkle/MerkleTree";
+
+import Errors "mo:esplora/Errors";
+import Json "mo:esplora/Json";
+import Parse "mo:esplora/Parse";
+import Types "mo:esplora/Types";
 
 import Chain "Chain";
 import Coinbases "Coinbases";
 import RawBlocks "RawBlocks";
 import Header "mo:btc/Header";
+import MerkleBlock "mo:btc/MerkleBlock";
 import HeaderValue "HeaderValue";
 
 module {
@@ -126,22 +130,9 @@ module {
   func tooLarge(what : Text, size : Nat) : Response = notFound(what # " too large to serve: " # size.toText() # " bytes, over the 3 MiB limit of a canister's reply");
   func badRequest(msg : Text) : Response = plain(400, msg);
 
-  // Esplora's (electrs's) answers to a malformed hash or number.
-  func invalidHex() : Response = badRequest("Invalid hex string");
-  func invalidNumber() : Response = badRequest("Invalid number");
-
-  // Minimal Nat parser; returns null on any non-digit.
-  func parseNat(t : Text) : ?Nat {
-    if (t.size() == 0) return null;
-    var n : Nat = 0;
-    let zero = Prim.charToNat32('0');
-    for (c in t.chars()) {
-      let v32 = Prim.charToNat32(c);
-      if (v32 < zero or v32 > zero + 9) return null;
-      n := n * 10 + Nat32.toNat(v32 - zero);
-    };
-    ?n;
-  };
+  // Esplora's (electrs's) error answers: a malformed hash or number, or a
+  // block or transaction it doesn't have.
+  func error(e : Errors.Error) : Response = plain(Errors.status(e), Errors.text(e));
 
   // Strip a leading '?...' query string from a URL, then split the
   // path on '/' and drop empty segments produced by the leading '/'.
@@ -157,188 +148,88 @@ module {
     out.toArray();
   };
 
-  // ------------------------------------------------------------------
-  // Hex.
-  // ------------------------------------------------------------------
-
-  let HEX_DIGITS : Blob = "0123456789abcdef";
-
-  // The value of a hex digit (either case), or null.
-  func nibble(c : Char) : ?Nat8 {
-    let v = Prim.charToNat32(c);
-    if (v >= 0x30 and v <= 0x39) return ?(v - 0x30).toNat().toNat8();
-    if (v >= 0x61 and v <= 0x66) return ?(v - 0x57).toNat().toNat8();
-    if (v >= 0x41 and v <= 0x46) return ?(v - 0x37).toNat().toNat8();
-    null;
-  };
-
-  // A 32-byte hash (block hash or txid) from its 64-digit display hex, in
-  // internal byte order (the display is byte-reversed). Null unless exactly
-  // 64 hex digits; Esplora then answers 400 "Invalid hex string". Never
-  // traps, unlike Header.hexToBlob.
-  func parseHash(t : Text) : ?Blob {
-    if (t.size() != 64) return null;
-    let out = VarArray.repeat<Nat8>(0, 32);
-    var i = 0; // digit index; digit pair k is byte 31 - k
-    for (c in t.chars()) {
-      let n = switch (nibble(c)) { case (?n) n; case null return null };
-      let k = 31 - i / 2 : Nat;
-      if (i % 2 == 0) out[k] := n << 4 else out[k] := out[k] | n;
-      i += 1;
-    };
-    ?out.toBlob();
-  };
-
-  // Write the 64-digit display hex of the 32-byte hash `h` (internal order,
-  // so the bytes are written last to first) into `buf` from `at`.
-  func writeHashHex(buf : [var Nat8], at : Nat, h : Blob) {
-    var i = 0;
-    var j = at;
-    while (i < 32) {
-      let b = h[31 - i : Nat];
-      buf[j] := HEX_DIGITS[(b >> 4).toNat()];
-      buf[j + 1] := HEX_DIGITS[(b & 0x0f).toNat()];
-      i += 1;
-      j += 2;
-    };
-  };
-
   // The display hex of a 32-byte hash in internal order.
   func hashHex(h : Blob) : Text = Header.bytesToHex(Header.reverse32(h));
 
   // ------------------------------------------------------------------
-  // JSON encoders.
+  // Esplora's records, from the chain and the raw blocks.
   // ------------------------------------------------------------------
-
-  // difficulty_x1e8 is `nat` with 8 implied decimal places. Render as
-  // a plain JSON number "X.YYYYYYYY".
-  func diffJson(x1e8 : Nat) : Text {
-    let whole = x1e8 / 100_000_000;
-    let frac = x1e8 % 100_000_000;
-    var fracStr = frac.toText();
-    while (fracStr.size() < 8) fracStr := "0" # fracStr;
-    whole.toText() # "." # fracStr;
-  };
-
-  func quoted(t : Text) : Text = "\"" # t # "\"";
 
   // The per-block record of block `b`, if it's canonical and stored.
   func recordOf(raw : RawBlocks.State, b : Chain.StoredBlock) : ?RawBlocks.Record {
     if (Chain.isOnCanonical(b)) raw.recordAt(b.height) else null;
   };
 
-  // Render a stored block in Esplora's `/block/:hash` schema, in its field
-  // order. `tx_count` appears once the block's body is indexed; `size` and
-  // `weight` once its raw transactions are stored (from the per-block
-  // record, so for canonical blocks above the start height only). Genesis
-  // (height 0) omits `previousblockhash` to match Esplora.
-  func blockJson(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock) : Text {
+  // A stored block as Esplora's `/block/:hash`. `tx_count` once the
+  // block's body is indexed; `size` and `weight` once its raw transactions
+  // are stored (from the per-block record, so for canonical blocks above
+  // the start height only). Genesis (height 0) has no
+  // `previousblockhash`.
+  func blockOf(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock) : Types.Block {
     let v = b.value;
-    let bits = HeaderValue.bitsOf(v);
-    let target = Header.nBitsToTarget(bits);
-    let diff = if (target == 0) 0 else Header.POW_LIMIT_TARGET * 100_000_000 / target;
-    let mediantime = chain.mediantimeOf(b);
-
-    var out = "{";
-    out #= quoted("id") # ":" # quoted(hashHex(b.hash)) # ",";
-    out #= quoted("height") # ":" # b.height.toText() # ",";
-    out #= quoted("version") # ":" # HeaderValue.versionOf(v).toText() # ",";
-    out #= quoted("timestamp") # ":" # HeaderValue.timeOf(v).toText() # ",";
-    switch (chain.txCountOf(b)) {
-      case (?n) out #= quoted("tx_count") # ":" # n.toText() # ",";
-      case null {};
+    let record = recordOf(raw, b);
+    {
+      id = b.hash;
+      height = b.height;
+      version = HeaderValue.versionOf(v);
+      timestamp = HeaderValue.timeOf(v);
+      txCount = chain.txCountOf(b);
+      size = do ? { record!.size };
+      weight = do ? { record!.weight };
+      merkleRoot = HeaderValue.merkleOf(v);
+      previousBlockHash = if (b.height > 0) ?Chain.prevHashOf(b) else null;
+      mediantime = chain.mediantimeOf(b);
+      nonce = HeaderValue.nonceOf(v);
+      bits = HeaderValue.bitsOf(v);
     };
-    switch (recordOf(raw, b)) {
-      case (?r) {
-        out #= quoted("size") # ":" # r.size.toText() # ",";
-        out #= quoted("weight") # ":" # r.weight.toText() # ",";
-      };
-      case null {};
-    };
-    out #= quoted("merkle_root") # ":" # quoted(hashHex(HeaderValue.merkleOf(v))) # ",";
-    if (b.height > 0) {
-      out #= quoted("previousblockhash") # ":" # quoted(hashHex(Chain.prevHashOf(b))) # ",";
-    };
-    out #= quoted("mediantime") # ":" # mediantime.toText() # ",";
-    out #= quoted("nonce") # ":" # HeaderValue.nonceOf(v).toText() # ",";
-    out #= quoted("bits") # ":" # bits.toText() # ",";
-    out #= quoted("difficulty") # ":" # diffJson(diff);
-    out #= "}";
-    out;
   };
 
-  func statusJson(chain : Chain.State, b : Chain.StoredBlock) : Text {
-    let inBest = Chain.isOnCanonical(b);
-    var out = "{";
-    out #= quoted("in_best_chain") # ":" # (if (inBest) "true" else "false") # ",";
-    out #= quoted("height") # ":" # b.height.toText();
-    if (inBest) {
-      switch (chain.canonicalChildOf(b)) {
-        case (?nxt) {
-          out #= "," # quoted("next_best") # ":" # quoted(hashHex(nxt.hash));
-        };
-        case null {};
-      };
+  // `/block/:hash/status`: `next_best` for a canonical block below the tip.
+  func statusOf(chain : Chain.State, b : Chain.StoredBlock) : Types.BlockStatus {
+    let inBestChain = Chain.isOnCanonical(b);
+    {
+      inBestChain;
+      height = b.height;
+      nextBest = if (inBestChain) do ? { chain.canonicalChildOf(b)!.hash } else null;
     };
-    out #= "}";
-    out;
   };
 
-  func blocksListJson(chain : Chain.State, raw : RawBlocks.State, startHeight : Nat) : Text {
+  // `/blocks/:start_height`: the canonical blocks from `startHeight` down,
+  // 10 of them (fewer near genesis), each record built as the list is
+  // written.
+  func blocksList(chain : Chain.State, raw : RawBlocks.State, startHeight : Nat) : Text {
     let n : Nat = if (startHeight + 1 < 10) startHeight + 1 else 10;
-    var out = "[";
     var i : Nat = 0;
-    while (i < n) {
-      let h : Nat = startHeight - i;
-      switch (chain.canonicalAt(h)) {
-        case (?b) {
-          if (i > 0) out #= ",";
-          out #= blockJson(chain, raw, b);
+    Json.blocks({
+      next = func() : ?Types.Block {
+        while (i < n) {
+          let h : Nat = startHeight - i;
+          i += 1;
+          switch (chain.canonicalAt(h)) {
+            case (?b) return ?blockOf(chain, raw, b);
+            case null {};
+          };
         };
-        case null {};
+        null;
       };
-      i += 1;
-    };
-    out #= "]";
-    out;
+    });
   };
 
-  // `["<txid>",...]`, display hex, written into one byte buffer: a large
-  // block has over 10 000 txids, and Text concatenation per txid would cost
-  // several times more.
-  func txidsJson(txids : [Blob]) : Blob {
-    let n = txids.size();
-    let size = if (n == 0) 2 else 2 + 66 * n + (n - 1 : Nat);
-    let buf = VarArray.repeat<Nat8>(0, size);
-    buf[0] := 0x5b; // [
-    var j = 1;
-    for (i in txids.keys()) {
-      if (i > 0) { buf[j] := 0x2c; j += 1 }; // ,
-      buf[j] := 0x22; // "
-      writeHashHex(buf, j + 1, txids[i]);
-      buf[j + 65] := 0x22;
-      j += 66;
-    };
-    buf[j] := 0x5d; // ]
-    buf.toBlob();
-  };
-
-  // `/tx/:txid/status` for a txid at `loc` (null: unconfirmed). The block is
-  // canonical, so the field order is electrs's TransactionStatus.
-  func txStatusJson(chain : Chain.State, loc : ?Chain.TxCanonLoc) : Text {
+  // `/tx/:txid/status` for a txid at `loc` (null: unconfirmed).
+  func txStatusOf(chain : Chain.State, loc : ?Chain.TxCanonLoc) : Types.TxStatus {
     let l = switch (loc) {
       case (?l) l;
-      case null return "{" # quoted("confirmed") # ":false}";
+      case null return #unconfirmed;
     };
     let b = switch (chain.canonicalAt(l.height)) {
       case (?b) b;
-      case null return "{" # quoted("confirmed") # ":false}";
+      case null return #unconfirmed;
     };
-    var out = "{" # quoted("confirmed") # ":true,";
-    out #= quoted("block_height") # ":" # l.height.toText() # ",";
-    out #= quoted("block_hash") # ":" # quoted(hashHex(b.hash)) # ",";
-    out #= quoted("block_time") # ":" # HeaderValue.timeOf(b.value).toText();
-    out # "}";
+    #confirmed {
+      blockHeight = l.height;
+      blockHash = b.hash;
+      blockTime = HeaderValue.timeOf(b.value);
+    };
   };
 
   // The Merkle tree over the txids of canonical block `b`
@@ -350,77 +241,6 @@ module {
       case (?n) ?Bitcoin.merkleTree(chain.blockTxidsOf(b, 0, n));
       case null null;
     };
-  };
-
-  // Electrum's `blockchain.transaction.get_merkle`: the sibling of each
-  // ancestor of the leaf at `pos`, lowest first, with the node itself
-  // written out where Bitcoin pairs it with itself. Empty for a block of
-  // one transaction. The siblings in display hex.
-  func merkleProofJson(height : Nat, tree : MerkleTree.MerkleTree, pos : Nat) : Text {
-    let branch = tree.branch(pos);
-    var out = "{" # quoted("block_height") # ":" # height.toText() # ",";
-    out #= quoted("merkle") # ":[";
-    for (i in branch.keys()) {
-      if (i > 0) out #= ",";
-      out #= quoted(hashHex(branch[i]));
-    };
-    out #= "]," # quoted("pos") # ":" # pos.toText() # "}";
-    out;
-  };
-
-  // Append `n` as `k` bytes, little-endian.
-  func addLE(out : List.List<Nat8>, n : Nat, k : Nat) {
-    var x = n;
-    var i = 0;
-    while (i < k) { out.add((x % 256).toNat8()); x /= 256; i += 1 };
-  };
-
-  // Append Bitcoin's CompactSize encoding of `n`.
-  func addCompactSize(out : List.List<Nat8>, n : Nat) {
-    if (n < 0xfd) return addLE(out, n, 1);
-    let (prefix, k) : (Nat, Nat) = if (n <= 0xffff) (0xfd, 2) else if (n <= 0xffff_ffff) (0xfe, 4) else (0xff, 8);
-    addLE(out, prefix, 1);
-    addLE(out, n, k);
-  };
-
-  // bitcoind's merkleblock (`gettxoutproof`, CMerkleBlock) for the leaf at
-  // `pos` of `tree` under the 80-byte `header`: the header, the
-  // tx count (u32 LE), and the partial Merkle tree of BIP37 that matches
-  // that one leaf: its hashes (CompactSize count, 32 bytes each, internal
-  // order) and flag bits (CompactSize byte count, bits LSB first), from a
-  // depth-first walk from the root. A node not above the leaf, or the leaf
-  // itself, gives flag 0 or 1 and its hash; a node above it gives flag 1
-  // and descends into both children (only the left one if there is no
-  // right one, as Bitcoin pairs it with itself).
-  func merkleBlock(header : Blob, tree : MerkleTree.MerkleTree, pos : Nat) : Blob {
-    let levels = tree.levels;
-    let hashes = List.empty<Blob>();
-    let flags = List.empty<Bool>();
-    func walk(h : Nat, p : Nat) {
-      let above = pos / (2 ** h) == p; // the subtree holds the leaf at `pos`
-      flags.add(above);
-      if (h == 0 or not above) {
-        hashes.add(levels[h][p]);
-        return;
-      };
-      walk(h - 1 : Nat, 2 * p);
-      if (2 * p + 1 < levels[h - 1 : Nat].size()) walk(h - 1 : Nat, 2 * p + 1);
-    };
-    walk(levels.size() - 1 : Nat, 0);
-
-    let out = List.empty<Nat8>();
-    for (byte in header.values()) out.add(byte);
-    addLE(out, levels[0].size(), 4);
-    addCompactSize(out, hashes.size());
-    for (h in hashes.values()) for (byte in h.values()) out.add(byte);
-    let fl = flags.toArray();
-    let flagBytes = VarArray.repeat<Nat8>(0, (fl.size() + 7) / 8);
-    for (k in fl.keys()) {
-      if (fl[k]) flagBytes[k / 8] := flagBytes[k / 8] | ((1 : Nat8) << (k % 8).toNat8());
-    };
-    addCompactSize(out, flagBytes.size());
-    for (byte in flagBytes.values()) out.add(byte);
-    out.toArray().toBlob();
   };
 
   // The full serialization of the transaction at `pos` in canonical block
@@ -495,23 +315,23 @@ module {
     // /api/blocks            -> 10 latest
     // /api/blocks/:height    -> 10 ending at height
     if (p[0] == "blocks" and (p.size() == 1 or p.size() == 2)) {
-      let start = if (p.size() == 1) chain.tipHeight() else switch (parseNat(p[1])) {
+      let start = if (p.size() == 1) chain.tipHeight() else switch (Parse.nat(p[1])) {
         case (?n) n;
         case null return badRequest("invalid height");
       };
       if (start > chain.tipHeight()) return notFound("height out of range");
-      return json(200, blocksListJson(chain, raw, start));
+      return json(200, blocksList(chain, raw, start));
     };
 
     // /api/block-height/:height
     if (p.size() == 2 and p[0] == "block-height") {
-      let h = switch (parseNat(p[1])) {
+      let h = switch (Parse.nat(p[1])) {
         case (?n) n;
         case null return badRequest("invalid height");
       };
       switch (chain.canonicalAt(h)) {
         case (?b) return plain(200, Header.bytesToHex(Header.reverse32(b.hash)));
-        case null return notFound("Block not found");
+        case null return error(#blockNotFound);
       };
     };
 
@@ -526,19 +346,19 @@ module {
       };
       if (not known) return notFound("not found");
       // Parse errors first, then the lookup: electrs's order.
-      let hash = switch (parseHash(p[1])) {
+      let hash = switch (Parse.hash(p[1])) {
         case (?h) h;
-        case null return invalidHex();
+        case null return error(#invalidHex);
       };
-      let index = if (route == "txid") switch (parseNat(p[3])) {
+      let index = if (route == "txid") switch (Parse.nat(p[3])) {
         case (?i) i;
-        case null return invalidNumber();
+        case null return error(#invalidNumber);
       } else 0;
       let b = switch (chain.byHashInternal(hash)) {
         case (?b) b;
-        case null return notFound("Block not found");
+        case null return error(#blockNotFound);
       };
-      if (route == "") return json(200, blockJson(chain, raw, b));
+      if (route == "") return json(200, Json.block(blockOf(chain, raw, b)));
       if (route == "raw") return switch (raw.blockBytes(b.hash)) {
         case (?bytes_) if (bytes_.size() > MAX_BODY) tooLarge("Raw block", bytes_.size()) else bytes(200, "application/octet-stream", bytes_);
         case null notFound("Raw block not stored (the raw buffer holds about the last 100 blocks)");
@@ -546,16 +366,16 @@ module {
       if (route == "header") {
         return plain(200, Header.bytesToHex(Chain.rawHeaderOf(b)));
       };
-      if (route == "status") return json(200, statusJson(chain, b));
+      if (route == "status") return json(200, Json.blockStatus(statusOf(chain, b)));
       // txids, txid/:index
       let n = switch (chain.txCountOf(b)) {
         case (?n) n;
         case null return notFound("Block transactions not indexed");
       };
       if (route == "txids") {
-        return bytes(200, "application/json", txidsJson(chain.blockTxidsOf(b, 0, n)));
+        return bytes(200, "application/json", Json.txids(chain.blockTxidsOf(b, 0, n)));
       };
-      if (index >= n) return notFound("tx index out of range");
+      if (index >= n) return error(#txIndexOutOfRange);
       return plain(200, hashHex(chain.blockTxidsOf(b, index, 1)[0]));
     };
 
@@ -565,20 +385,20 @@ module {
       if (
         route != "status" and route != "merkle-proof" and route != "merkleblock-proof" and route != "hex" and route != "raw"
       ) return notFound("not found");
-      let txid = switch (parseHash(p[1])) {
+      let txid = switch (Parse.hash(p[1])) {
         case (?t) t;
-        case null return invalidHex();
+        case null return error(#invalidHex);
       };
       let loc = chain.indexedTxLocation(txid);
-      if (route == "status") return json(200, txStatusJson(chain, loc));
+      if (route == "status") return json(200, Json.txStatus(txStatusOf(chain, loc)));
 
       let l = switch (loc) {
         case (?l) l;
-        case null return notFound(if (route == "hex" or route == "raw") "Transaction not found" else "Transaction not found or is unconfirmed");
+        case null return error(if (route == "hex" or route == "raw") #txNotFound else #txNotFoundOrUnconfirmed);
       };
       let b = switch (chain.canonicalAt(l.height)) {
         case (?b) b;
-        case null return notFound("Transaction not found or is unconfirmed");
+        case null return error(#txNotFoundOrUnconfirmed);
       };
 
       if (route == "hex" or route == "raw") {
@@ -596,12 +416,12 @@ module {
 
       let tree = switch (treeOf(chain, b)) {
         case (?t) t;
-        case null return notFound("Transaction not found or is unconfirmed");
+        case null return error(#txNotFoundOrUnconfirmed);
       };
       if (route == "merkle-proof") {
-        return json(200, merkleProofJson(l.height, tree, l.position));
+        return json(200, Json.merkleProof({ blockHeight = l.height; merkle = tree.branch(l.position); pos = l.position }));
       };
-      return plain(200, Header.bytesToHex(merkleBlock(Chain.rawHeaderOf(b), tree, l.position)));
+      return plain(200, Header.bytesToHex(MerkleBlock.encode(Chain.rawHeaderOf(b), tree.levels, l.position)));
     };
 
     notFound("not found");

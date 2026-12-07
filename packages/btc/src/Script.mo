@@ -130,33 +130,6 @@ module {
   };
 
   // ---------------------------------------------------------------------
-  // Esplora's type names.
-  // ---------------------------------------------------------------------
-
-  // Esplora's `scriptpubkey_type` (electrs, rest.rs, `TxOutValue::new`),
-  // the first that applies:
-  //   "empty"       the empty script;
-  //   "op_return"   OP_RETURN first, any length;
-  //   "p2pk"        `isP2pk` (the key isn't checked);
-  //   "p2pkh", "p2sh", "v0_p2wpkh", "v0_p2wsh", "v1_p2tr"  the templates;
-  //   "unknown"     everything else: bare multisig, P2A, other witness
-  //                 programs, scripts over 10,000 bytes.
-  // electrs also names "provably_unspendable", behind a second OP_RETURN
-  // test that never fires, and "fee", for Liquid only; neither occurs.
-  public func esploraType(script : Blob) : Text {
-    let n = script.size();
-    if (n == 0) return "empty";
-    if (script[0] == OP_RETURN) return "op_return";
-    if (isP2pk(script)) return "p2pk";
-    if (isP2pkh(script)) return "p2pkh";
-    if (isP2sh(script)) return "p2sh";
-    if (isP2wpkh(script)) return "v0_p2wpkh";
-    if (isP2wsh(script)) return "v0_p2wsh";
-    if (isP2tr(script)) return "v1_p2tr";
-    "unknown";
-  };
-
-  // ---------------------------------------------------------------------
   // Disassembly.
   // ---------------------------------------------------------------------
 
