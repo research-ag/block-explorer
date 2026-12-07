@@ -51,6 +51,17 @@ function deriveHost() {
 // ---------------------------------------------------------------------------
 
 const idlFactory = ({ IDL }) => {
+  // W (internal byte order) and the witness reserved value, from the
+  // block's raw-upload record. `none` when the block has no record (not
+  // canonical, at or below the raw start height, or not stored yet).
+  const BlockWitness = IDL.Variant({
+    none: IDL.Null,
+    uncommitted: IDL.Null,
+    committed: IDL.Record({
+      w: IDL.Vec(IDL.Nat8),
+      reserved: IDL.Vec(IDL.Nat8),
+    }),
+  });
   const BlockInfo = IDL.Record({
     height: IDL.Nat,
     version: IDL.Nat32,
@@ -71,6 +82,9 @@ const idlFactory = ({ IDL }) => {
     // (backfill hasn't reached it, or it's a fork body with no coinbase
     // upload).
     coinbase_scriptsig: IDL.Opt(IDL.Vec(IDL.Nat8)),
+    // Declared opt so that a canister without the field still decodes
+    // (rendered as "—"); the canister sends it as a plain variant.
+    witness: IDL.Opt(BlockWitness),
   });
   const Fork = IDL.Record({
     tip_height: IDL.Nat,
@@ -96,7 +110,6 @@ const idlFactory = ({ IDL }) => {
     uploader: IDL.Principal,
     count: IDL.Nat,
   });
-  const ImportResult = IDL.Variant({ ok: IDL.Nat, err: IDL.Text });
   const PushResult = IDL.Variant({ ok: PushOk, err: IDL.Text });
   const TxOccurrence = IDL.Record({
     block_hash_be_hex: IDL.Text,
@@ -127,7 +140,6 @@ const idlFactory = ({ IDL }) => {
       [IDL.Vec(IDL.Text)],
       ["query"],
     ),
-    import_next: IDL.Func([IDL.Nat], [ImportResult], []),
     push_header_hex: IDL.Func([IDL.Text], [PushResult], []),
     cycles_balance: IDL.Func([], [IDL.Nat], ["query"]),
     uploader_leaderboard: IDL.Func(
@@ -384,6 +396,26 @@ function renderBlock(bi) {
   tcEl.className = "muted";
 
   renderCoinbaseScriptSig(bi.coinbase_scriptsig, bi.height);
+  renderWitness(bi.witness);
+}
+
+// The W and reserved-value cells: hex in serialization order; "N/A" when
+// the block has no raw-upload record, "none" when it has one but no
+// witness commitment, "—" when the canister doesn't send the field.
+function renderWitness(opt) {
+  const cells = [$("bi-witness-root"), $("bi-witness-reserved")];
+  const show = (texts, cls) =>
+    cells.forEach((el, i) => {
+      el.textContent = texts[i];
+      el.className = cls;
+    });
+  const v = opt && opt.length ? opt[0] : null;
+  if (!v) show(["—", "—"], "muted");
+  else if ("committed" in v)
+    show([bytesToHex(v.committed.w), bytesToHex(v.committed.reserved)], "hash");
+  else if ("uncommitted" in v)
+    show(["none (no witness commitment)", "none (no witness commitment)"], "muted");
+  else show(["N/A", "N/A"], "muted");
 }
 
 // Mainnet activation height for BIP34 (height-in-coinbase soft fork).

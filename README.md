@@ -118,15 +118,6 @@ Update calls:
 - `push_headers(headers : [Blob])` / `push_headers_hex(headers_hex : [Text])`
   — batch push, stops at first error and reports `accepted` count.
   Capped at 10 000 per call.
-- `import_next(max_batch : Nat)` — pull the next N headers from the
-  IC's Bitcoin canister (`ghsi2-tqaaa-aaaan-aaaca-cai`). **Restricted**
-  to the hardcoded `IMPORT_OPERATOR` principal in
-  [src/block_explorer/main.mo](src/block_explorer/main.mo); change the constant and redeploy to
-  rotate. Headers fetched this way are attributed to the anonymous
-  principal (`2vxsx-fae`).
-- `set_cycles_per_call(n : Nat)` — adjusts the cycle budget for the
-  Bitcoin-canister outcall. Controller-only (`Principal.isController`);
-  traps on unauthorized callers.
 
 Query calls:
 
@@ -134,6 +125,10 @@ Query calls:
   height + all siblings at that height. One round trip for the
   frontend.
 - `get_by_hash(hash_be_hex : Text)` — single-block lookup.
+- Every `BlockInfo` (from `get_view`, `get_by_hash`, `blocks_by_uploader`)
+  carries `witness`: W (internal byte order) and the witness reserved value
+  from the block's raw-upload record, `uncommitted` for a stored block
+  without a witness commitment, or `none` without a record.
 - `lookup_header(hash_internal : Blob)` — compact ref for
   `block_bodies` (`dbidx` + canonical merkle root).
 - `have_hashes(hashes_be_hex : [Text])` — batched membership check
@@ -142,7 +137,7 @@ Query calls:
 - `uploader_leaderboard(top : Nat)` / `blocks_by_uploader(p, offset, limit)`.
 - `header_db_memory_stats()` — stable-trie byte size + node/leaf
   counts.
-- `cycles_balance()` / `get_cycles_per_call()`.
+- `cycles_balance()`.
 
 HTTP routes (via `http_request`, uncertified, on the raw domain, e.g.
 `https://5alk6-kyaaa-aaaag-ay2sq-cai.raw.icp0.io/api/blocks/tip/height`).
