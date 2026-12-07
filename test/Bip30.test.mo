@@ -13,7 +13,7 @@ import Sha256 "mo:sha2/Sha256";
 import VarArray "mo:core/VarArray";
 import Nat "mo:core/Nat";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 import Bitcoin "mo:merkle/Bitcoin";
 import HeaderValue "../src/block_explorer/HeaderValue";
 import Chain "../src/block_explorer/Chain";

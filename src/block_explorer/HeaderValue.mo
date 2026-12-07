@@ -43,7 +43,7 @@ import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
 import VarArray "mo:core/VarArray";
 
-import Bytes "mo:btc/Bytes";
+import Bytes "mo:bitcoin-primitives/Bytes";
 
 import Prim "mo:⛔";
 

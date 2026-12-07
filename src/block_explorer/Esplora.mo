@@ -78,8 +78,8 @@ import Types "mo:esplora/Types";
 import Chain "Chain";
 import Coinbases "Coinbases";
 import RawBlocks "RawBlocks";
-import Header "mo:btc/Header";
-import MerkleBlock "mo:btc/MerkleBlock";
+import Header "mo:bitcoin-primitives/Header";
+import MerkleBlock "mo:bitcoin-primitives/MerkleBlock";
 import HeaderValue "HeaderValue";
 
 module {

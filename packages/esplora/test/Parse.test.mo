@@ -4,7 +4,7 @@
 import { test; suite; expect } "mo:test";
 import Text "mo:core/Text";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 
 import Errors "../src/Errors";
 import Parse "../src/Parse";

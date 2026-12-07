@@ -88,7 +88,7 @@ import Http "mo:promtracker/mixins/http";
 
 import Prim "mo:⛔";
 
-import BEHeader "mo:btc/Header";
+import BEHeader "mo:bitcoin-primitives/Header";
 
 actor HeaderFetcher {
 

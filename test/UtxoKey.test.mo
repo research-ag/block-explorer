@@ -12,7 +12,7 @@ import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
 import VarArray "mo:core/VarArray";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 
 import UtxoKey "../src/block_explorer/UtxoKey";
 

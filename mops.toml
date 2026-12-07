@@ -29,7 +29,11 @@ merkle = "https://github.com/research-ag/mmr#initial-package@74fe77fda118cc8b12c
 promtracker = "1.0.2"
 stable-trie = "0.2.0"
 enumeration = "0.3.1"
-btc = "./packages/btc"
+# Bitcoin codecs and header rules (headers, transactions, scripts, addresses,
+# merkleblocks). Not on mops yet: pinned to a commit of its main branch.
+# mops does not install a GitHub dependency's own dependencies; its core
+# and sha2 are the ones above.
+bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@a7ce24b7e3c339f4da4fdede04c3cda21e38e145"
 esplora = "./packages/esplora"
 heaviest-chain = "./packages/heaviest-chain"
 

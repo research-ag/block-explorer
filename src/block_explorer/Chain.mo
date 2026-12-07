@@ -52,7 +52,7 @@ import Chunks "mo:merkle/Chunks";
 import ForkStore "mo:heaviest-chain/ForkStore";
 import Reorg "mo:heaviest-chain/Reorg";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 import HeaderValue "HeaderValue";
 import Coinbases "Coinbases";
 import Headers "Headers";

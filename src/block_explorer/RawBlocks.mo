@@ -56,7 +56,7 @@ import Sha256 "mo:sha2/Sha256";
 import Bitcoin "mo:merkle/Bitcoin";
 import Chunks "mo:merkle/Chunks";
 
-import Tx "mo:btc/Tx";
+import Tx "mo:bitcoin-primitives/Tx";
 
 import Chain "Chain";
 import Coinbases "Coinbases";

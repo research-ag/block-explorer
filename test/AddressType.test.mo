@@ -1,7 +1,8 @@
 // Tests for AddressType: every class of output script, its type byte and
 // payload, and the round trip script -> (type, payload) -> script on all of
-// them and on the btc package's script fixtures (real mainnet outputs,
-// scriptSigs, witness scripts, rust-bitcoin's vectors).
+// them and on bitcoin-primitives' script fixtures, copied to test/fixtures
+// (real mainnet outputs, scriptSigs, witness scripts, rust-bitcoin's
+// vectors).
 
 import { test; suite; expect } "mo:test";
 import Array "mo:core/Array";
@@ -10,12 +11,12 @@ import Nat "mo:core/Nat";
 import Nat8 "mo:core/Nat8";
 import Runtime "mo:core/Runtime";
 
-import Header "mo:btc/Header";
-import Script "mo:btc/Script";
+import Header "mo:bitcoin-primitives/Header";
+import Script "mo:bitcoin-primitives/Script";
 
 import AddressType "../src/block_explorer/AddressType";
-import S "../packages/btc/test/fixtures/Scripts";
-import T "../packages/btc/test/fixtures/Txs";
+import S "fixtures/Scripts";
+import T "fixtures/Txs";
 
 func hex(b : Blob) : Text = Header.bytesToHex(b);
 func unhex(t : Text) : Blob = Header.hexToBlob(t);
@@ -161,7 +162,7 @@ suite(
     );
 
     test(
-      "round trip on the btc package's script and transaction fixtures",
+      "round trip on bitcoin-primitives' script and transaction fixtures",
       func() {
         for (o in S.ESPLORA_OUTPUTS.values()) roundTrip(unhex(o.script));
         for ((s, _) in S.ESPLORA_SCRIPTSIGS.values()) roundTrip(unhex(s));

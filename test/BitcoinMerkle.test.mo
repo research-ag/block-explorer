@@ -14,7 +14,7 @@ import Nat "mo:core/Nat";
 
 import Sha256 "mo:sha2/Sha256";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 import Bitcoin "mo:merkle/Bitcoin";
 import Peaks "mo:merkle/Peaks";
 

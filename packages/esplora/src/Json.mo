@@ -18,7 +18,7 @@ import Nat32 "mo:core/Nat32";
 import Text "mo:core/Text";
 import VarArray "mo:core/VarArray";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 
 import Types "Types";
 

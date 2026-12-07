@@ -34,8 +34,8 @@ import Nat16 "mo:core/Nat16";
 import Nat32 "mo:core/Nat32";
 import Runtime "mo:core/Runtime";
 
-import Bytes "mo:btc/Bytes";
-import Script "mo:btc/Script";
+import Bytes "mo:bitcoin-primitives/Bytes";
+import Script "mo:bitcoin-primitives/Script";
 
 module {
 

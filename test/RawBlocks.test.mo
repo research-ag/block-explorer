@@ -6,8 +6,9 @@
 //
 // The chains are synthetic (Chain.pushUnchecked, no proof of work) but the
 // transactions are real-format: a segwit coinbase with a witness
-// commitment, legacy and segwit transactions, all parsed by mo:btc/Tx. The
-// start height is 0, so records begin at block 1.
+// commitment, legacy and segwit transactions, all parsed by
+// mo:bitcoin-primitives/Tx. The start height is 0, so records begin at
+// block 1.
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
@@ -26,8 +27,8 @@ import Sha256 "mo:sha2/Sha256";
 import Bitcoin "mo:merkle/Bitcoin";
 import MerkleTree "mo:merkle/MerkleTree";
 
-import Header "mo:btc/Header";
-import Tx "mo:btc/Tx";
+import Header "mo:bitcoin-primitives/Header";
+import Tx "mo:bitcoin-primitives/Tx";
 import Chain "../src/block_explorer/Chain";
 import Esplora "../src/block_explorer/Esplora";
 import HeaderValue "../src/block_explorer/HeaderValue";

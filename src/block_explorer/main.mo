@@ -31,7 +31,7 @@ import Sha256 "mo:sha2/Sha256";
 import PT "mo:promtracker";
 import StableTrie "mo:stable-trie/Enumeration";
 
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 import HeaderValue "HeaderValue";
 import Headers "Headers";
 import Chain "Chain";
