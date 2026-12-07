@@ -1,5 +1,5 @@
 [toolchain]
-moc = "2.2.4"
+moc = "2.2.7"
 wasmtime = "51.0.0"
 wasm-opt = "133"
 
@@ -20,7 +20,7 @@ main = "src/block_explorer/main.mo"
 args = ["--max-stable-pages", "2097152"]
 
 [dependencies]
-core = "2.7.0"
+core = "2.7.2"
 sha2 = "0.4.0"
 # Merkle trees as Merkle mountain ranges (Bitcoin roots, chunk verification).
 # Not on mops yet: the initial-package branch, pinned to a commit. The
