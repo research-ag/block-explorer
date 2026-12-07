@@ -1552,7 +1552,8 @@ statistics from blocks alone.
     - `/tx/:txid` and `/block/:hash/txs`, which also need script
       disassembly and address encoding. The spent outputs they show come
       from the undo log by the rule in "Spent outputs of recent
-      transactions".
+      transactions". A coinbase spends nothing: its `/tx/:txid` is
+      served already, at every height where `/hex` is (2026-12-07).
   - `/tx/:txid/outspend(s)`, only partly: whether an output is unspent,
     not who spent it.
     - **Within the window,** the raw transaction gives the output count
