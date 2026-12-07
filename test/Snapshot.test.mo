@@ -327,29 +327,37 @@ suite(
     );
 
     test(
-      "a reorg displacing the snapshot's block once it is loaded halts, anchored or not",
+      "a reorg displacing the snapshot's block halts: loading, loaded, anchored or not",
       func() {
-        let rng = M.Rng(8);
-        let pool = M.scriptPool(2);
-        let w = W.World(12, 0);
-        history(w, rng, pool, 4);
-        let chunks = chunksOf(w, 3, func(g) = g);
-        let pin = pinOf(w, chunks);
-        seat(w, pin);
-        // Loaded with no sync in between, so the raw upload has no anchor
-        // yet when the reorg comes.
-        for (i in chunks.keys()) ignore B.get(load(w, chunks, i, chunks[i], proofOf(chunks, i)));
-        assert w.raw.newest == null;
-        let parent = switch (w.chain.canonicalAt(pin.height - 1 : Nat)) {
-          case (?b) b.hash;
-          case null Runtime.trap("no parent");
+        // 0: one chunk loaded; 1: loaded with no sync in between, so the
+        // raw upload has no anchor yet; 2: loaded and anchored.
+        for (mode in Nat.range(0, 3)) {
+          let rng = M.Rng(8);
+          let pool = M.scriptPool(2);
+          let w = W.World(12, 0);
+          history(w, rng, pool, 4);
+          let chunks = chunksOf(w, 3, func(g) = g);
+          assert chunks.size() > 1;
+          let pin = pinOf(w, chunks);
+          seat(w, pin);
+          let n = if (mode == 0) 1 else chunks.size();
+          for (i in Nat.range(0, n)) ignore B.get(load(w, chunks, i, chunks[i], proofOf(chunks, i)));
+          if (mode == 2) {
+            w.raw.syncSet(w.chain, ?w.engine);
+            assert w.raw.newest != null;
+          } else assert w.raw.newest == null;
+          let parent = switch (w.chain.canonicalAt(pin.height - 1 : Nat)) {
+            case (?b) b.hash;
+            case null Runtime.trap("no parent");
+          };
+          let x = B.mkBlock(D, parent, pin.height, [(1, p2wpkh(9))], [], false);
+          let y = B.mkBlock(D, x.hash, pin.height + 1, [(1, p2wpkh(9))], [], false);
+          B.addHeader(D, w.chain, x);
+          B.addHeader(D, w.chain, y);
+          assert w.raw.expectedSet(w.chain, ?w.engine).raw == #halted;
+          assert w.engine.halted == ?"a reorg displaced the snapshot's block";
+          if (mode == 0) assert B.errText(load(w, chunks, 1, chunks[1], proofOf(chunks, 1))) == "halted";
         };
-        let x = B.mkBlock(D, parent, pin.height, [(1, p2wpkh(9))], [], false);
-        let y = B.mkBlock(D, x.hash, pin.height + 1, [(1, p2wpkh(9))], [], false);
-        B.addHeader(D, w.chain, x);
-        B.addHeader(D, w.chain, y);
-        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #halted;
-        assert w.engine.halted == ?"a reorg displaced the snapshot's block";
       },
     );
 
@@ -408,6 +416,9 @@ suite(
         // The chain: another block at the height, or none yet.
         assert firstErr(w, { pin with hash = B.fill(32, 3) }, good) == "the header chain has another block at the snapshot's height";
         assert firstErr(w, { pin with height = 100 }, good) == "the header chain hasn't reached the snapshot's height";
+        // Only waiting: no halt while the headers are short of the height.
+        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #loading { chunk = 0; count = good.size() };
+        assert w.engine.halted == null;
 
         // Halted.
         seat(w, pin);

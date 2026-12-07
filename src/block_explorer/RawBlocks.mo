@@ -515,19 +515,23 @@ module {
   // state of blocks that are no longer canonical or are stored already.
   public func sync(self : State, chain : Chain.State) = syncSet(self, chain, null);
 
-  // As `sync`, with the UTXO set: a reorg that displaces an applied block,
-  // or the block in progress once applying has begun, halts it.
+  // As `sync`, with the UTXO set: a reorg that displaces the snapshot's
+  // block, an applied block, or the block in progress once applying has
+  // begun, halts it.
   public func syncSet(self : State, chain : Chain.State, engine : ?BlockEngine.State) {
     if (self.halted) return;
     switch (engine) {
       case (?e) {
-        // The loaded snapshot is the set at its block: once that block is
-        // displaced, the set belongs to another chain, whether or not a
-        // block has been applied on it since.
-        if (not e.loading() and e.halted == null) {
+        // The snapshot is the set at its block: once another block holds
+        // that height, the snapshot belongs to another chain, whether it is
+        // loaded or not and whether or not a block has been applied on it
+        // since. A load stops there too (loadChunk refuses every chunk),
+        // and the halt says so; going on takes a new pin. While loading, a
+        // header chain short of the height is only waiting.
+        if (e.halted == null) {
           switch (chain.canonicalAt(e.pin.height)) {
             case (?b) if (b.hash != e.pin.hash) e.halt("a reorg displaced the snapshot's block");
-            case null e.halt("a reorg displaced the snapshot's block");
+            case null if (not e.loading()) e.halt("a reorg displaced the snapshot's block");
           };
         };
         switch (self.newest) {

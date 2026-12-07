@@ -248,10 +248,22 @@ def chain_counts(rpc, tip, tip_hash, cache):
     The node's active chain must hold `tip_hash` at `tip`. A cached prefix
     is kept as far as it agrees with that chain (a reorg since it was
     written cuts it there), and every header fetched must link to the one
-    below, so the result is the dump's chain whatever the cache held."""
+    below, so the result is the dump's chain whatever the cache held.
+
+    The cache is only ever replaced whole: each generation is written to a
+    file of its own and renamed over it. So it always holds one linked
+    chain from block 0, as the search for where it leaves the active chain
+    assumes, even when conversions overlap."""
 
     def active(h):
         return bytes.fromhex(rpc.call("getblockhash", h))[::-1]
+
+    def save():
+        tmp = f"{cache}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            for x, n in zip(hashes, ntx):
+                f.write(x + struct.pack("<I", n))
+        os.replace(tmp, cache)
 
     if active(tip) != tip_hash:
         raise SystemExit(f"the node's block {tip:,} is not the dump's {tip_hash[::-1].hex()}: a reorg since the dump; dump again")
@@ -276,27 +288,26 @@ def chain_counts(rpc, tip, tip_hash, cache):
                 hi = mid
         log(f"  the header cache leaves the active chain at {hi:,}: cut there")
         hashes, ntx = hashes[:hi], ntx[:hi]
-    with open(cache, "wb") as f:
-        for x, n in zip(hashes, ntx):
-            f.write(x + struct.pack("<I", n))
+        save()
     step = 2_000
-    with open(cache, "ab") as f:
-        for h0 in range(len(hashes), tip + 1, step):
-            hs = list(range(h0, min(h0 + step, tip + 1)))
-            got = rpc.batch([("getblockhash", [h]) for h in hs])
-            heads = rpc.batch([("getblockheader", [x]) for x in got])
-            for h, x, head in zip(hs, got, heads):
-                if h > 0 and bytes.fromhex(head["previousblockhash"])[::-1] != hashes[h - 1]:
-                    raise SystemExit(f"block {h:,} doesn't link to the one below: the node reorganized; run again")
-                hashes.append(bytes.fromhex(x)[::-1])
-                ntx.append(head["nTx"])
-                f.write(hashes[-1] + struct.pack("<I", ntx[-1]))
-            if (h0 // step) % 50 == 0:
-                log(f"  headers to {hs[-1]:,}")
+    for h0 in range(len(hashes), tip + 1, step):
+        hs = list(range(h0, min(h0 + step, tip + 1)))
+        got = rpc.batch([("getblockhash", [h]) for h in hs])
+        heads = rpc.batch([("getblockheader", [x]) for x in got])
+        for h, x, head in zip(hs, got, heads):
+            if h > 0 and bytes.fromhex(head["previousblockhash"])[::-1] != hashes[h - 1]:
+                raise SystemExit(f"block {h:,} doesn't link to the one below: the node reorganized; run again")
+            hashes.append(bytes.fromhex(x)[::-1])
+            ntx.append(head["nTx"])
+        if (h0 // step) % 50 == 0:
+            log(f"  headers to {hs[-1]:,}")
+            save()  # a linked prefix: an interrupted run keeps it
     if hashes[tip] != tip_hash:
         raise SystemExit(f"the headers end in {hashes[tip][::-1].hex()}, not the dump's block: the node reorganized; run again")
+    save()
     for h in NO_INDEX:
-        assert ntx[h] == 1, f"block {h} has {ntx[h]} transactions"
+        if h <= tip:
+            assert ntx[h] == 1, f"block {h} has {ntx[h]} transactions"
     return hashes, ntx
 
 
@@ -550,8 +561,13 @@ def e2e_prepare(args):
     os.makedirs(os.path.join(args.out, "blocks"), exist_ok=True)
     extra = []
     stats = {}
+    # One branch: the blocks below the tip's hash, walked back by their
+    # parent links, so a reorg during the run can't mix two chains.
+    chain = {args.tip: rpc.call("getblockhash", args.tip)}
+    for h in range(args.tip, args.height, -1):
+        chain[h - 1] = rpc.call("getblockheader", chain[h])["previousblockhash"]
     for h in range(args.height, args.tip + 1):
-        bh = rpc.call("getblockhash", h)
+        bh = chain[h]
         raw = bytes.fromhex(rpc.call("getblock", bh, 0))
         with open(os.path.join(args.out, "blocks", f"{h}.bin"), "wb") as f:
             f.write(raw)
@@ -564,7 +580,7 @@ def e2e_prepare(args):
                 if p["height"] <= args.height:
                     extra.append(f"{vin['txid']} {vin['vout']} {p['height']} {sats(p['value'])} {p['scriptPubKey']['hex']}")
         fees = [sats(tx["fee"]) for tx in b["tx"][1:]]
-        total = rpc.call("getblockstats", h, ["totalfee"])["totalfee"]
+        total = rpc.call("getblockstats", bh, ["totalfee"])["totalfee"]
         assert total == sum(fees), (h, total, sum(fees))
         stats[h] = {"fees": total, "fee_rates": fee_rates([(f, tx["vsize"]) for f, tx in zip(fees, b["tx"][1:])])}
         log(f"block {h:,}: {len(b['tx']):,} transactions")
@@ -609,6 +625,7 @@ def selftest(_args):
     # cut() agrees with encode_groups().
     recs = [(f, t, v, a, s) for f, t, cs in groups for v, a, s in cs]
     assert cut(recs) == [encode_groups(groups)]
+    assert root.hex() == "f16da504e5a9d6a457cc798a43e15209a8fc4afdb303e4f112fd7d7cea2804ec", root.hex()
     print(root.hex())
 
 

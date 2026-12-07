@@ -238,6 +238,8 @@ async function main() {
         blocks.set(ht, parseBlock(raw, sha256d(raw.subarray(0, 80))));
     }
     check(heights[0] === height && heights[heights.length - 1] === tip, `blocks ${height}..${tip}`);
+    // The staged tip is the dump's: push_header links the rest to it.
+    check(displayHex(blocks.get(tip).hash) === index.tip_hash, `block ${tip} is the dump's (${index.tip_hash})`);
     const root = blocks.get(height);
     check(displayHex(root.hash) === index.hash, `block ${height} is the snapshot's (${index.hash})`);
     // 1. The chain.
@@ -319,12 +321,14 @@ async function main() {
                 idleContinue = true;
                 check(await rejected(() => h.continue_raw()), "continue_raw without work pending is rejected");
             }
-            if (!hostile && c.entries.length > 1 && "whole" in c.entries[1]) {
-                // A byte changed in a transaction: inspect rejects it, nothing changes.
+            const k = c.entries.findIndex((x) => "whole" in x);
+            if (!hostile && k >= 0) {
+                // A byte changed in a transaction (a coinbase-only chunk's too):
+                // inspect rejects it, nothing changes, and the valid push follows.
                 hostile = true;
-                const x = Uint8Array.from(c.entries[1].whole);
+                const x = Uint8Array.from(c.entries[k].whole);
                 x[x.length - 5] ^= 1;
-                check(await rejected(() => h.push_raw(b.hash, BigInt(c.pos), [c.entries[0], { whole: x }, ...c.entries.slice(2)])), "a raw chunk with a byte changed is rejected");
+                check(await rejected(() => h.push_raw(b.hash, BigInt(c.pos), c.entries.map((e, i) => (i === k ? { whole: x } : e)))), "a raw chunk with a byte changed is rejected");
             }
             const ok = must(await h.push_raw(b.hash, BigInt(c.pos), c.entries), `push_raw at ${c.pos}`);
             calls += 1;
@@ -344,6 +348,7 @@ async function main() {
         throw new Error(`expected_next: ${show(e)}`);
     }
     console.log(`  replayed in ${((Date.now() - t1) / 1000).toFixed(0)} s: ${calls} calls, ${continues} of them continue_raw`);
+    check(hostile && idleContinue, "the replay ran both rejection probes");
     const s1 = (await h.set_status())[0];
     check(s1.halted.length === 0, `not halted (${s1.halted[0] ?? ""})`);
     check(s1.blocks_applied === BigInt(tip - height), `${s1.blocks_applied} blocks applied`);
