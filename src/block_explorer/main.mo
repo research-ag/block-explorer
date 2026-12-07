@@ -37,12 +37,8 @@ import Headers "Headers";
 import Chain "Chain";
 import Coinbases "Coinbases";
 import Esplora "Esplora";
-import Migration "Migration";
 import RawBlocks "RawBlocks";
 
-// One-off: drops the stable cyclesPerCall of the removed import_next. Remove
-// with Migration.mo after the upgrade has run on mainnet.
-(with migration = Migration.run)
 actor BlockExplorer {
 
   // ---------------------------------------------------------------------
