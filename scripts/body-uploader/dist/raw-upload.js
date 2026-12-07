@@ -23,6 +23,16 @@ export const INSPECT_LIMIT = 190_000_000;
 const COST_BASE = 420_000;
 const COST_PER_BYTE = 134;
 const COST_PER_ENTRY = 21_000;
+// The uploader's own bound on a raw chunk's estimated cost, below the
+// canister's INSPECT_LIMIT. Inspect's real cost can run past the estimate
+// by more than the 10M between INSPECT_LIMIT and the IC's 200M limit for
+// one message, and the excess depends on the canister's state, not the
+// chunk's: on 2026-12-07 the first chunk of block 979,145 (estimated at
+// 190.0M) was rejected with IC0522 for 5 minutes and then accepted
+// unchanged, and block 979,163's first chunk was rejected the same way.
+// A piece of a large transaction is estimated at about 141M (1 MiB at 134
+// per byte), so the bound must stay above that.
+export const CHUNK_COST_TARGET = 150_000_000;
 // Wtxids per chunk, as the txid upload's chunks: inspect verifies the whole
 // chunk.
 export const MAX_WTXID_CHUNK = 10_000;
@@ -218,7 +228,7 @@ function tailOf(tx) {
  * long as the cost limit allows: whole transactions, a tail last; a middle
  * piece alone; a head first, then whole transactions and maybe a tail.
  */
-export function rawChunk(block, pos, piece, limit = INSPECT_LIMIT) {
+export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET) {
     const txs = block.txs;
     if (pos >= txs.length)
         throw new Error(`raw pos ${pos} of ${txs.length}`);
@@ -276,7 +286,7 @@ export function rawChunk(block, pos, piece, limit = INSPECT_LIMIT) {
     }
 }
 /** The whole raw upload of a block, chunk by chunk (for tests and dry runs). */
-export function rawChunks(block, limit = INSPECT_LIMIT) {
+export function rawChunks(block, limit = CHUNK_COST_TARGET) {
     const out = [];
     let at = { pos: 0, piece: null };
     while (at.pos < block.txs.length) {

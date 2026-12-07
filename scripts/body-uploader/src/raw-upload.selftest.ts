@@ -14,7 +14,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { sha256d } from "./chunk-proof.js";
 import { midstateAfter, midstateContinue, sha256From } from "./sha256-midstate.js";
 import {
-  INSPECT_LIMIT, PIECE, type Block, equal, parseBlock, rawChunks, sizeAndWeight, wtxidChunk,
+  CHUNK_COST_TARGET, INSPECT_LIMIT, PIECE, type Block, equal, parseBlock, rawChunks, sizeAndWeight, wtxidChunk,
 } from "./raw-upload.js";
 
 let checked = 0;
@@ -152,7 +152,7 @@ function replay(name: string, s: Synthetic, b: Block) {
   for (const [ci, c] of chunks.entries()) {
     const where = `${name} chunk ${ci}`;
     check(c.pos === at.pos && c.piece === at.piece, `${where} starts where the last one ended`);
-    check(c.cost <= INSPECT_LIMIT, `${where} cost ${c.cost} under the limit`);
+    check(c.cost <= CHUNK_COST_TARGET && CHUNK_COST_TARGET < INSPECT_LIMIT, `${where} cost ${c.cost} under the uploader's bound`);
     let i = c.pos;
     for (const [k, e] of c.entries.entries()) {
       if ("whole" in e) {
