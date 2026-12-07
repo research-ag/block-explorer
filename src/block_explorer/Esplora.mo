@@ -44,8 +44,9 @@
 // with a commitment has a witness, the 32-byte witness reserved value: it
 // is served with the value from the block's per-block record (blocks above
 // H0), or else with the value a node scan found at that height
-// (Coinbases.knownReserved, up to 979,126), and is 404 where neither has
-// it, rather than other bytes than Esplora's.
+// (Coinbases.knownReserved, up to 979,126, while the scanned block 979,126
+// is canonical), and is 404 where neither has it, rather than other bytes
+// than Esplora's.
 // `size` and `weight` come from the per-block record too.
 //
 // A canister's reply is at most 3 MiB, and one over it traps. So a block
@@ -426,7 +427,7 @@ module {
   // `b`: from the raw buffer; for a coinbase also from the stored bytes. A
   // coinbase with a witness commitment gets the witness reserved value from
   // the block's record, or, for a block without one, from the scan in
-  // Coinbases.knownReserved.
+  // Coinbases.knownReserved while the scanned chain is canonical.
   func rawTx(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock, pos : Nat) : { #ok : Blob; #err : Text } {
     switch (raw.txBytes(b.hash, pos)) {
       case (?tx) return #ok(tx);
@@ -440,7 +441,7 @@ module {
     if (Coinbases.isFullSerialization(b.height, cb)) return #ok(cb);
     let reserved = switch (raw.recordAt(b.height)) {
       case (?r) r.reserved;
-      case null switch (Coinbases.knownReserved(b.height)) {
+      case null switch (Coinbases.knownReserved(b.height, do ? { chain.canonicalAt(Coinbases.RESERVED_SCANNED_TO)!.hash })) {
         case (?r) r;
         case null return #err("Raw transaction not stored (the coinbase's witness is not stored)");
       };

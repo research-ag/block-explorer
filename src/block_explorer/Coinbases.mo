@@ -193,7 +193,16 @@ module {
   // 2026-11-24, then up to 979,126 on 2026-12-07, when the tip was 979,132.
   // All have a zero reserved value except the 36 at P2POOL_HEIGHTS, whose
   // value is `[P2Pool]` four times in ASCII.
+  //
+  // The scan read the blocks of one chain, the one through
+  // RESERVED_SCANNED_HASH at RESERVED_SCANNED_TO. The values hold only while
+  // that block is canonical: then every canonical block below it is the
+  // scanned one. After a reorg that replaces it they are unknown.
   public let RESERVED_SCANNED_TO : Nat = 979_126;
+
+  // Block 979,126, 0000000000000000000050ed7e0b1a777c963b41a49031693c3cd74b0965b3d6,
+  // in internal byte order.
+  public let RESERVED_SCANNED_HASH : Blob = "\d6\b3\65\09\4b\d7\3c\3c\69\31\90\a4\41\3b\96\7c\77\1a\0b\7e\ed\50\00\00\00\00\00\00\00\00\00\00";
 
   public let P2POOL_RESERVED : Blob = "[P2Pool][P2Pool][P2Pool][P2Pool]";
 
@@ -205,11 +214,14 @@ module {
     561_255, 562_667, 615_433, 732_085, 767_471, 785_117, 824_116, 886_688, 955_609,
   ];
 
-  // The reserved value of the committed coinbase at `height` on mainnet's
-  // chain, from the scan above: null below activation and above
-  // RESERVED_SCANNED_TO.
-  public func knownReserved(height : Nat) : ?Blob {
+  // The reserved value of the committed coinbase at `height`, from the
+  // scan above. `scanTip` is the hash (internal byte order) of the
+  // canonical block at RESERVED_SCANNED_TO, if the chain has one. Null below
+  // activation, above RESERVED_SCANNED_TO, and unless `scanTip` is the
+  // scanned block.
+  public func knownReserved(height : Nat, scanTip : ?Blob) : ?Blob {
     if (height < SEGWIT_HEIGHT or height > RESERVED_SCANNED_TO) return null;
+    if (scanTip != ?RESERVED_SCANNED_HASH) return null;
     for (h in P2POOL_HEIGHTS.values()) if (h == height) return ?P2POOL_RESERVED;
     ?Array.repeat<Nat8>(0, 32).toBlob();
   };

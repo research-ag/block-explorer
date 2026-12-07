@@ -1289,10 +1289,15 @@ backfill. Their
 - **Where that comes from:** scans of a Bitcoin Core node, up to height
   977,357 on 2026-11-24, then up to 979,126 on 2026-12-07 (tip 979,132).
   The 36 heights, 483,802 to 955,609, are a constant in the code:
-  `Coinbases.P2POOL_HEIGHTS`, with `RESERVED_SCANNED_TO` = 979,126. Above
-  that height a committed coinbase without a record answers 404.
+  `Coinbases.P2POOL_HEIGHTS`, with `RESERVED_SCANNED_TO` = 979,126 and
+  `RESERVED_SCANNED_HASH`, the hash of the scanned block at that height.
   `scripts/scan-reserved.py` repeats the scan, to check the list or to
   extend it.
+- **Only for the scanned chain:** the values are served only while the
+  scanned block at `RESERVED_SCANNED_TO` is canonical. Then every
+  canonical block below it is the scanned one. A reorg that replaces it
+  makes them unknown, and committed coinbases without a record answer
+  404, as they do above `RESERVED_SCANNED_TO`.
 - **Trust:** without W the canister can't check these values itself.
   Anyone with a node can.
 - **Superseded:** this replaces the separate Region and the
@@ -1441,8 +1446,9 @@ below the snapshot height (see "Stage 1 in steps").
   the tip on 2026-12-04 (978,780), it would be about 13,800 blocks,
   roughly 20–25 GB of full blocks.
 - **Old coinbases:** the scan behind the 36 P2Pool heights went up to
-  979,126 (2026-12-07). If H₀ ends up above that, the scan has to be
-  extended up to H₀.
+  979,126 (2026-12-07). If H₀ ends up above that, committed coinbases
+  from 979,127 to H₀ answer 404 until the scan is extended up to H₀ (see
+  step 1b).
 
 ## Implementation stages (decided)
 
@@ -1696,16 +1702,20 @@ exists yet.
     when called directly.
   - **Reorgs:** A → B and A → B → A, with a block partly uploaded.
 - **Routes:** `/tx/:txid/hex` and `/raw`, and `/block/:hash/raw`, for the
-  last 100 blocks; coinbase `/hex` and `/raw` for every block; `size` and
-  `weight` in `/block/:hash` for blocks above H₀; a first `status`, with
-  the newest stored block, the block in progress and its cursor.
+  last 100 blocks; coinbase `/hex` and `/raw` for every block, except
+  for the gap below; `size` and `weight` in `/block/:hash` for blocks
+  above H₀; a first `status`, with the newest stored block, the block in
+  progress and its cursor.
 - **Committed coinbases at or below H₀** have no per-block record. They
   get the reserved values of "Coinbases at or below the start height"
   (`Coinbases.knownReserved`): zero, or `[P2Pool]` × 4 at the 36 P2Pool
-  heights. The scan reached 979,126. The deploy pins H₀ near the bodies
-  tip, so if H₀ is above 979,126, the scan is extended up to H₀ and the
-  constant raised in the next upgrade. Until then the coinbases in
-  between answer 404.
+  heights, while the scanned block 979,126 is canonical.
+- **The gap (decided 2026-12-07):** the deploy pins H₀ near the bodies
+  tip, above 979,126, where the scan ends. The deploy may go out with that
+  gap: committed coinbases from 979,127 to H₀ answer 404. After the
+  deploy, once H₀ is 6 blocks deep, the scan is extended up to H₀, and
+  the next upgrade raises `RESERVED_SCANNED_TO` and
+  `RESERVED_SCANNED_HASH` to close the gap.
 
 **1c. The set, offline.** Nothing is deployed. Everything is built and
 tested with `mops test` and on PocketIC:

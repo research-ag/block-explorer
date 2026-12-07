@@ -443,7 +443,7 @@ suite(
       },
     );
     test(
-      "Coinbases.knownReserved: zero, but [P2Pool] x 4 at the 36 P2Pool heights, from activation to the scan's end",
+      "Coinbases.knownReserved: zero, but [P2Pool] x 4 at the 36 P2Pool heights, from activation to the scan's end, while the scanned block is canonical",
       func() {
         let zero = Array.repeat<Nat8>(0, 32).toBlob();
         let p2pool = Coinbases.P2POOL_RESERVED;
@@ -454,17 +454,26 @@ suite(
           assert h > prev and h <= Coinbases.RESERVED_SCANNED_TO;
           prev := h;
         };
-        assert Coinbases.knownReserved(0) == null;
-        assert Coinbases.knownReserved(481_823) == null;
-        assert Coinbases.knownReserved(481_824) == ?zero;
-        assert Coinbases.knownReserved(483_801) == ?zero;
-        assert Coinbases.knownReserved(483_802) == ?p2pool;
-        assert Coinbases.knownReserved(483_803) == ?zero;
-        assert Coinbases.knownReserved(955_609) == ?p2pool;
-        assert Coinbases.knownReserved(Coinbases.RESERVED_SCANNED_TO) == ?zero;
-        assert Coinbases.knownReserved(Coinbases.RESERVED_SCANNED_TO + 1) == null;
+        // The scanned block 979,126, in internal byte order.
+        assert Coinbases.RESERVED_SCANNED_HASH == Header.reverse32(Header.hexToBlob("0000000000000000000050ed7e0b1a777c963b41a49031693c3cd74b0965b3d6"));
+        let scanned = ?Coinbases.RESERVED_SCANNED_HASH;
+        assert Coinbases.knownReserved(0, scanned) == null;
+        assert Coinbases.knownReserved(481_823, scanned) == null;
+        assert Coinbases.knownReserved(481_824, scanned) == ?zero;
+        assert Coinbases.knownReserved(483_801, scanned) == ?zero;
+        assert Coinbases.knownReserved(483_802, scanned) == ?p2pool;
+        assert Coinbases.knownReserved(483_803, scanned) == ?zero;
+        assert Coinbases.knownReserved(955_609, scanned) == ?p2pool;
+        assert Coinbases.knownReserved(Coinbases.RESERVED_SCANNED_TO, scanned) == ?zero;
+        assert Coinbases.knownReserved(Coinbases.RESERVED_SCANNED_TO + 1, scanned) == null;
+        // Another block at 979,126 (a reorg replaced the scanned one), or none
+        // (the chain is shorter): nothing is known, at any height.
+        let other = ?Array.repeat<Nat8>(1, 32).toBlob();
+        assert Coinbases.knownReserved(483_802, other) == null;
+        assert Coinbases.knownReserved(500_044, other) == null;
+        assert Coinbases.knownReserved(500_044, null) == null;
         // Esplora's (and Core's) bytes, rebuilt from the stored ones.
-        let at = func(h : Nat) : Blob = switch (Coinbases.knownReserved(h)) {
+        let at = func(h : Nat) : Blob = switch (Coinbases.knownReserved(h, scanned)) {
           case (?r) r;
           case null Runtime.trap("no reserved value at " # h.toText());
         };
