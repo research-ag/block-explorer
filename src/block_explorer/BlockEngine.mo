@@ -48,8 +48,8 @@ import VarArray "mo:core/VarArray";
 
 import Sha256 "mo:sha2/Sha256";
 
-import Script "mo:btc/Script";
-import Tx "mo:btc/Tx";
+import Script "mo:bitcoin-primitives/Script";
+import Tx "mo:bitcoin-primitives/Tx";
 
 import Chain "Chain";
 import Snapshot "Snapshot";

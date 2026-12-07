@@ -13,8 +13,8 @@ import Order "mo:core/Order";
 import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 
-import Header "mo:btc/Header";
-import Script "mo:btc/Script";
+import Header "mo:bitcoin-primitives/Header";
+import Script "mo:bitcoin-primitives/Script";
 
 import UtxoSet "../../src/block_explorer/UtxoSet";
 

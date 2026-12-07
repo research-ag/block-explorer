@@ -19,8 +19,8 @@ import Bitcoin "mo:merkle/Bitcoin";
 import MerkleTree "mo:merkle/MerkleTree";
 import Text "mo:core/Text";
 
-import Header "mo:btc/Header";
-import Tx "mo:btc/Tx";
+import Header "mo:bitcoin-primitives/Header";
+import Tx "mo:bitcoin-primitives/Tx";
 
 import BlockEngine "../../src/block_explorer/BlockEngine";
 import Chain "../../src/block_explorer/Chain";

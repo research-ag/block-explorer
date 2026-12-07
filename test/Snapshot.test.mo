@@ -17,7 +17,7 @@ import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 
 import Sha256 "mo:sha2/Sha256";
-import Header "mo:btc/Header";
+import Header "mo:bitcoin-primitives/Header";
 
 import BlockEngine "../src/block_explorer/BlockEngine";
 import Chain "../src/block_explorer/Chain";

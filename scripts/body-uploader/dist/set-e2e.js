@@ -28,9 +28,10 @@
  * the headers and bodies above it); the snapshot pinned and loaded, with
  * hostile chunks that inspect must reject; the replay, as the uploaders
  * would drive it from expected_next (wtxids, raw chunks sized with the
- * set's cost formula, continue_raw); the set's invariants; the comparison;
- * and the instructions each call took, fitted per coin, input, output and
- * byte (WORK/e2e/costs.json).
+ * set's cost formula, continue_raw); the instructions each call took,
+ * fitted per coin, input, output and byte (WORK/e2e/costs.json); the set's
+ * invariants, checked in pages of records (a query each, since one call
+ * can't check a set this size); and the comparison.
  */
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";

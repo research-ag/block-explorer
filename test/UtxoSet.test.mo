@@ -15,7 +15,7 @@ import Nat "mo:core/Nat";
 import Runtime "mo:core/Runtime";
 
 import Sha256 "mo:sha2/Sha256";
-import Script "mo:btc/Script";
+import Script "mo:bitcoin-primitives/Script";
 
 import UtxoSet "../src/block_explorer/UtxoSet";
 import M "support/SetModel";

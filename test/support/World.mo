@@ -8,7 +8,7 @@ import Nat "mo:core/Nat";
 import Runtime "mo:core/Runtime";
 
 import Sha256 "mo:sha2/Sha256";
-import Script "mo:btc/Script";
+import Script "mo:bitcoin-primitives/Script";
 
 import BlockEngine "../../src/block_explorer/BlockEngine";
 import Chain "../../src/block_explorer/Chain";
