@@ -331,10 +331,11 @@ module {
 
   public type LoadOk = { next : Nat; count : Nat; coins : Nat; complete : Bool };
 
-  // Accept snapshot chunk `index` with its proof. `full` is false in
-  // inspect: the same checks, no change. Nothing changes unless every check
-  // passes.
-  public func loadChunk(self : State, chain : Chain.State, d : Sha256.Digest, index : Nat, chunk : Blob, proof : [Blob], full : Bool) : Result.Result<LoadOk, Text> {
+  // The checks of `loadChunk` that come before the proof: the load's state,
+  // the index and the chunk's size. They are all that inspect makes: the
+  // proof's hash costs 130 instructions a byte, about 260M for a chunk of
+  // 2 MB, past inspect's 200M (step 1d). The update makes every check.
+  public func admitChunk(self : State, chain : Chain.State, index : Nat, chunk : Blob) : Result.Result<(), Text> {
     let pin = self.pin;
     if (not loading(self)) return #err("the snapshot is loaded");
     if (self.halted != null) return #err("halted");
@@ -345,6 +346,21 @@ module {
     };
     if (chain.bodiesHeight() <= pin.height) return #err("the txid upload hasn't reached the snapshot's height");
     if (chunk.size() == 0 or chunk.size() > Snapshot.MAX_CHUNK_BYTES) return #err("a chunk is 1 to " # Snapshot.MAX_CHUNK_BYTES.toText() # " bytes");
+    #ok;
+  };
+
+  // Accept snapshot chunk `index` with its proof: `admitChunk`, then the
+  // proof, before anything is decoded, then each txid and the order. With
+  // `full` false it makes every check and changes nothing. Nothing changes
+  // unless every check passes. A chunk takes up to Snapshot.LOAD_LIMIT
+  // instructions, over several rounds (DTS): the one-time load is an
+  // exception to "one round per call" (step 1d).
+  public func loadChunk(self : State, chain : Chain.State, d : Sha256.Digest, index : Nat, chunk : Blob, proof : [Blob], full : Bool) : Result.Result<LoadOk, Text> {
+    let pin = self.pin;
+    switch (admitChunk(self, chain, index, chunk)) {
+      case (#err e) return #err e;
+      case (#ok) {};
+    };
     if (not Snapshot.verify(d, pin.root, pin.count, index, chunk, proof)) return #err("the proof doesn't verify against the pinned root");
     let groups = switch (Snapshot.decodeChunk(chunk)) {
       case (#ok g) g;

@@ -26,11 +26,13 @@
  *   CANISTER_ID=<id> IC_URL=http://localhost:8001 node dist/set-e2e.js WORK
  *
  * (NO_FEE_ORACLE=1 runs without WORK/blockstats.json, the fee fields then
- * not compared.)
+ * not compared. POCKETIC=http://localhost:<port>/instances/<id> counts the
+ * rounds each load call takes, with that PocketIC instance ticked by hand:
+ * see pocketic-rounds.ts.)
  *
  * Steps: the chain (placeholders below h, the prelude's txids, the root,
  * the headers and bodies above it); the snapshot pinned and loaded, with
- * hostile chunks that inspect must reject; the replay, as the uploaders
+ * hostile chunks that inspect or the update must refuse; the replay, as the uploaders
  * would drive it from expected_next (wtxids, raw chunks sized with the
  * set's cost formula, continue_raw); each block's fee fields against the
  * node's; the instructions each call took,
@@ -44,11 +46,13 @@ import { join } from "node:path";
 
 import { Actor, AnonymousIdentity, HttpAgent, RejectError } from "@icp-sdk/core/agent";
 import { IDL } from "@icp-sdk/core/candid";
+import { Principal } from "@icp-sdk/core/principal";
 
 import type { Entry } from "../block_explorer.did.js";
 import { type Block, displayHex, equal, parseBlock, rawChunk, strippedBytes, toHex, wtxidChunk } from "./raw-upload.js";
 import { sha256d } from "./chunk-proof.js";
 import { Tree, leafHash } from "./snapshot-tree.js";
+import { PocketRounds } from "./pocketic-rounds.js";
 
 const IC_URL = process.env.IC_URL ?? "http://localhost:8001";
 const CANISTER_ID = process.env.CANISTER_ID ?? "";
@@ -62,6 +66,11 @@ if (!CANISTER_ID || !WORK) {
 // and without it fails before it starts, unless NO_FEE_ORACLE=1 skips the
 // comparison. A load-only run needs none.
 const noFeeOracle = process.env.NO_FEE_ORACLE === "1";
+// POCKETIC=http://localhost:<port>/instances/<id>: each load call counted in
+// rounds on that PocketIC instance, ticked by hand (pocketic-rounds.ts).
+const POCKETIC = process.env.POCKETIC ?? "";
+// POCKETIC_IDLE=0,2,4: the rounds ticked before each load call, in turn.
+const IDLE = (process.env.POCKETIC_IDLE ?? "0").split(",").map(Number);
 const statsFile = join(WORK, "blockstats.json");
 
 // ---------------------------------------------------------------------------
@@ -111,6 +120,10 @@ interface Harness {
   check_page(other: boolean, from: bigint, n: bigint, walk: [] | [Walk]): Promise<{ errs: string[]; listed: bigint; flagged: bigint; leaves: bigint; next: bigint; walk: [] | [Walk] }>;
   check_totals(listed: bigint, flagged: bigint): Promise<string[]>;
 }
+
+// load_chunk's types, for a call through PocketRounds.
+const LoadArgs = [IDL.Nat, IDL.Vec(IDL.Nat8), IDL.Vec(IDL.Vec(IDL.Nat8))];
+const LoadRes = IDL.Variant({ ok: IDL.Record({ next: IDL.Nat, count: IDL.Nat, coins: IDL.Nat, complete: IDL.Bool }), err: IDL.Text });
 
 const harnessIdl: IDL.InterfaceFactory = ({ IDL }) => {
   const Bytes = IDL.Vec(IDL.Nat8);
@@ -324,16 +337,31 @@ async function main() {
   // one chunk.
   const one = chunks.length > 1 ? 1 : 0;
   check(await rejected(() => h.load_chunk(1n, chunks[one], tree.path(one))), "chunk 1 before chunk 0 is rejected");
+  // inspect doesn't check the proof (its hash of a 2 MB chunk is past
+  // inspect's 200M): the update refuses the chunk, before it decodes it.
   const bad = Uint8Array.from(chunks[0]);
   bad[50] ^= 1;
-  check(await rejected(() => h.load_chunk(0n, bad, tree.path(0))), "a chunk with a byte changed is rejected");
+  const badRes = await h.load_chunk(0n, bad, tree.path(0));
+  check("err" in badRes && badRes.err === "the proof doesn't verify against the pinned root", `a chunk with a byte changed is refused (${show(badRes)})`);
+  const pocket = POCKETIC ? new PocketRounds(POCKETIC) : null;
   const t0 = Date.now();
-  const inspectLoad: number[] = []; // inspect's check, every 10th chunk
+  const inspectLoad: number[] = []; // inspect's check (admitChunk, no proof), every 10th chunk
+  const loadCalls: { index: number; ms: number; rounds: number; idle: number }[] = [];
   for (let i = 0; i < chunks.length; i += 1) {
     if (i % 10 === 0) inspectLoad.push(Number(must(await h.load_check_cost(BigInt(i), chunks[i], tree.path(i)), `load_check_cost ${i}`)));
-    const ok = must(await h.load_chunk(BigInt(i), chunks[i], tree.path(i)), `load_chunk ${i}`);
+    const c0 = Date.now();
+    let res: Res<LoadOk>;
+    let rounds = 0;
+    const idle = pocket ? IDLE[i % IDLE.length] : 0;
+    if (pocket) {
+      const r = await pocket.call(Principal.fromText(CANISTER_ID), "load_chunk", new Uint8Array(IDL.encode(LoadArgs, [BigInt(i), chunks[i], tree.path(i)])), idle);
+      res = IDL.decode([LoadRes], r.reply)[0] as unknown as Res<LoadOk>;
+      rounds = r.rounds;
+    } else res = await h.load_chunk(BigInt(i), chunks[i], tree.path(i));
+    const ok = must(res, `load_chunk ${i}`);
+    loadCalls.push({ index: i, ms: Date.now() - c0, rounds, idle });
     if (ok.next !== BigInt(i + 1)) throw new Error(`load_chunk ${i}: next ${ok.next}`);
-    if (i % 25 === 0 || ok.complete) console.log(`  chunk ${i}: ${ok.coins} coins${ok.complete ? ", complete" : ""}`);
+    if (i % 25 === 0 || ok.complete) console.log(`  chunk ${i}: ${ok.coins} coins${rounds ? `, ${rounds} rounds` : ""}${ok.complete ? ", complete" : ""}`);
   }
   console.log(`  loaded in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
   const s0 = (await h.set_status())[0]!;
@@ -424,13 +452,23 @@ async function main() {
   const af = fit(apply.map((c) => [num(c.inputs), num(c.outputs), num(c.bytes), 1]), apply.map((c) => num(c.instructions)));
   const max = (cs: Cost[]) => cs.reduce((m, c) => Math.max(m, num(c.instructions)), 0);
   const result = {
-    load: { calls: load.length, maxInstructions: max(load), perCoin: lf[0], perByte: lf[1], base: lf[2], inspectMax: Math.max(0, ...inspectLoad) },
+    load: {
+      calls: load.length, maxInstructions: max(load), perCoin: lf[0], perByte: lf[1], base: lf[2], inspectMax: Math.max(0, ...inspectLoad),
+      maxMs: Math.max(0, ...loadCalls.map((c) => c.ms)),
+      ...(pocket ? { rounds: loadCalls.map((c) => c.rounds), idle: loadCalls.map((c) => c.idle), maxRounds: Math.max(...loadCalls.map((c) => c.rounds)) } : {}),
+    },
     apply: { calls: apply.length, maxInstructions: max(apply), perInput: af[0], perOutput: af[1], perByte: af[2], base: af[3] },
     status: s1,
   };
   writeFileSync(join(dir, "costs.json"), show({ ...result, costs }));
   console.log(`\n=== costs ===\n${show(result)}`);
-  check(max(load) < 2_000_000_000 && max(apply) < 2_000_000_000, "every call stayed within a round's 2B instructions");
+  // The load is the one-time exception to one round per call: a chunk may
+  // take several rounds (DTS) up to the 40B update cap. Its inspect check,
+  // without the proof, must stay far under inspect's 200M. Every call that
+  // runs in normal operation stays within a round's 2B.
+  check(max(load) < 40_000_000_000, `every load call stayed under the 40B update cap (the largest ${(max(load) / 1e9).toFixed(1)}B, ${Math.ceil(max(load) / 2e9)} rounds)`);
+  check(Math.max(0, ...inspectLoad) < 200_000_000, "inspect's check of a chunk stayed under 200M instructions");
+  check(max(apply) < 2_000_000_000, "every apply call stayed within a round's 2B instructions");
 
   // 5. The invariants, paged, and the comparison.
   console.log("\n=== the set against dumptxoutset at the tip ===");

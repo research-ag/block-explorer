@@ -714,16 +714,23 @@ kept, except implicitly in the raw buffer for 100 blocks.
     that's already double-spent and gets evicted as a conflict once
     the raw upload catches up.
 
-**One round per call (decided).** No call relies on deterministic time
-slicing (DTS). A round gives a canister about 2B instructions, and chunks
-are sized for 1.8B, leaving 10% headroom.
-- **One exception, already in the code:** a header push that reorgs
+**One round per call (decided).** No call in normal operation relies on
+deterministic time slicing (DTS). A round gives a canister about 2B
+instructions, and chunks are sized for 1.8B, leaving 10% headroom.
+- **First exception, already in the code:** a header push that reorgs
   truncates the txid trie and re-indexes the new branch's known bodies,
   about 1.8B instructions per displaced block (measured, see
   "Calibration" in Appendix A). It runs
   inside the push and relies on DTS, under the 40B update cap that
   main.mo's comments track. Reorgs are rare, and the push is the header
   fetcher's, not an upload.
+- **Second exception, the snapshot load (decided in step 1d):** the load
+  is one-time, not normal operation, so it is cut for throughput, not for
+  one round. A chunk takes up to 24B by the cut's formula, over several
+  rounds, under the 40B cap (see "Chunks" under "Initial fill"). The work
+  and the cycles are the same however the coins are cut; what the larger
+  chunks save is the wait for each answer, which bound the load at one
+  round a call (see "Throughput" below).
 - **What applying costs (modeled):** 80K instructions per page read and
   160K per page written, each page counted once per message, with the page
   counts of Appendix B. Step 1a confirmed the rates and the UTXO map's
@@ -806,17 +813,40 @@ are sized for 1.8B, leaving 10% headroom.
     percentile: 1.23 to 2.61 s).
   - **The catch-up** of 13,800 blocks, about 138,000 calls, takes about
     64 hours.
-  - **Loading the snapshot,** about 72,000 calls, takes about 34 hours.
-  - (First assumed: one call per round, about a second, so 38 and 20
-    hours.)
+  - **Loading the snapshot** in chunks of one round, about 72,000 calls,
+    would take about 34 hours. (First assumed: one call per round, about
+    a second, so 38 and 20 hours.)
+  - **The load over several rounds a chunk (step 1d),** 5,687 calls, is
+    bound by rounds, not by the wait for each answer. A chunk takes:
+    - **its execution:** about 11B instructions on mainnet at the
+      estimated 0.38M a coin (Appendix A, "Calibration, step 1d"), so
+      about 6 rounds; 12 at the formula's all-charged 0.78M;
+    - **then a wait of 4–5 rounds** before the canister may run the next
+      message, measured on PocketIC: the replica's heap-delta rate limit,
+      which lets a canister dirty only so much memory a round. A chunk of
+      26,000 coins writes enough for 4 rounds, about 15 KB a coin if the
+      limit is 75 MiB a round. The wait is the same however the coins are
+      cut: chunks of one round would each stay under the limit, but then
+      the 1.7 s per call binds instead.
+
+    The answer's round trip, about a second, falls within that wait. So
+    about 10–11 rounds a chunk, 5,687 chunks: about 16 hours at a
+    second a round, or about 26 hours at the formula's price. Longer if
+    other canisters on the subnet run long messages too: a subnet runs
+    only a few of them at a time.
+  - **Other calls wait too:** while a chunk runs, and during the wait
+    after it, the canister runs no other update. Header pushes and body
+    uploads wait up to about 15 seconds; queries are served as usual.
 - **Cycles for Stage 1,** at 2 cycles per instruction and 2,000 per
   ingress byte (13-node subnet):
   - **Why 2:** the canister is Wasm64, as every moc 2.x canister is, and
     step 1a measured 2.0 cycles per instruction on PocketIC. The first
     estimate assumed 1. To be confirmed against the live canister's
     burn.
-  - **The load:** about 260T for 72,000 calls, plus about 22T for 11 GB
-    of ingress.
+  - **The load:** about 125T at the estimated 0.38M a coin, at most
+    about 255T at the formula (5,687 chunks of 22.4B on average), plus
+    about 22T for 11 GB of ingress. The cut doesn't change it: 72,000
+    chunks of one round came to about 260T.
   - **The catch-up:** about 490T, plus about 45T of ingress.
   - **Together:** about 820T, about $1,100, once.
   - **After that:** about 5.6T a day, about $8.
@@ -1419,15 +1449,31 @@ below the snapshot height (see "Stage 1 in steps").
   matches Chain's Esplora attribution. (`e3bf…:0` is held at 91,880, the
   block that's indexed. The genesis coinbase isn't in Core's set.)
 - **Chunks:** the converter cuts the records into chunks by a cost
-  formula, so that each one loads in a single round:
-  coins × 0.78M + bytes × 130 ≤ 1.8B instructions, and at most 1 MB.
+  formula: coins × 0.78M + bytes × 130 ≤ 24B instructions
+  (`LOAD_LIMIT`), and at most 2,000,000 bytes (`MAX_CHUNK_BYTES`). A
+  chunk loads over several rounds (DTS): the load is the second
+  exception to "One round per call" (decided in step 1d, see there).
   - **What the terms cover:** the per-coin term is the page touches of
     one insert plus the script's hash; the per-byte term is the update's
-    SHA-256 over the chunk for the merkle proof. A plain limit of 2,300
-    coins (1.8B / 0.78M) would leave no room for the hashing and run to
-    about 1.85–1.95B.
-  - **Result:** about 2,250 coins a chunk, about 72,000 chunks. Step
-    1d's snapshot at 979,170: 2,281 coins a chunk, 70,837 chunks.
+    SHA-256 over the chunk for the merkle proof.
+  - **2,000,000 bytes:** the ingress limit is 2 MiB (2,097,152 bytes) for
+    the whole request: the chunk, its proof (13 hashes), the index and
+    the envelope. That leaves 97 KB for all but the chunk.
+  - **24B:** well under the 40B a call may take, since a chunk past that
+    would trap every time. At the formula's all-charged price a chunk
+    takes at most 24B, so the real cost could run two thirds over the
+    formula before a chunk reached the cap. It binds before the bytes
+    for chunks of shorter coins.
+  - **The 2 GiB limits** (Appendix B): the largest chunk, 30,574 coins,
+    writes about 0.46 GB at about 15 KB a coin (inferred from the
+    heap-delta wait, see "Throughput" under "One round per call"), under
+    a quarter of the limit, and reads about as many pages. The sample's
+    chunks of up to 28,503 coins ran on PocketIC.
+  - **Result:** step 1d's snapshot at 979,170: 5,687 chunks, 28,415
+    coins and 1.94 MB a chunk on average (median 28,966 and 2.0 MB). The
+    bytes bind in 3,788 chunks, `LOAD_LIMIT` in 1,922. (The first cut,
+    for one round a chunk, at 1.8B and 1 MB: 2,281 coins a chunk, 70,837
+    chunks.)
   - **Fixed before the first snapshot is published,** not earlier: the
     chunking is part of the published format and pinned with the root,
     so the constants can't change afterwards. Step 1a confirmed the
@@ -1442,16 +1488,16 @@ below the snapshot height (see "Stage 1 in steps").
       half of them written, at 80K and 160K. Step 1a's advice stands:
       size for every access charged, since today's free first reads
       could end with any replica upgrade, and a chunk sized for them
-      would then run past a round.
+      could then run past the 40B cap.
     - **A full set can't be measured off the chain:** it doesn't fit a
       16 GB machine, and PocketIC on the Mac charges a quarter of
       mainnet's page price. Step 1d measured address-sampled subsets of
       the real set at the mainnet roots instead (Appendix A,
       "Calibration, step 1d"); they bound the work per coin, not the
       page charges of a full set.
-    - **Larger chunks would save little:** the cycles are the work and
-      the bytes, the same however they are cut, and a chunk that runs
-      past a round only takes longer. The load's gauges
+    - **The cycles don't depend on the cut:** they are the work and the
+      bytes, the same however the coins are cut. What the cut changes is
+      the time (see "Throughput"). The load's gauges
       (`load_chunk_insns`, `load_chunk_coins`) measure the real term on
       mainnet as it goes, for the next snapshot.
   - A transaction's coins may span chunks; a chunk repeats the header of
@@ -1463,13 +1509,13 @@ below the snapshot height (see "Stage 1 in steps").
     reads are sequential, nearly free.
   - **Order:** (F, vout) strictly increasing across the whole load.
 - **The published hash and who may load:**
-  - **The tree** is RFC 6962's merkle tree over the chunks, about 72,000
-    leaves:
+  - **The tree** is RFC 6962's merkle tree over the chunks, 5,687
+    leaves in step 1d's snapshot:
     - a leaf is SHA-256(0x00 ‖ chunk), a node SHA-256(0x01 ‖ left ‖
       right);
     - an odd node is carried up, not duplicated;
-    - a proof's length follows from the index and the count, 17 hashes
-      or fewer, and no other length is accepted.
+    - a proof's length follows from the index and the count, 13 hashes
+      or fewer for 5,687 leaves, and no other length is accepted.
 
     The prefixes and the fixed length are needed: without them, a 64-byte
     "chunk" made of two node hashes would verify with a shorter proof.
@@ -1478,24 +1524,47 @@ below the snapshot height (see "Stage 1 in steps").
     that hash at that height and the txid upload has reached it.
   - **Chunks are accepted in index order only:** the next one, which
     "expected next" reports as `#loading { chunk; count }`. The order
-    check on (F, vout) then holds across chunks.
+    check on (F, vout) then holds across chunks. While a chunk runs, the
+    next one is refused in `inspect`, so one loader sends in sequence.
   - **The load ends** when the last chunk (count − 1) is accepted. From
     then on the raw upload may start, at the snapshot height + 1.
   - **Anyone can upload chunks,** like the other uploads. Each carries
     its index and its merkle proof. No access control is needed: the
     trust is in the pinned root, which anyone with a node can recompute
     with our converter.
-  - **The update verifies the proof,** not only `inspect`. A call from
-    another canister never passes `inspect`, so a loader that checked
-    only there would let anyone with a canister load made-up coins into
-    a set that is never checked again.
+  - **The update verifies the proof,** before it decodes anything. A
+    call from another canister never passes `inspect`, so a loader that
+    checked only there would let anyone with a canister load made-up
+    coins into a set that is never checked again.
+  - **`inspect` doesn't (decided in step 1d):** it checks the load's
+    state, the index and the size (`BlockEngine.admitChunk`), not the
+    proof, the txids or the order. The proof's hash alone takes 130
+    instructions a byte, about 260M for a chunk of 2 MB, past
+    `inspect`'s 200M; a chunk's 20,000 or so txid lookups would add more.
+    - **Why not keep the proof there with smaller chunks:** at 1.25 MB
+      the hash fits `inspect`, but
+      - **every chunk would run `inspect` at about 165M of its 200M:** a
+        replica change in how instructions are counted could push it
+        over, and the load would stall until the chunks went through a
+        canister. The update's check has 16B of room under the 40B cap;
+      - **the load would take about 9,000 calls instead of 5,687:** about
+        an hour longer, not more, since the wait after each chunk (see
+        "Throughput" under "One round per call") grows with its coins,
+        not with the calls, and hides the round trip.
+    - **What it costs:** while the load runs, a request with the expected
+      index and a made-up chunk passes `inspect`, and the canister pays
+      for it: about 4B cycles for its 2 MB of ingress and 0.5B for the
+      proof check that refuses it, about $0.006. A block takes at most
+      about two such requests, so a sustained flood would cost about $40
+      an hour and slow the load. After the load `inspect` refuses every
+      chunk again. Accepted for a one-time load of less than a day.
   - **Not Core's MuHash:** `gettxoutsetinfo muhash` would let anyone check
     without our converter, but the canister would have to compute it,
     with ChaCha20 and a 3072-bit modular multiplication per coin. That's
     unmeasured in Motoko and may be large next to the 0.78M per coin the
     load costs. The converter can still compare its input with Core's
     MuHash, off the chain.
-- **During the load,** about 34 hours (see "Throughput" under
+- **During the load,** about 16 hours (see "Throughput" under
   "One round per call"), the UTXO and address routes answer "loading",
   and the raw upload waits.
 - **A deeply buried height:** the set can't undo the snapshot block or any
@@ -1870,9 +1939,9 @@ reads the set.
 - **The raw upload starts again at S.** The records above S are dropped,
   and the catch-up writes them again, now with fee fields. So the blocks
   from S + 1 up are uploaded a second time.
-- **1b's routes fall behind** for a few days, during the load and the
-  catch-up: the raw upload waits while the set loads, and then replays
-  from S.
+- **1b's routes fall behind** for about a day or more, during the load
+  (about 16 hours) and the catch-up: the raw upload waits while the set
+  loads, and then replays from S.
 - **Without a log,** four interim rules hold until 1e:
   - **The raw upload stays 6 blocks behind the tip.** It accepts a block
     only when 6 headers are above it; until then "expected next" says
@@ -1882,7 +1951,8 @@ reads the set.
     halts the set.** With the lag, that takes a reorg of 6 blocks or
     more. The header push that makes the reorg stores the halt, so it
     holds even if the chain switches back. A halt means a reload: about
-    280T cycles (about $380) and a few days, once the code for it exists.
+    150–280T cycles (about $200–380) and a day or more, once the code for
+    it exists.
     `main.mo` creates the engine only while there is none, so an
     ordinary upgrade can't replace a halted one. Recovery after a halt is
     still open (new Regions or clear APIs, see "Open in this stage").
@@ -1936,6 +2006,10 @@ reads the set.
     the engine's `lag` headers are above the next block.
   - `BlockEngine.mo`: `lag` (6 in main.mo, set on every start, so 1e's
     upgrade can end it in code), and the pin and lag in its status.
+    `admitChunk`, the checks before the proof, which are all `inspect`
+    makes of a chunk.
+  - `Snapshot.mo`: the cut's constants, `LOAD_LIMIT` 24B and
+    `MAX_CHUNK_BYTES` 2,000,000, for several rounds a chunk.
 - **The upgrade check:** `moc --stable-compatible` against
   `deployed/block_explorer.most` passes. The new signature only adds the
   `engine` var and its types.
@@ -1944,15 +2018,20 @@ reads the set.
   a height above the newest block, with nothing changed), loads, then
   catches up with a lag of 4: `#depth` until enough headers are above
   the next block, and every record above S rewritten with its fees.
+  Every load call also asks `admitChunk`, `inspect`'s check: where it
+  refuses, the update refuses with the same message. A tampered chunk
+  passes it and fails the update's proof check.
 - **The tools:**
   - `utxo-snapshot.py`: `records` and `cut` for the full set, `sample`
     for smaller sets at the same roots, `digest` for the comparison.
   - `body-uploader`: `snapshot-loader` checks the chunks' root against
     the canister's pin and sends each chunk with its proof (stateless,
-    from `expected_next`); the raw uploader calls `continue_raw`, cuts
-    chunks by the cost of applying when the canister has the set, and
-    holds at `STOP_AT`; `set-compare` reads the set and compares the
-    digests.
+    from `expected_next`), polling every half second for the answer to a
+    call of several rounds, for up to 10 minutes; the raw uploader calls
+    `continue_raw`, cuts chunks by the cost of applying when the canister
+    has the set, and holds at `STOP_AT`; `set-compare` reads the set and compares the
+    digests; `pocketic-rounds` counts the rounds a call takes on
+    PocketIC, for `set-e2e`.
   - **The set-aware raw uploader is a prerequisite:** 1b's doesn't know
     `#loading` and never calls `continue_raw`, so against the upgraded
     canister it would stall at the first block that needs a
@@ -1961,22 +2040,28 @@ reads the set.
 - **The snapshot** (`SnapshotPin.PIN`): our node's `dumptxoutset` at
   S = 979,170 (`00000000000000000000c531…ec89d43`), 2026-12-07 16:09
   UTC, 161,598,138 coins of 111,297,063 transactions.
-  - **Cut** into 70,837 chunks of 11,011,578,047 bytes, root
-    `f5135d88fee29eef31f34d89514aa60d034997707258237eaa6a1c39959d97d2`.
-    2,281 coins and 155 KB a chunk on average; the largest is 449 KB,
-    so `inspect`'s hash of a chunk for its proof stays under 60M.
+  - **Cut** into 5,687 chunks of 11,010,779,210 bytes, root
+    `24c0de82a11622506cbf2d878fae7f823c8f53a1b8276dc39067fc6ac9cf2656`.
+    28,415 coins and 1.94 MB a chunk on average; the largest has
+    2,000,000 bytes, the most coins 30,574. By the formula a chunk takes
+    22.4B on average, 24.0B at most.
   - **Checked twice:** `snapshot-tree.ts` gives the same root over
     `chunks.bin`, and `snapshot-check`'s 404 checks of the join against
-    the live canister pass.
+    the live canister pass. The join is in the records, which the cut
+    for several rounds reused.
   - **Made on the DAppNode** in 34 minutes: the dump 131 s, the files
     by height 258 s, sorting them with 6 processes and a `getblock` per
-    height 1,381 s, the cut 213 s.
+    height 1,381 s, the cut 213 s. The cut for several rounds took 221 s
+    from the same records.
+  - **The first cut,** for one round a chunk (70,837 chunks, root
+    `f5135d88…97d2`), was never deployed.
 - **End to end, load only** (`set-e2e` on PocketIC): a sample of the
-  snapshot, every coin of 1 in 256 scripts (593,930 coins in 261
-  chunks), loaded at the mainnet roots on a chain rooted at 979,170.
-  The set equals the sample, the invariants hold, and the probes are
-  rejected (a raw chunk while loading, chunks out of order or
-  tampered).
+  snapshot, every coin of 1 in 256 scripts (593,930 coins in 23
+  chunks), loaded at the mainnet roots on a chain rooted at 979,170,
+  each call counted in rounds. The set equals the sample, the invariants
+  hold, and the probes are refused (a raw chunk while loading and a chunk
+  out of order in `inspect`, a tampered chunk by the update's proof
+  check).
 - **Costs:** Appendix A, "Calibration, step 1d".
 
 **1e. The undo log.** Everything under "Undo log" except the deletion
@@ -2248,12 +2333,13 @@ snapshot of 354,846 coins at 979,147, then blocks 979,148 to 979,153
 
 ### Calibration, step 1d (2026-12-07)
 
-The snapshot at 979,170 (161.6M coins, 70,837 chunks) is too large for a
-local replica: the set doesn't fit a 16 GB machine. So `utxo-snapshot.py
-sample` kept every coin of 1 in k scripts, each address with all its
-coins, and the harness loaded those at the set's mainnet roots
-(`set-e2e`, load only; PocketIC 16.1.0 on the Mac, moc 2.2.5, wasm-opt
--O3). The chunks are cut as the published ones, about 2,280 coins each.
+The snapshot at 979,170 (161.6M coins) is too large for a local replica:
+the set doesn't fit a 16 GB machine. So `utxo-snapshot.py sample` kept
+every coin of 1 in k scripts, each address with all its coins, and the
+harness loaded those at the set's mainnet roots (`set-e2e`, load only;
+PocketIC 16.1.0 on the Mac, moc 2.2.5, wasm-opt -O3). The table is the
+first cut, for one round a chunk (70,837 chunks, about 2,280 coins each);
+the published cut, for several rounds a chunk, follows below.
 
 | Quantity | k = 256 | k = 64, first 280 chunks |
 |---|---|---|
@@ -2279,23 +2365,55 @@ coins, and the harness loaded those at the set's mainnet roots
   1.05B a chunk. With every access charged it comes to the formula's
   0.78M. These are estimates; the mainnet load's `load_chunk_insns`
   gauge gives the real figure.
-- **`inspect`** stayed under its 200M on the sampled chunks: at most 80M
-  (every 10th chunk of the k = 256 run), mostly the proof's hash and one
-  txid lookup per transaction. The published chunks weren't measured.
-  They have at most as many transactions as the sampled ones (the same
-  cut bounds their coins, and the sample's coins are nearly one
-  transaction each), and the largest is 449 KB, a hash under 60M; but
-  mainnet's txid trie is far larger, so each lookup goes a few levels
-  deeper, and the estimate rests on first reads of a page being free.
-  So they should stay under 200M, but that isn't shown. A chunk that
-  `inspect` refuses can still be sent through a canister: an
-  inter-canister call skips `inspect`, and `load_chunk` makes every
-  check itself.
+- **`inspect`** stayed under its 200M on the first cut's chunks: at most
+  80M (every 10th chunk of the k = 256 run), mostly the proof's hash and
+  one txid lookup per transaction. For the published cut it checks
+  neither (see "The published hash and who may load" under "Initial
+  fill").
 - **Kept:** 780K per coin and 130 per byte (see "Initial fill").
 - **The digests** of `utxo-snapshot.py digest` and `set-compare` agree
   on the k = 256 sample's coins in all 65,536 buckets. On the full dump
   the digest takes 401 s on the DAppNode; buckets hold 2,253 to 2,663
   coins.
+
+**The published cut, several rounds a chunk.** The same records cut at
+24B and 2 MB: 5,687 chunks (see "Chunks" under "Initial fill"). The
+sample with k = 256, cut the same way, is 23 chunks of 593,930 coins,
+about 25,800 coins and 1.96 MB each. `set-e2e` loaded it with each call
+counted in rounds: PocketIC's auto-progress stopped, the call submitted
+through its REST API, and the instance ticked by hand until the answer
+(`pocketic-rounds.ts`, `POCKETIC=…`). An application subnet with the
+production configuration.
+
+| Quantity | k = 256, published cut |
+|---|---|
+| A chunk, median and largest | 3.32B, 3.60B |
+| Per coin, the chunk less 130 per byte | 117K (109–126K) |
+| Largest chunk against the formula | 0.17 |
+| Rounds a call, sent as soon as the last answered | 6 (one 7, the first 2, the last 5) |
+| Rounds a call after k idle rounds | max(2, 6 − k) for k = 0 to 8 |
+| `inspect`'s check of a chunk (every 10th) | at most 5.4M |
+| The set against the sample | equal, 593,930 coins; the invariants hold |
+
+- **The rounds of execution:** 2 for a chunk of 3.3B, as DTS's slices of
+  2B give.
+- **The wait:** after a chunk the canister runs nothing for 4 rounds. An
+  idle round before the next call shortens it by one; after 4 the call
+  takes only its 2. Its cause is the replica's heap-delta rate limit: a
+  message that dirties more memory than a round allows makes its
+  canister wait until it is paid off. The amount the inserts write is
+  the same however the coins are cut, so the wait is a property of the
+  set, not of the cut.
+- **The per-coin term is lower than the first cut's** (117K against
+  133–136K): a message charges a page once, and a chunk of 26,000 coins
+  shares more pages between its coins than one of 2,300 (the tries' upper
+  levels, the txids read in order).
+- **What it means for mainnet:** reading the same 30K as work, the rest,
+  about 87K, is page charges at a quarter of mainnet's price. That is
+  about 0.38M a coin on mainnet today, about 11B for an average chunk of
+  28,415 coins and 1.94 MB, so about 6 rounds of execution and the wait
+  after it. The formula's all-charged price, 0.78M, would take 12 rounds.
+  See "Throughput" under "One round per call".
 
 ## Appendix B: access paths and page counts
 
@@ -2474,7 +2592,10 @@ The block's log is replayed in reverse.
     and about 70,000 (about 19.5 hours) linked. Hashing each chunk and
     each script adds about 3%: about 72,000 calls and 20 hours (see
     "Initial fill"). At the measured 1.68 s per call, the linked load
-    takes about 34 hours.
+    takes about 34 hours. Cut for several rounds a chunk (step 1d), it is
+    5,687 calls and about 16 hours, bound by the rounds of execution and
+    the heap-delta rate limit (see "Throughput" under "One round per
+    call").
 
 ### With address queries: three designs
 

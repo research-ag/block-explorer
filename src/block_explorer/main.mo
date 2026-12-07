@@ -715,7 +715,11 @@ actor BlockExplorer {
 
   // Step 1d: snapshot chunk `index`, the next one (`expected_next` says
   // #loading), with its proof against the pinned root (Snapshot.verify).
-  // The update makes every check inspect makes.
+  // The update makes every check inspect makes, and the proof, the txids
+  // and the order, which inspect doesn't. A chunk runs over several rounds
+  // (DTS), up to Snapshot.LOAD_LIMIT by the cut's formula: the one-time
+  // load is the second exception to "one round per call", after the reorg
+  // push.
   public func load_chunk(index : Nat, chunk : Blob, proof : [Blob]) : async Result.Result<BlockEngine.LoadOk, Text> {
     let ?e = engine else return #err("no UTXO set");
     let r = e.loadChunk(chain, sha, index, chunk, proof, true);
@@ -851,9 +855,13 @@ actor BlockExplorer {
   //                                    counting inputs and outputs, no
   //                                    parse.
   //   continue_raw                   — `expected_next` says #continue.
-  //   load_chunk                     — BlockEngine.loadChunk without
-  //                                    `full`: the proof, the decoding, the
-  //                                    txids and the order; no change.
+  //   load_chunk                     — BlockEngine.admitChunk: the load's
+  //                                    state, the index and the size. Not
+  //                                    the proof, the txids or the order:
+  //                                    the proof's hash of a 2 MB chunk
+  //                                    alone is past inspect's 200M. The
+  //                                    update checks the proof before
+  //                                    anything else.
   //   push_coinbases_backfill        — Chain.validatePushCoinbasesBackfillFirst.
   //   push_fork_coinbase             — Chain.validatePushForkCoinbase.
   //   http_request, plus all queries — accept (nothing to validate).
@@ -953,8 +961,8 @@ actor BlockExplorer {
       case (#continue_raw _) raw.expectedSet(chain, engine).raw == #continue_;
       case (#load_chunk fetch) switch engine {
         case (?e) {
-          let (index, chunk, proof) = fetch();
-          isOk(e.loadChunk(chain, sha, index, chunk, proof, false));
+          let (index, chunk, _) = fetch();
+          isOk(e.admitChunk(chain, index, chunk));
         };
         case null false;
       };

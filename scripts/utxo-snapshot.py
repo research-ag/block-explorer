@@ -94,8 +94,8 @@ from decimal import Decimal
 # Snapshot.mo's constants: the cut is part of the format.
 COST_PER_COIN = 780_000
 COST_PER_BYTE = 130
-LOAD_LIMIT = 1_800_000_000
-MAX_CHUNK_BYTES = 1_000_000
+LOAD_LIMIT = 24_000_000_000
+MAX_CHUNK_BYTES = 2_000_000
 MAX_SCRIPT = 10_000
 MAX_VOUT = 0xFF_FFFF
 

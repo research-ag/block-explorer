@@ -17,8 +17,11 @@
  *
  * Stateless, like the uploaders: each step asks `expected_next` which
  * chunk the canister expects (#loading { chunk; count }), and sends that
- * one. A chunk another loader sent first is rejected in inspect, and the
- * next step asks again. Once the canister stops saying #loading, the load
+ * one. A chunk another loader sent first is refused, in inspect or, if both
+ * came while the first one ran, in the update, and the next step asks
+ * again. A chunk's call runs over several rounds (DTS), and after one the
+ * canister may wait a few rounds before it runs the next (the replica's
+ * heap-delta rate limit): the loader waits for each answer, polling. Once the canister stops saying #loading, the load
  * is done and the loader exits (0). A halted set exits with 1.
  *
  * Environment variables (all optional with shown defaults):
@@ -88,11 +91,36 @@ function makeIdentity() {
     return id;
 }
 const MAINNET_HOSTS = ["icp0.io", "ic0.app"];
+// A chunk's call runs over several rounds (DTS), longer than the sync
+// call's wait: the agent then polls. It polls every half second, not with
+// the default backoff, which would add seconds to every call, and gives up
+// on a request after 10 minutes (the loop then asks expected_next where
+// the load is). The clock is per request: the agent's timeout() starts
+// when it is made, so one shared instance would expire for every call.
+const POLL_MS = 500;
+const POLL_LIMIT_MS = 10 * 60 * 1000;
+const firstPoll = new Map();
+const loadPolling = async (_target, requestId) => {
+    const key = Buffer.from(requestId).toString("hex");
+    const now = Date.now();
+    if (firstPoll.size > 1000)
+        for (const [k, t] of firstPoll)
+            if (now - t > POLL_LIMIT_MS)
+                firstPoll.delete(k);
+    const t0 = firstPoll.get(key) ?? now;
+    firstPoll.set(key, t0);
+    if (now - t0 > POLL_LIMIT_MS) {
+        firstPoll.delete(key);
+        throw new Error(`no answer to request ${key} after ${POLL_LIMIT_MS / 60_000} minutes`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+};
+const LOAD_POLLING = { strategy: loadPolling };
 async function makeActor() {
     const agent = await HttpAgent.create({ host: IC_URL, identity: makeIdentity() });
     if (!MAINNET_HOSTS.some((h) => IC_URL.includes(h)))
         await agent.fetchRootKey();
-    return Actor.createActor(idlFactory, { agent, canisterId: CANISTER_ID });
+    return Actor.createActor(idlFactory, { agent, canisterId: CANISTER_ID, pollingOptions: LOAD_POLLING });
 }
 // The agent's first line, and the replica's reject text and error code.
 function errText(e) {
@@ -182,10 +210,10 @@ async function main() {
             }
             sent += 1;
             coins += r.ok.coins;
-            if (sent % 100 === 1 || r.ok.complete) {
+            if (sent % 10 === 1 || r.ok.complete) {
                 const rate = sent / ((Date.now() - started) / 1000);
                 const left = (ix.count - Number(r.ok.next)) / rate;
-                log(`chunk ${i} of ${ix.count}: ${r.ok.coins} coins, ${chunk.length} bytes (${ms} ms) | ${sent} sent, ${coins} coins, ${rate.toFixed(2)}/s, ~${(left / 3600).toFixed(1)} h left`);
+                log(`chunk ${i} of ${ix.count}: ${r.ok.coins} coins, ${chunk.length} bytes (${ms} ms) | ${sent} sent, ${coins} coins, ${(3600 * rate).toFixed(0)} chunks/h, ~${(left / 3600).toFixed(1)} h left`);
             }
             if (ONCE)
                 return 0;

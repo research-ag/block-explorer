@@ -102,16 +102,23 @@ func seat(w : W.World, pin : Snapshot.Pin) {
   w.raw := RawBlocks.newState(pin.height);
 };
 
-// Chunk `i` as inspect and then the update see it: the same answer, and
-// nothing changes on #err.
+// Chunk `i` as inspect, a check without `full`, and then the update see
+// it: inspect's admitChunk refuses only what the update refuses, with the
+// same error; the check without `full` answers as the update does; nothing
+// changes on #err.
 func load(w : W.World, chunks : [Blob], i : Nat, chunk : Blob, proof : [Blob]) : Result.Result<BlockEngine.LoadOk, Text> {
   ignore chunks;
   let e = w.engine;
   let before = (e.loaded, e.lastKey, e.loadedCoins, e.set.stats());
+  let admitted = e.admitChunk(w.chain, i, chunk);
   let a = e.loadChunk(w.chain, D, i, chunk, proof, false);
   assert (e.loaded, e.lastKey, e.loadedCoins, e.set.stats()) == before;
   let b = e.loadChunk(w.chain, D, i, chunk, proof, true);
   assert a == b;
+  switch admitted {
+    case (#err m) assert b == #err m;
+    case (#ok) {};
+  };
   switch b {
     case (#err _) assert (e.loaded, e.lastKey, e.loadedCoins, e.set.stats()) == before;
     case (#ok _) {};
@@ -327,7 +334,10 @@ suite(
         assert B.errText(load(w, chunks, 0, chunks[0], proofOf(chunks, 1))) == "the proof doesn't verify against the pinned root";
         let tampered = Array.tabulate<Nat8>(chunks[0].size(), func(i) = if (i == 45) chunks[0][i] ^ 1 else chunks[0][i]).toBlob();
         assert B.errText(load(w, chunks, 0, tampered, proofOf(chunks, 0))) == "the proof doesn't verify against the pinned root";
-        assert B.errText(load(w, chunks, 0, "", proofOf(chunks, 0))) == "a chunk is 1 to 1000000 bytes";
+        // inspect doesn't check the proof (its hash is past inspect's limit
+        // for a full chunk); the update does, before anything else.
+        assert w.engine.admitChunk(w.chain, 0, tampered) == #ok;
+        assert B.errText(load(w, chunks, 0, "", proofOf(chunks, 0))) == "a chunk is 1 to 2000000 bytes";
 
         loadAll(w, chunks);
         assert B.errText(load(w, chunks, chunks.size(), chunks[0], [])) == "the snapshot is loaded";
