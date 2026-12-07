@@ -6,18 +6,35 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `e1f9ed474f55190087793957fe691492b2d2fabd` (`e1f9ed4`, branch `mmr-head`, draft PR #20) |
-| date | 2026-11-29 |
+| commit | `eaffb5abb34c426ea70c2eec979d40cd4b164239` (`eaffb5a`, `main`, squash of PR #21) |
+| date | 2026-12-07, 09:10 UTC |
 | canister upgraded | block_explorer only (header_fetcher and frontend unchanged) |
-| module hash | `0x01065c80d6030b17c21d1e076e45a74bb32fd245272fd920fe4beac585e32f78` |
+| module hash | `0x9a15e0a173fd5641248a07272cabbf385589e01af387a3a92a193ed63f3c0b7c` |
 | moc | 2.2.4 (core 2.7.0, sha2 0.4.0, merkle `74fe77f`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
+| snapshot before the upgrade | `00000000000000020000000000c0c6a50101` (65.4 GiB, 09:10:10 UTC; the canister was stopped from 09:10:07 to 09:10:27) |
 
-> Stable layout **changed** from the previous deploy (`81e630b`, module hash
-> `0x94af1ad5…1811`). A migration ran (`Migration.mo`, to be removed):
+> Stable layout **changed** from the previous deploy (`e1f9ed4`, module hash
+> `0x01065c80…2f78`): step 1b of `docs/utxo-set-spec.md` adds
+> `stable raw : RawBlocks.State`, the state of the wtxid and raw uploads
+> (the raw buffer, the per-block records, the block in progress). Its
+> initializer ran at this upgrade and pinned the start height
+> H₀ = max(481,824, bodies height − 1) = **979,139**. No migration ran; the
+> previous deploy's migration input (`in chain : OldState`) is no longer
+> listed, since `Migration.mo` was removed.
+>
+> After the upgrade the raw uploader (`~/raw-uploader/raw-uploader.sh` on
+> the DAppNode) was started; block 979,140 was the first uploaded.
+> Committed coinbases from 979,127 to 979,139 answer 404 until the
+> reserved-value scan is extended to H₀ (`Coinbases.RESERVED_SCANNED_TO`,
+> step 1b's gap rule).
+>
+> Before that, `e1f9ed4`'s stable layout **changed** from the deploy before
+> it (`81e630b`, module hash `0x94af1ad5…1811`). A migration ran
+> (`Migration.mo`, removed since):
 > merkle (mmr's `initial-package`, `74fe77f`) and sha2 0.4.0 replaced
 > `chain.chunkTree : Peaks.Peaks` with `chain.chunkVerifier :
 > Chunks.Verifier` (one verifier, created `#idle`, reset per upload) and
@@ -25,7 +42,7 @@ every deploy (the git history of this directory is the deploy log).
 > sha2 0.3's `[var Nat16]` (16 words) to sha2 0.4's `[var Nat32]` (8 words).
 > The old verifiers were dropped. The migration refuses to run during a
 > chunked upload; `txid_tip` offset was 0 at the upgrade, so it ran.
-> `block_explorer.most` lists the migration input (`in chain : OldState`).
+> Its `block_explorer.most` listed the migration input (`in chain : OldState`).
 >
 > Before that, `81e630b`'s stable layout was **unchanged** from the deploy
 > before it (`c69e7e0`,
@@ -52,7 +69,8 @@ every deploy (the git history of this directory is the deploy log).
   this package's stable type. An earlier bump of it changed the trie's
   on-disk layout and caused a `Memory-incompatible program upgrade` trap.
   Bump it only with a migration plan.
-- `merkle` (GitHub `research-ag/mmr`, pinned commit): `chunkVerifier` is a
+- `merkle` (GitHub `research-ag/mmr`, pinned commit): `chunkVerifier`, and
+  since the 1b deploy `raw.verifier` (the wtxid upload's), is a
   `Chunks.Verifier` (its `tree` a `Peaks.Tree`, its `state` carrying a
   `Reject`). merkle declares these shapes part of its interface and lists a
   change to one as "Breaking (stored state)" in its CHANGELOG: check that
