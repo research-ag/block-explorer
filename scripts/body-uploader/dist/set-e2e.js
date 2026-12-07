@@ -337,7 +337,7 @@ async function main() {
     // The fee fields, against the node's (WORK/blockstats.json, written by
     // e2e-prepare): the fees exactly, the seven rates as BlockEngine
     // computes them.
-    if (!noFeeOracle) {
+    if (tip > height && !noFeeOracle) {
         const stats = JSON.parse(readFileSync(statsFile, "utf8"));
         let same = 0;
         const off = [];
@@ -352,7 +352,7 @@ async function main() {
         }
         check(off.length === 0, `the fee fields of ${same} of ${tip - height} blocks equal the node's${off.length ? ": " + off.slice(0, 3).join("; ") : ""}`);
     }
-    else
+    else if (tip > height)
         console.log("  (NO_FEE_ORACLE=1: the fee fields not compared)");
     // 4. Costs.
     const costs = await h.costs_from(0n);
