@@ -1880,8 +1880,9 @@ reads the set.
     upload, so 1b's routes lag by the same 6 blocks.
   - **A reorg that displaces an applied block, or the block in progress,
     halts the set.** With the lag, that takes a reorg of 6 blocks or
-    more. A halt means a reload: about 280T cycles (about $380) and a few
-    days.
+    more. The header push that makes the reorg stores the halt, so it
+    holds even if the chain switches back. A halt means a reload: about
+    280T cycles (about $380) and a few days.
   - **A failed check halts too,** since the block can't be undone.
   - **Long scripts are freed at once,** because there is no window.
 - **Routes:** only `status`.

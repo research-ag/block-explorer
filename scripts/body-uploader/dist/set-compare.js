@@ -99,7 +99,7 @@ async function main() {
             errs.push(...p.errs);
             listedCoins += p.listed;
             flagged += p.flagged;
-            if (p.next <= from && p.walk.length === 0)
+            if (p.leaves > from && p.next <= from && p.walk.length === 0)
                 throw new Error(`check_page(${other}, ${from}) made no progress`);
             from = p.next;
             walk = p.walk;

@@ -105,7 +105,7 @@ async function main(): Promise<number> {
       errs.push(...p.errs);
       listedCoins += p.listed;
       flagged += p.flagged;
-      if (p.next <= from && p.walk.length === 0) throw new Error(`check_page(${other}, ${from}) made no progress`);
+      if (p.leaves > from && p.next <= from && p.walk.length === 0) throw new Error(`check_page(${other}, ${from}) made no progress`);
       from = p.next;
       walk = p.walk;
       if (from >= p.leaves) break;

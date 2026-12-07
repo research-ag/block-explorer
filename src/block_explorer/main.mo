@@ -314,9 +314,20 @@ actor BlockExplorer {
   // ingress message limit).
   transient let MAX_PUSH_BATCH : Nat = 20_000;
 
+  // A reorg reaches the raw upload and the UTXO set in the header push
+  // that makes it: a halt it causes (a displaced snapshot block, applied
+  // block or block in progress) is stored there and holds, even if the
+  // chain switches back before the next raw call. Without this it would
+  // be stored only by a raw call that gets past inspect, which refuses
+  // them once the set is halted, and status would report a halt that
+  // nothing keeps.
+  func syncAfterHeaders() = raw.syncSet(chain, engine);
+
   // Standard single push: raw 80-byte header in, raw hash out.
   public shared ({ caller }) func push_header(raw_header : Blob) : async Result.Result<Chain.PushOk, Text> {
-    chain.push(sha, raw_header, nowSecs(), caller);
+    let r = chain.push(sha, raw_header, nowSecs(), caller);
+    syncAfterHeaders();
+    r;
   };
 
   // Hex convenience wrapper (single only): hex header in, hex hash out.
@@ -328,12 +339,14 @@ actor BlockExplorer {
   };
 
   public shared ({ caller }) func push_header_hex(raw_hex : Text) : async Result.Result<PushOkHex, Text> {
-    chain.push(sha, Header.hexToBlob(raw_hex), nowSecs(), caller).mapOk(func(ok) = {
+    let r = chain.push(sha, Header.hexToBlob(raw_hex), nowSecs(), caller).mapOk(func(ok) = {
         height = ok.height;
         hash_be_hex = Header.bytesToHex(Header.reverse32(ok.hash));
         is_canonical = ok.is_canonical;
         reorg_depth = ok.reorg_depth;
       }, );
+    syncAfterHeaders();
+    r;
   };
 
   // Loop body of push_headers, also reusable by inspect_message as a true
@@ -367,7 +380,9 @@ actor BlockExplorer {
   // rejection and reports how many were accepted plus the error message.
   public shared ({ caller }) func push_headers(headers : [Blob]) : async Result.Result<BatchPushResult, Text> {
     if (headers.size() > MAX_PUSH_BATCH) return #err("batch too large: max " # debug_show MAX_PUSH_BATCH # " headers per call");
-    #ok(pushHeadersImpl(headers, caller));
+    let r = pushHeadersImpl(headers, caller);
+    syncAfterHeaders();
+    #ok(r);
   };
 
   // ---------------------------------------------------------------------
