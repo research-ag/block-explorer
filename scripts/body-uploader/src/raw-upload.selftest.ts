@@ -228,12 +228,14 @@ function replay(name: string, s: Synthetic, b: Block) {
 }
 
 {
-  // Transactions just over 1 MiB, of 2.3 MB, of 4 pieces exactly and of 4
-  // pieces and 17 bytes, between small ones: tails, middle pieces and heads,
-  // a head followed by more. (segwit(n) is n + 147 bytes long.)
+  // Transactions just over 1 MiB, of 2.3 MB, of 4 pieces exactly, of 4
+  // pieces and 17 bytes, and with tails of 2 and 3 bytes, between small
+  // ones: tails, middle pieces and heads, a head followed by more.
+  // (segwit(n) is n + 147 bytes long.)
   const others = [
     segwit(500), segwit(PIECE + 1 - 147), segwit(500), segwit(2_300_000), legacy(),
     segwit(4 * PIECE - 147), segwit(4 * PIECE - 130), segwit(10),
+    segwit(PIECE + 2 - 147), segwit(2 * PIECE + 3 - 147),
   ];
   check(others[1].length === PIECE + 1 && others[5].length === 4 * PIECE, "big: the lengths");
   const s = block(others, true);

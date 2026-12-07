@@ -1657,8 +1657,8 @@ reviews of 2026-12-05 and 2026-12-06.
 uploads", complete except that the raw upload applies nothing: no set
 exists yet.
 - **The start height H₀** is pinned by this step's upgrade, at a block
-  whose txids and coinbase are stored. Raw uploads and per-block records
-  begin at H₀ + 1.
+  whose txids and coinbase are stored, and never below segwit activation
+  (481,824). Raw uploads and per-block records begin at H₀ + 1.
 - **What the raw upload does with a transaction:** it checks it against its
   hashes, parses it for sizes and counts, and writes it to the raw
   buffer. At the block's end it writes the per-block record, without the
@@ -1666,8 +1666,11 @@ exists yet.
 - **The chunk limit** has no per-input or per-output term yet, so
   `inspect`'s limit of about 190M is what bounds a chunk: 0.5 to 1 MB of
   ordinary transactions. A block takes 2 to 4 calls.
-- **Nothing is ever pending:** there is no `continue_raw()` yet, and
-  "expected next" answers only `#wtxids`, `#raw` and `#waiting`.
+- **Nothing is ever pending:** there is no `continue_raw()` yet.
+  "Expected next" answers `#wtxids`, `#raw` and `#waiting`, and two states
+  that stop an upload: `#invalidBlock`, when the raw upload stands before
+  a block that failed a second check, until a reorg replaces it; and
+  `#halted`, for both uploads, after a reorg below H₀.
 - **Reorgs:** there is nothing to undo. When the newest stored block is
   no longer canonical, the next call of either upload drops the records
   down to the fork point. The state of both uploads is keyed by block

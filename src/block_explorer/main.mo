@@ -37,6 +37,7 @@ import Header "mo:btc/Header";
 import HeaderValue "HeaderValue";
 import Headers "Headers";
 import Chain "Chain";
+import Coinbases "Coinbases";
 import Esplora "Esplora";
 import RawBlocks "RawBlocks";
 
@@ -177,8 +178,9 @@ actor BlockExplorer {
   // records. Its own top-level `let`, so Chain.State's stable type doesn't
   // change. The initializer runs once, on the upgrade that introduces it,
   // and pins the start height H0 there: the newest block whose txids, and
-  // so its coinbase, are stored at that moment.
-  let raw : RawBlocks.State = RawBlocks.newState(if (chain.bodiesHeight() == 0) 0 else chain.bodiesHeight() - 1 : Nat);
+  // so its coinbase, are stored at that moment, but not below segwit
+  // activation, where RawBlocks can't go (a fresh install: H0 = 481,824).
+  let raw : RawBlocks.State = RawBlocks.newState(Nat.max(Coinbases.SEGWIT_HEIGHT, if (chain.bodiesHeight() == 0) 0 else chain.bodiesHeight() - 1 : Nat));
 
   // Chain-level pull values, read from `chain` directly so the metric output
   // is always consistent with what the canister currently sees.

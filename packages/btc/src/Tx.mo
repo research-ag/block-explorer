@@ -28,6 +28,7 @@ import Nat16 "mo:core/Nat16";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
 import Result "mo:core/Result";
+import Runtime "mo:core/Runtime";
 
 import Sha256 "mo:sha2/Sha256";
 
@@ -92,8 +93,10 @@ module {
     };
   };
 
-  // The CompactSize encoding of `n` (minimal, as Core writes it).
+  // The CompactSize encoding of `n` (minimal, as Core writes it). Traps
+  // above 2^64 - 1, which it can't encode.
   public func compactSizeBytes(n : Nat) : Blob {
+    if (n > 0xffff_ffff_ffff_ffff) Runtime.trap("compactSizeBytes: " # n.toText() # " is over 2^64 - 1");
     if (n < 0xfd) return [n.toNat8()].toBlob();
     let (prefix, k) : (Nat8, Nat) = if (n <= 0xffff) (0xfd, 2) else if (n <= 0xffff_ffff) (0xfe, 4) else (0xff, 8);
     var x = n;

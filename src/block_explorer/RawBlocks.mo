@@ -10,8 +10,9 @@
 // Blocks are stored strictly in order, from the start height H0 + 1 on.
 // "Stored" here is what later steps call "applied": the newest stored block
 // is c, the block in progress c + 1. H0 must be at or above segwit
-// activation on mainnet: below it an output shaped like a witness
-// commitment means nothing, and this module would take it for one.
+// activation on mainnet (main.mo makes it so): below it an output shaped
+// like a witness commitment means nothing, and this module would take it
+// for one; and block 91,722, a BIP30 duplicate, has no txid of its own.
 //
 // The wtxid upload: for each block with a witness commitment, in height
 // order and at most AHEAD blocks above c, the block's wtxids in chunks,
@@ -146,7 +147,9 @@ module {
     length : Nat;
     next : Nat; // the next piece expected, back to front; 0 is the head
     trusted : Blob; // the midstate before piece `next + 1`
-    locktime : Blob; // the tail's last 4 bytes
+    // The locktime, the transaction's last 4 bytes. A tail of 1 to 3 bytes
+    // holds only its end; the piece before the tail gives the rest.
+    locktime : Blob;
     slot : Nat64; // absolute position of the transaction's first byte
   };
 
@@ -323,6 +326,14 @@ module {
 
   func pieceCount(length : Nat) : Nat = (length + PIECE - 1 : Nat) / PIECE;
 
+  // The locktime, completed from the end of `piece` (the piece before the
+  // tail, already checked) when the tail held only part of it.
+  func withLocktime(locktime : Blob, piece : Blob) : Blob {
+    if (locktime.size() >= 4) return locktime;
+    let need = 4 - locktime.size() : Nat;
+    join([slice(piece, piece.size() - need : Nat, need), locktime]);
+  };
+
   func txidAt(chain : Chain.State, index : Nat) : Blob = switch (chain.txidAtIndex(index)) {
     case (?t) t;
     case null Runtime.trap("RawBlocks: no txid at index " # index.toText());
@@ -458,9 +469,11 @@ module {
   };
 
   // The record of the stored block at `height`, if any. After `sync`, the
-  // stored blocks are the canonical ones from H0 + 1 to c.
+  // stored blocks are the canonical ones from H0 + 1 to c. None once
+  // halted: a reorg below H0 displaced every stored block, and the records
+  // are theirs.
   public func recordAt(self : State, height : Nat) : ?Record {
-    if (height <= self.startHeight) return null;
+    if (self.halted or height <= self.startHeight) return null;
     let i = height - self.startHeight - 1 : Nat;
     if (i >= self.recordCount) return null;
     ?loadRecord(self, i);
@@ -792,7 +805,7 @@ module {
           d.writeBlob(m.bytes);
           if (midstateOf(d) != g.trusted) return #err("middle piece " # g.next.toText() # " doesn't arrive at the trusted midstate");
           writes.add((g.slot + (g.next * PIECE).toNat64(), m.bytes));
-          big := ?{ g with next = g.next - 1 : Nat; trusted = m.midstate };
+          big := ?{ g with next = g.next - 1 : Nat; trusted = m.midstate; locktime = withLocktime(g.locktime, m.bytes) };
         };
         case (#head h, ?g) {
           if (k != 0) return #err("a head is a chunk's first entry");
@@ -808,7 +821,7 @@ module {
               // inputs and outputs in the head: its stripped size is at
               // most 1,000,000 bytes, by the weight limit.
               second(s.segwit, "transaction " # i.toText() # " is over " # PIECE.toText() # " bytes without a witness");
-              if (s.segwit) second(strippedTxid(d, h, [(0, 4), (6, s.outputsEnd)], ?g.locktime) == txidAt(chain, p.firstTx + i), "the txid of transaction " # i.toText() # " doesn't match");
+              if (s.segwit) second(strippedTxid(d, h, [(0, 4), (6, s.outputsEnd)], ?withLocktime(g.locktime, h)) == txidAt(chain, p.firstTx + i), "the txid of transaction " # i.toText() # " doesn't match");
               size += g.length;
               stripped += s.outputsEnd + 2;
               inputs += s.inputs;
@@ -866,7 +879,6 @@ module {
           if (t.bytes.size() != (t.length - tailStart : Nat) or t.midstate.size() != 32) {
             return #err("the tail is bytes " # tailStart.toText() # " to " # t.length.toText() # ", with a 32-byte midstate");
           };
-          if (t.bytes.size() < 4) return #err("the tail is too short for the locktime");
           resume(d, t.midstate, tailStart);
           d.writeBlob(t.bytes);
           if (d.sumDouble() != wtxidList.at(i)) return #err("the tail doesn't hash to the wtxid of transaction " # i.toText());
@@ -875,7 +887,7 @@ module {
             length = t.length;
             next = n - 2 : Nat;
             trusted = t.midstate;
-            locktime = slice(t.bytes, t.bytes.size() - 4 : Nat, 4);
+            locktime = slice(t.bytes, t.bytes.size() - Nat.min(4, t.bytes.size()) : Nat, Nat.min(4, t.bytes.size()));
             slot = head;
           };
           head += t.length.toNat64();

@@ -8,8 +8,9 @@
  * heights. For each case the harness is reset at the header before the
  * first block, and the root's and each block's header and body go in (as
  * the header and txid uploads would put them). Then:
- *   - two hostile chunks, which inspect must reject: wtxids under a wrong W,
- *     and the first raw chunk with a byte changed;
+ *   - wtxids under a wrong W, which inspect must reject;
+ *   - the wtxid upload alone, then, where the raw upload stands, the first
+ *     raw chunk with a byte changed (rejected) and unchanged (accepted);
  *   - the raw-uploader itself (dist/raw-uploader.js --until-idle), or with
  *     RACERS=n, n of them at once as daemons, racing for every chunk, until
  *     the canister has stored the last block;
@@ -129,9 +130,9 @@ async function get(h, url) {
 }
 const RACERS = Number(process.env.RACERS ?? 1);
 const UPLOADER = new URL("./raw-uploader.js", import.meta.url).pathname;
-function runUploader() {
+function runUploader(env = {}) {
     return new Promise((resolve) => {
-        const child = spawn(process.execPath, [UPLOADER, "--until-idle"], { env: { ...process.env, CANISTER_ID, IC_URL }, stdio: "inherit" });
+        const child = spawn(process.execPath, [UPLOADER, "--until-idle"], { env: { ...process.env, CANISTER_ID, IC_URL, ...env }, stdio: "inherit" });
         child.on("exit", (code) => resolve(code ?? 1));
     });
 }
@@ -146,7 +147,9 @@ async function race(be, last) {
         for (const out of [child.stdout, child.stderr]) {
             out.on("data", (d) => process.stdout.write(d.toString().replace(/^(?=.)/gm, `[racer ${i}] `)));
         }
-        return child;
+        // Listened for from the start: a racer may exit before the cleanup.
+        const exited = new Promise((r) => child.once("exit", () => r()));
+        return { child, exited };
     });
     const t0 = Date.now();
     let code = 1;
@@ -159,7 +162,10 @@ async function race(be, last) {
         }
         await new Promise((r) => setTimeout(r, 1000));
     }
-    await Promise.all(children.map((c) => new Promise((r) => { c.on("exit", r); c.kill("SIGTERM"); })));
+    for (const { child } of children)
+        if (child.exitCode === null && child.signalCode === null)
+            child.kill("SIGTERM");
+    await Promise.all(children.map((c) => c.exited));
     return code;
 }
 // ---------------------------------------------------------------------------
@@ -198,6 +204,23 @@ async function runCase(h, be, first, last) {
         const why = await rejected(() => be.push_wtxids(b0.hash, { first: { w: wrongW, reserved: b0.reserved } }, c.wtxids, c.proof));
         check(why !== null, `a wtxid chunk under a wrong W is rejected (${why})`);
     }
+    // The wtxid upload alone, so the raw upload stands at the first block's
+    // first transaction; there, a raw chunk with a byte changed must be
+    // rejected, and the same chunk unchanged accepted.
+    const wcode = await runUploader({ UPLOADS: "wtxids" });
+    check(wcode === 0, `the wtxid upload ran until idle (exit ${wcode})`);
+    const at = (await be.expected_next()).raw;
+    check("raw" in at && equal(Uint8Array.from(at.raw.hash), b0.hash) && at.raw.pos === 0n && at.raw.piece.length === 0, `the raw upload stands at transaction 0 of ${first}`);
+    const c0 = rawChunk(b0, 0, null);
+    const k = c0.entries.map((e) => "whole" in e).lastIndexOf(true); // the coinbase at least
+    const entries = c0.entries.slice(0, k + 1);
+    const bad = Uint8Array.from(entries[k].whole);
+    bad[bad.length - 5] ^= 1;
+    const why = await rejected(() => be.push_raw(b0.hash, 0n, [...entries.slice(0, k), { whole: bad }]));
+    const after = await be.status();
+    check(why !== null && after.in_progress.length === 0, `a raw chunk with a byte changed in transaction ${k} is rejected, and nothing is begun (${why})`);
+    const control = await be.push_raw(b0.hash, 0n, entries);
+    check("ok" in control && control.ok.pos === BigInt(k + 1), `the same chunk unchanged is accepted (${JSON.stringify(control, (_, v) => typeof v === "bigint" ? v.toString() : v)})`);
     if (RACERS > 1) {
         const code = await race(be, blocks[blocks.length - 1].block.hash);
         check(code === 0, `${RACERS} racing uploaders stored every block`);
@@ -212,17 +235,6 @@ async function runCase(h, be, first, last) {
     check(Number(s.records) === blocks.length && s.in_progress.length === 0 && s.invalid_block.length === 0 && !s.halted, `status: ${s.records} records, nothing in progress, nothing invalid, not halted`);
     const next = await be.expected_next();
     check("waiting" in next.raw && "txids" in next.raw.waiting.reason && "waiting" in next.wtxids, `expected_next: both uploads wait for the next block's txids (${JSON.stringify(next, (_, v) => typeof v === "bigint" ? v.toString() : v)})`);
-    // A raw chunk again, with a byte changed: rejected by inspect.
-    const c0 = rawChunk(b0, 0, null);
-    const whole = c0.entries.findIndex((e, i) => i > 0 && "whole" in e);
-    if (whole > 0) {
-        const entries = c0.entries.slice(0, whole + 1).map((e) => ({ ...e }));
-        const bad = Uint8Array.from(entries[whole].whole);
-        bad[bad.length - 5] ^= 1;
-        entries[whole] = { whole: bad };
-        const why = await rejected(() => be.push_raw(b0.hash, 0n, entries));
-        check(why !== null, `a raw chunk with a byte changed is rejected (${why})`);
-    }
     for (const { height, hashHex, raw, block } of blocks) {
         const r = await get(h, `/api/block/${hashHex}/raw`);
         check(served(r, raw), `${height}: /block/:hash/raw is getblock(hash, 0) (${raw.length} bytes)${shown(r)}`);

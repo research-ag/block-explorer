@@ -217,6 +217,7 @@ suite(
           expect.text(hex(Tx.compactSizeBytes(v))).equal(h);
         };
         expect.text(hex(Tx.compactSizeBytes(0x1_0000_0000))).equal("ff0000000001000000");
+        expect.text(hex(Tx.compactSizeBytes(0xffff_ffff_ffff_ffff))).equal("ffffffffffffffffff");
       },
     );
 

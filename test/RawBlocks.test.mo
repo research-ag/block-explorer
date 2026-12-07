@@ -661,6 +661,30 @@ suite(
     );
 
     test(
+      "tails shorter than the locktime: the piece before gives the rest",
+      func() {
+        let (c, g) = newChain();
+        let raw = RawBlocks.newState(0);
+        // segwit(seed, n) is n bytes and a fixed overhead long, for n of 5-byte compactSize.
+        let base = segwit(95, 65_536).full.size() - 65_536 : Nat;
+        // Tails of 1 to 4 bytes after a head (two pieces), and of 1 byte after
+        // a middle piece (three).
+        let lengths = [P + 1, P + 2, P + 3, P + 4, 2 * P + 1];
+        let txs = Array.tabulate<T>(lengths.size(), func(i) = segwit(96 + i, lengths[i] - base : Nat));
+        for (i in txs.keys()) assert txs[i].full.size() == lengths[i];
+        let b1 = mkBlock(g, 1, txs);
+        add(c, b1);
+        uploadWtxids(raw, c, b1, 4);
+        pushSplit(raw, c, b1, 1, [#whole(b1.txs[0])]);
+        for (i in Nat.range(2, b1.txs.size())) pushSplit(raw, c, b1, i, []);
+        // Stored, not flagged: the txid checks, which need the locktime, passed.
+        assert raw.status(c).invalid_block == null;
+        for (i in b1.txs.keys()) assert raw.txBytes(b1.hash, i) == ?b1.txs[i];
+        ignore checkRecord(raw, 1, b1, 0, 0);
+      },
+    );
+
+    test(
       "the routes stay under a canister's 3 MiB reply",
       func() {
         let (c, g) = newChain();
@@ -777,6 +801,9 @@ suite(
         add(c, b3);
         assert raw.status(c).halted;
         switch (raw.expected(c)) { case ({ wtxids = #halted; raw = #halted }) {}; case _ assert false };
+        // A2's record isn't served for B2, which now stands at its height.
+        assert raw.recordAt(2) == null;
+        assert not httpText(c, raw, "/api/block/" # be(b2.hash)).contains(#text "\"size\"");
         assert isErr(raw.pushRaw(c, SHA, b2.hash, 0, [#whole(b2.txs[0])], true));
       },
     );
