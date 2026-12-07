@@ -40,17 +40,18 @@
 // Raw transactions: the blocks uploaded from the start height H0 on (step
 // 1b, RawBlocks.mo) are in a ring buffer of 512 MiB, about the last 100 to
 // 300 blocks; `/tx/:txid/hex`, `/raw` and `/block/:hash/raw` serve what is
-// still there. Besides, each canonical block's coinbase is stored without
-// its witness. Where that is its full serialization (below segwit
-// activation, 481 824, always; from there on where it has no witness
-// commitment output) `/hex` and `/raw` serve it at every height. A coinbase
-// with a commitment has a witness, the 32-byte witness reserved value: it
-// is served with the value from the block's per-block record (blocks above
-// H0), or else with the value a node scan found at that height
-// (Coinbases.knownReserved, up to H0 = 979,139, while the scanned block
-// 979,139 is canonical), and is 404 where neither has it (after a reorg
-// below H0, or above H0 before the raw upload has stored the block), rather
-// than other bytes than Esplora's.
+// still there, a block's transactions from the time they arrive. Besides,
+// each canonical block's coinbase is stored without its witness, once the
+// body upload has reached the block. Where that is its full serialization
+// (below segwit activation, 481 824, always; from there on where it has no
+// witness commitment output) `/hex` and `/raw` serve it. A coinbase with a
+// commitment has a witness, the 32-byte witness reserved value: it is
+// served with the value from the block's per-block record (blocks above
+// H0, once the raw upload has stored them), or else with the value a node
+// scan found at that height (Coinbases.knownReserved, up to
+// RESERVED_SCANNED_TO = 979,139, while the scanned block 979,139 is
+// canonical), and is 404 where neither has it, rather than other bytes
+// than Esplora's.
 // `size` and `weight` come from the per-block record too.
 //
 // A canister's reply is at most 3 MiB, and one over it traps. So a block

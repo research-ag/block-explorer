@@ -1448,11 +1448,13 @@ below the snapshot height (see "Stage 1 in steps").
   roughly 20–25 GB of full blocks.
 - **Old coinbases:** the scan behind the 36 P2Pool heights reaches the
   deployed canister's H₀ = 979,139 (2026-12-07; step 1b's gap, now
-  closed). `RESERVED_SCANNED_TO` must stay at least H₀. A committed
-  coinbase then has its reserved value from the scan up to H₀, while the
-  scanned block at `RESERVED_SCANNED_TO` is canonical, and from the
-  per-block record above H₀, once the raw upload has stored that block.
-  Otherwise it answers 404.
+  closed). `RESERVED_SCANNED_TO` must stay at least H₀. `/hex` and `/raw`
+  serve a coinbase from the raw buffer while it holds the transaction.
+  Otherwise a committed coinbase, once its stripped bytes are stored, has
+  its reserved value from the per-block record (above H₀, once the raw
+  upload has stored the block), or else from the scan (up to
+  `RESERVED_SCANNED_TO`, while the scanned block there is canonical).
+  Without either it answers 404.
 
 ## Implementation stages (decided)
 
@@ -1708,9 +1710,9 @@ exists yet.
     when called directly.
   - **Reorgs:** A → B and A → B → A, with a block partly uploaded.
 - **Routes:** `/tx/:txid/hex` and `/raw`, and `/block/:hash/raw`, for the
-  last 100 blocks; coinbase `/hex` and `/raw` for every block (with a
-  witness commitment: up to H₀ while the scanned block is canonical,
-  above H₀ once the raw upload has stored the block); `size` and `weight`
+  last 100 blocks; coinbase `/hex` and `/raw` for every block whose
+  coinbase is stored (with a witness commitment: by the rule in "Old
+  coinbases" under "Initial fill"); `size` and `weight`
   in `/block/:hash` for blocks above H₀; a first `status`, with the newest
   stored block, the block in progress and its cursor.
 - **Committed coinbases at or below H₀** have no per-block record. They
