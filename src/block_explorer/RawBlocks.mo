@@ -628,6 +628,20 @@ module {
     syncUploads(self, chain);
   };
 
+  // For a query that reads the records, after `syncSet`: while the mark is
+  // on the newest stored block, its record is left out (spec "In
+  // transition"), as the undo will drop it. Without this, a switch back
+  // to its branch before the undo is done would show it again. Only the
+  // newest log can be marked. A query's changes are discarded.
+  public func hideMarked(self : State, engine : ?BlockEngine.Engine) {
+    let ?{ state = e; log } = engine else return;
+    if (self.halted or e.halted != null or log.undoing == null) return;
+    switch (log.newest()) {
+      case (?l) undone(self, log, l);
+      case null {};
+    };
+  };
+
   // Drop the block in progress, the invalid flag and the wtxid-upload
   // state of blocks that are no longer canonical or are stored already.
   func syncUploads(self : State, chain : Chain.State) {

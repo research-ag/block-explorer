@@ -316,7 +316,17 @@ actor BlockExplorer {
     #committed : { w : Blob; reserved : Blob };
   };
 
-  // Call raw.sync(chain) first, so the records are the canonical blocks'.
+  // Before a query reads the per-block records: the set-aware sync (the
+  // mark, or a halt), the marked block's record left out (spec "In
+  // transition"), then the records rolled back to the canonical chain.
+  // Kept for this response only.
+  func syncForRecords() {
+    raw.syncSet(chain, live());
+    raw.hideMarked(live());
+    raw.sync(chain);
+  };
+
+  // Call syncForRecords() first, so the records are the canonical blocks'.
   func witnessOf(b : Chain.StoredBlock, isCanonical_ : Bool) : BlockWitness {
     if (not isCanonical_) return #none;
     let ?r = raw.recordAt(b.height) else return #none;
@@ -1061,7 +1071,7 @@ actor BlockExplorer {
   };
 
   public query func get_view(height : ?Nat) : async ChainView {
-    raw.sync(chain);
+    syncForRecords();
     let tipBlock = chain.tipBlock();
     let h : Nat = switch height {
       case (?x) x;
@@ -1083,7 +1093,7 @@ actor BlockExplorer {
 
   // Single-block lookup by hash (for the search box).
   public query func get_by_hash(hash_be_hex : Text) : async ?BlockInfo {
-    raw.sync(chain);
+    syncForRecords();
     switch (chain.byHashBE(hash_be_hex)) {
       case (?b) ?toBlockInfo(b, Chain.isOnCanonical(b));
       case null null;
@@ -1156,7 +1166,7 @@ actor BlockExplorer {
   // response sizes bounded. Returns [] for the anonymous principal
   // (we don't track its individual blocks; see Chain.uploaders).
   public query func blocks_by_uploader(p : Principal, offset : Nat, limit : Nat) : async [BlockInfo] {
-    raw.sync(chain);
+    syncForRecords();
     let cap : Nat = if (limit > 1000) 1000 else limit;
     let hashes = chain.blocksByUploader(p, offset, cap);
     Array.tabulate<BlockInfo>(
@@ -1211,8 +1221,10 @@ actor BlockExplorer {
     // Esplora.handle's own sync doesn't know the set: while a block above
     // the fork point is still applied, it rolls the records back to the
     // fork point, so the routes show the canonical chain's records only. In
-    // a query: kept for this response only.
-    raw.syncSet(chain, live());
+    // a query: kept for this response only. While a block is undone, its
+    // record is left out (syncForRecords), also after a switch back to
+    // its branch before the undo is done.
+    syncForRecords();
     Esplora.handle(chain, raw, renderer.renderExposition, req);
   };
 };

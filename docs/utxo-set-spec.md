@@ -2156,12 +2156,19 @@ failed check now undoes its block and flags it (`#invalidBlock`).
     newest stored block becomes the one below it, whose hash the log
     knows. A failed check sets the mark and the flag: `continue_raw`
     calls undo the block, and the raw upload then stands before it
-    (`#invalidBlock`) until a reorg replaces it.
+    (`#invalidBlock`) until a reorg replaces it. While the mark is set,
+    the wtxid upload waits (`#waiting #ahead`).
   - `main.mo`: the stable `undoLog`, `live()` (the engine with its log),
     `RAW_LAG` = 0, the log in `status`, `inspect` accepting
     `continue_raw` on `#undo` as on `#continue`, and metrics for the log
     (`set_log_floor`, `set_log_blocks`, `set_log_bytes`, `set_undoing`,
     `set_pending_frees`, `set_blocks_undone`, `set_blocks_dropped`).
+    The queries that read the per-block records (`http_request`,
+    `get_view`, `get_by_hash`, `blocks_by_uploader`) leave the marked
+    block's record out (`syncForRecords`, `RawBlocks.hideMarked`), also
+    after a switch back to its branch before its undo is done: its size,
+    weight and fee fields are left out, as for a block whose record is
+    gone.
 - **The upgrade (decided in 1e): a new stable var, no migration.**
   `BlockEngine.State` can't gain a field without a migration, and a
   migration must not rewrite or walk the set (about 161.6M coins and

@@ -8,7 +8,8 @@
 // applied once; and an undo step stops only between two inputs or
 // outputs, every call making progress. Then the chain's sequences:
 // A -> B; the wtxid upload waiting while a block is undone; one input per
-// undo step; A -> B -> A, switching back in the middle of a block's undo;
+// undo step; A -> B -> A, switching back in the middle of a block's undo,
+// and what queries show then;
 // a reorg during a partly applied transaction; a reorg below the window,
 // and below a window an undo has shortened; an invalid block that a reorg
 // replaces; and the collision case of the spec's undo log, across three
@@ -467,6 +468,38 @@ suite(
           w.checkSet();
           checkAllocs(w);
         };
+      },
+    );
+
+    test(
+      "a switch back during an undo: queries leave the marked block's record out",
+      func() {
+        let rng = M.Rng(50);
+        let pool = M.scriptPool(2);
+        let w = funded(12, pool, 4);
+        let fork = w.mark();
+        let a1 = build(w, rng, pool, 10);
+        upload(w, a1, rng);
+        let a2 = build(w, rng, pool, 10);
+        upload(w, a2, rng);
+        let tipA = w.mark();
+        w.back(fork);
+        ignore headers(w, fork.tip, fork.height, 3, 5);
+        undoCall(w, 1); // A2 undone in part
+        assert w.log.undoing == ?a2.hash;
+        // A wins back before the undo is done: A2 is canonical again, its
+        // record still stored.
+        w.back(tipA);
+        ignore build(w, rng, pool, 6);
+        ignore build(w, rng, pool, 6);
+        w.raw.syncSet(w.chain, ?w.eng());
+        assert w.log.undoing == ?a2.hash and w.raw.recordAt(a2.height) != null;
+        // What a query does first (main.mo's syncForRecords): A2's record
+        // is left out, as after its undo.
+        w.raw.hideMarked(?w.eng());
+        w.raw.sync(w.chain);
+        assert w.raw.recordAt(a2.height) == null and w.raw.recordAt(a1.height) != null;
+        newestIs(w, (a1.hash, a1.height));
       },
     );
 
