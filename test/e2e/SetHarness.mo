@@ -15,6 +15,11 @@
 //      node's; the set read out (`dump_page`) and compared with the node's
 //      dumptxoutset at the tip, by outpoint, amount and script.
 //
+// With step 1e's undo log (floor at the pin, block_explorer's window and
+// ring), set-e2e's reorg run (REORG=1) pushes competing headers over
+// applied blocks: the set undoes them through `continue_raw` (#undo) and
+// applies the winning branch again.
+//
 // inspect checks the uploads and the loader as block_explorer's would
 // (full = false). Each update records its instructions, for the cost model.
 //
@@ -38,6 +43,7 @@ import BlockEngine "../../src/block_explorer/BlockEngine";
 import Chain "../../src/block_explorer/Chain";
 import Headers "../../src/block_explorer/Headers";
 import RawBlocks "../../src/block_explorer/RawBlocks";
+import UndoLog "../../src/block_explorer/UndoLog";
 import UtxoSet "../../src/block_explorer/UtxoSet";
 
 actor SetHarness {
@@ -57,6 +63,7 @@ actor SetHarness {
   transient var chain : Chain.State = Chain.emptyForTestAt(Headers.KEY_SIZE);
   transient var raw : RawBlocks.State = RawBlocks.newState(0);
   transient var engine : ?BlockEngine.State = null;
+  transient var log : ?UndoLog.State = null; // step 1e: the engine's undo log
   transient let costs = List.empty<Cost>();
 
   func now() : Nat = Prim.performanceCounter(0).toNat();
@@ -68,10 +75,30 @@ actor SetHarness {
     case null Prim.trap("not pinned");
   };
 
-  public func reset() : async () {
-    chain := Chain.emptyForTestAt(Headers.KEY_SIZE);
+  // The engine with its log, as block_explorer's live().
+  func live() : ?BlockEngine.Engine = switch (engine, log) {
+    case (?state, ?log) ?{ state; log };
+    case _ null;
+  };
+
+  func theLive() : BlockEngine.Engine = switch (live()) {
+    case (?en) en;
+    case null Prim.trap("not pinned");
+  };
+
+  public func reset() : async () { resetAt(Headers.KEY_SIZE) };
+
+  // As `reset`, with header keys of the full hash (Headers.HASH_SIZE), so
+  // that headers need no proof of work: the 28-byte production key takes
+  // only hashes whose last 4 bytes are zero. For the synthetic branches of
+  // the reorg runs (set-e2e REORG, reorg-depth).
+  public func reset_any_work() : async () { resetAt(Headers.HASH_SIZE) };
+
+  func resetAt(keySize : Nat) {
+    chain := Chain.emptyForTestAt(keySize);
     raw := RawBlocks.newState(0);
     engine := null;
+    log := null;
     costs.clear();
   };
 
@@ -92,16 +119,22 @@ actor SetHarness {
     raw := RawBlocks.newState(height);
   };
 
-  // The snapshot: its root, chunk count, height and block hash (internal).
+  // The snapshot: its root, chunk count, height and block hash (internal);
+  // the undo log's floor at the pin, with block_explorer's window and ring.
   public func pin(root : Blob, count : Nat, height : Nat, hash : Blob) : async () {
     engine := ?BlockEngine.new(UtxoSet.MAINNET, { root; count; height; hash });
+    log := ?UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, height, hash);
   };
 
-  // A header, then a sync, so that a reorg it causes halts the set at once
-  // and set_status agrees with expected_next.
+  // A header, then a sync, as block_explorer's push_header: a reorg it
+  // causes sets the mark at once (or halts the set, below the window), and
+  // set_status agrees with expected_next. Its instructions are recorded:
+  // a push that reorgs rolls back every displaced block's txids in the
+  // message (reorg-depth.ts measures how deep it can go).
   public shared ({ caller }) func push_header(raw_header : Blob) : async Result.Result<Nat, Text> {
     let r = chain.pushUnchecked(sha, raw_header, Time.now() / 1_000_000_000, caller).mapOk(func(ok) = ok.height);
-    raw.syncSet(chain, engine);
+    raw.syncSet(chain, live());
+    costs.add({ method = "push_header"; instructions = now(); inputs = 0; outputs = 0; bytes = raw_header.size(); coins = 0 });
     r;
   };
 
@@ -133,7 +166,7 @@ actor SetHarness {
     wtxids : [Blob],
     proof : [Blob],
   ) : async Result.Result<RawBlocks.WtxidOk, Text> {
-    raw.pushWtxidsSet(chain, sha, block_hash_internal, start, wtxids, proof, true, engine);
+    raw.pushWtxidsSet(chain, sha, block_hash_internal, start, wtxids, proof, true, live());
   };
 
   // The applied inputs and outputs of a call, from the engine's counters.
@@ -153,25 +186,25 @@ actor SetHarness {
       case (#tail t) t.bytes.size();
       case (#middle m) m.bytes.size();
     };
-    record("push_raw", bytes, func() { r := raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, engine, budget) });
+    record("push_raw", bytes, func() { r := raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, live(), budget) });
     r;
   };
 
   public func continue_raw() : async Result.Result<RawBlocks.RawOk, Text> {
     var r : Result.Result<RawBlocks.RawOk, Text> = #err("");
-    record("continue_raw", 0, func() { r := raw.continueRaw(chain, sha, theEngine(), budget) });
+    record("continue_raw", 0, func() { r := raw.continueRaw(chain, sha, theLive(), budget) });
     r;
   };
 
-  public query func expected_next() : async RawBlocks.Expected = raw.expectedSet(chain, engine);
+  public query func expected_next() : async RawBlocks.Expected = raw.expectedSet(chain, live());
 
   public query func status() : async RawBlocks.Status = raw.status(chain);
 
   // A replayed block's record: its fee fields above all.
   public query func record_at(height : Nat) : async ?RawBlocks.Record = raw.recordAt(height);
 
-  public query func set_status() : async ?BlockEngine.Status = switch engine {
-    case (?e) ?e.status();
+  public query func set_status() : async ?BlockEngine.Status = switch (live()) {
+    case (?en) ?BlockEngine.status(en);
     case null null;
   };
 
@@ -244,6 +277,7 @@ actor SetHarness {
       #push_wtxids : () -> (Blob, RawBlocks.WtxidStart, [Blob], [Blob]);
       #record_at : () -> Nat;
       #reset : () -> ();
+      #reset_any_work : () -> ();
       #seed_txids : () -> [(Blob, Nat32)];
       #set_stats : () -> ();
       #set_status : () -> ();
@@ -255,13 +289,16 @@ actor SetHarness {
     switch msg {
       case (#push_wtxids fetch) {
         let (hash, start, wtxids, proof) = fetch();
-        isOk(raw.pushWtxidsSet(chain, sha, hash, start, wtxids, proof, false, engine));
+        isOk(raw.pushWtxidsSet(chain, sha, hash, start, wtxids, proof, false, live()));
       };
       case (#push_raw fetch) {
         let (hash, pos, entries) = fetch();
-        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, engine, func() = true));
+        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, live(), func() = true));
       };
-      case (#continue_raw _) raw.expectedSet(chain, engine).raw == #continue_;
+      case (#continue_raw _) switch (raw.expectedSet(chain, live()).raw) {
+        case (#continue_ or #undo _) true;
+        case _ false;
+      };
       case (#load_chunk _) true;
       case _ true;
     };

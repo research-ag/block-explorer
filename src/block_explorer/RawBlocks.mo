@@ -586,7 +586,7 @@ module {
         if (e.halted == null) {
           // The mark: set when the newest log first isn't canonical, and
           // kept until its block is undone to its start.
-          if (log.undoing == null) switch (UndoLog.newest(log)) {
+          if (log.undoing == null) switch (log.newest()) {
             case (?l) if (not isCanonical(chain, l.hash)) log.undoing := ?l.hash;
             case null {};
           };
@@ -685,7 +685,7 @@ module {
         if (e.halted != null) return #halted;
         if (e.loading()) return #loading { chunk = e.loaded; count = e.pin.count };
         switch (log.undoing) { case (?h) return #undo { hash = h }; case null {} };
-        if (UndoLog.pendingFrees(log) > 0) return #continue_;
+        if (log.pendingFrees() > 0) return #continue_;
       };
       case null {};
     };
@@ -1125,7 +1125,7 @@ module {
         // What the engine applied of the block (earlier calls) is undone
         // from its log: the mark. A block not begun has nothing to undo.
         switch engine {
-          case (?en) switch (UndoLog.newest(en.log)) {
+          case (?en) switch (en.log.newest()) {
             case (?l) if (l.hash == hash) en.log.undoing := ?hash;
             case null {};
           };
@@ -1191,24 +1191,24 @@ module {
       en.log.undoing := ?p.hash;
       ?("block " # p.height.toText() # " failed a check: " # why);
     };
-    let b = BlockEngine.beginBlock(en, p.hash, p.height, p.firstTx, p.txCount);
+    let b = en.beginBlock(p.hash, p.height, p.firstTx, p.txCount);
     while (b.applied < p.entry.complete) {
       let i = b.applied;
       let at = p.entry.start + p.entry.offsets[i].toNat64();
       let size = (p.entry.offsets[i + 1] - p.entry.offsets[i]).toNat();
       // Up to the end of the outputs, which a head holds.
       let bytes = ringRead(self, at, Nat.min(size, PIECE));
-      switch (BlockEngine.applyTx(en, chain, d, b, bytes, size, budget)) {
+      switch (en.applyTx(chain, d, b, bytes, size, budget)) {
         case (#done) {};
         case (#paused) return null;
         case (#failed why) return fail(why);
       };
     };
     if (b.applied == p.txCount) {
-      switch (BlockEngine.finishBlock(en, b)) {
+      switch (en.finishBlock(b)) {
         case (#ok fees) {
           complete(self, p, ?fees);
-          ignore BlockEngine.freeStep(en, budget);
+          ignore en.freeStep(budget);
         };
         case (#err why) return fail(why);
       };
@@ -1224,7 +1224,7 @@ module {
     switch (self.newest) {
       case (?(h, height)) if (h == l.hash and height == l.height) {
         let below = height - 1 : Nat;
-        let hash = switch (UndoLog.hashAt(log, below)) {
+        let hash = switch (log.hashAt(below)) {
           case (?x) x;
           case null Runtime.trap("RawBlocks: no hash below an undone block");
         };
@@ -1252,7 +1252,7 @@ module {
     };
     // Undo, block by block, while the rule marks one.
     label undo while (en.log.undoing != null) {
-      switch (BlockEngine.undoStep(en, budget)) {
+      switch (en.undoStep(budget)) {
         case (#paused) break undo;
         case (#done l) {
           undone(self, en.log, l);
@@ -1262,7 +1262,7 @@ module {
       };
     };
     var failed : ?Text = null;
-    if (en.log.undoing == null and BlockEngine.freeStep(en, budget)) {
+    if (en.log.undoing == null and en.freeStep(budget)) {
       switch (self.progress) {
         case (?p) if (self.invalid == null and pending(p, ?en)) failed := applyPending(self, chain, d, en, p, budget);
         case null {};

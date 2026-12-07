@@ -275,7 +275,7 @@ module {
       var coinbaseOut = 0;
       rates = List.empty<Nat32>();
     };
-    ignore UndoLog.open(self.log, hash, height, txCount);
+    ignore self.log.open(hash, height, txCount);
     self.state.block := ?b;
     b;
   };
@@ -293,7 +293,7 @@ module {
 
   // The log of block `b`, the newest.
   func logOf(self : Engine, b : Block) : UndoLog.BlockLog {
-    switch (UndoLog.newest(self.log)) {
+    switch (self.log.newest()) {
       case (?l) if (l.hash == b.hash) return l;
       case null {};
     };
@@ -317,7 +317,7 @@ module {
     var c = switch (b.cursor) {
       case (?c) c;
       case null {
-        UndoLog.beginTx(log, l, b.applied);
+        log.beginTx(l, b.applied);
         ({ input = 0; output = 0; inSum = 0; outSum = 0 } : Cursor);
       };
     };
@@ -331,9 +331,9 @@ module {
         let ?spent = st.set.spendLate(pf, vout) else {
           return #failed("transaction " # b.applied.toText() # ", input " # c.input.toText() # ": the outpoint isn't in the set");
         };
-        UndoLog.append(log, l, #removed { key = spent.key; amount = spent.amount; address = spent.addressKey; other = spent.other; prev = spent.prev; next = spent.next; oldest = spent.oldest });
+        log.append(l, #removed { key = spent.key; amount = spent.amount; address = spent.addressKey; other = spent.other; prev = spent.prev; next = spent.next; oldest = spent.oldest });
         if (spent.deleted) {
-          UndoLog.append(log, l, #deleted { key = spent.addressKey; other = spent.other; typ = spent.typ; payload = spent.payload });
+          log.append(l, #deleted { key = spent.addressKey; other = spent.other; typ = spent.typ; payload = spent.payload });
           switch (UtxoSet.longScript(spent.typ, spent.payload)) {
             case (?(p, n)) l.frees.add(UndoLog.packFree(p, n));
             case null {};
@@ -348,8 +348,8 @@ module {
       let (amount, script) = io.outputs[c.output];
       switch (st.set.add(d, f, c.output, amount, script)) {
         case (#added found) {
-          if (found.created) for (q in found.passed.values()) if (not q.probed) UndoLog.append(log, l, #probed { key = q.key; other = q.other });
-          UndoLog.append(log, l, #added { key = UtxoSet.keyOf(f, c.output) });
+          if (found.created) for (q in found.passed.values()) if (not q.probed) log.append(l, #probed { key = q.key; other = q.other });
+          log.append(l, #added { key = UtxoSet.keyOf(f, c.output) });
         };
         case (#unspendable) {};
       };
@@ -382,7 +382,7 @@ module {
     if (b.coinbaseOut > max) return #err("the coinbase pays " # b.coinbaseOut.toText() # ", more than the subsidy and fees, " # max.toText());
     self.state.block := null;
     self.state.blocks += 1;
-    UndoLog.trim(self.log);
+    self.log.trim();
     #ok { fees = b.fees; rates = percentiles(b.rates.toArray()) };
   };
 
@@ -413,21 +413,24 @@ module {
   // popped, and a block in progress is dropped. The caller clears the mark.
   public func undoStep(self : Engine, budget : () -> Bool) : UndoStep {
     let log = self.log;
-    let l = switch (UndoLog.newest(log)) {
+    let l = switch (log.newest()) {
       case (?l) l;
       case null Runtime.trap("BlockEngine: an undo without a log");
     };
     if (log.undoing != ?l.hash) Runtime.trap("BlockEngine: the mark isn't on the newest log");
+    // The transaction of the last record: the end only moves down, so the
+    // search goes on from where the last one stopped (not from `begun`
+    // each time, which is quadratic in the block's transactions).
+    var t = l.begun;
     while (l.end > l.start) {
       // The transaction of the last record, and its records' groups.
-      var t = l.begun;
       while (t > 1 and l.start + l.txStarts[t - 1 : Nat].toNat64() >= l.end) t -= 1;
       let from = l.start + l.txStarts[t - 1 : Nat].toNat64();
       let groups = List.empty<Nat64>();
       var pos = from;
       var prev : ?Nat8 = null;
       while (pos < l.end) {
-        let (kind, n) = UndoLog.peek(log, pos);
+        let (kind, n) = log.peek(pos);
         if (UndoLog.startsGroup(kind, prev)) groups.add(pos);
         prev := ?kind;
         pos += n.toNat64();
@@ -441,7 +444,7 @@ module {
         let records = List.empty<UndoLog.Record>();
         var at = gs;
         while (at < l.end) {
-          let (r, n) = UndoLog.read(log, at);
+          let (r, n) = log.read(at);
           records.add(r);
           at += n.toNat64();
         };
@@ -450,7 +453,7 @@ module {
         log.head := gs;
       };
     };
-    let popped = UndoLog.pop(log);
+    let popped = log.pop();
     switch (self.state.block) {
       case (?b) if (b.hash == popped.hash) self.state.block := null;
       case null {};
@@ -462,9 +465,9 @@ module {
   // Free pending long scripts of logs that left the window, while
   // `budget()` allows. Whether none is left.
   public func freeStep(self : Engine, budget : () -> Bool) : Bool {
-    while (UndoLog.pendingFrees(self.log) > 0) {
+    while (self.log.pendingFrees() > 0) {
       if (not budget()) return false;
-      switch (UndoLog.nextFree(self.log)) {
+      switch (self.log.nextFree()) {
         case (?(p, n)) self.state.set.free(p, n);
         case null {};
       };
@@ -571,7 +574,7 @@ module {
     {
     pin = self.pin;
     lag = self.lag;
-    log = UndoLog.status(engine.log);
+    log = engine.log.status();
     loading = if (loading(self)) ?{ next = self.loaded; count = self.pin.count } else null;
     loaded_coins = self.loadedCoins;
     halted = self.halted;

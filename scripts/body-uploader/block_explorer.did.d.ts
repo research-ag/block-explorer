@@ -141,6 +141,7 @@ export type RawNext = {
   } |
   { 'loading' : { 'chunk' : bigint, 'count' : bigint } } |
   { 'continue' : null } |
+  { 'undo' : { 'hash' : Uint8Array | number[] } } |
   { 'invalidBlock' : { 'hash' : Uint8Array | number[] } } |
   { 'halted' : null } |
   {
@@ -236,6 +237,7 @@ export interface Status {
 }
 export interface Status__1 {
   'lag' : bigint,
+  'log' : Status__2,
   'pin' : Pin,
   'set' : Stats,
   'loading' : [] | [{ 'next' : bigint, 'count' : bigint }],
@@ -254,6 +256,15 @@ export interface Status__1 {
   'inputs_applied' : bigint,
   'blocks_applied' : bigint,
   'loaded_coins' : bigint,
+}
+export interface Status__2 {
+  'floor' : bigint,
+  'window_bytes' : bigint,
+  'window' : bigint,
+  'blocks_undone' : bigint,
+  'blocks_dropped' : bigint,
+  'pending_frees' : bigint,
+  'undoing' : [] | [Uint8Array | number[]],
 }
 export interface TxLocation {
   'canonical_height' : [] | [bigint],
