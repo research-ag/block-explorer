@@ -174,8 +174,9 @@ codes and error texts as its electrs backend):
 - `GET /api/tx/:txid` — Esplora's transaction JSON (`vin`, `vout` with
   disassembly, script types and addresses, `size`, `weight`, `fee`,
   `status`), byte for byte, for a canonical block's coinbase whenever
-  `/hex` serves it. Other transactions are 404: their inputs' spent
-  outputs (`prevout`) and fee need the UTXO set.
+  `/hex` serves it and the JSON fits in a reply (3 MiB; a 404 that says
+  so otherwise). Other transactions are 404: their inputs' spent outputs
+  (`prevout`) and fee need the UTXO set.
 
 A block whose body isn't completely indexed (above the body tip, or mid
 chunked upload) has no txids yet, and its txids count as unconfirmed.

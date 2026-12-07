@@ -57,7 +57,9 @@
 // `size` and `weight` come from the per-block record too.
 //
 // Transactions: `/tx/:txid` is Esplora's transaction JSON (esplora's
-// Json.tx) for a canonical block's coinbase, whenever `/hex` serves it.
+// Json.tx) for a canonical block's coinbase, whenever `/hex` serves it
+// and the JSON fits in a reply (see MAX_BODY below: else a 404 that says
+// so, as for `/hex`).
 // Other transactions are 404: electrs writes each input's spent output
 // (`prevout`) and the fee, which need the UTXO set.
 //
