@@ -33,7 +33,7 @@ enumeration = "0.3.1"
 # merkleblocks). Not on mops yet: pinned to a commit of its main branch.
 # mops does not install a GitHub dependency's own dependencies; its core
 # and sha2 are the ones above.
-bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@a7ce24b7e3c339f4da4fdede04c3cda21e38e145"
+bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@15869931b26146eab6c8464331e791b6921c218e"
 esplora = "./packages/esplora"
 heaviest-chain = "./packages/heaviest-chain"
 

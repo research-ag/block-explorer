@@ -196,7 +196,7 @@ do {
   measure("mediantimeOf(tip) [lastNTimestamps 11]", 1000, func(_) { ignore c.mediantimeOf(c.tipBlock()) });
   measure("byHashInternal(known)", 1000, func(_) { ignore c.byHashInternal(hash0) });
   measure("validateAgainst      ", 1000, func(_) {
-    ignore Header.validateAgainst(raws[1], Header.bitsOf(raws[1]), parsed0.prev_hash, 0, NOW);
+    ignore Header.validateAgainst(raws[1], 2, Header.bitsOf(raws[1]), parsed0.prev_hash, 0, NOW); // height 2 above the test root
   });
 };
 
