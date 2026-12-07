@@ -309,7 +309,7 @@ async function main() {
   await h.pin(rootHash, BigInt(index.count), BigInt(height), root.hash);
   const e0 = await h.expected_next();
   check("loading" in e0.raw && e0.raw.loading.chunk === 0n, `expected_next: loading, chunk 0 (${show(e0.raw)})`);
-  const b1 = blocks.get(height + 1)!;
+  const b1 = blocks.get(height + 1) ?? root; // a load-only run: the root block itself
   check(await rejected(() => h.push_raw(b1.hash, 0n, [{ whole: b1.txs[0].raw }])), "a raw chunk is rejected while the snapshot loads");
   // Index 1 first, with a chunk and proof that encode even for a snapshot of
   // one chunk.
