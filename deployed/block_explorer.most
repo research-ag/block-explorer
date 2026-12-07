@@ -8,8 +8,8 @@ type BodyChunks__525190424 =
   {coinbase : Blob; firstTxIndex : Nat; hash : Blob; height : Nat};
 type BufEntry__315061345 =
   {var complete : Nat; offsets : [var Nat32]; start : Nat64};
-type Data__1061330525<K, V> =
-  {var count : Nat__565224867; kvs : [var ?(K, V)]};
+type Data__788600287<K, V> =
+  {var count : Nat__402453670; kvs : [var ?(K, V)]};
 type Enumeration__286404848 = StableTrie__1059179783;
 type Fill__614425832 = {#copy; #skip; #zeros : {depth : Nat; table : [Blob]}};
 type ForkBlock__550065393 =
@@ -29,11 +29,11 @@ type ForkBlock__550065393 =
 type ForkBody__1064556805 =
   {coinbase : ?Blob; firstTxIndex : Nat; txids : [Blob]};
 type ForkStore__323451345<B> =
-  {byHeight : Map__175655829<Nat, [Blob]>; byId : Map__175655829<Blob, B>};
+  {byHeight : Map__708614415<Nat, [Blob]>; byId : Map__708614415<Blob, B>};
 type Hasher__476769472 = State__615330200;
-type Internal__1060388275<K, V> =
-  {children : [var ?Node__1010487028<K, V>]; data : Data__1061330525<K, V>};
-type Leaf__8515789<K, V> = {data : Data__1061330525<K, V>};
+type Internal__490304972<K, V> =
+  {children : [var ?Node__431649168<K, V>]; data : Data__788600287<K, V>};
+type Leaf__980843946<K, V> = {data : Data__788600287<K, V>};
 type LinkedList__818741339 =
   {
     var count : Nat;
@@ -43,21 +43,21 @@ type LinkedList__818741339 =
     offset_base : Nat64;
     pointer_size : Nat
   };
-type List__837846721<T> = List__931548990<T>;
-type List__931548990<T> =
+type List__150337535<T> =
   {
-    var blockIndex : Nat__565224867;
+    var blockIndex : Nat__402453670;
     var blocks : [var [var ?T]];
-    var elementIndex : Nat__565224867
+    var elementIndex : Nat__402453670
   };
-type Map__175655829<K, V> = Map__975833162<K, V>;
-type Map__925935234<K, V> =
-  {var root : Node__1010487028<K, V>; var size : Nat__565224867};
-type Map__975833162<K, V> = Map__925935234<K, V>;
-type Nat__565224867 = Nat__920180692;
+type List__971900258<T> = List__150337535<T>;
+type Map__708614415<K, V> = Map__971250969<K, V>;
+type Map__89396485<K, V> =
+  {var root : Node__431649168<K, V>; var size : Nat__402453670};
+type Map__971250969<K, V> = Map__89396485<K, V>;
+type Nat__402453670 = Nat__920180692;
 type Nat__920180692 = Nat;
-type Node__1010487028<K, V> =
-  {#internal : Internal__1060388275<K, V>; #leaf : Leaf__8515789<K, V>};
+type Node__431649168<K, V> =
+  {#internal : Internal__490304972<K, V>; #leaf : Leaf__980843946<K, V>};
 type Progress__583268544 =
   {
     var big : ?Big__597455761;
@@ -76,7 +76,7 @@ type Progress__583268544 =
     w : Blob
   };
 type Region__387902757 = Region;
-type Region__626854913 = Region__387902757;
+type Region__649326705 = Region__387902757;
 type Reject__205435406 =
   {
     #emptyChunk;
@@ -112,7 +112,7 @@ type StableTrie__775205806 =
     var leaf_count : Nat64;
     leaf_size : Nat64;
     var leaves_freeSpace : Nat64;
-    var leaves_region : Region__626854913;
+    var leaves_region : Region__649326705;
     loadMask : Nat64;
     max_address : Nat64;
     max_chain_depth : Nat64;
@@ -120,7 +120,7 @@ type StableTrie__775205806 =
     node_size : Nat64;
     node_size_ : Nat;
     var nodes_freeSpace : Nat64;
-    var nodes_region : Region__626854913;
+    var nodes_region : Region__649326705;
     offset_base : Nat64;
     padding : Nat64;
     pointer_size : Nat;
@@ -135,7 +135,7 @@ type StableTrie__775205806 =
   };
 type State__524092873 = {#done; #failed : Reject__205435406; #idle; #running};
 type State__615330200 = [var Nat32];
-type Store__98599885 = Region__626854913;
+type Store__98599885 = Region__649326705;
 type Tree__733901686 =
   {
     var count : Nat64;
@@ -147,9 +147,9 @@ type Tree__772734212 = ?(Tree__772734212, Nat32, Tree__772734212);
 type Uploaders__952700464 =
   {
     var anonymousCount : Nat;
-    blocks : List__837846721<List__837846721<Blob>>;
+    blocks : List__971900258<List__971900258<Blob>>;
     enum : BlobEnum__494823798;
-    ofHash : Map__175655829<Blob, Nat>
+    ofHash : Map__708614415<Blob, Nat>
   };
 type Verifier__864857947 =
   {
@@ -165,7 +165,7 @@ type Wtxids__163923539 =
     reserved : Blob;
     txCount : Nat;
     w : Blob;
-    wtxids : List__837846721<Blob>
+    wtxids : List__971900258<Blob>
   };
 actor {
   stable chain :
@@ -180,7 +180,7 @@ actor {
       headerTrie : Enumeration__286404848;
       var initialized : Bool;
       var recentTimes : [Nat32];
-      reorgLog : List__837846721<ReorgEvent__808211227>;
+      reorgLog : List__971900258<ReorgEvent__808211227>;
       var tipWork : Nat;
       txTrie : Enumeration__286404848;
       uploaders : Uploaders__952700464;
@@ -188,19 +188,19 @@ actor {
     };
   stable raw :
     {
-      entries : Map__175655829<Blob, BufEntry__315061345>;
+      entries : Map__708614415<Blob, BufEntry__315061345>;
       var halted : Bool;
       var head : Nat64;
       var invalid : ?Blob;
       var newest : ?(Blob, Nat);
       var progress : ?Progress__583268544;
       var recordCount : Nat;
-      records : Region__626854913;
-      ring : Region__626854913;
+      records : Region__649326705;
+      ring : Region__649326705;
       ringBytes : Nat64;
       startHeight : Nat;
       verifier : Verifier__864857947;
       var w2 : ?Blob;
-      wtxids : Map__175655829<Blob, Wtxids__163923539>
+      wtxids : Map__708614415<Blob, Wtxids__163923539>
     }
 };

@@ -6,21 +6,29 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `44ead7b044ba8a2e9914860adc15336f8628bb3d` (`44ead7b`, `main`, squash of PR #35) |
-| date | 2026-12-07, 13:35 UTC |
-| canister upgraded | block_explorer only (stopped 13:35:53, started 13:36:00); header_fetcher and frontend unchanged |
-| module hash | `0xa9ec463abda8236f57e2bea76f6359f4c1e07854f202dce10e14140a21feab4c` |
-| moc | 2.2.4 (core 2.7.0, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `1586993`, esplora `coinbase-tx-json@f2a0746`) |
+| commit | `37467ac030f4dc7df844599dd07bb2649a75e26c` (`37467ac`, `main`, squash of PR #39; the canister change is #37, `24afea5`; #39 changed only `scripts/`) |
+| date | 2026-12-07, 14:53 UTC |
+| canister upgraded | block_explorer only (stopped 14:53:40, started 14:53:46); header_fetcher and frontend unchanged |
+| module hash | `0xe47f1d5dc9b10b5b7d758f7ac9775cdab55f2c6349f9251148943098b200a447` |
+| moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `1586993`, esplora `coinbase-tx-json@f2a0746`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
 | snapshot before the upgrade | none taken, and none exists: the earlier ones (the newest `00000000000000020000000000c0c6a50101`, 65.4 GiB, 09:10:10 UTC, before the step 1b deploy `eaffb5a`) were deleted on 2026-12-07 |
 
-> Stable layout **unchanged** from the previous deploy (`779ae02`, module
-> hash `0xfbe613f8…9ceb`): `block_explorer.most` is identical, and no
-> migration ran. #34 moved `packages/esplora` to research-ag/esplora, and
-> the tip's `/block/:hash/status` now has `"next_best":null`, as
+> Stable layout **unchanged** from the previous deploy (`44ead7b`, module
+> hash `0xa9ec463a…ab4c`); no migration ran. #37 moved to moc 2.2.5 and
+> core 2.7.2. `block_explorer.most` is this build's: it differs from the
+> previous one only in the hashed suffixes of core's type names (`Map`,
+> `List`, `Nat`, `Region`, the trie's `Node`); with them stripped, the two
+> list the same lines. moc's `--stable-compatible` check passes. Of 158 Esplora
+> answers fetched before and after the upgrade, none changed.
+>
+> Before that, `44ead7b`'s stable layout was **unchanged** from the deploy
+> before it (`779ae02`, module hash `0xfbe613f8…9ceb`):
+> `block_explorer.most` is identical, and no migration ran. #34 moved
+> `packages/esplora` to research-ag/esplora, and the tip's `/block/:hash/status` now has `"next_best":null`, as
 > Blockstream's does. #35 adds `GET /api/tx/:txid` for coinbases (the
 > writer is esplora's `Json.tx`, research-ag/esplora#2, pinned by branch
 > commit); other transactions answer 404. Of 158 Esplora answers fetched
