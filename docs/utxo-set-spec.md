@@ -313,7 +313,7 @@ canonical blocks made:
 |---|---|---|
 | Added | 1 + 6 B | Flags; the key of an output the block added |
 | Removed | 1 + 36 B | Flags; the entry's key (6) and amount (6), its address's key (12), and the keys of its previous and next UTXO (6 + 6) |
-| Address deleted | 1 + 45 B | Flags; the record's key (12), type (1) and payload (32) |
+| Address deleted | 1 + 33 or 1 + 45 B | Flags; the record's key (12), type (1) and payload (20 in the first address map, 32 in the other) |
 | Probed | 1 + 12 B | Flags; the key of a record whose probed flag an insert set |
 
 - **Flags:**
@@ -323,6 +323,10 @@ canonical blocks made:
     byte);
   - a large amount (the amount is then 8 bytes);
   - whether the entry was its address's oldest.
+
+  As built (1e): the kind is bits 0–1; then the address map (bit 2), a
+  7-byte key for the entry and for each neighbor (bits 3–5), the 8-byte
+  amount (bit 6, for 2^47 or more) and `oldest` (bit 7).
 
   An address's only UTXO has itself as both neighbors.
 - **Keys, not leaf indexes:** a re-inserted entry or a re-created record
@@ -369,6 +373,7 @@ canonical blocks made:
 - **Size:**
   - **Per block:** about 7,500 Added, 8,000 Removed and 3,700
     Address-deleted records (measured, Appendix A), about 0.52 MB.
+    Step 1e's run measured 0.49 MB a block on six mainnet blocks.
     Probed records need a deliberate collision and don't count.
   - **For 100 blocks:** about 52 MB.
   - **Worst case:** a block's non-witness part is at most 1 MB, so it has
@@ -380,6 +385,14 @@ canonical blocks made:
   64 KiB `[var Nat8]`), or all logs share a Region used as a ring. About
   19K records per block, 1.9M for the window, would otherwise make the
   incremental GC's work grow with the window.
+  - **Built (1e): the ring.** All logs share one Region of 256 MiB
+    (`UndoLog.RING_BYTES`), above 101 worst-case logs of about 2.1 MB.
+    Positions are absolute (bytes written since the ring was made); a
+    position's offset is the position mod the ring's size. Each block's
+    log header is one heap object.
+  - **If the ring would overwrite the oldest log,** that log leaves the
+    window early, as a drop (below). With 256 MiB it takes more than 100
+    blocks near the worst case in a row.
 - **Per-block header of a log:**
   - the block's hash (see "Reorgs" below);
   - each transaction's start offset in the log, so the Removed record of
@@ -410,6 +423,13 @@ canonical blocks made:
       bring no bytes"). Normally there are few frees and none are left.
 
     Header pushes never drop logs.
+  - **As built (1e):** the log keeps `floor` and its block's hash
+    (`floorHash`), the logs at `floor` + 1 to `floor` + `count` by height,
+    and a queue of the frees of dropped logs with a cursor into it. The
+    block in progress has a log too, the newest. When a block completes,
+    the logs beyond 100 are dropped, so with a block in progress there
+    are 101. A `continue_raw()` that completes a block does frees after
+    it, as `push_raw` does.
 - **Per-block counters** (fees, sizes) are stored per block and are simply
   dropped on undo.
 - **Spent outputs of recent transactions.** `/tx/:txid` and
@@ -461,6 +481,11 @@ canonical blocks made:
       when it first finds the newest applied block not canonical, before
       it changes anything else. That includes dropping a partly applied
       block's wtxids or cursor.
+      As built (1e), every update that syncs the set sets it, the header
+      pushes included (they sync since 1d, see "Reorgs deeper than the
+      window"), so the mark is stored by the push that makes the reorg;
+      a query computes it on its own copy. The newest log is the newest
+      applied block or the block in progress, whichever is higher.
     - **A marked block is undone to its start,** whatever the chain does
       meanwhile. Then the mark is cleared and the rule is evaluated
       again.
@@ -504,6 +529,14 @@ canonical blocks made:
     fork point below `floor` halts. Not c − 100: after an undo the window
     is shorter, and a second reorg could otherwise pass the check and run
     out of logs.
+    - **As built (1e): by the floor's hash.** Every call that syncs the
+      set (each header push, and every upload call) checks that the
+      canonical block at `floor` is still `floorHash`; if it isn't, or the
+      chain no longer reaches `floor`, the fork point is below `floor`, and
+      the set halts. Same rule, without a `ReorgEvent`, at the cost of
+      one header lookup. `push_headers` syncs after each header that
+      reorgs (since 1d), so a batch that switches A → B → A halts at B
+      when B's fork point is below `floor`.
   - **A reorg too deep for one push** never gets here. The push truncates
     and re-indexes every displaced block in one message, about 1.8B
     instructions each (measured in step 1a). Past about 15–21 full blocks
@@ -1935,7 +1968,8 @@ reads the set.
 - **1b's routes fall behind** for about a day or more, during the load
   (about 16 hours) and the catch-up: the raw upload waits while the set
   loads, and then replays from S.
-- **Without a log,** four interim rules hold until 1e:
+- **Without a log,** four interim rules hold until 1e (1e's upgrade lifts
+  all four; see "Built" under 1e):
   - **The raw upload stays 6 blocks behind the tip.** It accepts a block
     only when 6 headers are above it; until then "expected next" says
     `#waiting` with the reason `#depth`. The raw buffer follows the raw
@@ -2089,6 +2123,113 @@ failed check now undoes its block and flags it (`#invalidBlock`).
   - a reorg below the window, and a second reorg below a window that
     an undo has shortened;
   - a deep reorg with full-size blocks, to find where the push traps.
+
+**Built (2026-12-07), not deployed.**
+- **The code:**
+  - `UndoLog.mo` (new): the records and their flags, the ring, the window
+    with `floor` and its hash, the queue of late frees, the mark, and the
+    log's status.
+  - `BlockEngine.mo`: `Engine` pairs the engine's state with its log, for
+    every call that applies or undoes. A block opens a log
+    (`beginBlock`); each transaction records where its records start, and
+    `applyTx` logs each change as it makes it; a completed block may drop
+    the oldest log (`finishBlock`). `undoStep` undoes the marked block from
+    its log's end, a group at a time (an input's Removed record with its
+    Address deleted record; an output's Probed records with its Added
+    record), and pops the log once it's empty. `freeStep` works off the
+    queue of frees. The lag is 0.
+  - `UtxoSet.mo`: the four inverse operations (`unadd`, `unspend`,
+    `recreate`, `unprobe`), a spend that leaves a deleted record's long
+    script allocated (`spendLate`), `free`, and lookups by key.
+  - `RawBlocks.mo`: `syncSet` with the log (the halt by the floor's hash,
+    and the mark); `#undo` in "expected next"; `continueRaw` undoes, then
+    frees, then applies. An undone block's record is dropped, and the
+    newest stored block becomes the one below it, whose hash the log
+    knows. A failed check sets the mark and the flag: `continue_raw`
+    calls undo the block, and the raw upload then stands before it
+    (`#invalidBlock`) until a reorg replaces it.
+  - `main.mo`: the stable `undoLog`, `live()` (the engine with its log),
+    `RAW_LAG` = 0, the log in `status`, `inspect` accepting
+    `continue_raw` on `#undo` as on `#continue`, and metrics for the log
+    (`set_log_floor`, `set_log_blocks`, `set_log_bytes`, `set_undoing`,
+    `set_pending_frees`, `set_blocks_undone`, `set_blocks_dropped`).
+- **The upgrade (decided in 1e): a new stable var, no migration.**
+  `BlockEngine.State` can't gain a field without a migration, and a
+  migration must not rewrite or walk the set (about 161.6M coins and
+  10.6 GB by then). So the log is a stable var of its own, created by the
+  statement after it on the first start that has an engine and no log:
+  an empty window whose `floor` is the newest applied block, a new
+  Region, an array of 102 slots. The upgrade reads nothing of the set.
+  - **A block applied in part has no log,** so the upgrade traps then,
+    and the IC rolls it back. Before the upgrade the raw uploader stops
+    at a block boundary (`STOP_AT`). A block in progress that has changed
+    nothing is dropped, and begins again with its log.
+  - **The lag ends in code:** `RAW_LAG` = 0, set on every start.
+  - **`moc --stable-compatible`** passes against the deployed `.most`
+    (`c3a9230`, step 1d) and against `deployed/`. The signature only adds
+    `undoLog` and its types.
+- **Candid:** `expected_next`'s `raw` gains `#undo { hash }`, and the
+  set's status gains `log` (`floor`, `window`, `window_bytes`, `undoing`,
+  `pending_frees`, `blocks_undone`, `blocks_dropped`). A reply whose
+  variant carries a tag the decoder doesn't know fails to decode, so 1d's
+  raw uploader would fail on `expected_next` once it says `#undo`; it is
+  replaced before the upgrade. `status`'s new field breaks nothing.
+- **Tests** (`mops test`):
+  - `UndoLog`: records round-trip with every flag; the ring wraps; the
+    floor moves up and a dropped log's frees are queued; a full ring
+    drops the oldest logs early; random runs of the set's changes,
+    logged and undone in reverse, give the set back (1-byte keys, so
+    probing and Probed records occur).
+  - `Reorg`: apply then undo gives the same full dump, and applying again
+    the same dump as applying once, each pause between two groups (keys
+    of 12, 2 and 1 bytes); A → B; A → B → A, switching back in the middle
+    of a block's undo; a reorg during a partly applied transaction; a
+    reorg below the window halts, one at the floor doesn't, also after an
+    undo shortened the window; a block that fails a check is undone, and
+    a reorg that replaces it lets the raw upload go on; late frees,
+    queued, done by the completing call and by `continue_raw`, dropped by
+    an undo; the collision case, across three blocks.
+  - `BlockEngineWorst`: the 100 scripts of 10 KB stay allocated while
+    their block is in the window; the block emptying 24K multisig
+    addresses is undone in 6 calls.
+  - `BlockEngine` and `Snapshot` run through the engine with its log.
+- **End to end** (`set-e2e` with `REORG=d`, on a local replica, with
+  step 1c's staged data: the snapshot at 979,147, blocks 979,148 to
+  979,153). The run applies 979,148, dumps the set, applies the d blocks
+  above it, then pushes a branch of d + 1 headers on 979,148 (the real
+  headers with their nonces changed, no bodies; the harness keys headers
+  by the full hash, so they need no work). `REORG=3` and `REORG=2` pass,
+  35 checks each; the figures are `REORG=3`'s.
+  - **The mark:** the header push that switches the chain sets it:
+    "expected next" says `#undo` of the newest applied block, and a raw
+    chunk is rejected in `inspect`.
+  - **The undo:** 3 `continue_raw` calls undo 979,151 to 979,149 (two
+    stopped by the 1.8B budget), about 1.6B a block. Then the raw upload
+    waits for the competing branch's bodies, the set equals its dump at
+    979,148 coin for coin, the maps' sizes are those at 979,148, and the
+    invariants hold.
+  - **Back:** the real headers up to 979,153 win back, and the replay
+    applies 979,149 to 979,153, three of them a second time. The run then
+    ends as without a reorg: the fee fields equal the node's, and the set
+    at 979,153 equals the dump's 353,744 coins, with the invariants
+    holding.
+  - **Without a reorg** (no `REORG`, the production header keys): 24
+    checks pass, as in 1c, with every block logged; the six logs hold
+    2,944,546 bytes.
+  - **Costs:** Appendix A, "Calibration, step 1e".
+- **The deep reorg** (`reorg-depth`): N synthetic blocks of 4,000
+  random txids, then N + 1 headers on their parent: the push that
+  displaces them took 0.11B for 2 blocks, 0.32B for 6 and 1.10B for 20,
+  53–55M a block (13–14K a txid), linear in N. That is the trie's own
+  work on the harness's small trie, with no page charges to speak of. On
+  mainnet the page charges dominate: step 1a priced a block at 1.8B on a
+  density-matched trie. A trie of mainnet size doesn't fit a local
+  replica, so where the push traps on mainnet stays step 1a's estimate,
+  about 21 blocks (about 15 with every read charged). Not tested: the trap
+  itself.
+- **The tools:** the raw uploader calls `continue_raw` on `#undo` too, and
+  `STOP_AT` doesn't hold it (it only keeps new blocks out). The bindings
+  and `dist/` are regenerated.
 
 **1f. Routes.** The routes that read the set, with their gating
 (loading, in transition, halted):
@@ -2411,6 +2552,39 @@ production configuration.
   28,415 coins and 1.94 MB, so about 6 rounds of execution and the wait
   after it. The formula's all-charged price, 0.78M, would take 12 rounds.
   See "Throughput" under "One round per call".
+
+### Calibration, step 1e (2026-12-07)
+
+Step 1e's runs of `set-e2e` on step 1c's data (the snapshot of 354,846
+coins at 979,147, blocks 979,148 to 979,153), on a local replica
+(icp-cli 1.9.0, PocketIC 16.1.0; moc 2.2.5, wasm-opt -O3), with the
+set's mainnet roots and the log's window and ring. The undo figures are
+`REORG=3`'s, the rest the run without a reorg.
+
+| Quantity | Modeled | Measured |
+|---|---|---|
+| The log, per block (about 8,400 inputs and 10,900 outputs) | about 0.52 MB | 0.49 MB: 2,944,546 bytes for the six blocks |
+| Applying the six blocks | — | 19.98B in 76 calls, against 18.66B without a log in step 1c: +7% |
+| The largest apply call | at most 1.8B | 343M |
+| Undoing a block | about 1.25 times applying it (150K pages against 120K, Appendix B) | about 1.64B, half of applying it: 4.92B for 979,151 to 979,149, in 3 calls |
+| The header push that displaces 979,149 to 979,151 | — | 221M, with no bodies on the new branch |
+| The header push back, re-indexing 979,149 to 979,152 | — | 126M |
+| A header push, per displaced block of 4,000 txids (`reorg-depth`) | 1.8B (step 1a, priced at mainnet density) | 53–55M on the harness's small trie, linear up to 20 blocks |
+
+- **Undo is cheaper than applying here:** it reads no txid trie (the
+  forward path looks up each input's txid), and parses and hashes
+  nothing. Its extra lookups (neighbors and addresses by key) land on a
+  sparse set's pages, which cost little on a local replica. On mainnet
+  page charges dominate both ways, so Appendix B's page counts are the
+  better guide there: undo about 1.25 times applying. Either way an undo
+  call stops at the budget, between two groups.
+- **A first run took 7.1B a block:** finding the transaction of the log's
+  last record walked down from the block's last transaction each time,
+  quadratic in its transactions. `undoStep` now goes on from where the
+  last search stopped.
+- **The header pushes** are the trie's own work here. Step 1a's 1.8B a
+  block is the mainnet estimate, and with it about 21 displaced blocks
+  a push (see "A reorg too deep for one push").
 
 ## Appendix B: access paths and page counts
 
