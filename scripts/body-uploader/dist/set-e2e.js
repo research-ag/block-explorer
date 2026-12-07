@@ -323,7 +323,10 @@ async function main() {
         throw new Error(`expected_next: ${show(e)}`);
     }
     console.log(`  replayed in ${((Date.now() - t1) / 1000).toFixed(0)} s: ${calls} calls, ${continues} of them continue_raw`);
-    check(hostile && idleContinue, "the replay ran both rejection probes");
+    if (tip > height)
+        check(hostile && idleContinue, "the replay ran both rejection probes");
+    else
+        console.log("  (a load-only run: no blocks above the snapshot to replay)");
     const s1 = (await h.set_status())[0];
     check(s1.halted.length === 0, `not halted (${s1.halted[0] ?? ""})`);
     check(s1.blocks_applied === BigInt(tip - height), `${s1.blocks_applied} blocks applied`);
