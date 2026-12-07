@@ -6,10 +6,10 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `382495f4f3f985e3ccdadc3b04f21d0af36a432d` (`382495f`, `main`, squash of PR #24, on top of #25 and #26) |
-| date | 2026-12-07, 09:58 UTC |
-| canister upgraded | block_explorer (stopped 09:58:20, started 09:58:26); frontend assets synced (state hash `b8844548…7f11`); header_fetcher unchanged |
-| module hash | `0x89e5f9446244a228115abb8fa4be5fa916cd66cb8f2141a7ca25b75bf6b6faef` |
+| commit | `b98d17551e25de9264fbe08e6136409b75ea47e4` (`b98d175`, `main`, squash of PR #29) |
+| date | 2026-12-07, 10:39 UTC |
+| canister upgraded | block_explorer only (stopped 10:39:48, started 10:39:54); header_fetcher and frontend unchanged |
+| module hash | `0xdaaaf4c5c19f56acb5cafc3aa0aac83c286ff24f2a9c22921581fe11197750c2` |
 | moc | 2.2.4 (core 2.7.0, sha2 0.4.0, merkle `74fe77f`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
@@ -17,7 +17,18 @@ every deploy (the git history of this directory is the deploy log).
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
 | snapshot before the upgrade | none taken; the newest is still `00000000000000020000000000c0c6a50101` (65.4 GiB, 09:10:10 UTC, before the step 1b deploy `eaffb5a`) |
 
-> Stable layout **changed** from the previous deploy (`eaffb5a`, module
+> Stable layout **unchanged** from the previous deploy (`382495f`, module
+> hash `0x89e5f944…faef`). No migration ran; `block_explorer.most` differs
+> only in no longer listing that deploy's migration input
+> (`in var cyclesPerCall : Nat`). #29 closed step 1b's reserved-value gap:
+> `RESERVED_SCANNED_TO` went from 979,126 to H₀ = 979,139 (the node scan
+> of 979,127 to 979,139 found 13 zero values), and `RESERVED_SCANNED_HASH`
+> to block 979,139. Of 140 Esplora answers fetched before and after, only
+> the gap coinbases' `/hex` (979,130 and 979,139) changed, from 404 to 200;
+> `/hex` and `/raw` of 979,127, 979,130 and 979,139 match the node's bytes.
+>
+> Before that, `382495f`'s stable layout **changed** from the deploy before
+> it (`eaffb5a`, module
 > hash `0x9a15e0a1…0b7c`): the stable `cyclesPerCall` was dropped, with
 > `import_next` (#25: block_explorer makes no outgoing calls). A one-off
 > migration (`Migration.mo`, removed since) consumed it; it was still the
@@ -41,9 +52,9 @@ every deploy (the git history of this directory is the deploy log).
 >
 > After the upgrade the raw uploader (`~/raw-uploader/raw-uploader.sh` on
 > the DAppNode) was started; block 979,140 was the first uploaded.
-> Committed coinbases from 979,127 to 979,139 answer 404 until the
-> reserved-value scan is extended to H₀ (`Coinbases.RESERVED_SCANNED_TO`,
-> step 1b's gap rule).
+> Committed coinbases from 979,127 to 979,139 answered 404 until the
+> reserved-value scan was extended to H₀ (`Coinbases.RESERVED_SCANNED_TO`,
+> step 1b's gap rule; closed by `b98d175`).
 >
 > Before that, `e1f9ed4`'s stable layout **changed** from the deploy before
 > it (`81e630b`, module hash `0x94af1ad5…1811`). A migration ran
