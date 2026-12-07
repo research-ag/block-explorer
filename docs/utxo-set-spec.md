@@ -1695,9 +1695,19 @@ exists yet.
     when called directly.
   - **Reorgs:** A → B and A → B → A, with a block partly uploaded.
 - **Routes:** `/tx/:txid/hex` and `/raw`, and `/block/:hash/raw`, for the
-  last 100 blocks; coinbase `/hex` and `/raw` for every block; `size` and
-  `weight` in `/block/:hash` for blocks above H₀; a first `status`, with
-  the newest stored block, the block in progress and its cursor.
+  last 100 blocks; coinbase `/hex` and `/raw` for every block above H₀ and
+  for every coinbase without a commitment; `size` and `weight` in
+  `/block/:hash` for blocks above H₀; a first `status`, with the newest
+  stored block, the block in progress and its cursor.
+- **Not yet: committed coinbases at or below H₀.** They have no per-block
+  record, so their `/hex` and `/raw` answer 404 until the reserved values
+  of "Coinbases at or below the start height" are in the code. That comes
+  right after this step's deploy, because the deploy pins H₀ and the scan
+  has to reach it:
+  - extract the exact list of the 36 P2Pool heights;
+  - extend the scan from 977,357 up to H₀;
+  - put the heights in the code as a constant, and serve those
+    coinbases with that reserved value or zero.
 
 **1c. The set, offline.** Nothing is deployed. Everything is built and
 tested with `mops test` and on PocketIC:
