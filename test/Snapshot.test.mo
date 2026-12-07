@@ -140,22 +140,37 @@ func firstErr(w : W.World, pin : Snapshot.Pin, chunks : [Blob]) : Text {
   Runtime.trap("every chunk loads");
 };
 
-// Blocks 1 to `blocks` in the chain only (headers and txids, not applied),
-// spending at random: the model is the set at the tip.
-func history(w : W.World, rng : M.Rng, pool : [Blob], blocks : Nat) {
+// The next `blocks` blocks in the chain only (headers and txids, not
+// applied), spending at random: the model is the set at the tip. Each block
+// with its fees.
+func historyBlocks(w : W.World, rng : M.Rng, pool : [Blob], blocks : Nat) : [(B.Blk, Nat)] {
+  let out = List.empty<(B.Blk, Nat)>();
   for (_ in Nat.range(0, blocks)) {
     let txs = List.empty<W.Paid>();
     var k = 0;
+    var fees = 0;
     while (k < 4 and w.wallet.size() > 0) {
       let c = w.take(rng.below(w.wallet.size()));
       let n = 1 + rng.below(5);
       let outs = Array.tabulate<B.Out>(n, func(i) = (c.amount / (n + 1), pool[rng.below(pool.size())]));
-      txs.add(w.pay([c], outs, null, k));
+      let t = w.pay([c], outs, null, k);
+      fees += t.2;
+      txs.add(t);
       k += 1;
     };
     // Spend outputs of the block's own transactions in later blocks only.
-    ignore w.blockOf(txs.toArray(), pool[rng.below(pool.size())], false);
+    out.add((w.blockOf(txs.toArray(), pool[rng.below(pool.size())], false), fees));
   };
+  out.toArray();
+};
+
+func history(w : W.World, rng : M.Rng, pool : [Blob], blocks : Nat) = ignore historyBlocks(w, rng, pool, blocks);
+
+// Block `b` through the raw upload alone, as in step 1b (no set).
+func pushPlain(w : W.World, b : B.Blk) {
+  let entries = b.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
+  ignore B.get(w.raw.pushRaw(w.chain, D, b.hash, 0, entries, false));
+  ignore B.get(w.raw.pushRaw(w.chain, D, b.hash, 0, entries, true));
 };
 
 // Blocks applied on the loaded set, spending at random.
@@ -430,6 +445,76 @@ suite(
         let b = B.mkBlock(D, w.tip, w.height, [(1, p2wpkh(1))], [], false);
         B.addHeader(D, w.chain, b);
         assert firstErr(w, { pin with height = w.height; hash = b.hash }, good) == "the txid upload hasn't reached the snapshot's height";
+      },
+    );
+  },
+);
+
+suite(
+  "snapshot: step 1d's upgrade",
+  func() {
+    test(
+      "the raw upload restarts at S, the load, and the catch-up with fees, 'lag' blocks deep",
+      func() {
+        let rng = M.Rng(11);
+        let pool = M.scriptPool(2);
+        let w = W.World(12, 0);
+        let below = historyBlocks(w, rng, pool, 6);
+        // The snapshot at S = 6, made before the blocks above it.
+        let chunks = chunksOf(w, 3, func(g) = g);
+        let pin = pinOf(w, chunks);
+        assert pin.height == 6;
+        let above = historyBlocks(w, rng, pool, 4); // 7 to 10
+
+        // As deployed in step 1b: the raw upload from H0 = 2 to the tip,
+        // records without fee fields.
+        w.raw := RawBlocks.newState(2);
+        for ((b, _) in below.values()) if (b.height > 2) pushPlain(w, b);
+        for ((b, _) in above.values()) pushPlain(w, b);
+        assert w.raw.newest == ?(w.tip, 10);
+        assert w.record(8).fees == 0;
+        assert w.raw.status(w.chain).records == 8;
+
+        // Rejected, with nothing changed.
+        func errOf(r : Result.Result<(), Text>) : Text = switch r { case (#err e) e; case (#ok) Runtime.trap("accepted") };
+        assert errOf(w.raw.restartAt(w.chain, 1, below[0].0.hash)) == "the height 1 is below the start height 2";
+        assert errOf(w.raw.restartAt(w.chain, 6, B.fill(32, 1))) == "the canonical block at 6 has another hash";
+        assert errOf(w.raw.restartAt(w.chain, 11, B.fill(32, 1))) == "the raw upload is at 10, below 11";
+        assert w.raw.newest == ?(w.tip, 10);
+        assert w.raw.status(w.chain).records == 8;
+
+        // The upgrade: the records above S dropped, those up to S kept.
+        switch (w.raw.restartAt(w.chain, pin.height, pin.hash)) { case (#ok) {}; case (#err e) Runtime.trap(e) };
+        assert w.raw.newest == ?(pin.hash, 6);
+        assert w.raw.status(w.chain).records == 4;
+        assert w.raw.recordAt(7) == null;
+        assert w.record(6).fees == 0;
+        w.engine := BlockEngine.new(UtxoSet.testConfig(12), pin);
+        w.engine.lag := 4;
+
+        loadAll(w, chunks);
+        // Block 7 needs 4 headers above it; the tip, 10, is one short.
+        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #waiting { reason = #depth };
+        let b7 = above[0].0;
+        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.engine, b7.hash, 0, b7.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000))) == "the raw upload is waiting: #depth";
+        let more = historyBlocks(w, rng, pool, 1); // 11
+        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #raw { hash = b7.hash; pos = 0; piece = null };
+        ignore w.upload(b7, 3, 5);
+        w.notHalted();
+        // And block 8 waits for 12.
+        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #waiting { reason = #depth };
+
+        // The rest without a lag; each record has its fees now.
+        w.engine.lag := 0;
+        for ((b, _) in above.values()) if (b.height > 7) ignore w.upload(b, 3, 5);
+        for ((b, _) in more.values()) ignore w.upload(b, 3, 5);
+        w.notHalted();
+        for ((b, fees) in above.values()) assert w.record(b.height).fees == fees;
+        assert w.record(11).fees == more[0].1;
+        assert w.raw.status(w.chain).records == 9;
+        let st = w.engine.status();
+        assert st.lag == 0 and st.pin == pin and st.blocks_applied == 5;
+        w.checkSet();
       },
     );
   },

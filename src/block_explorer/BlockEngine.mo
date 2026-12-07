@@ -111,6 +111,9 @@ module {
     var blocks : Nat; // blocks applied
     var inputs : Nat; // inputs applied (spent), ever
     var outputs : Nat; // outputs applied (stored or not), ever
+    // Step 1d's interim rule, until the undo log (1e): the raw upload takes
+    // a block only when this many headers are above it. 0: no lag (tests).
+    var lag : Nat;
   };
 
   public func new(config : UtxoSet.Config, pin : Snapshot.Pin) : State = {
@@ -124,6 +127,7 @@ module {
     var blocks = 0;
     var inputs = 0;
     var outputs = 0;
+    var lag = 0;
   };
 
   public func loading(self : State) : Bool = self.loaded < self.pin.count;
@@ -382,6 +386,8 @@ module {
   // ---------------------------------------------------------------------
 
   public type Status = {
+    pin : Snapshot.Pin;
+    lag : Nat;
     loading : ?{ next : Nat; count : Nat };
     loaded_coins : Nat;
     halted : ?Text;
@@ -393,6 +399,8 @@ module {
   };
 
   public func status(self : State) : Status = {
+    pin = self.pin;
+    lag = self.lag;
     loading = if (loading(self)) ?{ next = self.loaded; count = self.pin.count } else null;
     loaded_coins = self.loadedCoins;
     halted = self.halted;
