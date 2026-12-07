@@ -1,3 +1,4 @@
+// @testmode wasi
 // Tests for the chunk verifier of push_body_chunk as the explorer sets it up:
 // merkle's Bitcoin.verifier, created idle, one verifier kept across blocks and
 // reset for each, no backup. Valid chunkings verify and complete; a wrong
