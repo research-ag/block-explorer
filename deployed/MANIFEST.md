@@ -6,19 +6,40 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `37467ac030f4dc7df844599dd07bb2649a75e26c` (`37467ac`, `main`, squash of PR #39; the canister change is #37, `24afea5`; #39 changed only `scripts/`) |
-| date | 2026-12-07, 14:53 UTC |
-| canister upgraded | block_explorer only (stopped 14:53:40, started 14:53:46); header_fetcher and frontend unchanged |
-| module hash | `0xe47f1d5dc9b10b5b7d758f7ac9775cdab55f2c6349f9251148943098b200a447` |
-| moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `1586993`, esplora `coinbase-tx-json@f2a0746`) |
+| commit | `a694e1f34bb080dd6c663c831bf6d6a9c7005c26` (`a694e1f`, `main`, squash of PR #38) |
+| date | 2026-12-07, 18:55 UTC |
+| canister upgraded | block_explorer only (stopped 18:55:24, started 18:55:32); header_fetcher and frontend unchanged |
+| module hash | `0x35a4d2ce7893efe5f76e62e91b94f0d11fcd663d6ce787fe499e87bad7fa3a38` |
+| moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `1586993`, esplora `main@a62c7eb`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
 | snapshot before the upgrade | none taken, and none exists: the earlier ones (the newest `00000000000000020000000000c0c6a50101`, 65.4 GiB, 09:10:10 UTC, before the step 1b deploy `eaffb5a`) were deleted on 2026-12-07 |
 
-> Stable layout **unchanged** from the previous deploy (`44ead7b`, module
-> hash `0xa9ec463a…ab4c`); no migration ran. #37 moved to moc 2.2.5 and
+> Stable layout **unchanged** from the previous deploy (`37467ac`, module
+> hash `0xe47f1d5d…a447`); no migration ran. #38 (step 1c) adds the UTXO
+> set's code, but `main.mo` gives RawBlocks no engine, so the canister
+> behaves as in 1b and holds no set state. #41 (esplora pinned to
+> `main@a62c7eb`) built the same wasm as the previous deploy.
+>
+> #38 moved stable-trie from 0.2.0 to `claude/map-leaf-index-572505@f1ddcb0` (0.2.1:
+> leaf-index access to Map, the free-leaf links of a Map in the key bytes,
+> and the zeroing of bytes freed by a pointer-size shrink). The live state
+> holds only Enumerations of it (`headerTrie`, `txTrie`). Enumeration
+> never frees a leaf, so its free-leaf list stays empty, and the canister
+> never resizes a trie, so the shrink code never runs. The records'
+> fields are unchanged: `block_explorer.most`, this build's, differs only
+> in the hashed suffixes of stable-trie's type names (and one alias less
+> in a chain); `--stable-compatible` passes. Only UtxoSet uses
+> stable-trie's Map and buddy-alloc, and the live canister creates
+> neither. The Candid interface adds `loading` and `continue` to the
+> expected-next variants; the canister answers them only once an engine
+> is wired in (1d). Of 158 Esplora answers fetched before and after the
+> upgrade, none changed.
+>
+> Before that, `37467ac`'s stable layout was **unchanged** from the deploy
+> before it (`44ead7b`, module hash `0xa9ec463a…ab4c`); no migration ran. #37 moved to moc 2.2.5 and
 > core 2.7.2. `block_explorer.most` is this build's: it differs from the
 > previous one only in the hashed suffixes of core's type names (`Map`,
 > `List`, `Nat`, `Region`, the trie's `Node`); with them stripped, the two
@@ -127,8 +148,9 @@ every deploy (the git history of this directory is the deploy log).
 
 ## Dependency versions baked into the stable layout
 
-- `stable-trie` 0.2.0: the two tries (`headerTrie`, `txTrie`) persist *as*
-  this package's stable type. An earlier bump of it changed the trie's
+- `stable-trie` (GitHub `research-ag/stable-trie`, branch `claude/map-leaf-index-572505`,
+  pinned commit `f1ddcb0`, 0.2.1; 0.2.0 until the `a694e1f` deploy): the two
+  tries (`headerTrie`, `txTrie`) persist *as* this package's stable type. An earlier bump of it changed the trie's
   on-disk layout and caused a `Memory-incompatible program upgrade` trap.
   Bump it only with a migration plan.
 - `merkle` (GitHub `research-ag/mmr`, pinned commit): `chunkVerifier`, and

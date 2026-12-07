@@ -10,7 +10,7 @@ type BufEntry__315061345 =
   {var complete : Nat; offsets : [var Nat32]; start : Nat64};
 type Data__788600287<K, V> =
   {var count : Nat__402453670; kvs : [var ?(K, V)]};
-type Enumeration__286404848 = StableTrie__1059179783;
+type Enumeration__1026939120 = StableTrie__784178577;
 type Fill__614425832 = {#copy; #skip; #zeros : {depth : Nat; table : [Blob]}};
 type ForkBlock__550065393 =
   {
@@ -34,7 +34,7 @@ type Hasher__476769472 = State__615330200;
 type Internal__490304972<K, V> =
   {children : [var ?Node__431649168<K, V>]; data : Data__788600287<K, V>};
 type Leaf__980843946<K, V> = {data : Data__788600287<K, V>};
-type LinkedList__818741339 =
+type LinkedList__260556923 =
   {
     var count : Nat;
     item_size : Nat64;
@@ -98,14 +98,13 @@ type ReorgEvent__808211227 =
     old_tip_height : Nat;
     time : Int
   };
-type StableTrie__1059179783 = StableTrie__775205806;
-type StableTrie__775205806 =
+type StableTrie__101096711 =
   {
     aridity_ : Nat64;
     bitlength : Nat16;
     bitshift : Nat8;
-    empty_leaves_list : LinkedList__818741339;
-    empty_nodes_list : LinkedList__818741339;
+    empty_leaves_list : LinkedList__260556923;
+    empty_nodes_list : LinkedList__260556923;
     empty_values : Bool;
     key_size : Nat;
     key_size_ : Nat64;
@@ -133,6 +132,7 @@ type StableTrie__775205806 =
     value_size : Nat;
     zero_leaf : Blob
   };
+type StableTrie__784178577 = StableTrie__101096711;
 type State__524092873 = {#done; #failed : Reject__205435406; #idle; #running};
 type State__615330200 = [var Nat32];
 type Store__98599885 = Region__649326705;
@@ -177,12 +177,12 @@ actor {
       coinbasesRegion : Store__98599885;
       var coinbasesRegionSize : Nat64;
       forks : ForkStore__323451345<ForkBlock__550065393>;
-      headerTrie : Enumeration__286404848;
+      headerTrie : Enumeration__1026939120;
       var initialized : Bool;
       var recentTimes : [Nat32];
       reorgLog : List__971900258<ReorgEvent__808211227>;
       var tipWork : Nat;
-      txTrie : Enumeration__286404848;
+      txTrie : Enumeration__1026939120;
       uploaders : Uploaders__952700464;
       var workMemo : WorkMemo__1019139925
     };
