@@ -618,10 +618,19 @@ module {
   //
   // Paged, so that a set of mainnet size can be checked in calls under the
   // instruction limit: `checkRecords` checks leaves [from, from + n) of one
-  // record map (`other`: the map of other scripts) and returns what its
-  // records list and flag; `checkTotals` compares the sums over all pages
-  // with the maps. `check` runs both over everything.
-  public type CheckPage = { errs : [Text]; listed : Nat; flagged : Nat; leaves : Nat };
+  // record map (`other`: the map of other scripts), at most `budget` units
+  // of work (a leaf visited, a list entry walked), and returns what its
+  // records list and flag and where the next page starts: `next`, and
+  // `walk` when the budget ran out within a record's list, so that a script
+  // with millions of coins takes several pages. `checkTotals` compares the
+  // sums over all pages with the maps. `check` runs both over everything.
+  public type Walk = { link : Nat32; walked : Nat; sum : Nat; last : ?(Nat, Nat) };
+
+  public type CheckPage = { errs : [Text]; listed : Nat; flagged : Nat; leaves : Nat; next : Nat; walk : ?Walk };
+
+  // A page's budget in the canister's check_page: well under a query's
+  // instruction limit at mainnet size.
+  public let CHECK_BUDGET : Nat = 40_000;
 
   public func check(self : State, d : Sha256.Digest) : [Text] {
     let errs = List.empty<Text>();
@@ -629,12 +638,14 @@ module {
     var flagged = 0;
     for (other in [false, true].values()) {
       var from = 0;
+      var walk : ?Walk = null;
       label pages loop {
-        let p = checkRecords(self, d, other, from, 4096);
+        let p = checkRecords(self, d, other, from, 4096, walk, 1_048_576);
         for (t in p.errs.values()) if (errs.size() < 50) errs.add(t);
         listed += p.listed;
         flagged += p.flagged;
-        from += 4096;
+        from := p.next;
+        walk := p.walk;
         if (from >= p.leaves) break pages;
       };
     };
@@ -650,50 +661,72 @@ module {
     errs.toArray();
   };
 
-  public func checkRecords(self : State, d : Sha256.Digest, other : Bool, from : Nat, n : Nat) : CheckPage {
+  public func checkRecords(self : State, d : Sha256.Digest, other : Bool, from : Nat, n : Nat, resume : ?Walk, budget : Nat) : CheckPage {
     let errs = List.empty<Text>();
     func err(t : Text) { if (errs.size() < 50) errs.add(t) };
     var listed = 0;
     var flagged = 0;
     let m = recordMap(self, other);
     let leaves = m.leaf_count.toNat();
+    let end = Nat.min(from + n, leaves);
+    // A page makes progress at any budget: its first unit is always spent.
+    let units = Nat.max(budget, 1);
+    var spent = 0;
+    var cursor = resume;
+    func page(next : Nat, walk : ?Walk) : CheckPage = { errs = errs.toArray(); listed; flagged; leaves; next; walk };
     var index = from;
-    while (index < leaves and index < from + n) {
+    while (index < end) {
+      if (spent >= units) return page(index, null);
       let key = m.keyAt(index);
       switch (m.lookupLeaf(key)) {
         case (?(v, j)) if (j == index) {
           let r = decodeRecord(other, index, key, v);
           let name = "record " # debug_show key;
-          let script = scriptOf(self, r);
-          // Its type and payload.
-          let c = AddressType.classify(script);
-          if (not matches(self, r, c, script) or isOther(c) != other) err(name # ": the script doesn't classify to its type and map");
-          // No probe gaps.
-          let sh = sha256(d, script);
-          var i = 0;
-          label probe loop {
-            let k = addressKey(self, d, sh, i);
-            if (k == key) break probe;
-            switch (m.lookupLeaf(k)) {
-              case (?(pv, pi)) {
-                let q = decodeRecord(other, pi, k, pv);
-                if (not q.probed) err(name # ": passes an unprobed record at probe " # i.toText());
-              };
-              case null { err(name # ": a gap at probe " # i.toText()); break probe };
+          var l = r.oldest;
+          var sum = 0;
+          var last : ?(Nat, Nat) = null;
+          var walked = 0;
+          switch cursor {
+            case (?w) {
+              // The rest of a list a page before began.
+              l := w.link;
+              sum := w.sum;
+              last := w.last;
+              walked := w.walked;
+              cursor := null;
             };
-            i += 1;
-            if (i > MAX_PROBE) { err(name # ": not on its probe sequence"); break probe };
+            case null {
+              spent += 1;
+              let script = scriptOf(self, r);
+              // Its type and payload.
+              let c = AddressType.classify(script);
+              if (not matches(self, r, c, script) or isOther(c) != other) err(name # ": the script doesn't classify to its type and map");
+              // No probe gaps.
+              let sh = sha256(d, script);
+              var i = 0;
+              label probe loop {
+                let k = addressKey(self, d, sh, i);
+                if (k == key) break probe;
+                switch (m.lookupLeaf(k)) {
+                  case (?(pv, pi)) {
+                    let q = decodeRecord(other, pi, k, pv);
+                    if (not q.probed) err(name # ": passes an unprobed record at probe " # i.toText());
+                  };
+                  case null { err(name # ": a gap at probe " # i.toText()); break probe };
+                };
+                i += 1;
+                if (i > MAX_PROBE) { err(name # ": not on its probe sequence"); break probe };
+              };
+              if (r.count == 0 and not r.probed) err(name # ": count 0 but not probed");
+            };
           };
-          if (r.count == 0) {
-            if (not r.probed) err(name # ": count 0 but not probed");
-          } else {
-            // Walk the list from the oldest.
+          if (r.count > 0) {
+            // Walk the list from the oldest, or from where the page before
+            // stopped.
             let self_ = recordLink(r);
-            var l = r.oldest;
-            var sum = 0;
-            var last : ?(Nat, Nat) = null;
-            var walked = 0;
             label walk while (walked < r.count) {
+              if (spent >= units) return page(index, ?{ link = l; walked; sum; last });
+              spent += 1;
               let em = utxoMapOf(self, l);
               if (linkIndex(l) >= em.leaf_count.toNat()) { err(name # ": a link out of range"); break walk };
               let k = em.keyAt(linkIndex(l));
@@ -720,11 +753,17 @@ module {
             listed += r.count;
           };
         };
-        case _ {};
+        case _ {
+          spent += 1;
+          switch cursor {
+            case (?_) { err("leaf " # index.toText() # ": a walk resumes at no record"); cursor := null };
+            case null {};
+          };
+        };
       };
       index += 1;
     };
-    { errs = errs.toArray(); listed; flagged; leaves };
+    page(index, null);
   };
 
 };

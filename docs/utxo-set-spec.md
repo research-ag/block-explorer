@@ -1901,10 +1901,15 @@ reads the set.
     `utxo-snapshot.py digest` from the node's dump, `set-compare` from
     `dump_page`. Equal digests mean equal sets, but for a collision. A
     bucket that differs is listed coin by coin (`digest --list`).
-  - **The canister stands still at h meanwhile:** the raw uploader's
-    `STOP_AT` = h holds it there, and `set-compare` checks that the raw
-    upload's newest block is the dump's, with no block in progress,
-    before and after the read.
+  - **Nothing may advance the set during the read:** the comparison needs
+    the set at h from start to end. The canister doesn't enforce a hold
+    (`push_raw` and `continue_raw` take anyone's calls), so this is an
+    operator rule: our raw uploader, the only one, runs with `STOP_AT` = h
+    and stops there, and no other raw upload runs while `set-compare`
+    does. `set-compare` checks that the raw upload's newest block is the
+    dump's, with no block in progress, before and after the read. A set
+    that moved fails the comparison, which is then repeated at a new h;
+    it can't pass at a height other than the dump's.
 
 **Built (2026-12-07), not deployed.**
 - **The code:**
@@ -1916,7 +1921,10 @@ reads the set.
     upload), the upgrade traps and the IC rolls it back. New methods:
     `load_chunk`, `continue_raw`, the set in `status`, and the paged
     `dump_page` (bounded by a leaf range, so readers can split the
-    leaves), `check_page` and `check_totals`. Gauges for the
+    leaves, and by 16,384 leaves a call, live or not), `check_page` (at
+    most 40,000 units of work a page, a leaf or a coin of a list, so a
+    script with millions of coins takes several pages) and
+    `check_totals`. Gauges for the
     instructions of `load_chunk` (with its coins and bytes), `push_raw`
     and `continue_raw`, so the load measures the per-coin term on the
     full set as it goes.
@@ -1941,6 +1949,11 @@ reads the set.
     chunks by the cost of applying when the canister has the set, and
     holds at `STOP_AT`; `set-compare` reads the set and compares the
     digests.
+  - **The set-aware raw uploader is a prerequisite:** 1b's doesn't know
+    `#loading` and never calls `continue_raw`, so against the upgraded
+    canister it would stall at the first block that needs a
+    continuation. It is stopped before the upgrade and replaced before
+    the raw upload starts again.
 - **The snapshot** (`SnapshotPin.PIN`): our node's `dumptxoutset` at
   S = 979,170 (`00000000000000000000c531…ec89d43`), 2026-12-07 16:09
   UTC, 161,598,138 coins of 111,297,063 transactions.
@@ -2262,9 +2275,18 @@ coins, and the harness loaded those at the set's mainnet roots
   1.05B a chunk. With every access charged it comes to the formula's
   0.78M. These are estimates; the mainnet load's `load_chunk_insns`
   gauge gives the real figure.
-- **`inspect`** is well inside its 200M: at most 80M a chunk, mostly the
-  proof's hash and one txid lookup per transaction. The largest
-  published chunk is 449 KB, so the hash alone stays under 60M.
+- **`inspect`** stayed under its 200M on the sampled chunks: at most 80M
+  (every 10th chunk of the k = 256 run), mostly the proof's hash and one
+  txid lookup per transaction. The published chunks weren't measured.
+  They have at most as many transactions as the sampled ones (the same
+  cut bounds their coins, and the sample's coins are nearly one
+  transaction each), and the largest is 449 KB, a hash under 60M; but
+  mainnet's txid trie is far larger, so each lookup goes a few levels
+  deeper, and the estimate rests on first reads of a page being free.
+  So they should stay under 200M, but that isn't shown. A chunk that
+  `inspect` refuses can still be sent through a canister: an
+  inter-canister call skips `inspect`, and `load_chunk` makes every
+  check itself.
 - **Kept:** 780K per coin and 130 per byte (see "Initial fill").
 - **The digests** of `utxo-snapshot.py digest` and `set-compare` agree
   on the k = 256 sample's coins in all 65,536 buckets. On the full dump

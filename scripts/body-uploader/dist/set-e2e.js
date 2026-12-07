@@ -51,14 +51,12 @@ if (!CANISTER_ID || !WORK) {
     console.error("usage: CANISTER_ID=<harness> node dist/set-e2e.js WORK");
     process.exit(2);
 }
-// The fee fields are compared with WORK/blockstats.json (e2e-prepare writes
-// it); a run without it fails, unless NO_FEE_ORACLE=1 skips the comparison.
+// The fee fields of the replayed blocks are compared with
+// WORK/blockstats.json (e2e-prepare writes it); a run with blocks to replay
+// and without it fails before it starts, unless NO_FEE_ORACLE=1 skips the
+// comparison. A load-only run needs none.
 const noFeeOracle = process.env.NO_FEE_ORACLE === "1";
 const statsFile = join(WORK, "blockstats.json");
-if (!noFeeOracle && !existsSync(statsFile)) {
-    console.error(`${statsFile} is missing: utxo-snapshot.py e2e-prepare writes it (NO_FEE_ORACLE=1 skips the fee comparison)`);
-    process.exit(2);
-}
 const harnessIdl = ({ IDL }) => {
     const Bytes = IDL.Vec(IDL.Nat8);
     const Res = (t) => IDL.Variant({ ok: t, err: IDL.Text });
@@ -98,6 +96,7 @@ const harnessIdl = ({ IDL }) => {
     });
     const Cost = IDL.Record({ method: IDL.Text, instructions: IDL.Nat, inputs: IDL.Nat, outputs: IDL.Nat, bytes: IDL.Nat, coins: IDL.Nat });
     const DumpEntry = IDL.Record({ txid: Bytes, vout: IDL.Nat, amount: IDL.Nat, script: Bytes });
+    const Walk = IDL.Record({ link: IDL.Nat32, walked: IDL.Nat, sum: IDL.Nat, last: IDL.Opt(IDL.Tuple(IDL.Nat, IDL.Nat)) });
     return IDL.Service({
         reset: IDL.Func([], [], []),
         fill_placeholders: IDL.Func([IDL.Nat, IDL.Nat], [IDL.Nat], []),
@@ -119,7 +118,7 @@ const harnessIdl = ({ IDL }) => {
                 size: IDL.Nat, strippedSize: IDL.Nat, weight: IDL.Nat, fees: IDL.Nat, feeRates: IDL.Vec(IDL.Nat),
                 w: Bytes, reserved: Bytes, outputsTotal: IDL.Nat, inputsTotal: IDL.Nat,
             }))], ["query"]),
-        check_page: IDL.Func([IDL.Bool, IDL.Nat, IDL.Nat], [IDL.Record({ errs: IDL.Vec(IDL.Text), listed: IDL.Nat, flagged: IDL.Nat, leaves: IDL.Nat })], ["query"]),
+        check_page: IDL.Func([IDL.Bool, IDL.Nat, IDL.Nat, IDL.Opt(Walk)], [IDL.Record({ errs: IDL.Vec(IDL.Text), listed: IDL.Nat, flagged: IDL.Nat, leaves: IDL.Nat, next: IDL.Nat, walk: IDL.Opt(Walk) })], ["query"]),
         check_totals: IDL.Func([IDL.Nat, IDL.Nat], [IDL.Vec(IDL.Text)], ["query"]),
     });
 };
@@ -200,6 +199,10 @@ async function main() {
     const index = JSON.parse(readFileSync(join(dir, "index.json"), "utf8"));
     const height = index.height;
     const tip = index.tip_height;
+    if (tip > height && !noFeeOracle && !existsSync(statsFile)) {
+        console.error(`${statsFile} is missing: utxo-snapshot.py e2e-prepare writes it (NO_FEE_ORACLE=1 skips the fee comparison)`);
+        process.exit(2);
+    }
     check(index.rebase?.root_height === height, `the snapshot is rebased at its height ${height}`);
     // Blocks h .. T, parsed and checked against their hashes.
     const blocks = new Map();
@@ -374,12 +377,18 @@ async function main() {
     let flagged = 0n;
     let records = 0n;
     for (const other of [false, true]) {
-        for (let from = 0n;; from += 2000n) {
-            const p = await h.check_page(other, from, 2000n);
+        let from = 0n;
+        let walk = [];
+        for (;;) {
+            const p = await h.check_page(other, from, 2000n, walk);
             errs.push(...p.errs);
             listed += p.listed;
             flagged += p.flagged;
-            if (from + 2000n >= p.leaves) {
+            if (p.next <= from && p.walk.length === 0)
+                throw new Error(`check_page(${other}, ${from}) made no progress`);
+            from = p.next;
+            walk = p.walk;
+            if (from >= p.leaves) {
                 records += p.leaves;
                 break;
             }

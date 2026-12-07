@@ -24,8 +24,16 @@ export const idlFactory = ({ IDL }) => {
     'uploader' : IDL.Principal,
     'cum_work' : IDL.Nat,
   });
+  const Walk = IDL.Record({
+    'sum' : IDL.Nat,
+    'last' : IDL.Opt(IDL.Tuple(IDL.Nat, IDL.Nat)),
+    'link' : IDL.Nat32,
+    'walked' : IDL.Nat,
+  });
   const CheckPage = IDL.Record({
     'errs' : IDL.Vec(IDL.Text),
+    'next' : IDL.Nat,
+    'walk' : IDL.Opt(Walk),
     'leaves' : IDL.Nat,
     'flagged' : IDL.Nat,
     'listed' : IDL.Nat,
@@ -308,7 +316,7 @@ export const idlFactory = ({ IDL }) => {
       ),
     'bodies_next_height' : IDL.Func([], [IDL.Nat], ['query']),
     'check_page' : IDL.Func(
-        [IDL.Bool, IDL.Nat, IDL.Nat],
+        [IDL.Bool, IDL.Nat, IDL.Nat, IDL.Opt(Walk)],
         [CheckPage],
         ['query'],
       ),

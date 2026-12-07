@@ -58,6 +58,8 @@ export interface ChainView {
 }
 export interface CheckPage {
   'errs' : Array<string>,
+  'next' : bigint,
+  'walk' : [] | [Walk],
   'leaves' : bigint,
   'flagged' : bigint,
   'listed' : bigint,
@@ -276,6 +278,12 @@ export interface TxidStatus {
 }
 export interface TxidTip { 'height' : bigint, 'offset' : bigint }
 export interface UploaderEntry { 'count' : bigint, 'uploader' : Principal }
+export interface Walk {
+  'sum' : bigint,
+  'last' : [] | [[bigint, bigint]],
+  'link' : number,
+  'walked' : bigint,
+}
 export interface WtxidOk {
   'height' : bigint,
   'offset' : bigint,
@@ -308,7 +316,7 @@ export interface _SERVICE {
     Array<BlockInfo>
   >,
   'bodies_next_height' : ActorMethod<[], bigint>,
-  'check_page' : ActorMethod<[boolean, bigint, bigint], CheckPage>,
+  'check_page' : ActorMethod<[boolean, bigint, bigint, [] | [Walk]], CheckPage>,
   'check_totals' : ActorMethod<[bigint, bigint], Array<string>>,
   'coinbase_backfill_status' : ActorMethod<[], CoinbaseBackfillStatus>,
   'continue_raw' : ActorMethod<[], Result_1>,

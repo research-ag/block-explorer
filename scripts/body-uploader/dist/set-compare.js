@@ -90,12 +90,20 @@ async function main() {
     let flagged = 0n;
     const errs = [];
     for (const other of [false, true]) {
-        for (let from = 0n;; from += CHECK_LEAVES) {
-            const p = await c.check_page(other, from, CHECK_LEAVES);
+        // A page stops at the canister's budget, within a script's list if it
+        // must: it goes on from `next` with `walk`.
+        let from = 0n;
+        let walk = [];
+        for (;;) {
+            const p = await c.check_page(other, from, CHECK_LEAVES, walk);
             errs.push(...p.errs);
             listedCoins += p.listed;
             flagged += p.flagged;
-            if (from + CHECK_LEAVES >= p.leaves)
+            if (p.next <= from && p.walk.length === 0)
+                throw new Error(`check_page(${other}, ${from}) made no progress`);
+            from = p.next;
+            walk = p.walk;
+            if (from >= p.leaves)
                 break;
         }
     }

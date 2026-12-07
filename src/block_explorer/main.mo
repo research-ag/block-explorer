@@ -742,16 +742,16 @@ actor BlockExplorer {
   public type DumpEntry = { txid : Blob; vout : Nat; amount : Nat; script : Blob };
 
   // The live entries of a UTXO map (`high`: the one for vouts of 2^16 and
-  // up) among leaves [from, to), until about `max_bytes` (at most 1.5 MB),
-  // with their txids (internal order) from the txid trie. `next` is where
-  // the next page starts; the range is done when `next` is `to` or
-  // `leaves`. Pages can be read in any order (UtxoSet.dumpPage), so readers
-  // can split the leaves between them.
+  // up) among leaves [from, to), until about `max_bytes` (at most 1.5 MB)
+  // or 16,384 leaves scanned, live or not, with their txids (internal
+  // order) from the txid trie. `next` is where the next page starts; the
+  // range is done when `next` is `to` or `leaves`. Pages can be read in any
+  // order (UtxoSet.dumpPage), so readers can split the leaves between them.
   public query func dump_page(high : Bool, from : Nat, to : Nat, max_bytes : Nat) : async { entries : [DumpEntry]; next : Nat; leaves : Nat } {
     let ?e = engine else return { entries = []; next = 0; leaves = 0 };
     let cap = Nat.min(max_bytes, 1_500_000);
     let leaves = e.set.dumpPage(high, 0, 0).leaves;
-    let end = Nat.min(to, leaves);
+    let end = Nat.min(Nat.min(to, leaves), from + 16_384);
     let out = List.empty<DumpEntry>();
     var i = from;
     var bytes = 0;
@@ -769,11 +769,14 @@ actor BlockExplorer {
 
   // The set's invariants (UtxoSet.checkRecords) over leaves [from, from +
   // n) of one address map (`other`: the map of other scripts), n at most
-  // 20,000: the violations, at most 50 a page, and the counts check_totals
-  // sums.
-  public query func check_page(other : Bool, from : Nat, n : Nat) : async UtxoSet.CheckPage {
-    let ?e = engine else return { errs = ["no UTXO set"]; listed = 0; flagged = 0; leaves = 0 };
-    e.set.checkRecords(sha, other, from, Nat.min(n, 20_000));
+  // 20,000, going on with `walk` from the page before: the violations, at
+  // most 50 a page, the counts check_totals sums, and where the next page
+  // starts (`next`, `walk`). A page does at most UtxoSet.CHECK_BUDGET units
+  // of work (a leaf, a coin of a list), so a script with millions of coins
+  // takes several pages.
+  public query func check_page(other : Bool, from : Nat, n : Nat, walk : ?UtxoSet.Walk) : async UtxoSet.CheckPage {
+    let ?e = engine else return { errs = ["no UTXO set"]; listed = 0; flagged = 0; leaves = 0; next = from; walk = null };
+    e.set.checkRecords(sha, other, from, Nat.min(n, 20_000), walk, UtxoSet.CHECK_BUDGET);
   };
 
   // The totals over all of check_page's pages (UtxoSet.checkTotals).
@@ -847,7 +850,7 @@ actor BlockExplorer {
       #blocks_by_uploader : () -> (p : Principal, offset : Nat, limit : Nat);
       #bodies_next_height : () -> ();
       #block_txids : () -> (block_hash_be_hex : Text, offset : Nat, limit : Nat);
-      #check_page : () -> (other : Bool, from : Nat, n : Nat);
+      #check_page : () -> (other : Bool, from : Nat, n : Nat, walk : ?UtxoSet.Walk);
       #check_totals : () -> (listed : Nat, flagged : Nat);
       #coinbase_backfill_status : () -> ();
       #continue_raw : () -> ();
@@ -1118,6 +1121,13 @@ actor BlockExplorer {
   // ---------------------------------------------------------------------
 
   public query func http_request(req : Esplora.Request) : async Esplora.Response {
-    Esplora.handle(chain, raw, renderer.renderExposition, req);
+    // The metrics as status() sees the set: a reorg's halt is stored only
+    // at the next raw call, so the sync runs here first (in a query: kept
+    // for this response only).
+    func metrics() : Text {
+      raw.syncSet(chain, engine);
+      renderer.renderExposition();
+    };
+    Esplora.handle(chain, raw, metrics, req);
   };
 };

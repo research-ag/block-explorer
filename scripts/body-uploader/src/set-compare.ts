@@ -34,7 +34,7 @@ import { dirname, join } from "node:path";
 import { HttpAgent, Actor, AnonymousIdentity } from "@icp-sdk/core/agent";
 
 import { idlFactory } from "../block_explorer.did.js";
-import type { _SERVICE, Status } from "../block_explorer.did.js";
+import type { _SERVICE, Status, Walk } from "../block_explorer.did.js";
 
 import { BUCKETS, Digest, bucketOf, coinHash } from "./set-digest.js";
 
@@ -96,12 +96,19 @@ async function main(): Promise<number> {
   let flagged = 0n;
   const errs: string[] = [];
   for (const other of [false, true]) {
-    for (let from = 0n; ; from += CHECK_LEAVES) {
-      const p = await c.check_page(other, from, CHECK_LEAVES);
+    // A page stops at the canister's budget, within a script's list if it
+    // must: it goes on from `next` with `walk`.
+    let from = 0n;
+    let walk: [] | [Walk] = [];
+    for (;;) {
+      const p = await c.check_page(other, from, CHECK_LEAVES, walk);
       errs.push(...p.errs);
       listedCoins += p.listed;
       flagged += p.flagged;
-      if (from + CHECK_LEAVES >= p.leaves) break;
+      if (p.next <= from && p.walk.length === 0) throw new Error(`check_page(${other}, ${from}) made no progress`);
+      from = p.next;
+      walk = p.walk;
+      if (from >= p.leaves) break;
     }
   }
   errs.push(...(await c.check_totals(listedCoins, flagged)));

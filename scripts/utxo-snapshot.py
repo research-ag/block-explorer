@@ -623,10 +623,15 @@ def read_records(path):
         mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
         pos, size, head = 0, len(mm), RECORD.size
         while pos < size:
+            if pos + head > size:
+                raise SystemExit(f"{path}: a truncated record at byte {pos:,}")
             f, vout, amount, height, slen = RECORD.unpack_from(mm, pos)
+            end = pos + head + 32 + slen
+            if end > size:
+                raise SystemExit(f"{path}: a truncated record at byte {pos:,}")
             txid = mm[pos + head : pos + head + 32]
-            script = mm[pos + head + 32 : pos + head + 32 + slen]
-            pos += head + 32 + slen
+            script = mm[pos + head + 32 : end]
+            pos = end
             yield f, vout, amount, height, txid, script
 
 
@@ -682,7 +687,11 @@ def _sort_bucket(b):
     by_height = {}
     pos, n, head = 0, len(data), BUCKET.size
     while pos < n:
+        if pos + head > n:
+            raise SystemExit(f"bucket {b}: a truncated record at byte {pos:,}")
         height, vout, _amount, slen = BUCKET.unpack_from(data, pos)
+        if pos + head + 32 + slen > n:
+            raise SystemExit(f"bucket {b}: a truncated record at byte {pos:,}")
         txid = data[pos + head : pos + head + 32]
         entries.append((height, txid, vout, pos))
         by_height.setdefault(height, set()).add(txid)
@@ -1043,6 +1052,15 @@ def selftest(_args):
                 f.write(RECORD.pack(fi, v, a, 100 + fi, len(sc)) + t + sc)
         back = [(fi, bytes(t), v, a, bytes(sc)) for fi, v, a, _h, t, sc in read_records(path)]
         assert back == recs, back
+        # A file cut short within its last record is refused, not read as a
+        # shorter script.
+        with open(path, "r+b") as f:
+            f.truncate(os.path.getsize(path) - 1)
+        try:
+            list(read_records(path))
+            raise AssertionError("a truncated record was read")
+        except SystemExit as e:
+            assert "truncated" in str(e), e
     print(root.hex())
 
 

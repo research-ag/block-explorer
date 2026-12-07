@@ -204,10 +204,12 @@ actor SetHarness {
   };
 
   // The set's invariants (UtxoSet.checkRecords), over leaves
-  // [from, from + n) of one record map: the violations, at most 50 a page.
-  // A query: it reads only, and its limit is above an update's.
-  public query func check_page(other : Bool, from : Nat, n : Nat) : async UtxoSet.CheckPage {
-    theEngine().set.checkRecords(sha, other, from, n);
+  // [from, from + n) of one record map, going on with `walk`, at most
+  // UtxoSet.CHECK_BUDGET units of work, as block_explorer's check_page: the
+  // violations, at most 50 a page, and where the next page starts. A query:
+  // it reads only, and its limit is above an update's.
+  public query func check_page(other : Bool, from : Nat, n : Nat, walk : ?UtxoSet.Walk) : async UtxoSet.CheckPage {
+    theEngine().set.checkRecords(sha, other, from, n, walk, UtxoSet.CHECK_BUDGET);
   };
 
   // The totals over all pages (UtxoSet.checkTotals).
@@ -224,7 +226,7 @@ actor SetHarness {
     caller : Principal;
     arg : Blob;
     msg : {
-      #check_page : () -> (Bool, Nat, Nat);
+      #check_page : () -> (Bool, Nat, Nat, ?UtxoSet.Walk);
       #check_totals : () -> (Nat, Nat);
       #continue_raw : () -> ();
       #costs_from : () -> Nat;
