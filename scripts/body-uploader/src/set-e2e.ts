@@ -8,8 +8,9 @@
  *
  *   dumptxoutset at T, then
  *   utxo-snapshot.py e2e-prepare WORK --height h --tip T
- *     (WORK/blocks/<h..T>.bin, and WORK/extra.txt: the coins blocks h+1..T
- *     spend that were created at or below h)
+ *     (WORK/blocks/<h..T>.bin; WORK/extra.txt, the coins blocks h+1..T
+ *     spend that were created at or below h; WORK/blockstats.json, each
+ *     block's fees and fee rates from the node)
  *   utxo-snapshot.py convert DUMP WORK/e2e --heights HEIGHTS --max-height h
  *     --extra WORK/extra.txt --rebase h --expected
  *     (the snapshot: the dump's coins at the sampled heights and the extra
@@ -28,14 +29,15 @@
  * the headers and bodies above it); the snapshot pinned and loaded, with
  * hostile chunks that inspect must reject; the replay, as the uploaders
  * would drive it from expected_next (wtxids, raw chunks sized with the
- * set's cost formula, continue_raw); the instructions each call took,
+ * set's cost formula, continue_raw); each block's fee fields against the
+ * node's; the instructions each call took,
  * fitted per coin, input, output and byte (WORK/e2e/costs.json); the set's
  * invariants, checked in pages of records (a query each, since one call
  * can't check a set this size); and the comparison.
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { Actor, AnonymousIdentity, HttpAgent } from "@icp-sdk/core/agent";
@@ -93,6 +95,7 @@ interface Harness {
   set_status(): Promise<[] | [SetStatus]>;
   costs_from(from: bigint): Promise<Cost[]>;
   dump_page(high: boolean, from: bigint, maxBytes: bigint): Promise<{ entries: DumpEntry[]; next: bigint; leaves: bigint }>;
+  record_at(height: bigint): Promise<[] | [{ fees: bigint; feeRates: bigint[] }]>;
   check_page(other: boolean, from: bigint, n: bigint): Promise<{ errs: string[]; listed: bigint; flagged: bigint; leaves: bigint }>;
   check_totals(listed: bigint, flagged: bigint): Promise<string[]>;
 }
@@ -156,6 +159,14 @@ const harnessIdl: IDL.InterfaceFactory = ({ IDL }) => {
     set_status: IDL.Func([], [IDL.Opt(SetStatus)], ["query"]),
     costs_from: IDL.Func([IDL.Nat], [IDL.Vec(Cost)], ["query"]),
     dump_page: IDL.Func([IDL.Bool, IDL.Nat, IDL.Nat], [IDL.Record({ entries: IDL.Vec(DumpEntry), next: IDL.Nat, leaves: IDL.Nat })], ["query"]),
+    record_at: IDL.Func(
+      [IDL.Nat],
+      [IDL.Opt(IDL.Record({
+        size: IDL.Nat, strippedSize: IDL.Nat, weight: IDL.Nat, fees: IDL.Nat, feeRates: IDL.Vec(IDL.Nat),
+        w: Bytes, reserved: Bytes, outputsTotal: IDL.Nat, inputsTotal: IDL.Nat,
+      }))],
+      ["query"],
+    ),
     check_page: IDL.Func([IDL.Bool, IDL.Nat, IDL.Nat], [IDL.Record({ errs: IDL.Vec(IDL.Text), listed: IDL.Nat, flagged: IDL.Nat, leaves: IDL.Nat })], ["query"]),
     check_totals: IDL.Func([IDL.Nat, IDL.Nat], [IDL.Vec(IDL.Text)], ["query"]),
   });
@@ -374,6 +385,24 @@ async function main() {
   check(s1.halted.length === 0, `not halted (${s1.halted[0] ?? ""})`);
   check(s1.blocks_applied === BigInt(tip - height), `${s1.blocks_applied} blocks applied`);
   console.log(`  ${s1.inputs_applied} inputs, ${s1.outputs_applied} outputs applied; set ${show(s1.set)}`);
+
+  // The fee fields, against the node's (WORK/blockstats.json, written by
+  // e2e-prepare): the fees exactly, the seven rates as BlockEngine
+  // computes them.
+  const statsFile = join(WORK, "blockstats.json");
+  if (existsSync(statsFile)) {
+    const stats: Record<string, { fees: number; fee_rates: number[] }> = JSON.parse(readFileSync(statsFile, "utf8"));
+    let same = 0;
+    const off: string[] = [];
+    for (let ht = height + 1; ht <= tip; ht++) {
+      const r = (await h.record_at(BigInt(ht)))[0];
+      const want = stats[String(ht)];
+      const got = r ? { fees: Number(r.fees), fee_rates: r.feeRates.map(Number) } : undefined;
+      if (got && want && got.fees === want.fees && got.fee_rates.join() === want.fee_rates.join()) same += 1;
+      else off.push(`${ht}: ${show(got)} vs the node's ${show(want)}`);
+    }
+    check(off.length === 0, `the fee fields of ${same} of ${tip - height} blocks equal the node's${off.length ? ": " + off.slice(0, 3).join("; ") : ""}`);
+  } else console.log("  (no blockstats.json: the fee fields not compared)");
 
   // 4. Costs.
   const costs = await h.costs_from(0n);

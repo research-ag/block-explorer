@@ -1,6 +1,10 @@
 type WtxidsNext = 
  variant {
    halted;
+   loading: record {
+              chunk: nat;
+              count: nat;
+            };
    waiting: record {reason: variant {
                               ahead;
                               coinbase;
@@ -179,8 +183,13 @@ type RawOk =
  };
 type RawNext = 
  variant {
+   continue;
    halted;
    invalidBlock: record {hash: blob;};
+   loading: record {
+              chunk: nat;
+              count: nat;
+            };
    raw: record {
           hash: blob;
           piece: opt nat;

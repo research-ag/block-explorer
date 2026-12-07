@@ -29,9 +29,13 @@ Subcommands:
       and above --max-height: what the harness's set must hold at the tip.
 
   e2e-prepare OUT --height H --tip T
-      For the end-to-end test: the raw blocks H..T (OUT/blocks/<h>.bin), and
+      For the end-to-end test: the raw blocks H..T (OUT/blocks/<h>.bin);
       the coins blocks H+1..T spend that were created at or below H
-      (OUT/extra.txt), from the node's undo data (getblock verbosity 3).
+      (OUT/extra.txt), from the node's undo data (getblock verbosity 3);
+      and each block's fee fields as the record holds them
+      (OUT/blockstats.json: the fees, getblockstats' totalfee, and the
+      seven fee rates in milli-sat/vB, computed here from the node's
+      per-transaction fee and vsize as BlockEngine.percentiles does).
 
   selftest
       Prints the root of a fixed snapshot, which test/Snapshot.test.mo
@@ -480,10 +484,22 @@ def convert(args):
 # ---------------------------------------------------------------------------
 
 
+def fee_rates(txs):
+    """A record's seven fee rates (milli-sat/vB) from (fee, vsize) of the
+    non-coinbase transactions: min, 10th to 90th percentile by nearest rank,
+    max; as BlockEngine.feeRate and BlockEngine.percentiles."""
+    rates = sorted(min(fee * 1000 // max(vsize, 1), 2**32 - 1) for fee, vsize in txs)
+    if not rates:
+        return [0] * 7
+    at = lambda q: rates[max((q * len(rates) + 99) // 100, 1) - 1]
+    return [rates[0], at(10), at(25), at(50), at(75), at(90), rates[-1]]
+
+
 def e2e_prepare(args):
     rpc = Rpc()
     os.makedirs(os.path.join(args.out, "blocks"), exist_ok=True)
     extra = []
+    stats = {}
     for h in range(args.height, args.tip + 1):
         bh = rpc.call("getblockhash", h)
         raw = bytes.fromhex(rpc.call("getblock", bh, 0))
@@ -497,9 +513,15 @@ def e2e_prepare(args):
                 p = vin["prevout"]
                 if p["height"] <= args.height:
                     extra.append(f"{vin['txid']} {vin['vout']} {p['height']} {sats(p['value'])} {p['scriptPubKey']['hex']}")
+        fees = [sats(tx["fee"]) for tx in b["tx"][1:]]
+        total = rpc.call("getblockstats", h, ["totalfee"])["totalfee"]
+        assert total == sum(fees), (h, total, sum(fees))
+        stats[h] = {"fees": total, "fee_rates": fee_rates([(f, tx["vsize"]) for f, tx in zip(fees, b["tx"][1:])])}
         log(f"block {h:,}: {len(b['tx']):,} transactions")
     with open(os.path.join(args.out, "extra.txt"), "w") as f:
         f.write("\n".join(extra) + "\n")
+    with open(os.path.join(args.out, "blockstats.json"), "w") as f:
+        json.dump(stats, f)
     log(f"{len(extra):,} coins spent from at or below {args.height:,}")
 
 
@@ -523,6 +545,10 @@ def selftest(_args):
     gx = bytes.fromhex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
     gy = bytes.fromhex("483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8")
     assert decompress_script(4, gx) == b"\x41\x04" + gx + gy + b"\xac"
+    # Fee rates by nearest rank, as BlockEngine.percentiles.
+    assert fee_rates([]) == [0] * 7
+    assert fee_rates([(i, 1) for i in range(100, 0, -1)]) == [1000, 10000, 25000, 50000, 75000, 90000, 100000]
+    assert fee_rates([(7, 3)]) == [2333] * 7
     # A fixed snapshot: test/Snapshot.test.mo checks the same root.
     groups = [
         (1, bytes(range(32)), [(0, 5_000_000_000, bytes.fromhex("76a914" + "11" * 20 + "88ac"))]),

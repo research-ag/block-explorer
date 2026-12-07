@@ -161,6 +161,8 @@ async function stepWtxids(actor) {
     }
     if ("waiting" in next)
         return waiting("wtxids", Object.keys(next.waiting.reason)[0]);
+    if ("loading" in next)
+        return waiting("wtxids", `the UTXO snapshot loads (chunk ${next.loading.chunk} of ${next.loading.count})`);
     lastWait.delete("wtxids");
     const hash = Uint8Array.from(next.wtxids.hash);
     const offset = Number(next.wtxids.offset);
@@ -199,6 +201,14 @@ async function stepRaw(actor) {
     }
     if ("waiting" in next)
         return waiting("raw", Object.keys(next.waiting.reason)[0]);
+    if ("loading" in next)
+        return waiting("raw", `the UTXO snapshot loads (chunk ${next.loading.chunk} of ${next.loading.count})`);
+    if ("continue" in next) {
+        // Only a canister with the UTXO set says this (step 1d), and it then
+        // has continue_raw, which this uploader doesn't call yet.
+        logErr("raw: the canister expects continue_raw, which this uploader doesn't send yet (step 1d)");
+        return "error";
+    }
     lastWait.delete("raw");
     const hash = Uint8Array.from(next.raw.hash);
     const pos = Number(next.raw.pos);

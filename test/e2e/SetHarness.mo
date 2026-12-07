@@ -11,7 +11,8 @@
 //      by chunk with proofs (`load_chunk`), on the set with mainnet roots;
 //   3. the blocks above it replayed through the wtxid and raw uploads, the
 //      engine applying them, `continue_raw` where a call's budget ends;
-//   4. the set read out (`dump_page`) and compared with the node's
+//   4. each replayed block's fee fields (`record_at`) compared with the
+//      node's; the set read out (`dump_page`) and compared with the node's
 //      dumptxoutset at the tip, by outpoint, amount and script.
 //
 // inspect checks the uploads and the loader as block_explorer's would
@@ -153,6 +154,9 @@ actor SetHarness {
 
   public query func status() : async RawBlocks.Status = raw.status(chain);
 
+  // A replayed block's record: its fee fields above all.
+  public query func record_at(height : Nat) : async ?RawBlocks.Record = raw.recordAt(height);
+
   public query func set_status() : async ?BlockEngine.Status = switch engine {
     case (?e) ?e.status();
     case null null;
@@ -222,6 +226,7 @@ actor SetHarness {
       #push_header : () -> Blob;
       #push_raw : () -> (Blob, Nat, [RawBlocks.Entry]);
       #push_wtxids : () -> (Blob, RawBlocks.WtxidStart, [Blob], [Blob]);
+      #record_at : () -> Nat;
       #reset : () -> ();
       #seed_txids : () -> [(Blob, Nat32)];
       #set_stats : () -> ();
