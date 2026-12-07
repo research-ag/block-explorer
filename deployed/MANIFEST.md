@@ -6,18 +6,32 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `b98d17551e25de9264fbe08e6136409b75ea47e4` (`b98d175`, `main`, squash of PR #29) |
-| date | 2026-12-07, 10:39 UTC |
-| canister upgraded | block_explorer only (stopped 10:39:48, started 10:39:54); header_fetcher and frontend unchanged |
-| module hash | `0xdaaaf4c5c19f56acb5cafc3aa0aac83c286ff24f2a9c22921581fe11197750c2` |
-| moc | 2.2.4 (core 2.7.0, sha2 0.4.0, merkle `74fe77f`) |
+| commit | `779ae024d6e458c01cb70986d7026ea49ac72f2f` (`779ae02`, `main`, squash of PR #32) |
+| date | 2026-12-07, 11:35 UTC |
+| canister upgraded | block_explorer only (stopped 11:35:13, started 11:35:18); header_fetcher and frontend unchanged |
+| module hash | `0xfbe613f813cfbe07383bd5daac829d2a39f0ba40e2a05c695274c593d7aa9ceb` |
+| moc | 2.2.4 (core 2.7.0, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `1586993`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
-| snapshot before the upgrade | none taken; the newest is still `00000000000000020000000000c0c6a50101` (65.4 GiB, 09:10:10 UTC, before the step 1b deploy `eaffb5a`) |
+| snapshot before the upgrade | none taken, and none exists: the earlier ones (the newest `00000000000000020000000000c0c6a50101`, 65.4 GiB, 09:10:10 UTC, before the step 1b deploy `eaffb5a`) were deleted on 2026-12-07 |
 
-> Stable layout **unchanged** from the previous deploy (`382495f`, module
+> Stable layout **unchanged** from the previous deploy (`b98d175`, module
+> hash `0xdaaaf4c5…50c2`): `block_explorer.most` is identical, and no
+> migration ran. #27 moved `packages/btc` to research-ag/bitcoin-primitives
+> (pinned at `main@1586993`), which adds two of Bitcoin Core's header rules
+> for new headers: the version floors of BIP34, BIP66 and BIP65 and the
+> rejection of a negative compact target. #32 changed only comments. Of 140
+> Esplora answers fetched before and after the upgrade, none changed.
+> header_fetcher was not upgraded: it still runs its 2026-10-19 build
+> (moc 2.0.0, module hash `0x1f41b50f…f652`). Since then its source changed
+> only in an import path (#27: `mo:btc/Header` → `mo:bitcoin-primitives/Header`;
+> it uses only `hexToBlob`). main builds it with moc 2.2.4, so main's wasm
+> differs from the deployed one.
+>
+> Before that, `b98d175`'s stable layout was **unchanged** from the deploy
+> before it (`382495f`, module
 > hash `0x89e5f944…faef`). No migration ran; `block_explorer.most` differs
 > only in no longer listing that deploy's migration input
 > (`in var cyclesPerCall : Nat`). #29 closed step 1b's reserved-value gap:
