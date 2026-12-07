@@ -1,9 +1,13 @@
-// Version: 3.0.0
+// Version: 1.0.0
+type Big__597455761 =
+  {length : Nat; locktime : Blob; next : Nat; slot : Nat64; trusted : Blob};
 type BlobEnum__494823798 = BlobEnumeration__57647759;
 type BlobEnumeration__57647759 =
   {var array : [var Blob]; var size_ : Nat; var tree : Tree__772734212};
 type BodyChunks__525190424 =
   {coinbase : Blob; firstTxIndex : Nat; hash : Blob; height : Nat};
+type BufEntry__315061345 =
+  {var complete : Nat; offsets : [var Nat32]; start : Nat64};
 type Data__1061330525<K, V> =
   {var count : Nat__565224867; kvs : [var ?(K, V)]};
 type Enumeration__286404848 = StableTrie__1059179783;
@@ -54,46 +58,22 @@ type Nat__565224867 = Nat__920180692;
 type Nat__920180692 = Nat;
 type Node__1010487028<K, V> =
   {#internal : Internal__1060388275<K, V>; #leaf : Leaf__8515789<K, V>};
-type OldBodyChunks__144693703 =
+type Progress__583268544 =
   {
-    coinbase : Blob;
-    firstTxIndex : Nat;
+    var big : ?Big__597455761;
+    committed : Bool;
+    entry : BufEntry__315061345;
+    firstTx : Nat;
     hash : Blob;
     height : Nat;
-    verifier : OldVerifier__413599796
-  };
-type OldFill__10788825 =
-  {#copy; #skip; #zeros : {depth : ?Nat; table : [Blob]}};
-type OldHasher__531153188 = [var Nat16];
-type OldPeaks__133268927 =
-  {var count : Nat64; double : Bool; hasher : [var OldHasher__531153188]};
-type OldState__174340003 =
-  {
-    var bodiesNextHeight : Nat;
-    var bodyChunks : ?OldBodyChunks__144693703;
-    chunkTree : OldPeaks__133268927;
-    var coinbaseBackfillCursor : Nat;
-    coinbasesRegion : Store__98599885;
-    var coinbasesRegionSize : Nat64;
-    forks : ForkStore__323451345<ForkBlock__550065393>;
-    headerTrie : Enumeration__286404848;
-    var initialized : Bool;
-    var recentTimes : [Nat32];
-    reorgLog : List__837846721<ReorgEvent__808211227>;
-    var tipWork : Nat;
-    txTrie : Enumeration__286404848;
-    uploaders : Uploaders__952700464;
-    var workMemo : WorkMemo__1019139925
-  };
-type OldVerifier__413599796 =
-  {
-    backup : ?OldPeaks__133268927;
-    checked : Bool;
-    var done : Bool;
-    var failed : Bool;
-    fill : OldFill__10788825;
-    root : Blob;
-    tree : OldPeaks__133268927
+    var inputs : Nat;
+    var outputs : Nat;
+    var pos : Nat;
+    reserved : Blob;
+    var size : Nat;
+    var stripped : Nat;
+    txCount : Nat;
+    w : Blob
   };
 type Region__387902757 = Region;
 type Region__626854913 = Region__387902757;
@@ -179,10 +159,15 @@ type Verifier__864857947 =
     tree : Tree__733901686
   };
 type WorkMemo__1019139925 = {bits : Nat32; target : Nat; work : Nat};
-actor ({
-  in chain : OldState__174340003;
-  stable var cyclesPerCall : Nat
-}, {
+type Wtxids__163923539 =
+  {
+    height : Nat;
+    reserved : Blob;
+    txCount : Nat;
+    w : Blob;
+    wtxids : List__837846721<Blob>
+  };
+actor {
   stable chain :
     {
       var bodiesNextHeight : Nat;
@@ -201,5 +186,22 @@ actor ({
       uploaders : Uploaders__952700464;
       var workMemo : WorkMemo__1019139925
     };
-  stable var cyclesPerCall : Nat
-});
+  stable var cyclesPerCall : Nat;
+  stable raw :
+    {
+      entries : Map__175655829<Blob, BufEntry__315061345>;
+      var halted : Bool;
+      var head : Nat64;
+      var invalid : ?Blob;
+      var newest : ?(Blob, Nat);
+      var progress : ?Progress__583268544;
+      var recordCount : Nat;
+      records : Region__626854913;
+      ring : Region__626854913;
+      ringBytes : Nat64;
+      startHeight : Nat;
+      verifier : Verifier__864857947;
+      var w2 : ?Blob;
+      wtxids : Map__175655829<Blob, Wtxids__163923539>
+    }
+};
