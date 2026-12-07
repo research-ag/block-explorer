@@ -167,7 +167,11 @@ async function makeActor(): Promise<_SERVICE> {
 
 type Outcome = "work" | "idle" | "error";
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n")[0];
+// The agent's first line, and the replica's reject text and error code.
+function errText(e: unknown): string {
+  const lines = (e instanceof Error ? e.message : String(e)).split("\n").map((l) => l.trim()).filter((l) => l !== "");
+  return [lines[0], ...lines.filter((l) => /^(Reject text|Error code):/.test(l))].join(" ");
+}
 
 // Reported once per change, not on every poll.
 const lastWait = new Map<string, string>();

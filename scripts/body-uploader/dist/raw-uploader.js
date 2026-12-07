@@ -138,7 +138,11 @@ async function makeActor() {
         await agent.fetchRootKey();
     return Actor.createActor(idlFactory, { agent, canisterId: CANISTER_ID });
 }
-const errText = (e) => (e instanceof Error ? e.message : String(e)).split("\n")[0];
+// The agent's first line, and the replica's reject text and error code.
+function errText(e) {
+    const lines = (e instanceof Error ? e.message : String(e)).split("\n").map((l) => l.trim()).filter((l) => l !== "");
+    return [lines[0], ...lines.filter((l) => /^(Reject text|Error code):/.test(l))].join(" ");
+}
 // Reported once per change, not on every poll.
 const lastWait = new Map();
 function waiting(loop, what) {
