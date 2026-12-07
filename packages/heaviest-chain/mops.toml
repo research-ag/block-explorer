@@ -7,7 +7,7 @@ keywords = ["blockchain", "reorg", "fork-choice", "chain"]
 license = "MIT"
 
 [toolchain]
-moc = "2.2.7"
+moc = "2.2.5"
 wasmtime = "51.0.0"
 
 [dependencies]
