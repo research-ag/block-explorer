@@ -1,59 +1,365 @@
-// Body-upload subset of the block_explorer interface used by body-uploader.
-type PushBodyOk = record {
-  height : nat;
-  tx_count : nat;
-  first_tx_index : nat;
-  canonical_indexed : bool;
-  duplicate : bool;
-};
-type PushBodyResult = variant { ok : PushBodyOk; err : text };
-type BodyBatchResult = record {
-  accepted : nat;
-  duplicate : nat;
-  last_error : opt text;
-};
-type BodyBatchResultR = variant { ok : BodyBatchResult; err : text };
-// Chunked upload (chunk-uploader).
-type ChunkStart = variant { coinbase_tx : blob; offset : nat };
-type BodyChunkOk = record {
-  height : nat;
-  offset : nat;
-  complete : bool;
-  first_tx_index : nat;
-};
-type BodyChunkResult = variant { ok : BodyChunkOk; err : text };
-type TxidTip = record { height : nat; offset : nat };
+type WtxidsNext = 
+ variant {
+   halted;
+   waiting: record {reason: variant {
+                              ahead;
+                              coinbase;
+                              start;
+                              txids;
+                            };};
+   wtxids: record {
+             hash: blob;
+             offset: nat;
+           };
+ };
+type WtxidStart = 
+ variant {
+   first: record {
+            "reserved": blob;
+            w: blob;
+          };
+   offset: nat;
+ };
+type WtxidOk = 
+ record {
+   complete: bool;
+   height: nat;
+   offset: nat;
+ };
+type UploaderEntry = 
+ record {
+   count: nat;
+   uploader: principal;
+ };
+type TxidTip = 
+ record {
+   height: nat;
+   offset: nat;
+ };
+type TxidStatus = 
+ record {
+   total_txids: nat;
+   txid_height: opt nat;
+   txid_tip_time: opt nat32;
+ };
+type TxView = 
+ record {
+   canonical_index: opt nat;
+   occurrences: vec TxOccurrence;
+   txid_be_hex: text;
+ };
+type TxOccurrence = 
+ record {
+   block_hash_be_hex: text;
+   block_time: nat32;
+   height: nat;
+   is_canonical: bool;
+   position: nat;
+ };
+type TxLocation = 
+ record {
+   canonical_height: opt nat;
+   fork_block_hashes_be: vec text;
+ };
+type Status = 
+ record {
+   buffered_blocks: nat;
+   halted: bool;
+   in_progress:
+    opt
+     record {
+       hash: blob;
+       height: nat;
+       piece: opt nat;
+       pos: nat;
+       tx_count: nat;
+     };
+   invalid_block: opt blob;
+   newest: opt record {
+                 hash: blob;
+                 height: nat;
+               };
+   records: nat;
+   ring_position: nat64;
+   start_height: nat;
+   wtxid_blocks: nat;
+ };
+type StableTrieStats = 
+ record {
+   byte_size: nat;
+   leaf_count: nat;
+   node_count: nat;
+ };
+type Result_9 = 
+ variant {
+   err: text;
+   ok: BodyBatchResult;
+ };
+type Result_8 = 
+ variant {
+   err: text;
+   ok: PushBodyOk;
+ };
+type Result_7 = 
+ variant {
+   err: text;
+   ok: BodyChunkOk;
+ };
+type Result_6 = 
+ variant {
+   err: text;
+   ok: record {accepted: nat;};
+ };
+type Result_5 = 
+ variant {
+   err: text;
+   ok;
+ };
+type Result_4 = 
+ variant {
+   err: text;
+   ok: PushOk;
+ };
+type Result_3 = 
+ variant {
+   err: text;
+   ok: PushOkHex;
+ };
+type Result_2 = 
+ variant {
+   err: text;
+   ok: BatchPushResult;
+ };
+type Result_10 = 
+ variant {
+   err: text;
+   ok: nat;
+ };
+type Result_1 = 
+ variant {
+   err: text;
+   ok: RawOk;
+ };
+type Result = 
+ variant {
+   err: text;
+   ok: WtxidOk;
+ };
+type Response = 
+ record {
+   body: blob;
+   headers: vec record {
+                  text;
+                  text;
+                };
+   status_code: nat16;
+ };
+type Request = 
+ record {
+   body: blob;
+   headers: vec record {
+                  text;
+                  text;
+                };
+   method: text;
+   url: text;
+ };
+type ReorgEvent = 
+ record {
+   common_height: nat;
+   displaced: nat;
+   fork_length: nat;
+   new_tip_hash_be_hex: text;
+   new_tip_height: nat;
+   old_tip_hash_be_hex: text;
+   old_tip_height: nat;
+   time: int;
+ };
+type RawOk = 
+ record {
+   complete: bool;
+   height: nat;
+   piece: opt nat;
+   pos: nat;
+ };
+type RawNext = 
+ variant {
+   halted;
+   invalidBlock: record {hash: blob;};
+   raw: record {
+          hash: blob;
+          piece: opt nat;
+          pos: nat;
+        };
+   waiting: record {reason: variant {
+                              coinbase;
+                              start;
+                              txids;
+                              wtxids;
+                            };};
+ };
+type PushOkHex = 
+ record {
+   hash_be_hex: text;
+   height: nat;
+   is_canonical: bool;
+   reorg_depth: nat;
+ };
+type PushOk = 
+ record {
+   hash: blob;
+   height: nat;
+   is_canonical: bool;
+   reorg_depth: nat;
+ };
+type PushBodyOk = 
+ record {
+   canonical_indexed: bool;
+   duplicate: bool;
+   first_tx_index: nat;
+   height: nat;
+   tx_count: nat;
+ };
+type Fork = 
+ record {
+   branch_hash_be_hex: text;
+   branch_height: nat;
+   length: nat;
+   tip_hash_be_hex: text;
+   tip_height: nat;
+ };
+type Expected = 
+ record {
+   raw: RawNext;
+   wtxids: WtxidsNext;
+ };
+type Entry = 
+ variant {
+   head: blob;
+   middle: record {
+             bytes: blob;
+             midstate: blob;
+           };
+   tail: record {
+           bytes: blob;
+           length: nat;
+           midstate: blob;
+         };
+   whole: blob;
+ };
+type CoinbaseBackfillStatus = 
+ record {
+   canonical_tip: nat;
+   complete: bool;
+   cursor: nat;
+   region_bytes: nat64;
+ };
+type ChunkStart = 
+ variant {
+   coinbase_tx: blob;
+   offset: nat;
+ };
+type ChainView = 
+ record {
+   block: opt BlockInfo;
+   forks: vec Fork;
+   siblings: vec BlockInfo;
+   tip: BlockInfo;
+   total_blocks: nat;
+ };
+type BodyInfo = 
+ record {
+   canonical_indexed: bool;
+   first_tx_index: nat;
+   height: nat;
+   tx_count: nat;
+ };
+type BodyChunkOk = 
+ record {
+   complete: bool;
+   first_tx_index: nat;
+   height: nat;
+   offset: nat;
+ };
+type BodyBatchResult = 
+ record {
+   accepted: nat;
+   duplicate: nat;
+   last_error: opt text;
+ };
+type BlockInfo = 
+ record {
+   bits: nat32;
+   coinbase_scriptsig: opt blob;
+   cum_work: nat;
+   difficulty_x1e8: nat;
+   first_seen: nat32;
+   hash_be_hex: text;
+   height: nat;
+   is_canonical: bool;
+   merkle_root_be_hex: text;
+   nonce: nat32;
+   prev_hash_be_hex: text;
+   time: nat32;
+   uploader: principal;
+   version: nat32;
+ };
+type BatchPushResult = 
+ record {
+   accepted: nat;
+   last_error: opt text;
+   tip_height: nat;
+ };
 service : {
-  // Next canonical height whose body is still missing (contiguous frontier).
-  bodies_next_height : () -> (nat) query;
-  // For each big-endian display-hash, is the header for that block known?
-  // Used by body-uploader to skip push_body(ies) calls (which cost cycles)
-  // when the header relay hasn't reached the corresponding height yet.
-  have_hashes : (hashes_be_hex : vec text) -> (vec bool) query;
-  // Index one block's body: block hash (internal LE), txids (each a 32-byte
-  // internal LE blob, in block order), raw coinbase bytes (segwit witness
-  // stripped). Allowed for any known block whose body isn't known. The
-  // canister:
-  //   1. verifies coinbase_tx.size() > 64 (every internal merkle node is
-  //      dSHA of exactly 64 bytes, so this pin forces txids[0] to be a
-  //      real leaf-level tx — no attacker can supply bytes of any other
-  //      length that dSHA to an internal-node value without a SHA-256
-  //      preimage),
-  //   2. recomputes dSHA(coinbase_tx) and checks it equals txids[0]
-  //      (binds the uploaded coinbase to this body),
-  //   3. recomputes the full Merkle root over txids and checks it against
-  //      the block header's merkle_root.
-  push_body : (blob, vec blob, blob) -> (PushBodyResult);
-  // Batched variant; processes in order, stops at the first real error.
-  push_bodies : (vec record { blob; vec blob; blob }) -> (BodyBatchResultR);
-  // Where the next txid upload starts: the body tip's height and the offset
-  // of the next txid within that block (0 unless a chunked upload is in
-  // progress).
-  txid_tip : () -> (TxidTip) query;
-  // Next chunk of the canonical body at the txid tip: block hash (internal
-  // LE), start (#coinbase_tx for the first chunk at offset 0, else #offset
-  // = the tip's offset), the chunk's txids (internal LE), and the proof for
-  // the leaves after the chunk (empty for the last chunk). Each chunk is
-  // verified against the header's merkle root on arrival.
-  push_body_chunk : (blob, ChunkStart, vec blob, vec blob) -> (BodyChunkResult);
-};
+  block_txids: (block_hash_be_hex: text, offset: nat, limit: nat) ->
+   (vec text) query;
+  blocks_by_uploader: (p: principal, offset: nat, limit: nat) ->
+   (vec BlockInfo) query;
+  bodies_next_height: () -> (nat) query;
+  coinbase_backfill_status: () -> (CoinbaseBackfillStatus) query;
+  cycles_balance: () -> (nat) query;
+  expected_next: () -> (Expected) query;
+  find_tx: (txid_be_hex: text) -> (opt TxView) query;
+  get_body: (height: nat) -> (opt BodyInfo) query;
+  get_by_hash: (hash_be_hex: text) -> (opt BlockInfo) query;
+  get_coinbase: (height: nat) -> (opt blob) query;
+  get_cycles_per_call: () -> (nat) query;
+  get_fork_coinbase: (block_hash_be_hex: text) -> (opt blob) query;
+  get_view: (height: opt nat) -> (ChainView) query;
+  have_hashes: (hashes_be_hex: vec text) -> (vec bool) query;
+  header_db_memory_stats: () -> (StableTrieStats) query;
+  http_request: (req: Request) -> (Response) query;
+  import_next: (max_batch: nat) -> (Result_10);
+  lookup_txid: (txid: blob) -> (TxLocation) query;
+  push_bodies: (batch: vec record {
+                             blob;
+                             vec blob;
+                             blob;
+                           }) -> (Result_9);
+  push_body: (block_hash_internal: blob, txids: vec blob, coinbase_tx:
+   blob) -> (Result_8);
+  push_body_chunk: (block_hash_internal: blob, start: ChunkStart, txids:
+   vec blob, proof: vec blob) -> (Result_7);
+  push_coinbases_backfill: (start_height: nat, coinbases: vec blob) ->
+   (Result_6);
+  push_fork_coinbase: (block_hash_internal: blob, coinbase: blob) ->
+   (Result_5);
+  push_header: (raw_header: blob) -> (Result_4);
+  push_header_hex: (raw_hex: text) -> (Result_3);
+  push_headers: (headers: vec blob) -> (Result_2);
+  push_raw: (block_hash_internal: blob, pos: nat, entries: vec Entry) ->
+   (Result_1);
+  push_wtxids: (block_hash_internal: blob, start: WtxidStart, wtxids:
+   vec blob, proof: vec blob) -> (Result);
+  rehash: (start: nat, n: nat) -> (opt blob) query;
+  reorg_log: (offset: nat, limit: nat) -> (vec ReorgEvent) query;
+  set_cycles_per_call: (n: nat) -> ();
+  status: () -> (Status) query;
+  total_indexed_txids: () -> (nat) query;
+  tx_count_of: (height: nat) -> (opt nat) query;
+  tx_count_of_hash: (hash_be_hex: text) -> (opt nat) query;
+  txid_at_index: (index: nat) -> (opt text) query;
+  txid_status: () -> (TxidStatus) query;
+  txid_tip: () -> (TxidTip) query;
+  uploader_leaderboard: (top: nat) -> (vec UploaderEntry) query;
+}
