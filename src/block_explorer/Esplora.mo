@@ -3,7 +3,7 @@
 // to match mempool.space's URL shape (e.g. `https://mempool.space/api/...`).
 // Formats, status codes and error texts follow Blockstream's esplora
 // (API.md) and its electrs backend (src/rest.rs). The formatting is the
-// `esplora` package's (packages/esplora: the records and their JSON,
+// `esplora` package's (research-ag/esplora: the records and their JSON,
 // electrs's error answers, hash and number parsing); this module routes
 // requests over the chain and the raw blocks and builds the records.
 //

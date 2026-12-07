@@ -34,7 +34,10 @@ enumeration = "0.3.1"
 # mops does not install a GitHub dependency's own dependencies; its core
 # and sha2 are the ones above.
 bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@15869931b26146eab6c8464331e791b6921c218e"
-esplora = "./packages/esplora"
+# Esplora's HTTP API formats (records, JSON writers, error answers, path
+# parsing, scriptpubkey_type names). Not on mops yet: pinned to a commit of
+# its main branch. Its core, sha2 and bitcoin-primitives are the ones above.
+esplora = "https://github.com/research-ag/esplora#initial-version@33db45315c14e1ebd39a8eb8e9544c2db242ab1d"
 heaviest-chain = "./packages/heaviest-chain"
 
 [dev-dependencies]

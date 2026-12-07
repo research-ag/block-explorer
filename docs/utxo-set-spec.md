@@ -1639,7 +1639,8 @@ reviews of 2026-12-05 and 2026-12-06.
      research-ag/bitcoin-primitives): `Tx` (the parser), `Script` (templates,
      `isUnspendable`, disassembly), `Base58`, `Bech32` and `Address`.
      Esplora's type names, first in `Script`, are now `ScriptType` in
-     `packages/esplora`, with the rest of Esplora's formatting.
+     the `esplora` package (research-ag/esplora), with the rest of
+     Esplora's formatting.
    - **In `src/block_explorer`:** `UtxoKey` (the key mix) and
      `AddressType` (the type byte).
 
@@ -1818,10 +1819,11 @@ failed check now undoes its block and flags it (`#invalidBlock`).
 - `/tx/:txid/outspend(s)`, as far as Stage 1 goes;
 - the fee fields of `/block/:hash`, for blocks above S.
 - **Formatting** (the records and JSON writers for address stats, UTXO
-  lists and outspends) goes in `packages/esplora`; the routes stay in
+  lists and outspends) goes in the `esplora` package
+  (research-ag/esplora); the routes stay in
   `src/block_explorer/Esplora.mo`.
 - **Tests:** Esplora conformance against blockstream.info samples, as in
-  test/Esplora.test.mo (routes) and packages/esplora/test (formats).
+  test/Esplora.test.mo (routes) and the esplora package's tests (formats).
   Also outspends and address answers for transactions above the newest
   applied block and during a block, and `/block/:hash` for a fork block.
 

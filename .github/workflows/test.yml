@@ -45,13 +45,6 @@ jobs:
       # Each check below runs as long as its prerequisites succeeded, so one
       # failing check does not hide the result of the others.
 
-      - name: Test packages/esplora
-        if: ${{ !cancelled() && steps.mops.outcome == 'success' }}
-        working-directory: packages/esplora
-        run: |
-          mops install
-          mops test
-
       - name: Test packages/heaviest-chain
         if: ${{ !cancelled() && steps.mops.outcome == 'success' }}
         working-directory: packages/heaviest-chain

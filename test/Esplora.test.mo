@@ -11,7 +11,7 @@
 // independent implementation, electrs's create_merkle_branch_and_root, and
 // its merkleblock-proof against bitcoin-primitives' MerkleBlock (tested
 // there against bitcoind's PartialMerkleTree::ExtractMatches). The JSON writers and
-// the parsing are tested in packages/esplora.
+// the parsing are tested in the esplora package (research-ag/esplora).
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
