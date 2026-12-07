@@ -1,0 +1,260 @@
+// A canister for step 1c's end-to-end test (docs/utxo-set-spec.md, 1c.5)
+// on a local replica, with mainnet data staged from our node
+// (scripts/body-uploader/src/set-e2e.ts drives it):
+//
+//   1. a chain rooted at a mainnet header at its real height: placeholders
+//      below it (`fill_placeholders`), the txids of the snapshot's old
+//      transactions (`seed_txids`, in F order, renumbered from 0 by the
+//      converter's --rebase), then the root (`init_root`) and the chain
+//      above it, headers unchecked and bodies as push_body takes them;
+//   2. the snapshot at the root's height, pinned (`pin`) and loaded chunk
+//      by chunk with proofs (`load_chunk`), on the set with mainnet roots;
+//   3. the blocks above it replayed through the wtxid and raw uploads, the
+//      engine applying them, `continue_raw` where a call's budget ends;
+//   4. the set read out (`dump_page`) and compared with the node's
+//      dumptxoutset at the tip, by outpoint, amount and script.
+//
+// inspect checks the uploads and the loader as block_explorer's would
+// (full = false). Each update records its instructions, for the cost model.
+//
+// Not deployed anywhere but a local replica; anyone can reset it.
+
+import Prim "mo:⛔";
+import Array "mo:core/Array";
+import Blob "mo:core/Blob";
+import Int "mo:core/Int";
+import List "mo:core/List";
+import Nat "mo:core/Nat";
+import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
+import Principal "mo:core/Principal";
+import Result "mo:core/Result";
+import Time "mo:core/Time";
+
+import Sha256 "mo:sha2/Sha256";
+
+import BlockEngine "../../src/block_explorer/BlockEngine";
+import Chain "../../src/block_explorer/Chain";
+import Headers "../../src/block_explorer/Headers";
+import RawBlocks "../../src/block_explorer/RawBlocks";
+import UtxoSet "../../src/block_explorer/UtxoSet";
+
+actor SetHarness {
+
+  type Cost = {
+    method : Text;
+    instructions : Nat;
+    inputs : Nat; // applied in the call
+    outputs : Nat;
+    bytes : Nat; // brought by the call
+    coins : Nat; // loaded in the call
+  };
+
+  type Entry = { txid : Blob; vout : Nat; amount : Nat; script : Blob };
+
+  transient let sha = Sha256.new(#sha256);
+  transient var chain : Chain.State = Chain.emptyForTestAt(Headers.KEY_SIZE);
+  transient var raw : RawBlocks.State = RawBlocks.newState(0);
+  transient var engine : ?BlockEngine.State = null;
+  transient let costs = List.empty<Cost>();
+
+  func now() : Nat = Prim.performanceCounter(0).toNat();
+
+  func budget() : Bool = now() < BlockEngine.APPLY_LIMIT;
+
+  func theEngine() : BlockEngine.State = switch engine {
+    case (?e) e;
+    case null Prim.trap("not pinned");
+  };
+
+  public func reset() : async () {
+    chain := Chain.emptyForTestAt(Headers.KEY_SIZE);
+    raw := RawBlocks.newState(0);
+    engine := null;
+    costs.clear();
+  };
+
+  // Placeholders, at most `limit` this call, up to `height` headers.
+  public func fill_placeholders(height : Nat, limit : Nat) : async Nat {
+    chain.fillPlaceholdersForTest(height, limit);
+  };
+
+  // The txids of transactions below the root, with their heights, in F
+  // order. Returns the next F.
+  public func seed_txids(entries : [(Blob, Nat32)]) : async Nat {
+    chain.seedTxidsForTest(entries.map<(Blob, Nat32), (Blob, Nat)>(func((t, h)) = (t, h.toNat())));
+  };
+
+  // The root header at `height`; the raw upload starts above it.
+  public shared ({ caller }) func init_root(root_header : Blob, height : Nat) : async () {
+    chain.initRootAtForTest(sha, root_header, height, (Time.now() / 1_000_000_000).toNat().toNat32(), caller);
+    raw := RawBlocks.newState(height);
+  };
+
+  // The snapshot: its root, chunk count, height and block hash (internal).
+  public func pin(root : Blob, count : Nat, height : Nat, hash : Blob) : async () {
+    engine := ?BlockEngine.new(UtxoSet.MAINNET, { root; count; height; hash });
+  };
+
+  public shared ({ caller }) func push_header(raw_header : Blob) : async Result.Result<Nat, Text> {
+    chain.pushUnchecked(sha, raw_header, Time.now() / 1_000_000_000, caller).mapOk(func(ok) = ok.height);
+  };
+
+  public func push_body(block_hash_internal : Blob, txids : [Blob], coinbase_tx : Blob) : async Result.Result<Nat, Text> {
+    chain.pushBody(block_hash_internal, txids, coinbase_tx).mapOk(func(ok) = ok.height);
+  };
+
+  public func load_chunk(index : Nat, chunk : Blob, proof : [Blob]) : async Result.Result<BlockEngine.LoadOk, Text> {
+    let r = theEngine().loadChunk(chain, sha, index, chunk, proof, true);
+    switch r {
+      case (#ok ok) costs.add({ method = "load_chunk"; instructions = now(); inputs = 0; outputs = 0; bytes = chunk.size(); coins = ok.coins });
+      case (#err _) {};
+    };
+    r;
+  };
+
+  public func push_wtxids(
+    block_hash_internal : Blob,
+    start : RawBlocks.WtxidStart,
+    wtxids : [Blob],
+    proof : [Blob],
+  ) : async Result.Result<RawBlocks.WtxidOk, Text> {
+    raw.pushWtxidsSet(chain, sha, block_hash_internal, start, wtxids, proof, true, engine);
+  };
+
+  // The applied inputs and outputs of a call, from the engine's counters.
+  func record(method : Text, bytes : Nat, f : () -> ()) {
+    let e = theEngine();
+    let (i0, o0) = (e.inputs, e.outputs);
+    f();
+    costs.add({ method; instructions = now(); inputs = e.inputs - i0 : Nat; outputs = e.outputs - o0 : Nat; bytes; coins = 0 });
+  };
+
+  public func push_raw(block_hash_internal : Blob, pos : Nat, entries : [RawBlocks.Entry]) : async Result.Result<RawBlocks.RawOk, Text> {
+    var r : Result.Result<RawBlocks.RawOk, Text> = #err("");
+    var bytes = 0;
+    for (e in entries.values()) bytes += switch e {
+      case (#whole b) b.size();
+      case (#head b) b.size();
+      case (#tail t) t.bytes.size();
+      case (#middle m) m.bytes.size();
+    };
+    record("push_raw", bytes, func() { r := raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, engine, budget) });
+    r;
+  };
+
+  public func continue_raw() : async Result.Result<RawBlocks.RawOk, Text> {
+    var r : Result.Result<RawBlocks.RawOk, Text> = #err("");
+    record("continue_raw", 0, func() { r := raw.continueRaw(chain, sha, theEngine(), budget) });
+    r;
+  };
+
+  public query func expected_next() : async RawBlocks.Expected = raw.expectedSet(chain, engine);
+
+  public query func status() : async RawBlocks.Status = raw.status(chain);
+
+  public query func set_status() : async ?BlockEngine.Status = switch engine {
+    case (?e) ?e.status();
+    case null null;
+  };
+
+  public query func costs_from(from : Nat) : async [Cost] {
+    let n = costs.size();
+    if (from >= n) return [];
+    costs.toArray().sliceToArray(from, n);
+  };
+
+  // The live entries of a UTXO map (`high`: the one for vouts of 2^16 and
+  // up) from leaf `from`, until about `max_bytes`; with txids, from the
+  // txid trie. `next` is where the next page starts.
+  public query func dump_page(high : Bool, from : Nat, max_bytes : Nat) : async { entries : [Entry]; next : Nat; leaves : Nat } {
+    let set = theEngine().set;
+    let out = List.empty<Entry>();
+    var i = from;
+    var bytes = 0;
+    var leaves = 0;
+    label pages loop {
+      let p = set.dumpPage(high, i, 64);
+      leaves := p.leaves;
+      for (e in p.entries.values()) {
+        let txid = switch (chain.txidAtIndex(e.f)) { case (?(t, _)) t; case null Prim.trap("no txid at " # e.f.toText()) };
+        out.add({ txid; vout = e.vout; amount = e.amount; script = e.script });
+        bytes += 50 + e.script.size();
+      };
+      i := Nat.min(i + 64, leaves);
+      if (i >= leaves or bytes >= max_bytes) break pages;
+    };
+    { entries = out.toArray(); next = i; leaves };
+  };
+
+  // The set's invariants (UtxoSet.checkRecords), over leaves
+  // [from, from + n) of one record map: the violations, at most 50 a page.
+  // A query: it reads only, and its limit is above an update's.
+  public query func check_page(other : Bool, from : Nat, n : Nat) : async UtxoSet.CheckPage {
+    theEngine().set.checkRecords(sha, other, from, n);
+  };
+
+  // The totals over all pages (UtxoSet.checkTotals).
+  public query func check_totals(listed : Nat, flagged : Nat) : async [Text] {
+    theEngine().set.checkTotals(listed, flagged);
+  };
+
+  public query func set_stats() : async ?UtxoSet.Stats = switch engine {
+    case (?e) ?e.set.stats();
+    case null null;
+  };
+
+  system func inspect({
+    caller : Principal;
+    arg : Blob;
+    msg : {
+      #check_page : () -> (Bool, Nat, Nat);
+      #check_totals : () -> (Nat, Nat);
+      #continue_raw : () -> ();
+      #costs_from : () -> Nat;
+      #dump_page : () -> (Bool, Nat, Nat);
+      #expected_next : () -> ();
+      #fill_placeholders : () -> (Nat, Nat);
+      #init_root : () -> (Blob, Nat);
+      #load_chunk : () -> (Nat, Blob, [Blob]);
+      #pin : () -> (Blob, Nat, Nat, Blob);
+      #push_body : () -> (Blob, [Blob], Blob);
+      #push_header : () -> Blob;
+      #push_raw : () -> (Blob, Nat, [RawBlocks.Entry]);
+      #push_wtxids : () -> (Blob, RawBlocks.WtxidStart, [Blob], [Blob]);
+      #reset : () -> ();
+      #seed_txids : () -> [(Blob, Nat32)];
+      #set_stats : () -> ();
+      #set_status : () -> ();
+      #status : () -> ();
+    };
+  }) : Bool {
+    ignore caller;
+    ignore arg;
+    switch msg {
+      case (#push_wtxids fetch) {
+        let (hash, start, wtxids, proof) = fetch();
+        isOk(raw.pushWtxidsSet(chain, sha, hash, start, wtxids, proof, false, engine));
+      };
+      case (#push_raw fetch) {
+        let (hash, pos, entries) = fetch();
+        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, engine, func() = true));
+      };
+      case (#continue_raw _) raw.expectedSet(chain, engine).raw == #continue_;
+      case (#load_chunk fetch) switch engine {
+        case (?e) {
+          let (index, chunk, proof) = fetch();
+          isOk(e.loadChunk(chain, sha, index, chunk, proof, false));
+        };
+        case null false;
+      };
+      case _ true;
+    };
+  };
+
+  func isOk<A, E>(r : Result.Result<A, E>) : Bool = switch r {
+    case (#ok _) true;
+    case (#err _) false;
+  };
+
+};

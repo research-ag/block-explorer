@@ -313,5 +313,45 @@ suite(
         for (e in seen.values()) expectCoin(?{ amount = e.amount; script = e.script }, model.get(e.f, e.vout), "dump");
       },
     );
+
+    test(
+      "the checker in pages: the pages' sums match the maps, and a wrong total is reported",
+      func() {
+        let rng = M.Rng(6);
+        let pool = M.scriptPool(10);
+        let set = UtxoSet.new(UtxoSet.testConfig(1)); // 1-byte keys: probing
+        let model = M.Model();
+        var f = 0;
+        while (f < 400) {
+          let s = pool[rng.below(pool.size())];
+          let amount = if (rng.chance(8)) UtxoSet.MAX_SMALL_AMOUNT + rng.below(1_000_000) else rng.below(5_000_000_000);
+          ignore set.add(D, f, 0, amount, s);
+          model.add(f, 0, amount, s);
+          if (rng.chance(4)) { ignore set.spend(f, 0); ignore model.spend(f, 0) };
+          f += 1;
+        };
+        var listed = 0;
+        var flagged = 0;
+        var pages = 0;
+        for (other in [false, true].values()) {
+          var from = 0;
+          label paging loop {
+            let p = set.checkRecords(D, other, from, 5);
+            M.expectClean(p.errs);
+            listed += p.listed;
+            flagged += p.flagged;
+            pages += 1;
+            from += 5;
+            if (from >= p.leaves) break paging;
+          };
+        };
+        assert pages > 10;
+        assert listed == model.size();
+        assert flagged == set.stats().large and flagged > 0;
+        M.expectClean(set.checkTotals(listed, flagged));
+        assert set.checkTotals(listed + 1, flagged).size() == 1;
+        assert set.checkTotals(listed, flagged + 1).size() == 1;
+      },
+    );
   },
 );

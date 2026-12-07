@@ -589,7 +589,7 @@ module {
     switch engine {
       case (?e) {
         if (e.halted != null) return #halted;
-        if (BlockEngine.loading(e)) return #loading { chunk = e.loaded; count = e.pin.count };
+        if (e.loading()) return #loading { chunk = e.loaded; count = e.pin.count };
       };
       case null {};
     };
@@ -616,7 +616,7 @@ module {
     switch engine {
       case (?e) {
         if (e.halted != null) return #halted;
-        if (BlockEngine.loading(e)) return #loading { chunk = e.loaded; count = e.pin.count };
+        if (e.loading()) return #loading { chunk = e.loaded; count = e.pin.count };
       };
       case null {};
     };
@@ -1060,7 +1060,7 @@ module {
       let size = (p.entry.offsets[i + 1] - p.entry.offsets[i]).toNat();
       // Up to the end of the outputs, which a head holds.
       let bytes = ringRead(self, at, Nat.min(size, PIECE));
-      switch (BlockEngine.applyTx(e, chain, d, b, bytes, size, budget)) {
+      switch (e.applyTx(chain, d, b, bytes, size, budget)) {
         case (#done) {};
         case (#paused) return;
         case (#failed why) {

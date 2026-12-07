@@ -291,7 +291,7 @@ module {
       key;
       typ = v[0] & 0x7f;
       probed = v[0] & PROBED != 0;
-      payload = Blob.fromArray(Array.tabulate<Nat8>(p, func(i) = v[1 + i]));
+      payload = Array.tabulate<Nat8>(p, func(i) = v[1 + i]).toBlob();
       oldest = readLE32(v, 1 + p);
       balance = readLE(v, 5 + p, 8);
       count = readLE(v, 13 + p, 4);
@@ -328,11 +328,11 @@ module {
       if (i > MAX_PROBE) Runtime.trap("UtxoSet: probe sequence past 255");
       d.reset();
       d.writeBlob(sh);
-      d.writeBlob(Blob.fromArray([i.toNat8()]));
+      d.writeBlob([i.toNat8()].toBlob());
       d.sum();
     };
     let k = self.keyBytes;
-    Blob.fromArray(Array.tabulate<Nat8>(KEY_BYTES, func(j) = if (j < k) full[j] else 0));
+    Array.tabulate<Nat8>(KEY_BYTES, func(j) = if (j < k) full[j] else 0).toBlob();
   };
 
   func sha256(d : Sha256.Digest, b : Blob) : Blob {
@@ -345,7 +345,7 @@ module {
   public func scriptOf(self : State, r : Record) : Blob {
     if (r.typ < AddressType.LONG) return AddressType.script(r.typ, r.payload);
     let (p, size) = AddressType.longRef(r.payload);
-    Region.loadBlob(BuddyAlloc.region(self.alloc), BuddyAlloc.offset(p), size);
+    self.alloc.region().loadBlob(BuddyAlloc.offset(p), size);
   };
 
   // Whether record `r` holds the script of class `c` (and bytes `script`).
@@ -355,7 +355,7 @@ module {
       case (#long) {
         if (r.typ != AddressType.LONG) return false;
         let (p, size) = AddressType.longRef(r.payload);
-        size == script.size() and Region.loadBlob(BuddyAlloc.region(self.alloc), BuddyAlloc.offset(p), size) == script;
+        size == script.size() and self.alloc.region().loadBlob(BuddyAlloc.offset(p), size) == script;
       };
       case (#unspendable) false;
     };
@@ -390,8 +390,8 @@ module {
           let (typ, payload) = switch c {
             case (#short(t, p)) (t, p);
             case _ {
-              let p = BuddyAlloc.alloc(self.alloc, script.size());
-              Region.storeBlob(BuddyAlloc.region(self.alloc), BuddyAlloc.offset(p), script);
+              let p = self.alloc.alloc(script.size());
+              self.alloc.region().storeBlob(BuddyAlloc.offset(p), script);
               (AddressType.LONG, AddressType.longPayload(p, script.size()));
             };
           };
@@ -420,7 +420,7 @@ module {
     ignore recordMap(self, r.other).delete(r.key);
     if (r.typ == AddressType.LONG) {
       let (p, size) = AddressType.longRef(r.payload);
-      BuddyAlloc.free(self.alloc, p, size);
+      self.alloc.free(p, size);
     };
   };
 
@@ -447,7 +447,7 @@ module {
     let r = found.record;
     let (m, key, high) = slot(self, f, vout);
     let amount6 = if (amount > MAX_SMALL_AMOUNT) {
-      if (not self.large.insert(UtxoKey.key7(f.toNat32(), vout.toNat32()), Blob.fromArray(Array.tabulate<Nat8>(8, func(i) = ((amount / (256 ** i)) % 256).toNat8())))) {
+      if (not self.large.insert(UtxoKey.key7(f.toNat32(), vout.toNat32()), Array.tabulate<Nat8>(8, func(i) = ((amount / (256 ** i)) % 256).toNat8()).toBlob())) {
         Runtime.trap("UtxoSet: large amount present already");
       };
       LARGE_FLAG;
@@ -558,7 +558,7 @@ module {
     large = self.large.size();
     addresses20 = self.addr20.size();
     addressesOther = self.addrOther.size();
-    allocPages = BuddyAlloc.stats(self.alloc).regionPages;
+    allocPages = self.alloc.stats().regionPages;
   };
 
   // A UTXO as a dump lists it.
@@ -615,78 +615,116 @@ module {
   //   - no probe gaps: every key before a record's own in its script's
   //     probe sequence holds a probed record;
   //   - a record's script classifies to its own type and payload.
+  //
+  // Paged, so that a set of mainnet size can be checked in calls under the
+  // instruction limit: `checkRecords` checks leaves [from, from + n) of one
+  // record map (`other`: the map of other scripts) and returns what its
+  // records list and flag; `checkTotals` compares the sums over all pages
+  // with the maps. `check` runs both over everything.
+  public type CheckPage = { errs : [Text]; listed : Nat; flagged : Nat; leaves : Nat };
+
   public func check(self : State, d : Sha256.Digest) : [Text] {
+    let errs = List.empty<Text>();
+    var listed = 0;
+    var flagged = 0;
+    for (other in [false, true].values()) {
+      var from = 0;
+      label pages loop {
+        let p = checkRecords(self, d, other, from, 4096);
+        for (t in p.errs.values()) if (errs.size() < 50) errs.add(t);
+        listed += p.listed;
+        flagged += p.flagged;
+        from += 4096;
+        if (from >= p.leaves) break pages;
+      };
+    };
+    for (t in checkTotals(self, listed, flagged).values()) if (errs.size() < 50) errs.add(t);
+    errs.toArray();
+  };
+
+  public func checkTotals(self : State, listed : Nat, flagged : Nat) : [Text] {
+    let errs = List.empty<Text>();
+    let total = self.utxos.size() + self.utxosHigh.size();
+    if (listed != total) errs.add("lists hold " # listed.toText() # " entries, the maps " # total.toText());
+    if (flagged != self.large.size()) errs.add(flagged.toText() # " flagged entries, " # self.large.size().toText() # " large amounts");
+    errs.toArray();
+  };
+
+  public func checkRecords(self : State, d : Sha256.Digest, other : Bool, from : Nat, n : Nat) : CheckPage {
     let errs = List.empty<Text>();
     func err(t : Text) { if (errs.size() < 50) errs.add(t) };
     var listed = 0;
     var flagged = 0;
-    for (other in [false, true].values()) {
-      let m = recordMap(self, other);
-      for ((key, v) in m.entries()) {
-        let index = switch (m.lookupLeaf(key)) { case (?(_, i)) i; case null { err("record not found by its key"); 0 } };
-        let r = decodeRecord(other, index, key, v);
-        let name = "record " # debug_show key;
-        let script = scriptOf(self, r);
-        // Its type and payload.
-        let c = AddressType.classify(script);
-        if (not matches(self, r, c, script) or isOther(c) != other) err(name # ": the script doesn't classify to its type and map");
-        // No probe gaps.
-        let sh = sha256(d, script);
-        var i = 0;
-        label probe loop {
-          let k = addressKey(self, d, sh, i);
-          if (k == key) break probe;
-          switch (m.lookupLeaf(k)) {
-            case (?(pv, pi)) {
-              let q = decodeRecord(other, pi, k, pv);
-              if (not q.probed) err(name # ": passes an unprobed record at probe " # i.toText());
+    let m = recordMap(self, other);
+    let leaves = m.leaf_count.toNat();
+    var index = from;
+    while (index < leaves and index < from + n) {
+      let key = m.keyAt(index);
+      switch (m.lookupLeaf(key)) {
+        case (?(v, j)) if (j == index) {
+          let r = decodeRecord(other, index, key, v);
+          let name = "record " # debug_show key;
+          let script = scriptOf(self, r);
+          // Its type and payload.
+          let c = AddressType.classify(script);
+          if (not matches(self, r, c, script) or isOther(c) != other) err(name # ": the script doesn't classify to its type and map");
+          // No probe gaps.
+          let sh = sha256(d, script);
+          var i = 0;
+          label probe loop {
+            let k = addressKey(self, d, sh, i);
+            if (k == key) break probe;
+            switch (m.lookupLeaf(k)) {
+              case (?(pv, pi)) {
+                let q = decodeRecord(other, pi, k, pv);
+                if (not q.probed) err(name # ": passes an unprobed record at probe " # i.toText());
+              };
+              case null { err(name # ": a gap at probe " # i.toText()); break probe };
             };
-            case null { err(name # ": a gap at probe " # i.toText()); break probe };
+            i += 1;
+            if (i > MAX_PROBE) { err(name # ": not on its probe sequence"); break probe };
           };
-          i += 1;
-          if (i > MAX_PROBE) { err(name # ": not on its probe sequence"); break probe };
-        };
-        if (r.count == 0) {
-          if (not r.probed) err(name # ": count 0 but not probed");
-        } else {
-          // Walk the list from the oldest.
-          let self_ = recordLink(r);
-          var l = r.oldest;
-          var sum = 0;
-          var last : ?(Nat, Nat) = null;
-          var n = 0;
-          label walk while (n < r.count) {
-            let em = utxoMapOf(self, l);
-            if (linkIndex(l) >= em.leaf_count.toNat()) { err(name # ": a link out of range"); break walk };
-            let k = em.keyAt(linkIndex(l));
-            switch (em.lookupLeaf(k)) {
-              case (?(_, j)) if (j != linkIndex(l)) { err(name # ": a link to a dead leaf"); break walk };
-              case null { err(name # ": a link to a dead leaf"); break walk };
+          if (r.count == 0) {
+            if (not r.probed) err(name # ": count 0 but not probed");
+          } else {
+            // Walk the list from the oldest.
+            let self_ = recordLink(r);
+            var l = r.oldest;
+            var sum = 0;
+            var last : ?(Nat, Nat) = null;
+            var walked = 0;
+            label walk while (walked < r.count) {
+              let em = utxoMapOf(self, l);
+              if (linkIndex(l) >= em.leaf_count.toNat()) { err(name # ": a link out of range"); break walk };
+              let k = em.keyAt(linkIndex(l));
+              switch (em.lookupLeaf(k)) {
+                case (?(_, j)) if (j != linkIndex(l)) { err(name # ": a link to a dead leaf"); break walk };
+                case null { err(name # ": a link to a dead leaf"); break walk };
+              };
+              let e = decodeEntry(em.valueAt(linkIndex(l)));
+              let (f, vout) = outpointOf(k);
+              if (e.address != self_) err(name # ": an entry links to another address");
+              if (decodeEntry(utxoMapOf(self, e.next).valueAt(linkIndex(e.next))).prev != l) err(name # ": asymmetric links");
+              switch last {
+                case (?(lf, lv)) if (not (lf < f or (lf == f and lv < vout))) err(name # ": list not sorted");
+                case null {};
+              };
+              if (e.amount6 >= LARGE_FLAG) flagged += 1;
+              sum += amountOf(self, e, f, vout);
+              last := ?(f, vout);
+              l := e.next;
+              walked += 1;
             };
-            let e = decodeEntry(em.valueAt(linkIndex(l)));
-            let (f, vout) = outpointOf(k);
-            if (e.address != self_) err(name # ": an entry links to another address");
-            if (decodeEntry(utxoMapOf(self, e.next).valueAt(linkIndex(e.next))).prev != l) err(name # ": asymmetric links");
-            switch last {
-              case (?(lf, lv)) if (not (lf < f or (lf == f and lv < vout))) err(name # ": list not sorted");
-              case null {};
-            };
-            if (e.amount6 >= LARGE_FLAG) flagged += 1;
-            sum += amountOf(self, e, f, vout);
-            last := ?(f, vout);
-            l := e.next;
-            n += 1;
+            if (l != r.oldest) err(name # ": the list doesn't close after count entries");
+            if (sum != r.balance) err(name # ": balance " # r.balance.toText() # ", entries sum to " # sum.toText());
+            listed += r.count;
           };
-          if (l != r.oldest) err(name # ": the list doesn't close after count entries");
-          if (sum != r.balance) err(name # ": balance " # r.balance.toText() # ", entries sum to " # sum.toText());
-          listed += r.count;
         };
+        case _ {};
       };
+      index += 1;
     };
-    let total = self.utxos.size() + self.utxosHigh.size();
-    if (listed != total) err("lists hold " # listed.toText() # " entries, the maps " # total.toText());
-    if (flagged != self.large.size()) err(flagged.toText() # " flagged entries, " # self.large.size().toText() # " large amounts");
-    errs.toArray();
+    { errs = errs.toArray(); listed; flagged; leaves };
   };
 
 };

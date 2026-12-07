@@ -945,7 +945,7 @@ and both can have work at once:
 | `raw` | Meaning |
 |---|---|
 | `#raw { hash; pos; piece : ?Nat }` | block `hash`: transaction `pos`, whole, or piece number `piece` of it |
-| `#continue` | a `continue_raw()` call: frees, or the rest of a transaction |
+| `#continue` | a `continue_raw()` call: frees, or the rest of a transaction (`#continue_` in Motoko, where `continue` is a keyword; `continue` in Candid) |
 | `#undo { hash }` | a `continue_raw()` call: block `hash` is being undone |
 | `#waiting { reason }` | `#txids` or `#wtxids`: the next block's txids or wtxids aren't complete |
 | `#invalidBlock { hash }` | the raw upload stands before block `hash`, which failed a check (see Stage 1's "Checks that come free") |
@@ -1249,11 +1249,15 @@ fixed-size record in its own Region:
 - **Fee rates** are 4-byte milli-sat/vB, which overflows above about
   4.29M sat/vB. Transactions in the past have paid more, so the value
   saturates at 2^32 − 1.
-- **Percentiles (open):** per transaction or weighted by vsize, and plain
-  or effective (with the in-block ancestors, as for CPFP). To match
-  mempool.space's `feeRange`, check how it computes it. Its seven values
-  appear to be the transactions at those positions when sorted by
-  effective fee rate, counted by transaction.
+- **Percentiles (decided in step 1c):** per transaction, of the plain
+  fee rate (the transaction's fee over its vsize, rounded up), by nearest
+  rank: the value at rank ⌈q·n / 100⌉ of the n non-coinbase transactions
+  sorted by rate, with min and max at ranks 1 and n. A block of its
+  coinbase alone has seven zeros. (`BlockEngine.percentiles`.)
+  - **Still to check before the fields are served:** mempool.space's
+    `feeRange` appears to use the effective fee rate (with in-block
+    ancestors, as for CPFP). Matching it would change only how each
+    transaction's rate is computed, not the record.
 - **Weight is redundant (open):** BIP141 defines a block's weight as
   3 × size without witnesses + total size, so the 4-byte field could be
   dropped.
@@ -1371,11 +1375,18 @@ below the snapshot height (see "Stage 1 in steps").
   $10 once, and lets the canister check every F.
 - **The converter's join:** Core's dump is in txid order and gives each
   coin's height. Sort the coins by height, then walk the blocks: F is the
-  block's first index plus the transaction's position in it. First
-  indexes come from the canister's header values
-  (`HeaderValue.firstTxIndexOf`), not from Core's transaction counts:
-  blocks 91,722 and 91,842 repeat an older coinbase txid (BIP30) and
-  occupy no index (`Chain.isCompressedBodyHeight`).
+  block's first index plus the transaction's position in it (the node's
+  `getblock` with verbosity 1).
+  - **First indexes come from the node (decided in step 1c):** the
+    cumulative `nTx` of its headers, less blocks 91,722 and 91,842, which
+    repeat an older coinbase txid (BIP30) and occupy no index
+    (`Chain.isCompressedBodyHeight`). So anyone with a node can recompute
+    the snapshot without the canister.
+  - **Checked against the canister:** `scripts/body-uploader`'s
+    `snapshot-check` compares a sample with the live canister:
+    `txid_at_index(F)` for about 200 transactions, `get_body(h)`'s
+    `first_tx_index` for about 200 heights, and BIP30's coin. Step 1c's
+    run (the dump at 979,153) found no difference.
 - **BIP30's one live coin:** Core holds `d5d27987…88599:0` at height
   91,842, but the txid trie maps that txid to 91,812's coinbase. The
   converter keys it by that F, which is also how an input spending it
@@ -1793,8 +1804,13 @@ reads the set.
 - **Routes:** only `status`.
 - **The comparison:** at a height h above S, the canister's set is
   compared with our node's `dumptxoutset` at h, by outpoint, amount and
-  script. How the canister's set is read out, as a paged dump or a
-  digest, is open.
+  script.
+  - **Read out as a paged dump (decided in step 1c):** a query takes
+    leaves [from, from + n) of each UTXO map and returns the live ones
+    (a lookup of the leaf's key finds it at its own index), with each
+    F's txid from the txid trie. No iteration state, so pages can be
+    read in any order (`UtxoSet.dumpPage`; the 1c harness's
+    `dump_page`).
 
 **1e. The undo log.** Everything under "Undo log" except the deletion
 index: the records, the per-block log header, the window and `floor`,

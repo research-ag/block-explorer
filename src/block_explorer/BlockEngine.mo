@@ -109,6 +109,8 @@ module {
     var halted : ?Text; // a failed check, or a reorg below an applied block
     var block : ?Block;
     var blocks : Nat; // blocks applied
+    var inputs : Nat; // inputs applied (spent), ever
+    var outputs : Nat; // outputs applied (stored or not), ever
   };
 
   public func new(config : UtxoSet.Config, pin : Snapshot.Pin) : State = {
@@ -120,6 +122,8 @@ module {
     var halted = null;
     var block = null;
     var blocks = 0;
+    var inputs = 0;
+    var outputs = 0;
   };
 
   public func loading(self : State) : Bool = self.loaded < self.pin.count;
@@ -275,6 +279,7 @@ module {
           return #failed("transaction " # b.applied.toText() # ", input " # c.input.toText() # ": the outpoint isn't in the set");
         };
         c := { c with input = c.input + 1; inSum = c.inSum + spent.amount };
+        self.inputs += 1;
       };
     };
     while (c.output < io.outputs.size()) {
@@ -282,6 +287,7 @@ module {
       let (amount, script) = io.outputs[c.output];
       ignore self.set.add(d, f, c.output, amount, script);
       c := { c with output = c.output + 1; outSum = c.outSum + amount };
+      self.outputs += 1;
     };
     if (isCoinbase) {
       b.coinbaseOut := c.outSum;
@@ -374,6 +380,8 @@ module {
     loaded_coins : Nat;
     halted : ?Text;
     blocks_applied : Nat;
+    inputs_applied : Nat;
+    outputs_applied : Nat;
     in_progress : ?{ hash : Blob; height : Nat; applied : Nat; tx_count : Nat; input : ?Nat; output : ?Nat };
     set : UtxoSet.Stats;
   };
@@ -383,6 +391,8 @@ module {
     loaded_coins = self.loadedCoins;
     halted = self.halted;
     blocks_applied = self.blocks;
+    inputs_applied = self.inputs;
+    outputs_applied = self.outputs;
     in_progress = switch (self.block) {
       case (?b) ?{
         hash = b.hash;
@@ -394,7 +404,7 @@ module {
       };
       case null null;
     };
-    set = UtxoSet.stats(self.set);
+    set = self.set.stats();
   };
 
 };

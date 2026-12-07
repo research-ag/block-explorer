@@ -33,6 +33,17 @@ const COST_PER_ENTRY = 21_000;
 // A piece of a large transaction is estimated at about 141M (1 MiB at 134
 // per byte), so the bound must stay above that.
 export const CHUNK_COST_TARGET = 150_000_000;
+// With the UTXO set (step 1c, BlockEngine.mo): applying a chunk is
+// estimated too, and must fit APPLY_LIMIT; inspect also counts each whole
+// transaction's and head's inputs and outputs. A transaction or head whose
+// own estimate is over the limit ends its chunk and counts its bytes only.
+export const APPLY_LIMIT = 1_800_000_000;
+const APPLY_PER_INPUT = 1_420_000;
+const APPLY_PER_OUTPUT = 800_000;
+const APPLY_PER_BYTE = 220;
+const APPLY_PER_TX = 35_000;
+const COUNT_PER_INPUT = 720;
+const COUNT_PER_OUTPUT = 640;
 // Wtxids per chunk, as the txid upload's chunks: inspect verifies the whole
 // chunk.
 export const MAX_WTXID_CHUNK = 10_000;
@@ -117,7 +128,7 @@ export function parseTx(buf, start) {
         ? sha256dRanges(buf, [[start, start + 4], [start + 6, outputsEnd], [p, end]])
         : sha256d(raw);
     const wtxid = segwit ? sha256d(raw) : txid;
-    return [{ raw, txid, wtxid, segwit, outputsEnd: outputsEnd - start, outputs }, end];
+    return [{ raw, txid, wtxid, segwit, inputs, outputsEnd: outputsEnd - start, outputs }, end];
 }
 /** The coinbase's witness commitment: its last output that has the form. */
 export function witnessCommitment(coinbase) {
@@ -224,24 +235,68 @@ function tailOf(tx) {
     return { tail: { bytes, midstate, length: BigInt(length) } };
 }
 /**
+ * The canister's counts of a transaction or head of `bytes` bytes (RawBlocks'
+ * countIO): its inputs and outputs, counted while its own estimate of
+ * applying stays within APPLY_LIMIT, and whether counting stopped there.
+ */
+export function countIO(tx, bytes) {
+    const base = APPLY_PER_BYTE * bytes + APPLY_PER_TX;
+    const nOut = tx.outputs.length;
+    const fitIn = Math.max(0, Math.floor((APPLY_LIMIT - base) / APPLY_PER_INPUT));
+    if (tx.inputs > fitIn)
+        return { inputs: fitIn, outputs: 0, over: true };
+    const fitOut = Math.max(0, Math.floor((APPLY_LIMIT - base - tx.inputs * APPLY_PER_INPUT) / APPLY_PER_OUTPUT));
+    if (nOut > fitOut)
+        return { inputs: tx.inputs, outputs: fitOut, over: true };
+    return { inputs: tx.inputs, outputs: nOut, over: false };
+}
+/** The estimated cost of applying a transaction (BlockEngine.cost). */
+export function applyCost(inputs, outputs, bytes) {
+    return inputs * APPLY_PER_INPUT + outputs * APPLY_PER_OUTPUT + bytes * APPLY_PER_BYTE + APPLY_PER_TX;
+}
+/**
  * The raw chunk from transaction `pos` (and `piece`, for a split one), as
  * long as the cost limit allows: whole transactions, a tail last; a middle
  * piece alone; a head first, then whole transactions and maybe a tail.
+ * `withSet`: the canister applies blocks to the UTXO set (step 1c), so the
+ * chunk must also fit the estimate of applying it.
  */
-export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET) {
+export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET, withSet = false) {
     const txs = block.txs;
     if (pos >= txs.length)
         throw new Error(`raw pos ${pos} of ${txs.length}`);
     const entries = [];
     let cost = COST_BASE;
+    let apply = 0;
+    let ended = false; // an entry over the limit of applying ends the chunk
     let i = pos;
     let next;
-    const add = (e) => {
-        const c = COST_PER_BYTE * entryBytes(e) + COST_PER_ENTRY;
+    // `tx`: the transaction of a whole entry or a head.
+    const add = (e, tx) => {
+        if (ended)
+            return false;
+        const bytes = entryBytes(e);
+        let c = COST_PER_BYTE * bytes + COST_PER_ENTRY;
+        let a = APPLY_PER_BYTE * bytes;
+        let over = false;
+        if (withSet && tx !== null) {
+            const n = countIO(tx, bytes);
+            c += COUNT_PER_INPUT * n.inputs + COUNT_PER_OUTPUT * n.outputs;
+            const own = applyCost(n.inputs, n.outputs, bytes);
+            if (n.over || own > APPLY_LIMIT)
+                over = true;
+            else
+                a = own;
+        }
         if (cost + c > limit)
+            return false;
+        if (withSet && apply + a > APPLY_LIMIT)
             return false;
         entries.push(e);
         cost += c;
+        apply += a;
+        if (over)
+            ended = true;
         return true;
     };
     if (piece !== null) {
@@ -251,11 +306,11 @@ export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET) {
             throw new Error(`transaction ${pos} of ${tx.raw.length} bytes has no piece ${piece} to send`);
         if (piece > 0) {
             const bytes = tx.raw.subarray(piece * PIECE, (piece + 1) * PIECE);
-            if (!add({ middle: { bytes, midstate: midstateAfter(tx.raw, piece * PIECE) } }))
+            if (!add({ middle: { bytes, midstate: midstateAfter(tx.raw, piece * PIECE) } }, null))
                 throw new Error("a middle piece is over the limit");
             return finish({ pos, piece: piece - 1 });
         }
-        if (!add({ head: tx.raw.subarray(0, PIECE) }))
+        if (!add({ head: tx.raw.subarray(0, PIECE) }, tx))
             throw new Error("a head is over the limit");
         i = pos + 1;
     }
@@ -263,7 +318,7 @@ export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET) {
     while (i < txs.length) {
         const tx = txs[i];
         if (tx.raw.length <= PIECE) {
-            if (!add({ whole: tx.raw }))
+            if (!add({ whole: tx.raw }, tx))
                 break;
             i += 1;
             next = { pos: i, piece: null };
@@ -273,7 +328,7 @@ export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET) {
                 throw new Error("the coinbase is over a piece");
             if (block.commitment === null)
                 throw new Error(`transaction ${i} is over a piece, in a block without a commitment`);
-            if (add(tailOf(tx)))
+            if (add(tailOf(tx), null))
                 next = { pos: i, piece: pieceCount(tx.raw.length) - 2 };
             break;
         }
@@ -282,7 +337,7 @@ export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET) {
         throw new Error(`transaction ${pos} doesn't fit a chunk`);
     return finish(next);
     function finish(n) {
-        return { pos, piece, entries, cost: chunkCost(entries), bytes: entries.reduce((s, e) => s + entryBytes(e), 0), next: n };
+        return { pos, piece, entries, cost, bytes: entries.reduce((s, e) => s + entryBytes(e), 0), next: n };
     }
 }
 /** The whole raw upload of a block, chunk by chunk (for tests and dry runs). */

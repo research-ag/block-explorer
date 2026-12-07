@@ -203,6 +203,26 @@ suite(
     );
 
     test(
+      "the converter's fixed snapshot (scripts/utxo-snapshot.py selftest)",
+      func() {
+        let p2pkh = Header.hexToBlob("76a914" # Text.join(Array.repeat<Text>("11", 20).values(), "") # "88ac");
+        let g1 : Snapshot.Group = { f = 1; txid = Array.tabulate<Nat8>(32, func(i) = i.toNat8()).toBlob(); coins = [{ vout = 0; amount = 5_000_000_000; script = p2pkh }] };
+        let g2 : Snapshot.Group = {
+          f = 7;
+          txid = Array.tabulate<Nat8>(32, func(i) = (32 + i).toNat8()).toBlob();
+          coins = [
+            { vout = 0; amount = 1; script = "" },
+            { vout = 2; amount = 2 ** 47; script = "\51" },
+            { vout = 0xff_ffff; amount = 0; script = Array.repeat<Nat8>(0, 10_000).toBlob() },
+          ];
+        };
+        let chunks = [Snapshot.encodeChunk([g1]), Snapshot.encodeChunk([g2]), Snapshot.encodeChunk([g1, g2])];
+        let root = Snapshot.rootOf(D, chunks.map<Blob, Blob>(func(c) = Snapshot.leafHash(D, c)));
+        assert Header.bytesToHex(root) == "f16da504e5a9d6a457cc798a43e15209a8fc4afdb303e4f112fd7d7cea2804ec";
+      },
+    );
+
+    test(
       "malformed chunks",
       func() {
         func err(b : Blob) : Text = switch (Snapshot.decodeChunk(b)) {
