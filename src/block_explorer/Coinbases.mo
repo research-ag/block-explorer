@@ -182,6 +182,50 @@ module {
     height < SEGWIT_HEIGHT or witnessCommitted(cb) == ?false;
   };
 
+  // The witness reserved value of mainnet's committed coinbases, for the
+  // blocks that have no per-block record: those at or below the start
+  // height H0 (docs/utxo-set-spec.md, "Coinbases at or below the start
+  // height"). Without the block's W the canister can't check it; anyone
+  // with a node can (scripts/scan-reserved.py).
+  //
+  // Every committed coinbase from segwit activation up to
+  // RESERVED_SCANNED_TO was read from a Bitcoin Core node: up to 977,357 on
+  // 2026-11-24, then up to 979,126 on 2026-12-07, when the tip was 979,132.
+  // All have a zero reserved value except the 36 at P2POOL_HEIGHTS, whose
+  // value is `[P2Pool]` four times in ASCII.
+  //
+  // The scan read the blocks of one chain, the one through
+  // RESERVED_SCANNED_HASH at RESERVED_SCANNED_TO. The values hold only while
+  // that block is canonical: then every canonical block below it is the
+  // scanned one. After a reorg that replaces it they are unknown.
+  public let RESERVED_SCANNED_TO : Nat = 979_126;
+
+  // Block 979,126, 0000000000000000000050ed7e0b1a777c963b41a49031693c3cd74b0965b3d6,
+  // in internal byte order.
+  public let RESERVED_SCANNED_HASH : Blob = "\d6\b3\65\09\4b\d7\3c\3c\69\31\90\a4\41\3b\96\7c\77\1a\0b\7e\ed\50\00\00\00\00\00\00\00\00\00\00";
+
+  public let P2POOL_RESERVED : Blob = "[P2Pool][P2Pool][P2Pool][P2Pool]";
+
+  // Ascending.
+  public let P2POOL_HEIGHTS : [Nat] = [
+    483_802, 485_919, 495_092, 499_956, 501_946, 508_566, 514_382, 514_940, 515_828,
+    516_592, 519_817, 522_202, 523_089, 523_859, 524_623, 525_343, 525_396, 531_616,
+    532_221, 532_888, 535_946, 541_168, 549_400, 551_795, 558_473, 558_545, 560_340,
+    561_255, 562_667, 615_433, 732_085, 767_471, 785_117, 824_116, 886_688, 955_609,
+  ];
+
+  // The reserved value of the committed coinbase at `height`, from the
+  // scan above. `scanTip` is the hash (internal byte order) of the
+  // canonical block at RESERVED_SCANNED_TO, if the chain has one. Null below
+  // activation, above RESERVED_SCANNED_TO, and unless `scanTip` is the
+  // scanned block.
+  public func knownReserved(height : Nat, scanTip : ?Blob) : ?Blob {
+    if (height < SEGWIT_HEIGHT or height > RESERVED_SCANNED_TO) return null;
+    if (scanTip != ?RESERVED_SCANNED_HASH) return null;
+    for (h in P2POOL_HEIGHTS.values()) if (h == height) return ?P2POOL_RESERVED;
+    ?Array.repeat<Nat8>(0, 32).toBlob();
+  };
+
   // A CompactSize at `off`: (value, bytes taken), or null past the end.
   func compactSize(cb : Blob, off : Nat) : ?(Nat, Nat) {
     if (off >= cb.size()) return null;
@@ -194,7 +238,13 @@ module {
     ?(v, 1 + k);
   };
 
-  public func witnessCommitted(cb : Blob) : ?Bool {
+  // Scans a raw witness-stripped coinbase for the BIP141 witness commitment
+  // output, `6a 24 aa 21 a9 ed` and at least 32 bytes more. Null if `cb`
+  // doesn't parse as one input and its outputs, with the locktime and
+  // nothing after it; `?null` if no output has that shape; otherwise the
+  // offset of the 32 commitment bytes in the last output of that shape
+  // (Core's GetWitnessCommitmentIndex: the highest index wins). Never traps.
+  func commitmentOffset(cb : Blob) : ??Nat {
     let n = cb.size();
     // version (4), one input: prevout (36), scriptSig, sequence (4)
     let ?(inputs, s1) = compactSize(cb, 4) else return null;
@@ -203,7 +253,7 @@ module {
     var off = 4 + s1 + 36 + s2 + sigLen + 4;
     let ?(outputs, s3) = compactSize(cb, off) else return null;
     off += s3;
-    var committed = false;
+    var at : ?Nat = null;
     var o = 0;
     while (o < outputs) {
       off += 8; // value
@@ -212,12 +262,33 @@ module {
       if (off + scriptLen > n) return null;
       if (
         scriptLen >= 38 and cb[off] == 0x6a and cb[off + 1] == 0x24 and cb[off + 2] == 0xaa and cb[off + 3] == 0x21 and cb[off + 4] == 0xa9 and cb[off + 5] == 0xed
-      ) committed := true;
+      ) at := ?(off + 6);
       off += scriptLen;
       o += 1;
     };
     if (off + 4 != n) return null; // locktime, and nothing after it
-    ?committed;
+    ?at;
+  };
+
+  // Whether a raw witness-stripped coinbase has a witness commitment
+  // output; null if it doesn't parse (see `commitmentOffset`).
+  public func witnessCommitted(cb : Blob) : ?Bool {
+    switch (commitmentOffset(cb)) {
+      case (?at) ?(at != null);
+      case null null;
+    };
+  };
+
+  // The BIP141 witness commitment of a raw witness-stripped coinbase: the
+  // 32 bytes after `6a 24 aa 21 a9 ed` in the last output of that shape.
+  // Null if no output has that shape, or if `cb` doesn't parse (see
+  // `commitmentOffset`). Meaningful only from segwit activation on. Never
+  // traps.
+  public func witnessCommitment(cb : Blob) : ?Blob {
+    switch (commitmentOffset(cb)) {
+      case (??p) ?Array.tabulate<Nat8>(32, func(i) = cb[p + i]).toBlob();
+      case _ null;
+    };
   };
 
 };

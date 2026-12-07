@@ -35,6 +35,7 @@ import Coinbases "../src/block_explorer/Coinbases";
 import Esplora "../src/block_explorer/Esplora";
 import Headers "../src/block_explorer/Headers";
 import HeaderValue "../src/block_explorer/HeaderValue";
+import RawBlocks "../src/block_explorer/RawBlocks";
 
 // --- Harness -------------------------------------------------------------
 
@@ -43,8 +44,13 @@ let NOW : Int = 9_999_999_999;
 let UPLOADER = Principal.fromText("aaaaa-aa");
 let EASY_BITS : Nat32 = 0x1d00ffff;
 
+// No raw blocks here (RawBlocks.test.mo has them): a start height no test
+// chain reaches.
+let NO_RAW = RawBlocks.newState(1_000_000_000);
+
 func get(c : Chain.State, url : Text) : Esplora.Response = Esplora.handle(
   c,
+  NO_RAW,
   func() = "",
   { method = "GET"; url; headers = []; body = "" },
 );
@@ -289,6 +295,11 @@ let B100005_PROOFS : [(Nat, Text, Text, Text)] = [
 // the witness (`01 20` and 32 zero bytes).
 let B500044_ESPLORA_HEX = "010000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff24034ca107174d696e656420627920416e74506f6f6c6e45205a384b745204000092630200ffffffff02807c814a000000001976a914eb181d60731cc7521db83a8f93beba8da692a22988ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf90120000000000000000000000000000000000000000000000000000000000000000000000000";
 let B500044_STRIPPED_HEX = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff24034ca107174d696e656420627920416e74506f6f6c6e45205a384b745204000092630200ffffffff02807c814a000000001976a914eb181d60731cc7521db83a8f93beba8da692a22988ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000";
+
+// A P2Pool coinbase (block 485,919, txid b8b85490…d997e2), from a Bitcoin
+// Core node: its witness reserved value is `[P2Pool]` four times, not zero.
+let B485919_FULL_HEX = "010000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff04031f6a07ffffffff110000000000000000266a24aa21a9ed2aa1aad0ff81a016e7c88fd515f5d4a0cf141b7520cb15c0bfa09134a72aa064ec1c0000000000001976a9144637632eed5cbdd578cd6cbb39bfc99fec1cfc4c88acf9c10000000000001976a9140809d9e2b5011d4719efed4be816d072965493de88ac2ed10100000000001976a914b15f310d33466d2e521103bf4573f11791e0ec6388ac15950300000000001976a91447448ddaea00af9d51d0adda729dac576aa3acb488ac162a2100000000001976a914431f2515a38e34b6a32249ae7ff1c332b90dee2988acbdc82300000000001976a914e85bf07f267cabcd61f05083c84dcfbebfa0ee5e88acfe785600000000001976a91486873f2cd76d66417f00ce0fc588df90b041ba2688ac2bac5c00000000001976a9148780ce9b5cd879505fd5d14f55d9af77209f5c8688ac1ac29400000000001976a914994956f39c3356c7146ddc3d12e928b720f631df88ac2b749700000000001976a914fd8ee201d370fe66248b2665828f8edc81ae55b688acf4359601000000001976a91412b813638a37d37e3742995fe87b6efa1c0ca48488acc7649c07000000001976a9141ad7d4a4f278c5ffac4e64c4ad942f512a8c6c5388aca8d92d09000000001976a9143e7b8e9f136c13baf0b261bf67a8c0410a51a2f988ac00320f3e000000001976a914ae6a2f5b8268c54a9d1ac5d8a44551443240f3c388ac0800000000000000434104ffd03de44a6e11b9917f3a29f9443283d9871c9d743ef30d5eddcd37094b64d1b3d8090496b53256786bf5c82932ec23c3b74d9f05a6f95a8b5529352656664bac00000000000000002a6a288751ad3424debdf9c709fcef2941580bf807d414d711722ff204af3efc457073600000006bcd020001205b5032506f6f6c5d5b5032506f6f6c5d5b5032506f6f6c5d5b5032506f6f6c5d00000000";
+let B485919_STRIPPED_HEX = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff04031f6a07ffffffff110000000000000000266a24aa21a9ed2aa1aad0ff81a016e7c88fd515f5d4a0cf141b7520cb15c0bfa09134a72aa064ec1c0000000000001976a9144637632eed5cbdd578cd6cbb39bfc99fec1cfc4c88acf9c10000000000001976a9140809d9e2b5011d4719efed4be816d072965493de88ac2ed10100000000001976a914b15f310d33466d2e521103bf4573f11791e0ec6388ac15950300000000001976a91447448ddaea00af9d51d0adda729dac576aa3acb488ac162a2100000000001976a914431f2515a38e34b6a32249ae7ff1c332b90dee2988acbdc82300000000001976a914e85bf07f267cabcd61f05083c84dcfbebfa0ee5e88acfe785600000000001976a91486873f2cd76d66417f00ce0fc588df90b041ba2688ac2bac5c00000000001976a9148780ce9b5cd879505fd5d14f55d9af77209f5c8688ac1ac29400000000001976a914994956f39c3356c7146ddc3d12e928b720f631df88ac2b749700000000001976a914fd8ee201d370fe66248b2665828f8edc81ae55b688acf4359601000000001976a91412b813638a37d37e3742995fe87b6efa1c0ca48488acc7649c07000000001976a9141ad7d4a4f278c5ffac4e64c4ad942f512a8c6c5388aca8d92d09000000001976a9143e7b8e9f136c13baf0b261bf67a8c0410a51a2f988ac00320f3e000000001976a914ae6a2f5b8268c54a9d1ac5d8a44551443240f3c388ac0800000000000000434104ffd03de44a6e11b9917f3a29f9443283d9871c9d743ef30d5eddcd37094b64d1b3d8090496b53256786bf5c82932ec23c3b74d9f05a6f95a8b5529352656664bac00000000000000002a6a288751ad3424debdf9c709fcef2941580bf807d414d711722ff204af3efc457073600000006bcd020000000000";
 let B500342_HASH = "0000000000000000007737d223c2e28b36b1a1d9c8f038453137e8195b0b6e26";
 let B500342_HEADER = "00000020fdb6ad2b08e66a2a11e1d6f081ca97c066444205ef221a00000000000000000008058e88c849438a3f9952366740c9698c16ddbbf227ef9745b1fe51b242a65c31243b5a45960018edbd03df";
 let B500342_TXIDS_JSON = "[\"5ca642b251feb14597ef27f2bbdd168c69c940673652993f8a4349c8888e0508\"]";
@@ -359,8 +370,8 @@ suite(
         assert j.contains(#text "\"timestamp\":1293625051,\"tx_count\":9,\"merkle_root\":\"2fda58e5959b0ee53c5253da9b9f3c0c739422ae04946966991cf55895287552\"");
         assert ok(c, "/api/blocks/0").contains(#text "\"tx_count\":9,");
         // Not a coinbase: no raw bytes.
-        expect(c, "/api/tx/" # be(txids[4]) # "/hex", 404, "Raw transaction not stored (coinbase transactions only)");
-        expect(c, "/api/tx/" # be(txids[4]) # "/raw", 404, "Raw transaction not stored (coinbase transactions only)");
+        expect(c, "/api/tx/" # be(txids[4]) # "/hex", 404, "Raw transaction not stored (the raw buffer holds about the last 100 blocks)");
+        expect(c, "/api/tx/" # be(txids[4]) # "/raw", 404, "Raw transaction not stored (the raw buffer holds about the last 100 blocks)");
       },
     );
     test(
@@ -429,6 +440,47 @@ suite(
         assert Coinbases.witnessCommitted(Header.hexToBlob(B500044_ESPLORA_HEX)) == null;
         assert Coinbases.witnessCommitted("") == null;
         assert Coinbases.witnessCommitted(Array.tabulate<Nat8>(65, func(i) = Nat.toNat8((i * 13 + 1) % 256)).toBlob()) == null;
+      },
+    );
+    test(
+      "Coinbases.knownReserved: zero, but [P2Pool] x 4 at the 36 P2Pool heights, from activation to the scan's end, while the scanned block is canonical",
+      func() {
+        let zero = Array.repeat<Nat8>(0, 32).toBlob();
+        let p2pool = Coinbases.P2POOL_RESERVED;
+        assert p2pool == Header.hexToBlob("5b5032506f6f6c5d5b5032506f6f6c5d5b5032506f6f6c5d5b5032506f6f6c5d");
+        assert Coinbases.P2POOL_HEIGHTS.size() == 36;
+        var prev = Coinbases.SEGWIT_HEIGHT;
+        for (h in Coinbases.P2POOL_HEIGHTS.values()) {
+          assert h > prev and h <= Coinbases.RESERVED_SCANNED_TO;
+          prev := h;
+        };
+        // The scanned block 979,126, in internal byte order.
+        assert Coinbases.RESERVED_SCANNED_HASH == Header.reverse32(Header.hexToBlob("0000000000000000000050ed7e0b1a777c963b41a49031693c3cd74b0965b3d6"));
+        let scanned = ?Coinbases.RESERVED_SCANNED_HASH;
+        assert Coinbases.knownReserved(0, scanned) == null;
+        assert Coinbases.knownReserved(481_823, scanned) == null;
+        assert Coinbases.knownReserved(481_824, scanned) == ?zero;
+        assert Coinbases.knownReserved(483_801, scanned) == ?zero;
+        assert Coinbases.knownReserved(483_802, scanned) == ?p2pool;
+        assert Coinbases.knownReserved(483_803, scanned) == ?zero;
+        assert Coinbases.knownReserved(955_609, scanned) == ?p2pool;
+        assert Coinbases.knownReserved(Coinbases.RESERVED_SCANNED_TO, scanned) == ?zero;
+        assert Coinbases.knownReserved(Coinbases.RESERVED_SCANNED_TO + 1, scanned) == null;
+        // Another block at 979,126 (a reorg replaced the scanned one), or none
+        // (the chain is shorter): nothing is known, at any height.
+        let other = ?Array.repeat<Nat8>(1, 32).toBlob();
+        assert Coinbases.knownReserved(483_802, other) == null;
+        assert Coinbases.knownReserved(500_044, other) == null;
+        assert Coinbases.knownReserved(500_044, null) == null;
+        // Esplora's (and Core's) bytes, rebuilt from the stored ones.
+        let at = func(h : Nat) : Blob = switch (Coinbases.knownReserved(h, scanned)) {
+          case (?r) r;
+          case null Runtime.trap("no reserved value at " # h.toText());
+        };
+        let s485919 = Header.hexToBlob(B485919_STRIPPED_HEX);
+        assert Coinbases.witnessCommitted(s485919) == ?true;
+        assert RawBlocks.coinbaseWithWitness(s485919, at(485_919)) == Header.hexToBlob(B485919_FULL_HEX);
+        assert RawBlocks.coinbaseWithWitness(Header.hexToBlob(B500044_STRIPPED_HEX), at(500_044)) == Header.hexToBlob(B500044_ESPLORA_HEX);
       },
     );
   },

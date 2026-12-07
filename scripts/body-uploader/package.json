@@ -8,7 +8,9 @@
     "build": "tsc -p .",
     "start": "node dist/index.js",
     "start:chunks": "node dist/chunk-uploader.js",
+    "start:raw": "node dist/raw-uploader.js",
     "selftest": "node dist/chunk-proof.selftest.js",
+    "selftest:raw": "node dist/raw-upload.selftest.js",
     "dev": "tsc -p . && node dist/index.js",
     "codegen": "didc bind -t ts block_explorer.did | sed 's#@dfinity/#@icp-sdk/core/#g' > block_explorer.did.d.ts && didc bind -t js block_explorer.did > block_explorer.did.js"
   },

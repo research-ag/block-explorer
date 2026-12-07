@@ -7,8 +7,41 @@ import Blob "mo:core/Blob";
 import Nat8 "mo:core/Nat8";
 import Nat16 "mo:core/Nat16";
 import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
+import VarArray "mo:core/VarArray";
 
 module {
+
+  // Read a little-endian uint16 from a Blob at `offset`.
+  public func readLE16(b : Blob, offset : Nat) : Nat16 {
+    b[offset].toNat16() | b[offset + 1].toNat16() << 8;
+  };
+
+  // Read a little-endian uint64 from a Blob at `offset`, as two uint32
+  // halves (each a fixed-width read, see `readLE32`).
+  public func readLE64(b : Blob, offset : Nat) : Nat64 {
+    readLE32(b, offset).toNat64() | readLE32(b, offset + 4).toNat64() << 32;
+  };
+
+  // Copy `len` bytes out of a Blob at `offset` into a fresh Blob. Traps if
+  // the range runs past the end.
+  public func slice(b : Blob, offset : Nat, len : Nat) : Blob {
+    Array.tabulate<Nat8>(len, func(i) = b[offset + i]).toBlob();
+  };
+
+  // The concatenation of `parts`, in one buffer.
+  public func concat(parts : [Blob]) : Blob {
+    var total = 0;
+    for (p in parts.values()) total += p.size();
+    let out = VarArray.repeat<Nat8>(0, total);
+    var j = 0;
+    for (p in parts.values()) {
+      var i = 0;
+      let n = p.size();
+      while (i < n) { out[j] := p[i]; i += 1; j += 1 };
+    };
+    out.toBlob();
+  };
 
   // Read a little-endian uint32 directly from a Blob at `offset` (no copy).
   // Widen each byte Nat8 -> Nat16 -> Nat32 explicitly: both hops are `let`

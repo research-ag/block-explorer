@@ -157,10 +157,10 @@ by outpoint (F, then vout), which is creation order.
   - New outputs get the largest F, so they go at the newest end.
   - Undo re-inserts in place.
   - The snapshot is loaded in txno order.
-  - Stage 3 applies no block of a new branch until every displaced block
-    is undone (see "Reorgs" under the undo log). The txid trie reuses the
-    displaced blocks' F values earlier, in the header push, but no new
-    entry is keyed by them before the undo is done.
+  - The raw upload applies no block of a new branch until every displaced
+    block is undone (see "Reorgs" under the undo log). The txid trie
+    reuses the displaced blocks' F values earlier, in the header push, but
+    no new entry is keyed by them before the undo is done.
 - **Empty records:** a record can have count 0: a probed record, or one
   that undo re-created and hasn't refilled yet. Its `oldest` link is then
   undefined, may point at a freed and reused leaf, and is never followed.
@@ -210,7 +210,7 @@ in about 2^48 hashes, hours on a GPU, and pay to both. So:
     out right. The route's documentation says so.
   - **An address with no UTXOs** answers zeros, as Esplora does for an
     unknown one.
-  - **`mempool_stats`:** zeros until the mempool exists (stage 2).
+  - **`mempool_stats`:** zeros until the mempool exists (Stage 2).
 - **The scripthash is plain SHA-256 hex,** not reversed as in Electrum.
   Checked on blockstream.info on 2026-12-05: the genesis address's script
   answers only in plain order.
@@ -230,9 +230,9 @@ in about 2^48 hashes, hours on a GPU, and pay to both. So:
     takes many pages.
 - **While the set is in transition** after a reorg, or halted, these
   routes answer "unavailable" (see "Reorgs" under the undo log).
-- **They lag the header tip** by the stage-3 cursor, thousands of blocks
-  during the catch-up. A status route reports the newest applied block,
-  and the block in progress with its cursor.
+- **They lag the header tip** by the raw upload's cursor, thousands of
+  blocks during the catch-up. A status route reports the newest applied
+  block, and the block in progress with its cursor.
 - **Between the calls of one block** (about 10), they see the newest
   applied block plus a prefix of the next. The routes' documentation says
   so.
@@ -386,9 +386,9 @@ canonical blocks made:
     any input is found without a scan (see "Spent outputs of recent
     transactions" below);
   - the block's pending long-script frees.
-- **Window:** the logs of the last blocks stage 3 applied, at most 100:
-  heights `floor` + 1 to c, where c is the newest applied block. It's
-  measured from the stage-3 cursor, not the header tip, so during the
+- **Window:** the logs of the last blocks the raw upload applied, at most
+  100: heights `floor` + 1 to c, where c is the newest applied block. It's
+  measured from the raw upload's cursor, not the header tip, so during the
   catch-up it lies far below the tip.
   - **Each applied block adds a log.** The oldest leaves the window once
     the block is more than 100 deep: its pending long scripts are freed,
@@ -406,7 +406,7 @@ canonical blocks made:
     - the call that completes a block does as many as fit under 1.8B, by
       the instruction counter, not by an estimate;
     - while any are left, uploads are rejected and "expected next" is
-      `#continue`; `continue_stage3()` calls do the rest (see "Calls that
+      `#continue`; `continue_raw()` calls do the rest (see "Calls that
       bring no bytes"). Normally there are few frees and none are left.
 
     Header pushes never drop logs.
@@ -449,17 +449,17 @@ canonical blocks made:
     displaced blocks' F values are reused at once, while the set still
     holds the old branch's (F, vout) keys until the undo is done. Undo
     itself works by key and never reads the txid trie.
-  - **The rule:** stage 3 compares the newest applied block's hash, kept
-    in its log, with the canonical hash at that height. While they
+  - **The rule:** the raw upload compares the newest applied block's hash,
+    kept in its log, with the canonical hash at that height. While they
     differ, or the chain no longer reaches that height, it undoes that
     block, newest first. It applies a block only when they match. The
     newest applied block can be one that is only partly applied.
   - **A block is undone whole.** The rule is evaluated only between
     blocks, never inside one:
     - **The mark:** a persistent `undoing` field holds the hash of the
-      block being undone. A stage-2 or stage-3 call sets it when it
-      first finds the newest applied block not canonical, before it
-      changes anything else. That includes dropping a partly applied
+      block being undone. A call of the wtxid or the raw upload sets it
+      when it first finds the newest applied block not canonical, before
+      it changes anything else. That includes dropping a partly applied
       block's wtxids or cursor.
     - **A marked block is undone to its start,** whatever the chain does
       meanwhile. Then the mark is cleared and the rule is evaluated
@@ -468,7 +468,7 @@ canonical blocks made:
       accumulators and wtxids are gone, and an undo step can stop where
       the forward path never does. Without the mark, a switch back
       (A → B → A) after one undo step would make the half-undone block
-      look canonical again, and stage 3 would build on it.
+      look canonical again, and the raw upload would build on it.
   - **What the rule then covers:**
     - **another reorg during the undo:** the marked block is finished
       first, then the rule decides again;
@@ -481,7 +481,7 @@ canonical blocks made:
     log is gone (c is at `floor`), the call sets `halted` (see below).
   - **Undo runs in steps:** undoing a block touches about 150K pages
     (Appendix B), several messages' worth. It runs from a cursor inside
-    the log, in `continue_stage3()` calls (see "Calls that bring no
+    the log, in `continue_raw()` calls (see "Calls that bring no
     bytes" under "Block uploads"). A step ends only between two inputs or
     outputs, never between an Address deleted record and its Removed
     record.
@@ -492,10 +492,10 @@ canonical blocks made:
     spent outputs in `/tx`, and block size, weight and fees. The check is
     the mark plus one log hash against one header. Header, txid and
     status routes keep working.
-  - **Stage 2 and 3 state is keyed by block hash,** not height: the
-    wtxids, W and the reserved value, the in-progress cursor and midstate,
-    and the raw-buffer entries. A reorg then can't check one block's bytes
-    against another block's hashes.
+  - **The state of the wtxid and raw uploads is keyed by block hash,** not
+    height: the wtxids, W and the reserved value, the in-progress cursor
+    and midstate, and the raw-buffer entries. A reorg then can't check one
+    block's bytes against another block's hashes.
 - **Reorgs deeper than the window (decided 2026-12-05): halt.** The header
   chain's rules handle reorgs of any depth, but the set can undo only the
   blocks in its window.
@@ -516,15 +516,15 @@ canonical blocks made:
   - **What happens:** the push completes, with the headers stored and the
     chain switched, and sets a persistent `halted` flag. No trap is
     needed, because the check runs after the switch.
-  - **Scope (narrowed after review):** `inspect` rejects stage 2 and 3
+  - **Scope (narrowed after review):** `inspect` rejects wtxid and raw
     uploads, and every route that reads the set, the undo log or the
-    per-block records answers "halted". Header pushes, stage 1 and the
-    header and txid routes keep running: they stay correct
+    per-block records answers "halted". Header pushes, the txid upload and
+    the header and txid routes keep running: they stay correct
     after any reorg, and a recovery needs the header chain and the txid
     trie current. (First decided: every update and every query traps.)
   - **Status:** a `status` query that never traps reports `halted`,
     whether the set is in transition, the newest applied block, the block
-    in progress and the stage-3 cursor.
+    in progress and the raw upload's cursor.
   - **Recovery** is manual: an upgrade that rebuilds the set from a new
     snapshot. Regions can't be freed, and neither stable-trie's `Map` nor
     buddy-alloc can be cleared. Open:
@@ -552,13 +552,14 @@ canister never passes through it. So `inspect` only saves cycles, by
 rejecting bad uploads before the canister pays for them. Wherever this
 document says "`inspect` rejects", the update rejects the same message
 too: a wrong or unexpected piece, a chunk over the limit, an upload while
-halted or while `continue` work is pending, a stage-2 chunk too far
+halted or while `continue` work is pending, a wtxid chunk too far
 ahead, a snapshot chunk with a bad proof. The existing code already works
 this way (main.mo, `Chain.validate*`).
 
-**Three stages per block.** Merkle proofs cover only hash arrays; raw
+**Three uploads per block.** Merkle proofs cover only hash arrays; raw
 transactions are checked by equality against hashes already stored for
-their position.
+their position. (They are the txid, the wtxid and the raw upload. "Stage"
+in this document always means an implementation stage.)
 
 1. **Txids** (the existing chunked body upload, unchanged): verified
    against the header's merkle root and added to the txid trie. The
@@ -566,9 +567,9 @@ their position.
 2. **Wtxids:** the same chunked upload as the txids, with the witness
    root W as the root.
    - **Its own verifier:** Chain's state has one `chunkVerifier`, for the
-     one txid upload in progress. Stage 1 runs at the tip while stage 2
-     runs behind it, so stage 2 gets a second instance, and its upload in
-     progress is keyed by block hash.
+     one txid upload in progress. The txid upload runs at the tip while
+     the wtxid upload runs behind it, so the wtxid upload gets a second
+     instance, and its upload in progress is keyed by block hash.
    - **The first chunk carries W and the coinbase's witness reserved
      value.** The canister checks SHA256d(W ‖ reserved value) against the
      commitment in the stored coinbase, and the two values go into the
@@ -580,30 +581,30 @@ their position.
    - **Precondition:** the block's coinbase is stored, that is,
      `coinbaseBackfillCursor` is above the block's height.
    - **The tree** has the same shape as the txid tree. Its leaf count is
-     the block's transaction count from stage 1, and the coinbase's wtxid
-     is zero. Both are checked, because a merkle root alone doesn't prove
-     that the leaves are leaves:
+     the block's transaction count from the txid upload, and the
+     coinbase's wtxid is zero. Both are checked, because a merkle root
+     alone doesn't prove that the leaves are leaves:
      - **First chunk:** `wtxids[0]` must be 32 zero bytes. An inner node
        is never zero, so this fixes the tree's depth. (The txid path does
        the same with the coinbase.)
      - **Last chunk:** the count must equal the block's transaction
        count. Otherwise the upload is dropped and restarts at 0.
-   - **Blocks without a witness commitment skip this stage.** They may
+   - **Blocks without a witness commitment skip this upload.** They may
      contain no witnesses, so every wtxid equals its txid.
    - **Storage:** the wtxids, 32 B per transaction, are kept on the heap,
-     keyed by block hash, only until stage 3 has checked the block.
-     Stage 2 runs at most 6 blocks ahead of stage 3, about 0.8 MB at
-     4,050 transactions a block, and `inspect` rejects a stage-2 chunk
-     beyond that. Entries whose block is no longer canonical are dropped
-     by the next stage-2 or stage-3 call. A chunk holds up to about
-     10,000 wtxids, like a txid chunk.
+     keyed by block hash, only until the raw upload has checked the block.
+     The wtxid upload runs at most 6 blocks ahead of the raw upload,
+     about 0.8 MB at 4,050 transactions a block, and `inspect` rejects a
+     wtxid chunk beyond that. Entries whose block is no longer canonical
+     are dropped by the next call of either upload. A chunk holds up to
+     about 10,000 wtxids, like a txid chunk.
 3. **Raw transactions, with witnesses, in block order:**
    - **Each transaction is checked by hashing.** Its serialization without
      witness must hash to the txid at its index F in the trie, and its full
-     serialization to the wtxid stored in stage 2. No proofs.
+     serialization to the wtxid stored by the wtxid upload. No proofs.
    - **The coinbase is the exception:** its wtxid is defined as zero, so its
      witness isn't covered by the wtxid tree. It must consist of exactly
-     one 32-byte item equal to the reserved value from stage 2.
+     one 32-byte item equal to the reserved value from the wtxid upload.
      - **Byte for byte:** outside its stripped form, the coinbase's bytes
        must be exactly the marker and flag `00 01` and the witness
        `01 20 ‖ reserved value`. No hash covers them, and the stored
@@ -622,10 +623,10 @@ their position.
   there, but BIP141 reserves the value for future commitments. If a soft
   fork ever starts using it, every new coinbase would be non-zero.
 
-**Strict block order.** Stage 3 applies transactions with one cursor over
-the block's positions. The block is complete when the cursor reaches the
-end, and every state mid-block is a real prefix of the block. The
-alternative, applying the transactions we already have in the mempool
+**Strict block order.** The raw upload applies transactions with one
+cursor over the block's positions. The block is complete when the cursor
+reaches the end, and every state mid-block is a real prefix of the block.
+The alternative, applying the transactions we already have in the mempool
 first, no longer applies.
 
 **Exact sizes.** For every block above the start height: total size,
@@ -640,9 +641,9 @@ kept, except implicitly in the raw buffer for 100 blocks.
   block of 1.6 MB has about 0.8 MB without witnesses and 0.8 MB of
   witness; 144 blocks a day is roughly 250–300 MB/day. The wtxids add
   32 B per transaction.
-- **Calls:** stage 2 adds as many calls per segwit block as the txids
-  take. The merkle work it does (about 16.6K instructions per wtxid) would
-  otherwise sit in the raw chunks, so the total work is the same.
+- **Calls:** the wtxid upload adds as many calls per segwit block as the
+  txids take. The merkle work it does (about 16.6K instructions per wtxid)
+  would otherwise sit in the raw chunks, so the total work is the same.
 - **Hashing (measured in step 1a, sha2 0.4.0):**
   - **The streaming `Digest`,** which raw transactions use: 131
     instructions per byte, plus about 11K per digest and 5.6K more for a
@@ -669,7 +670,7 @@ kept, except implicitly in the raw buffer for 100 blocks.
     from the update too would save about a third of its hashing (open).
     If the txid hash fails where the wtxid check passed, the block is
     invalid: the update flags it (`#invalidBlock`, handled as in "Checks
-    that come free" under stage 1) and doesn't trap. A trap would roll
+    that come free" under Stage 1) and doesn't trap. A trap would roll
     back, and the uploader would send the chunk forever.
   - **`inspect`'s own limit is an estimated cost,** at most about 190M
     (measured in step 1a, see "Calibration" in Appendix A):
@@ -697,21 +698,21 @@ kept, except implicitly in the raw buffer for 100 blocks.
     to about 180 KB (see "One round per call" below).
   - **Open:** reusing one `Digest` for all entries would cut the
     per-entry cost and let more small transactions fit.
-- **Stages stay separate, and stage 1 may run ahead.**
+- **The uploads stay separate, and the txid upload may run ahead.**
   - **Why separate:** txids alone often fill a call's budget, and knowing
     a block's txids early confirms its mempool transactions sooner.
     Uploading only raw transactions would make every block's txids known
     later.
-  - **Why ahead:** during the catch-up from the snapshot, stage 1 is
-    already at the tip, thousands of blocks ahead. Stages 2 and 3 of a
-    block only need stage 1 of that block to be complete.
+  - **Why ahead:** during the catch-up from the snapshot, the txid upload
+    is already at the tip, thousands of blocks ahead. A block's wtxid
+    and raw uploads only need its txid upload to be complete.
   - **What the lag costs:** blocks whose txids are known but whose raw
     transactions aren't applied yet leave the UTXO set behind. Outputs
     those blocks create, from transactions we never had, are unknown to
     mempool admission. Outpoints they spend still look unspent. So during
     the lag the mempool can reject a valid transaction, or admit one
     that's already double-spent and gets evicted as a conflict once
-    stage 3 catches up.
+    the raw upload catches up.
 
 **One round per call (decided).** No call relies on deterministic time
 slicing (DTS). A round gives a canister about 2B instructions, and chunks
@@ -803,7 +804,7 @@ are sized for 1.8B, leaving 10% headroom.
   - **Loading the snapshot,** about 72,000 calls, takes about 34 hours.
   - (First assumed: one call per round, about a second, so 38 and 20
     hours.)
-- **Cycles for stage 1,** at 2 cycles per instruction and 2,000 per
+- **Cycles for Stage 1,** at 2 cycles per instruction and 2,000 per
   ingress byte (13-node subnet):
   - **Why 2:** the canister is Wasm64, as every moc 2.x canister is, and
     step 1a measured 2.0 cycles per instruction on PocketIC. The first
@@ -831,11 +832,11 @@ and each piece is checked on arrival.
   Piece k is bytes kP to min((k + 1)P, L). Piece 0 is the head, piece
   n − 1 the tail, and the others are middle pieces.
 - **Why fixed:** if the uploader chose the cuts, one anonymous call could
-  stop stage 3 for good. A "tail" for an ordinary transaction, cut before
-  the end of its outputs, verifies against the wtxid. But then no valid
-  head exists, because the head must hold every input and output, and the
-  cursor never moves again. Free cuts would also allow useless work, such
-  as 64-byte pieces.
+  stop the raw upload for good. A "tail" for an ordinary transaction, cut
+  before the end of its outputs, verifies against the wtxid. But then no
+  valid head exists, because the head must hold every input and output,
+  and the cursor never moves again. Free cuts would also allow useless
+  work, such as 64-byte pieces.
 
 **The pieces:**
 - **The tail:** the bytes from (n − 1)P to the end, the SHA-256 midstate
@@ -912,41 +913,42 @@ call of its own.
 - **Replays:** with no caller gating, a valid expected chunk can be sent
   many times. Each copy passes `inspect` on a replica that hasn't executed
   the first one yet, and costs ingress fees (about 2B cycles for
-  1 MB) before the update rejects it. Stage 1 has this today.
+  1 MB) before the update rejects it. The txid upload has this today.
 - **A reorg that displaces the block:** its in-progress state (cursor,
   midstate, L) is keyed by its hash and no longer matches. What it
   applied is undone from its partial log (see "Reorgs" under the undo
   log).
 
-**Calls that bring no bytes.** Some stage-3 work needs no upload:
+**Calls that bring no bytes.** Some of the raw upload's work needs no
+bytes:
 - undo steps after a reorg, or of a block that failed a check;
 - pending long-script frees of logs leaving the window;
 - the rest of a transaction over the apply limit, whose bytes are
   already in the raw buffer.
 
-A `continue_stage3()` update does them, in that order, up to 1.8B by the
+A `continue_raw()` update does them, in that order, up to 1.8B by the
 instruction counter. It's accepted only when such work is pending. While
 any is pending, raw chunks are rejected, and "expected next" says
 `#undo` or `#continue`. Anyone can call it, since it only does work the
 state already demands.
 
 **What's expected next.** A query answers with a record of two fields,
-because stage 2 may run up to 6 blocks ahead of stage 3 and both can have
-work at once:
+because the wtxid upload may run up to 6 blocks ahead of the raw upload
+and both can have work at once:
 
-| `stage2` | Meaning |
+| `wtxids` | Meaning |
 |---|---|
 | `#wtxids { hash; offset }` | block `hash`, from wtxid `offset` |
-| `#waiting { reason }` | `#stage1`: the next block's txids aren't complete; `#coinbase`: its coinbase isn't stored yet; `#ahead`: 6 blocks ahead of stage 3 |
-| `#loading`, `#halted` | as for stage 3 |
+| `#waiting { reason }` | `#txids`: the next block's txids aren't complete; `#coinbase`: its coinbase isn't stored yet; `#ahead`: 6 blocks ahead of the raw upload |
+| `#loading`, `#halted` | as for `raw` |
 
-| `stage3` | Meaning |
+| `raw` | Meaning |
 |---|---|
 | `#raw { hash; pos; piece : ?Nat }` | block `hash`: transaction `pos`, whole, or piece number `piece` of it |
-| `#continue` | a `continue_stage3()` call: frees, or the rest of a transaction |
-| `#undo { hash }` | a `continue_stage3()` call: block `hash` is being undone |
-| `#waiting { reason }` | `#stage1` or `#stage2`: the next block's txids or wtxids aren't complete |
-| `#invalidBlock { hash }` | stage 3 stands before block `hash`, which failed a check (see stage 1's "Checks that come free") |
+| `#continue` | a `continue_raw()` call: frees, or the rest of a transaction |
+| `#undo { hash }` | a `continue_raw()` call: block `hash` is being undone |
+| `#waiting { reason }` | `#txids` or `#wtxids`: the next block's txids or wtxids aren't complete |
+| `#invalidBlock { hash }` | the raw upload stands before block `hash`, which failed a check (see Stage 1's "Checks that come free") |
 | `#loading { chunk; count }` | the snapshot load expects chunk number `chunk` of `count` |
 | `#halted` | a reorg went below the window (see the undo log) |
 
@@ -974,7 +976,7 @@ transactions back to the mempool after a reorg.
   entry. Routes check that the entry is still there.
 - **Not truncated on a reorg:** a displaced block's entry stays until the
   ring reaches it, so its transactions can re-enter the mempool
-  (stage 2).
+  (Stage 2).
 - **A block applied twice** (A → B → A, after its undo) is written again,
   and its entry then points at the new copy.
 
@@ -1155,14 +1157,14 @@ against it is open; it would make each new version raise the fee.
   rates evicted first. Its value is open.
 
 **Mempool sync, one way (chain → mempool):**
-- **When a block's txids are complete** (stage 1): mark its transactions
-  that are in the mempool as confirmed. They leave the ranking and the fee
-  view at once, but stay stored, with their outputs still available to
-  their children, until stage 3 applies them.
-- **When a block's wtxids are complete** (stage 2): a confirmed mempool
-  transaction whose wtxid differs from the block's can be shown as mined
-  with a different witness.
-- **When a raw transaction is applied** (stage 3):
+- **When a block's txids are complete** (the txid upload): mark its
+  transactions that are in the mempool as confirmed. They leave the
+  ranking and the fee view at once, but stay stored, with their outputs
+  still available to their children, until the raw upload applies them.
+- **When a block's wtxids are complete** (the wtxid upload): a confirmed
+  mempool transaction whose wtxid differs from the block's can be shown as
+  mined with a different witness.
+- **When a raw transaction is applied** (the raw upload):
   - Remove it from the mempool for good, since its outputs now live in
     the UTXO set. Its first-seen time and history go into the
     per-transaction record (see "Per-transaction record" below).
@@ -1173,7 +1175,7 @@ against it is open; it would make each new version raise the fee.
   - Since the mempool keeps conflicts, this can hit transactions we had
     as well as ones we never had. Inputs of block transactions we never
     had are known only from the raw transaction, so this happens in
-    stage 3, not earlier.
+    the raw upload, not earlier.
 - **After a reorg:** undo the confirmed marks of the displaced blocks.
   Their transactions are in the raw-transaction buffer, with witnesses, and
   can re-enter the mempool through the normal admission checks, with their
@@ -1255,9 +1257,10 @@ fixed-size record in its own Region:
 - **Weight is redundant (open):** BIP141 defines a block's weight as
   3 × size without witnesses + total size, so the 4-byte field could be
   dropped.
-- **Written** when stage 3 completes the block, so H₀ plus the number
-  of records is the newest applied block. W and the reserved value come
-  from stage 2 and wait in the block's in-progress state until then.
+- **Written** when the raw upload completes the block, so H₀ plus the
+  number of records is the newest applied block. W and the reserved value
+  come from the wtxid upload and wait in the block's in-progress state
+  until then.
 - **Blocks without a witness commitment** get zero in both witness
   fields. Zero can't mean "absent", because the reserved value is
   normally zero. The stored coinbase says whether the block has a
@@ -1283,11 +1286,18 @@ backfill. Their
   the whole transaction.
 - **Reserved value zero:** every committed coinbase, except 36 whose
   value is `[P2Pool]` four times in ASCII (`5b5032506f6f6c5d` × 4).
-- **Where that comes from:** a scan of a Bitcoin Core node on
-  2026-11-24, up to height 977,357, which covers every start height up
-  to that. The 36 heights become a constant in the code. The scan
-  recorded only their count and range (483,802 to 955,609), so the exact
-  list still has to be extracted.
+- **Where that comes from:** scans of a Bitcoin Core node, up to height
+  977,357 on 2026-11-24, then up to 979,126 on 2026-12-07 (tip 979,132).
+  The 36 heights, 483,802 to 955,609, are a constant in the code:
+  `Coinbases.P2POOL_HEIGHTS`, with `RESERVED_SCANNED_TO` = 979,126 and
+  `RESERVED_SCANNED_HASH`, the hash of the scanned block at that height.
+  `scripts/scan-reserved.py` repeats the scan, to check the list or to
+  extend it.
+- **Only for the scanned chain:** the values are served only while the
+  scanned block at `RESERVED_SCANNED_TO` is canonical. Then every
+  canonical block below it is the scanned one. A reorg that replaces it
+  makes them unknown, and committed coinbases without a record answer
+  404, as they do above `RESERVED_SCANNED_TO`.
 - **Trust:** without W the canister can't check these values itself.
   Anyone with a node can.
 - **Superseded:** this replaces the separate Region and the
@@ -1297,7 +1307,7 @@ backfill. Their
 
 ## Per-transaction record (decided)
 
-Each transaction applied in stage 3 gets a 4-byte record in its own
+Each transaction applied by the raw upload gets a 4-byte record in its own
 Region, kept forever:
 
 | Bytes | Content |
@@ -1406,12 +1416,12 @@ below the snapshot height (see "Stage 1 in steps").
     "chunk" made of two node hashes would verify with a shorter proof.
   - **The upgrade pins** the root, the chunk count, and the snapshot's
     height and block hash. Loading starts only when the header chain has
-    that hash at that height and stage 1 has reached it.
+    that hash at that height and the txid upload has reached it.
   - **Chunks are accepted in index order only:** the next one, which
     "expected next" reports as `#loading { chunk; count }`. The order
     check on (F, vout) then holds across chunks.
   - **The load ends** when the last chunk (count − 1) is accepted. From
-    then on stage 3 may start, at the snapshot height + 1.
+    then on the raw upload may start, at the snapshot height + 1.
   - **Anyone can upload chunks,** like the other uploads. Each carries
     its index and its merkle proof. No access control is needed: the
     trust is in the pinned root, which anyone with a node can recompute
@@ -1428,16 +1438,17 @@ below the snapshot height (see "Stage 1 in steps").
     MuHash, off the chain.
 - **During the load,** about 34 hours (see "Throughput" under
   "One round per call"), the UTXO and address routes answer "loading",
-  and stage 3 waits.
+  and the raw upload waits.
 - **A deeply buried height:** the set can't undo the snapshot block or any
   below it, so the height should be well over 100 blocks below the tip
   when loading.
 - **Catch-up:** a recent height keeps the replay short. From 965,000 to
   the tip on 2026-12-04 (978,780), it would be about 13,800 blocks,
   roughly 20–25 GB of full blocks.
-- **Old coinbases:** the 2026-11-24 scan behind the 36 P2Pool heights
-  went up to 977,357. The start height H₀ will be above that, so the
-  scan has to be extended up to H₀.
+- **Old coinbases:** the scan behind the 36 P2Pool heights went up to
+  979,126 (2026-12-07). If H₀ ends up above that, committed coinbases
+  from 979,127 to H₀ answer 404 until the scan is extended up to H₀ (see
+  step 1b).
 
 ## Implementation stages (decided)
 
@@ -1461,7 +1472,7 @@ statistics from blocks alone.
     exactly, or the set drifts from what a full node holds.
 - **Checks that come free:** every spent outpoint is in the set, and a
   coinbase pays at most subsidy plus fees. If one fails, the block is
-  invalid or the set is wrong. Stage 3 doesn't skip the block:
+  invalid or the set is wrong. The raw upload doesn't skip the block:
   - **It undoes what it applied of the block,** through the `undoing`
     mark and the block's log, like a reorg's undo. The update doesn't
     trap: a trap would roll the flag back too.
@@ -1471,8 +1482,8 @@ statistics from blocks alone.
   - **No route is gated for it:** once the undo is done, the set is the
     complete set of the block below. During the undo the set is in
     transition, as in a reorg.
-  - **A reorg that replaces the block** clears the flag and lets stage 3
-    continue.
+  - **A reorg that replaces the block** clears the flag and lets the raw
+    upload continue.
   - **The coinbase check runs at the block's end,** once every fee is
     known. A failure there undoes the whole block, from its complete
     log.
@@ -1482,16 +1493,17 @@ statistics from blocks alone.
     record").
 - **Parts:**
   - **Uploads:**
-    - Stages 2 and 3 as above: the four entry forms, and big
+    - The wtxid and raw uploads as above: the four entry forms, and big
       transactions back to front, which needs SHA-256 resumable from a
       midstate. sha2 0.4's `Digest` is a plain record: the canister
       sets its `state` words and the buffer's block counter itself, and
       reads `state` at a block boundary. No change to sha2 is needed
       (decided 2026-12-06).
     - The commitment extractor next to `Coinbases.witnessCommitted`.
-    - `continue_stage3()` and the "what's expected next" query.
+    - `continue_raw()` and the "what's expected next" query.
     - Every check of an `inspect` repeated in its update.
-    - Uploaders on the DAppNode for stages 2 and 3 and for the snapshot.
+    - Uploaders on the DAppNode for the wtxid and raw uploads and for
+      the snapshot.
   - **Applying a block:**
     - **For each input:**
       - map the previous txid to its txno through the trie;
@@ -1550,15 +1562,14 @@ statistics from blocks alone.
       two: its outputs aren't in the set yet. It answers "not applied
       yet", except for the transactions of the block in progress that
       lie before the cursor. That covers every block of the catch-up
-      while it runs, and afterwards the newest block until stage 3 has
-      applied it.
+      while it runs, and afterwards the newest block until the raw upload
+      has applied it.
   - A `status` route: the newest applied block, the block in progress and
     its cursor, and whether the set is loading, in transition, halted or
     standing before an invalid block.
   - The address and scripthash routes of "Address record": balance, UTXO
     count and UTXO lists, no history.
 - **Open in this stage:**
-  - the exact list of the 36 P2Pool heights;
   - the fee-rate percentiles (see "Per-block record");
   - recovery after a halt: new Regions or clear APIs;
   - an incremental rollback in the header push, for reorgs too deep for
@@ -1649,30 +1660,34 @@ reviews of 2026-12-05 and 2026-12-06.
    - **Not done:** the test on a sample of distinct scripts from a dump.
      The fixtures are Core's vectors and 23 mainnet outputs.
 
-**1b. Raw blocks.** The wtxid upload and the raw-transaction upload of
-"Block uploads" (its stages 2 and 3), complete except that stage 3
-applies nothing: no set exists yet.
+**1b. Raw blocks.** The wtxid upload and the raw upload of "Block
+uploads", complete except that the raw upload applies nothing: no set
+exists yet.
 - **The start height H₀** is pinned by this step's upgrade, at a block
-  whose txids and coinbase are stored. Raw uploads and per-block records
-  begin at H₀ + 1.
-- **What stage 3 does with a transaction:** it checks it against its
+  whose txids and coinbase are stored, and never below segwit activation
+  (481,824). Raw uploads and per-block records begin at H₀ + 1.
+- **What the raw upload does with a transaction:** it checks it against its
   hashes, parses it for sizes and counts, and writes it to the raw
   buffer. At the block's end it writes the per-block record, without the
   fee fields (see "Per-block record").
 - **The chunk limit** has no per-input or per-output term yet, so
   `inspect`'s limit of about 190M is what bounds a chunk: 0.5 to 1 MB of
   ordinary transactions. A block takes 2 to 4 calls.
-- **Nothing is ever pending:** there is no `continue_stage3()` yet, and
-  "expected next" answers only `#wtxids`, `#raw` and `#waiting`.
+- **Nothing is ever pending:** there is no `continue_raw()` yet.
+  "Expected next" answers `#wtxids`, `#raw` and `#waiting`, and two states
+  that stop an upload: `#invalidBlock`, when the raw upload stands before
+  a block that failed a second check, until a reorg replaces it; and
+  `#halted`, for both uploads, after a reorg below H₀.
 - **Reorgs:** there is nothing to undo. When the newest stored block is
-  no longer canonical, the next stage-2 or stage-3 call drops the records
-  down to the fork point. Stage 2 and 3 state is keyed by block hash from
-  the start.
+  no longer canonical, the next call of either upload drops the records
+  down to the fork point. The state of both uploads is keyed by block
+  hash from the start.
 - **Built in three increments:** the wtxid upload, whole transactions,
   then the pieces for transactions over 1 MiB. It can be deployed after
   the second. Until the third is deployed, a block with a transaction
-  over 1 MiB stops stage 3, which is harmless while nothing is applied.
-- **The uploaders** on the DAppNode for both upload stages.
+  over 1 MiB stops the raw upload, which is harmless while nothing is
+  applied.
+- **The uploaders** on the DAppNode for both uploads.
 - **Tests:**
   - **Fixtures:** block 774,628, a block without a commitment, a block
     with a P2Pool reserved value.
@@ -1687,9 +1702,20 @@ applies nothing: no set exists yet.
     when called directly.
   - **Reorgs:** A → B and A → B → A, with a block partly uploaded.
 - **Routes:** `/tx/:txid/hex` and `/raw`, and `/block/:hash/raw`, for the
-  last 100 blocks; coinbase `/hex` and `/raw` for every block; `size` and
-  `weight` in `/block/:hash` for blocks above H₀; a first `status`, with
-  the newest stored block, the block in progress and its cursor.
+  last 100 blocks; coinbase `/hex` and `/raw` for every block, except
+  for the gap below; `size` and `weight` in `/block/:hash` for blocks
+  above H₀; a first `status`, with the newest stored block, the block in
+  progress and its cursor.
+- **Committed coinbases at or below H₀** have no per-block record. They
+  get the reserved values of "Coinbases at or below the start height"
+  (`Coinbases.knownReserved`): zero, or `[P2Pool]` × 4 at the 36 P2Pool
+  heights, while the scanned block 979,126 is canonical.
+- **The gap (decided 2026-12-07):** the deploy pins H₀ near the bodies
+  tip, above 979,126, where the scan ends. The deploy may go out with that
+  gap: committed coinbases from 979,127 to H₀ answer 404. After the
+  deploy, once H₀ is 6 blocks deep, the scan is extended up to H₀, and
+  the next upgrade raises `RESERVED_SCANNED_TO` and
+  `RESERVED_SCANNED_HASH` to close the gap.
 
 **1c. The set, offline.** Nothing is deployed. Everything is built and
 tested with `mops test` and on PocketIC:
@@ -1707,7 +1733,7 @@ tested with `mops test` and on PocketIC:
    - **An invariant checker:** lists sorted and symmetric, counts and
      balances right, no probe gaps.
 3. **The block engine,** without the undo log: the cursor,
-   `continue_stage3()` for transactions over the limit, the per-block
+   `continue_raw()` for transactions over the limit, the per-block
    accumulators and the record's fee fields, the three checks, one cost
    estimator shared by `inspect` and the update. Until 1e a failed check
    halts the set (see 1d).
@@ -1727,21 +1753,22 @@ tested with `mops test` and on PocketIC:
      made parameters.
 
 **1d. The set on mainnet, unused.** The snapshot load and the catch-up,
-with stage 3 applying blocks, but no undo log and no route that reads the
-set.
+with the raw upload applying blocks, but no undo log and no route that
+reads the set.
 - **The upgrade** pins the root, the chunk count, and the snapshot's
   height S and block hash. S is at or above H₀, so every replayed block
   has a record slot. An IC canister snapshot is taken first.
-- **Stage 3 starts again at S.** The records above S are dropped, and the
-  catch-up writes them again, now with fee fields. So the blocks from
-  S + 1 up are uploaded a second time.
+- **The raw upload starts again at S.** The records above S are dropped,
+  and the catch-up writes them again, now with fee fields. So the blocks
+  from S + 1 up are uploaded a second time.
 - **1b's routes fall behind** for a few days, during the load and the
-  catch-up: stage 3 waits while the set loads, and then replays from S.
+  catch-up: the raw upload waits while the set loads, and then replays
+  from S.
 - **Without a log,** four interim rules hold until 1e:
-  - **Stage 3 stays 6 blocks behind the tip.** It accepts a block only
-    when 6 headers are above it; until then "expected next" says
-    `#waiting` with the reason `#depth`. The raw buffer follows stage 3,
-    so 1b's routes lag by the same 6 blocks.
+  - **The raw upload stays 6 blocks behind the tip.** It accepts a block
+    only when 6 headers are above it; until then "expected next" says
+    `#waiting` with the reason `#depth`. The raw buffer follows the raw
+    upload, so 1b's routes lag by the same 6 blocks.
   - **A reorg that displaces an applied block, or the block in progress,
     halts the set.** With the lag, that takes a reorg of 6 blocks or
     more. A halt means a reload: about 280T cycles (about $380) and a few
@@ -1757,13 +1784,13 @@ set.
 **1e. The undo log.** Everything under "Undo log" except the deletion
 index: the records, the per-block log header, the window and `floor`,
 late frees, the `undoing` mark, the transition rule, the halt check
-against `floor`, and `continue_stage3()` for undo steps and frees. A
+against `floor`, and `continue_raw()` for undo steps and frees. A
 failed check now undoes its block and flags it (`#invalidBlock`).
 - **The log header has each transaction's start offset from the
   beginning,** so 1g needs no new log format.
 - **At the upgrade** the window is empty and `floor` is the newest
-  applied block. The 6-block lag ends there: the blocks stage 3 then
-  applies up to the tip are all logged, so a reorg among them can be
+  applied block. The 6-block lag ends there: the blocks the raw upload
+  then applies up to the tip are all logged, so a reorg among them can be
   undone.
 - **Tests of the log.** Property tests:
   - apply then undo gives an identical full dump, with links resolved
@@ -1786,7 +1813,7 @@ failed check now undoes its block and flags it (`#invalidBlock`).
 **1f. Routes.** The routes that read the set, with their gating
 (loading, in transition, halted):
 - the address and scripthash routes: balance, UTXO count, UTXO lists;
-- `/tx/:txid/outspend(s)`, as far as stage 1 goes;
+- `/tx/:txid/outspend(s)`, as far as Stage 1 goes;
 - the fee fields of `/block/:hash`, for blocks above S.
 - **Tests:** Esplora conformance against blockstream.info samples, as in
   test/Esplora.test.mo. Also outspends and address answers for
@@ -1810,7 +1837,7 @@ applied after this step's upgrade, so it is complete 100 blocks later.
 - `POST /api/tx` through the HTTP upgrade (open).
 
 **Address queries (decided 2026-12-05).** The explorer serves them from
-stage 1 on, with the address-linked UTXO set at the start of this
+Stage 1 on, with the address-linked UTXO set at the start of this
 section.
 
 ## Appendix A: the UTXO set at height 977,370
@@ -2079,7 +2106,7 @@ typically each on its own page.
 - **A separate index instead:** about 5–6 pages per UTXO, because each
   index entry needs another lookup in the UTXO set.
 
-### 3. Adding a block (stage 3)
+### 3. Adding a block (the raw upload)
 
 **Per input:**
 
@@ -2141,7 +2168,7 @@ The block's log is replayed in reverse.
   - inline frees the late-freed tails, 1 page each, about 2–3K per block;
   - linked frees only the long scripts of deleted addresses: few
     normally, but up to about 24K in a block that empties that many
-    multisig addresses, so the frees are budgeted across stage-3 calls
+    multisig addresses, so the frees are budgeted across raw-upload calls
     ("Window" under "Undo log").
 - **`/tx/:txid/status`:** a txid lookup and the header by height,
   5 pages.
@@ -2186,7 +2213,7 @@ page written, and 1.8B per call.
 | Address listing, pages per UTXO | ~5–6 | ~4 | ~2–3 |
 | Undo, pages per block (7K inputs, 7K outputs) | ~140K: inverse operations on the UTXO and index tries, the address by script hash | ~130K: the same, with the address found by key if it was deleted | ~150K: inverse operations on the UTXO trie, the neighbors and the address found by key |
 | stable-trie additions | iteration from a key | iteration from a key, access by leaf index | access by leaf index |
-| Can wait until after stage 1 | yes | no | no |
+| Can wait until after Stage 1 | yes | no | no |
 
 - **The index key** is the address id followed by the UTXO key. In the
   deduplicated form, its value is the UTXO's leaf index, so listing reads
