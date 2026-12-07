@@ -1626,9 +1626,9 @@ reviews of 2026-12-05 and 2026-12-06.
    - **To confirm on mainnet:** the 2 cycles per instruction, and that a
      first read of untouched pages is free.
 2. **The stable-trie leaf-index API.** Written as stable-trie 0.2.1,
-   with the shrink fix under it (see "stable-trie additions"). Left to
-   do: import its branch in `mops.toml`, and check `--stable-compatible`
-   against the deployed `.most`.
+   with the shrink fix under it (see "stable-trie additions"). Imported
+   by its branch in `mops.toml` in step 1c, and `--stable-compatible`
+   against the deployed `.most` passes.
 3. **buddy-alloc.** Branch `initial-package-16` (0.1.0, a fixed 16-byte
    unit) was reviewed against `docs/buddy-alloc-impl-spec.md` and
    passed. It is now
@@ -1637,8 +1637,7 @@ reviews of 2026-12-05 and 2026-12-06.
      one 4-byte store, as the cost model assumes. An `alloc` reads the
      Region at most once and writes nothing when a block of its class is
      free.
-   - **Left to do:** import its branch in `mops.toml`. Step 1c depends
-     on it.
+   - **Imported** by its branch in `mops.toml` in step 1c.
 4. **Pure codecs.** Written and tested on branch
    `claude/stage1a-codecs-d92511`, and not wired into the canister:
    - **In `packages/btc`** (now the `bitcoin-primitives` package,
@@ -1757,11 +1756,16 @@ tested with `mops test` and on PocketIC:
 5. **End to end:** a snapshot at h, replay to h + k, then compare the
    canister's set with `dumptxoutset` at h + k, by outpoint, amount and
    script. This is the decisive test.
-   - **Choose the network first.** Chain.mo is mainnet only: the header
-     rules, `isCompressedBodyHeight` (heights 91,722 and 91,842 would be
-     skipped on signet and testnet4 too) and `Coinbases.SEGWIT_HEIGHT`.
-     The test needs a regtest chain with a test build, or these three
-     made parameters.
+   - **The network: staged mainnet data (decided 2026-12-07).** The test
+     runs on a local replica or PocketIC with mainnet blocks staged from
+     our node, and its chain is rooted at the real height. No regtest, and
+     no network parameters in Chain.mo. `Chain.fromRootHex` roots the
+     header trie at index 0, and index equals height everywhere, so the
+     test build fills the heights below the root with placeholders and
+     seeds the txids the replayed blocks spend, at their real F
+     (test-only functions in Chain.mo). The snapshot may be a subset of
+     the set: the replayed blocks' prevouts and a sample. Step 1d compares
+     the full set.
 
 **1d. The set on mainnet, unused.** The snapshot load and the catch-up,
 with the raw upload applying blocks, but no undo log and no route that

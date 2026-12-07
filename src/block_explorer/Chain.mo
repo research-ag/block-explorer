@@ -2053,9 +2053,19 @@ module {
     { canonical; forks = fks.toArray() };
   };
 
-  // txid (internal LE) at global canonical serial `index`, or null.
-  public func txidAtIndex(self : State, index : Nat) : ?Blob {
-    switch (self.txTrie.get(index)) { case (?(k, _)) ?k; case null null };
+  // The txid (internal LE) at global canonical serial `index`, with the
+  // height of its block (the txid trie's value), or null. One read by
+  // index.
+  public func txidAtIndex(self : State, index : Nat) : ?(Blob, Nat) {
+    switch (self.txTrie.get(index)) { case (?(k, v)) ?(k, decodeHeight(v)); case null null };
+  };
+
+  // The index F of `txid` (internal LE) in the txid trie, with its block's
+  // height, or null. Includes the txids of a chunked upload in progress.
+  // The UTXO set maps an input's previous txid to its outpoint's F with it.
+  public func txIndexOf(self : State, txid : Blob) : ?(Nat, Nat) {
+    if (txid.size() != 32) return null;
+    switch (self.txTrie.lookup(txid)) { case (?(v, idx)) ?(idx, decodeHeight(v)); case null null };
   };
 
   // Position of `txid` within fork body `body`, or null.
@@ -2215,6 +2225,80 @@ module {
     let s = newState(newHeaderTrie(keySize), newTxTrie(TEST_TX_ROOT_ARIDITY));
     initRoot(s, Sha256.new(#sha256), Header.hexToBlob(rawHex), 0, Principal.fromText("aaaaa-aa"));
     s;
+  };
+
+  // A chain rooted at a mainnet header at its real height (test only; step
+  // 1c's harness): heights stay indexes of the header trie, so every height
+  // below the root holds a placeholder. Build it in three steps:
+  //   1. `fillPlaceholdersForTest` until the trie holds `height` entries
+  //      (in several calls: about a million entries);
+  //   2. optionally `seedTxidsForTest`: txids of blocks below the root (the
+  //      UTXO subset's old transactions), at their real heights, in order;
+  //      they take the indexes F before the root's first transaction;
+  //   3. `initRootAtForTest`: the root header at index `height`, with the
+  //      next F as its first index. Its body then goes in as push_body
+  //      takes it, and the chain grows from there.
+  // A placeholder is never canonical data: its key is 0xff 0xfe and the
+  // height (big-endian), its value zero. Nothing reads one but a walk below
+  // the root, which the tests don't make.
+  public func emptyForTestAt(keySize : Nat) : State = newState(newHeaderTrie(keySize), newTxTrie(TEST_TX_ROOT_ARIDITY));
+
+  // Adds placeholders, at most `limit`, up to `height` entries; returns the
+  // number of entries.
+  public func fillPlaceholdersForTest(self : State, height : Nat, limit : Nat) : Nat {
+    if (self.initialized) Runtime.trap("fillPlaceholdersForTest: the root is in already");
+    let value = Array.repeat<Nat8>(0, HeaderValue.SIZE).toBlob();
+    var n = 0;
+    while (Headers.size(self.headerTrie) < height and n < limit) {
+      let h = Headers.size(self.headerTrie);
+      let key = Array.tabulate<Nat8>(
+        32,
+        func(i) = switch i {
+          case 0 0xff;
+          case 1 0xfe;
+          case 2 ((h / 0x100_0000) % 256).toNat8();
+          case 3 ((h / 0x1_0000) % 256).toNat8();
+          case 4 ((h / 0x100) % 256).toNat8();
+          case 5 (h % 256).toNat8();
+          case _ 0;
+        },
+      ).toBlob();
+      ignore Headers.add(self.headerTrie, key, value);
+      n += 1;
+    };
+    Headers.size(self.headerTrie);
+  };
+
+  // Appends txids below the root, each with its block's height; returns the
+  // next index.
+  public func seedTxidsForTest(self : State, txids : [(Blob, Nat)]) : Nat {
+    if (self.initialized) Runtime.trap("seedTxidsForTest: the root is in already");
+    for ((t, h) in txids.values()) {
+      let before = self.txTrie.size();
+      if (self.txTrie.add(t, encodeHeight(h)) != before) Runtime.trap("seedTxidsForTest: a txid twice");
+    };
+    self.txTrie.size();
+  };
+
+  // The root header at its real height, after the placeholders.
+  public func initRootAtForTest(self : State, sha : Sha256.Digest, raw : Blob, height : Nat, firstSeenSecs : Nat32, uploader : Principal) {
+    if (self.initialized) Runtime.trap("initRootAtForTest: initialized already");
+    if (Headers.size(self.headerTrie) != height) Runtime.trap("initRootAtForTest: fill the placeholders first");
+    let parsed = switch (Header.parseHeader(raw)) {
+      case (?p) p;
+      case null Runtime.trap("root header invalid");
+    };
+    let hash = Header.headerHashBlob(sha, raw);
+    let work = targetWorkFor(self, parsed.bits).1;
+    let value = HeaderValue.encodeFromRaw(raw, self.txTrie.size(), height, work, firstSeenSecs);
+    let idx = Headers.add(self.headerTrie, hash, value);
+    assert idx == height;
+    self.uploaders.record(hash, uploader);
+    self.tipWork := work;
+    self.recentTimes := [parsed.time];
+    self.bodiesNextHeight := height;
+    self.coinbaseBackfillCursor := height;
+    self.initialized := true;
   };
 
 };

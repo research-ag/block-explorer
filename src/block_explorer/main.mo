@@ -575,7 +575,7 @@ actor BlockExplorer {
   // The txid (big-endian display) at a global canonical serial index, or null.
   public query func txid_at_index(index : Nat) : async ?Text {
     switch (chain.txidAtIndex(index)) {
-      case (?t) ?Header.bytesToHex(Header.reverse32(t));
+      case (?(t, _)) ?Header.bytesToHex(Header.reverse32(t));
       case null null;
     };
   };
