@@ -15,6 +15,7 @@ export interface BlockInfo {
   'bits' : number,
   'time' : number,
   'is_canonical' : boolean,
+  'witness' : BlockWitness,
   'coinbase_scriptsig' : [] | [Uint8Array | number[]],
   'version' : number,
   'nonce' : number,
@@ -23,6 +24,14 @@ export interface BlockInfo {
   'uploader' : Principal,
   'cum_work' : bigint,
 }
+export type BlockWitness = { 'none' : null } |
+  {
+    'committed' : {
+      'w' : Uint8Array | number[],
+      'reserved' : Uint8Array | number[],
+    }
+  } |
+  { 'uncommitted' : null };
 export interface BodyBatchResult {
   'last_error' : [] | [string],
   'duplicate' : bigint,
@@ -145,8 +154,6 @@ export type Result = { 'ok' : WtxidOk } |
   { 'err' : string };
 export type Result_1 = { 'ok' : RawOk } |
   { 'err' : string };
-export type Result_10 = { 'ok' : bigint } |
-  { 'err' : string };
 export type Result_2 = { 'ok' : BatchPushResult } |
   { 'err' : string };
 export type Result_3 = { 'ok' : PushOkHex } |
@@ -248,13 +255,11 @@ export interface _SERVICE {
   'get_body' : ActorMethod<[bigint], [] | [BodyInfo]>,
   'get_by_hash' : ActorMethod<[string], [] | [BlockInfo]>,
   'get_coinbase' : ActorMethod<[bigint], [] | [Uint8Array | number[]]>,
-  'get_cycles_per_call' : ActorMethod<[], bigint>,
   'get_fork_coinbase' : ActorMethod<[string], [] | [Uint8Array | number[]]>,
   'get_view' : ActorMethod<[[] | [bigint]], ChainView>,
   'have_hashes' : ActorMethod<[Array<string>], Array<boolean>>,
   'header_db_memory_stats' : ActorMethod<[], StableTrieStats>,
   'http_request' : ActorMethod<[Request], Response>,
-  'import_next' : ActorMethod<[bigint], Result_10>,
   'lookup_txid' : ActorMethod<[Uint8Array | number[]], TxLocation>,
   'push_bodies' : ActorMethod<
     [
@@ -311,7 +316,6 @@ export interface _SERVICE {
   >,
   'rehash' : ActorMethod<[bigint, bigint], [] | [Uint8Array | number[]]>,
   'reorg_log' : ActorMethod<[bigint, bigint], Array<ReorgEvent>>,
-  'set_cycles_per_call' : ActorMethod<[bigint], undefined>,
   'status' : ActorMethod<[], Status>,
   'total_indexed_txids' : ActorMethod<[], bigint>,
   'tx_count_of' : ActorMethod<[bigint], [] | [bigint]>,

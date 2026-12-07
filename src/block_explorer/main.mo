@@ -1,10 +1,8 @@
 // Bitcoin block-header importer with full reorg support.
 //
-// Two ways to add headers:
-//   - import_next(n)        : pull next N from the official Bitcoin canister
-//                             (ghsi2-tqaaa-aaaan-aaaca-cai)
-//   - push_header(raw)      : push a single 80-byte raw header (blob);
-//                             push_header_hex is the hex convenience wrapper
+// Headers are pushed: push_header(raw) takes a single 80-byte raw header
+// (push_header_hex is the hex convenience wrapper), push_headers a batch.
+// The canister makes no outgoing calls.
 //
 // Every accepted header is stored forever, indexed by hash. Forks are
 // tracked; the canonical chain is whichever fork has the most cumulative
@@ -39,8 +37,12 @@ import Headers "Headers";
 import Chain "Chain";
 import Coinbases "Coinbases";
 import Esplora "Esplora";
+import Migration "Migration";
 import RawBlocks "RawBlocks";
 
+// One-off: drops the stable cyclesPerCall of the removed import_next. Remove
+// with Migration.mo after the upgrade has run on mainnet.
+(with migration = Migration.run)
 actor BlockExplorer {
 
   // ---------------------------------------------------------------------
@@ -115,32 +117,6 @@ actor BlockExplorer {
   // instance is impossible (M0014), so the actor owns it. Safe to share:
   // each use is synchronous within one message, never held across an await.
   transient let sha = Sha256.new(#sha256);
-
-  // ---------------------------------------------------------------------
-  // Bitcoin canister interface (ghsi2-tqaaa-aaaan-aaaca-cai).
-  // ---------------------------------------------------------------------
-
-  type Network = { #mainnet; #testnet };
-
-  type GetBlockHeadersRequest = {
-    start_height : Nat32;
-    end_height : ?Nat32;
-    network : Network;
-  };
-
-  type GetBlockHeadersResponse = {
-    tip_height : Nat32;
-    block_headers : [Blob];
-  };
-
-  type BitcoinCanister = actor {
-    bitcoin_get_block_headers : (GetBlockHeadersRequest) -> async GetBlockHeadersResponse;
-  };
-
-  transient let bitcoin_canister : BitcoinCanister = actor ("ghsi2-tqaaa-aaaan-aaaca-cai");
-
-  var cyclesPerCall : Nat = 10_000_000_000;
-  transient let MAX_BATCH : Nat = 100;
 
   // ---------------------------------------------------------------------
   // Chain state.
@@ -705,9 +681,7 @@ actor BlockExplorer {
   //                                    and the cost limit, no parse.
   //   push_coinbases_backfill        — Chain.validatePushCoinbasesBackfillFirst.
   //   push_fork_coinbase             — Chain.validatePushForkCoinbase.
-  //   set_cycles_per_call            — controller-only (match real check).
-  //   import_next, http_request,
-  //     plus all queries             — accept (nothing to validate).
+  //   http_request, plus all queries — accept (nothing to validate).
   //
   // See Chain.validate* for the per-method check-by-check mirror of the
   // real update's error path, kept in sync by convention.
@@ -726,13 +700,11 @@ actor BlockExplorer {
       #get_body : () -> (height : Nat);
       #get_by_hash : () -> (hash_be_hex : Text);
       #get_coinbase : () -> (height : Nat);
-      #get_cycles_per_call : () -> ();
       #get_fork_coinbase : () -> (block_hash_be_hex : Text);
       #get_view : () -> (height : ?Nat);
       #have_hashes : () -> (hashes_be_hex : [Text]);
       #header_db_memory_stats : () -> ();
       #http_request : () -> (req : Esplora.Request);
-      #import_next : () -> (max_batch : Nat);
       #lookup_txid : () -> (txid : Blob);
       #push_bodies : () -> (batch : [(Blob, [Blob], Blob)]);
       #push_body : () -> (block_hash_internal : Blob, txids : [Blob], coinbase_tx : Blob);
@@ -746,7 +718,6 @@ actor BlockExplorer {
       #push_wtxids : () -> (block_hash_internal : Blob, start : RawBlocks.WtxidStart, wtxids : [Blob], proof : [Blob]);
       #rehash : () -> (start : Nat, n : Nat);
       #reorg_log : () -> (offset : Nat, limit : Nat);
-      #set_cycles_per_call : () -> (n : Nat);
       #status : () -> ();
       #total_indexed_txids : () -> ();
       #tx_count_of : () -> (height : Nat);
@@ -808,11 +779,6 @@ actor BlockExplorer {
         let (hash, cb) = fetch();
         isOk(chain.validatePushForkCoinbase(hash, cb));
       };
-      case (#set_cycles_per_call _) {
-        // Match the real function's controller gate so a non-controller
-        // caller gets rejected at ingress instead of trapping an update.
-        caller.isController();
-      };
       case (_) true;
     };
   };
@@ -821,61 +787,6 @@ actor BlockExplorer {
   // Keeps the inspect body tidy.
   transient func isOk<A, E>(r : Result.Result<A, E>) : Bool {
     switch (r) { case (#ok _) true; case (#err _) false };
-  };
-
-  // ---------------------------------------------------------------------
-  // Pull API.
-  // ---------------------------------------------------------------------
-
-  // Headers fetched from the Bitcoin canister are attributed to the
-  // anonymous principal rather than to the caller of `import_next`,
-  // since the caller is only triggering the relay — the content
-  // originates from the IC's Bitcoin integration, not from a user.
-  transient let ANONYMOUS_PRINCIPAL : Principal = Principal.fromText("2vxsx-fae");
-
-  // Only this principal may invoke `import_next`. The function spends
-  // canister cycles on every call, so it's restricted to a single
-  // operator identity.
-  transient let IMPORT_OPERATOR : Principal = Principal.fromText(
-    "5yxw4-okdhg-twoqv-qjshi-uammo-kn5yg-guwus-r3u4m-codgm-3lle6-oae"
-  );
-
-  public shared ({ caller }) func import_next(max_batch : Nat) : async Result.Result<Nat, Text> {
-    if (caller != IMPORT_OPERATOR) {
-      return #err("unauthorized: import_next is restricted");
-    };
-    let nextHeight = chain.tipHeight() + 1;
-    let batch = if (max_batch == 0) 1 else if (max_batch > MAX_BATCH) MAX_BATCH else max_batch;
-
-    let req : GetBlockHeadersRequest = {
-      start_height = nextHeight.toNat32();
-      end_height = ?Nat.toNat32(nextHeight + batch - 1 : Nat);
-      network = #mainnet;
-    };
-
-    let resp = try {
-      await (with cycles = cyclesPerCall)
-      bitcoin_canister.bitcoin_get_block_headers(req);
-    } catch (_) {
-      return #err("call to bitcoin canister failed");
-    };
-
-    var imported : Nat = 0;
-    var firstErr : ?Text = null;
-    label loopH for (h in resp.block_headers.values()) {
-      switch (chain.push(sha, h, nowSecs(), ANONYMOUS_PRINCIPAL)) {
-        case (#ok _) imported += 1;
-        case (#err msg) { firstErr := ?msg; break loopH };
-      };
-      if (heapExceeded()) break loopH;
-    };
-    heapAfterHeadersBatch.update(Prim.rts_heap_size());
-    batchSizeHeaders.update(imported);
-    switch (firstErr) {
-      case (?msg) if (imported == 0) return #err(msg);
-      case null {};
-    };
-    #ok(imported);
   };
 
   // ---------------------------------------------------------------------
@@ -1031,15 +942,6 @@ actor BlockExplorer {
   // ---------------------------------------------------------------------
 
   public query func cycles_balance() : async Nat { Cycles.balance() };
-
-  public query func get_cycles_per_call() : async Nat { cyclesPerCall };
-
-  public shared ({ caller }) func set_cycles_per_call(n : Nat) : async () {
-    if (not caller.isController()) {
-      Runtime.trap("unauthorized: set_cycles_per_call is controller-only");
-    };
-    cyclesPerCall := n;
-  };
 
   // ---------------------------------------------------------------------
   // HTTP gateway: serves /metrics (Prometheus exposition) and a subset

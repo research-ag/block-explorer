@@ -130,11 +130,6 @@ type Result_2 =
    err: text;
    ok: BatchPushResult;
  };
-type Result_10 = 
- variant {
-   err: text;
-   ok: nat;
- };
 type Result_1 = 
  variant {
    err: text;
@@ -287,6 +282,15 @@ type BodyBatchResult =
    duplicate: nat;
    last_error: opt text;
  };
+type BlockWitness = 
+ variant {
+   committed: record {
+                "reserved": blob;
+                w: blob;
+              };
+   none;
+   uncommitted;
+ };
 type BlockInfo = 
  record {
    bits: nat32;
@@ -303,6 +307,7 @@ type BlockInfo =
    time: nat32;
    uploader: principal;
    version: nat32;
+   witness: BlockWitness;
  };
 type BatchPushResult = 
  record {
@@ -323,13 +328,11 @@ service : {
   get_body: (height: nat) -> (opt BodyInfo) query;
   get_by_hash: (hash_be_hex: text) -> (opt BlockInfo) query;
   get_coinbase: (height: nat) -> (opt blob) query;
-  get_cycles_per_call: () -> (nat) query;
   get_fork_coinbase: (block_hash_be_hex: text) -> (opt blob) query;
   get_view: (height: opt nat) -> (ChainView) query;
   have_hashes: (hashes_be_hex: vec text) -> (vec bool) query;
   header_db_memory_stats: () -> (StableTrieStats) query;
   http_request: (req: Request) -> (Response) query;
-  import_next: (max_batch: nat) -> (Result_10);
   lookup_txid: (txid: blob) -> (TxLocation) query;
   push_bodies: (batch: vec record {
                              blob;
@@ -353,7 +356,6 @@ service : {
    vec blob, proof: vec blob) -> (Result);
   rehash: (start: nat, n: nat) -> (opt blob) query;
   reorg_log: (offset: nat, limit: nat) -> (vec ReorgEvent) query;
-  set_cycles_per_call: (n: nat) -> ();
   status: () -> (Status) query;
   total_indexed_txids: () -> (nat) query;
   tx_count_of: (height: nat) -> (opt nat) query;

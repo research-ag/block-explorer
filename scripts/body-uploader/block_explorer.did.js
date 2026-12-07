@@ -1,4 +1,12 @@
 export const idlFactory = ({ IDL }) => {
+  const BlockWitness = IDL.Variant({
+    'none' : IDL.Null,
+    'committed' : IDL.Record({
+      'w' : IDL.Vec(IDL.Nat8),
+      'reserved' : IDL.Vec(IDL.Nat8),
+    }),
+    'uncommitted' : IDL.Null,
+  });
   const BlockInfo = IDL.Record({
     'height' : IDL.Nat,
     'difficulty_x1e8' : IDL.Nat,
@@ -7,6 +15,7 @@ export const idlFactory = ({ IDL }) => {
     'bits' : IDL.Nat32,
     'time' : IDL.Nat32,
     'is_canonical' : IDL.Bool,
+    'witness' : BlockWitness,
     'coinbase_scriptsig' : IDL.Opt(IDL.Vec(IDL.Nat8)),
     'version' : IDL.Nat32,
     'nonce' : IDL.Nat32,
@@ -99,7 +108,6 @@ export const idlFactory = ({ IDL }) => {
     'headers' : IDL.Vec(IDL.Tuple(IDL.Text, IDL.Text)),
     'status_code' : IDL.Nat16,
   });
-  const Result_10 = IDL.Variant({ 'ok' : IDL.Nat, 'err' : IDL.Text });
   const TxLocation = IDL.Record({
     'canonical_height' : IDL.Opt(IDL.Nat),
     'fork_block_hashes_be' : IDL.Vec(IDL.Text),
@@ -255,7 +263,6 @@ export const idlFactory = ({ IDL }) => {
         [IDL.Opt(IDL.Vec(IDL.Nat8))],
         ['query'],
       ),
-    'get_cycles_per_call' : IDL.Func([], [IDL.Nat], ['query']),
     'get_fork_coinbase' : IDL.Func(
         [IDL.Text],
         [IDL.Opt(IDL.Vec(IDL.Nat8))],
@@ -269,7 +276,6 @@ export const idlFactory = ({ IDL }) => {
       ),
     'header_db_memory_stats' : IDL.Func([], [StableTrieStats], ['query']),
     'http_request' : IDL.Func([Request], [Response], ['query']),
-    'import_next' : IDL.Func([IDL.Nat], [Result_10], []),
     'lookup_txid' : IDL.Func([IDL.Vec(IDL.Nat8)], [TxLocation], ['query']),
     'push_bodies' : IDL.Func(
         [
@@ -337,7 +343,6 @@ export const idlFactory = ({ IDL }) => {
         [IDL.Vec(ReorgEvent)],
         ['query'],
       ),
-    'set_cycles_per_call' : IDL.Func([IDL.Nat], [], []),
     'status' : IDL.Func([], [Status], ['query']),
     'total_indexed_txids' : IDL.Func([], [IDL.Nat], ['query']),
     'tx_count_of' : IDL.Func([IDL.Nat], [IDL.Opt(IDL.Nat)], ['query']),

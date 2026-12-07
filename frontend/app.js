@@ -110,7 +110,6 @@ const idlFactory = ({ IDL }) => {
     uploader: IDL.Principal,
     count: IDL.Nat,
   });
-  const ImportResult = IDL.Variant({ ok: IDL.Nat, err: IDL.Text });
   const PushResult = IDL.Variant({ ok: PushOk, err: IDL.Text });
   const TxOccurrence = IDL.Record({
     block_hash_be_hex: IDL.Text,
@@ -141,7 +140,6 @@ const idlFactory = ({ IDL }) => {
       [IDL.Vec(IDL.Text)],
       ["query"],
     ),
-    import_next: IDL.Func([IDL.Nat], [ImportResult], []),
     push_header_hex: IDL.Func([IDL.Text], [PushResult], []),
     cycles_balance: IDL.Func([], [IDL.Nat], ["query"]),
     uploader_leaderboard: IDL.Func(
