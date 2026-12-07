@@ -37,7 +37,7 @@ bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@158
 # Esplora's HTTP API formats (records, JSON writers, error answers, path
 # parsing, scriptpubkey_type names). Not on mops yet: pinned to a commit of
 # its main branch. Its core, sha2 and bitcoin-primitives are the ones above.
-esplora = "https://github.com/research-ag/esplora#initial-version@33db45315c14e1ebd39a8eb8e9544c2db242ab1d"
+esplora = "https://github.com/research-ag/esplora#main@b91b2f98b68e713d49b446b09d0038de2ae290fa"
 heaviest-chain = "./packages/heaviest-chain"
 
 [dev-dependencies]
