@@ -191,8 +191,13 @@ module {
   // Every committed coinbase from segwit activation up to
   // RESERVED_SCANNED_TO was read from a Bitcoin Core node: up to 977,357 on
   // 2026-11-24, then up to 979,126 on 2026-12-07, when the tip was 979,132,
-  // and up to 979,139 the same day (tip 979,150). That is H0, the raw
-  // uploads' start height: above it every block has a per-block record.
+  // and up to 979,139 the same day (tip 979,150): the deployed canister's
+  // H0, the raw uploads' start height (main.mo pins H0 once; a fresh install
+  // gets 481,824). Esplora's rawTx takes a block's reserved value from its
+  // per-block record and falls back on knownReserved, at any height up to
+  // RESERVED_SCANNED_TO. Records exist only above H0 (once the raw upload
+  // has stored the block), so RESERVED_SCANNED_TO must be at least H0:
+  // committed coinbases between the two would answer 404.
   // All have a zero reserved value except the 36 at P2POOL_HEIGHTS, whose
   // value is `[P2Pool]` four times in ASCII.
   //
