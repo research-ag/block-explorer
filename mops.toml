@@ -36,9 +36,10 @@ enumeration = "0.3.1"
 bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@15869931b26146eab6c8464331e791b6921c218e"
 # Esplora's HTTP API formats (records, JSON writers, error answers, path
 # parsing, scriptpubkey_type names, transaction JSON). Not on mops yet:
-# pinned to a commit of its branch coinbase-tx-json (research-ag/esplora#2,
-# Json.tx). Its core, sha2 and bitcoin-primitives are the ones above.
-esplora = "https://github.com/research-ag/esplora#coinbase-tx-json@f2a074645e08b6a274fa9602c659d79a9aadbd8e"
+# pinned to a commit of its main (a62c7eb: research-ag/esplora#2, Json.tx,
+# and #3, core 2.7.2). Its core, sha2 and bitcoin-primitives are the ones
+# above.
+esplora = "https://github.com/research-ag/esplora#main@a62c7eb0cd721a4bd7b6d17ec75739c4173bbd8b"
 heaviest-chain = "./packages/heaviest-chain"
 
 [dev-dependencies]
