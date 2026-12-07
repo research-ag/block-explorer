@@ -84,7 +84,9 @@ module {
   };
 
   // The groups of a chunk. Checks the encoding only: a group has a coin,
-  // no read runs past the end, scripts are at most MAX_SCRIPT bytes.
+  // no read runs past the end, scripts are at most MAX_SCRIPT bytes. A
+  // group's count is checked against the bytes left (13 a coin at least)
+  // before anything is allocated for it.
   public func decodeChunk(chunk : Blob) : Result.Result<[Group], Text> {
     let n = chunk.size();
     let groups = List.empty<Group>();
@@ -96,6 +98,7 @@ module {
       let count = readLE(chunk, at + 36, 3);
       at += 39;
       if (count == 0) return #err("a group without coins");
+      if (count > (n - at : Nat) / 13) return #err("a group of " # count.toText() # " coins in " # (n - at : Nat).toText() # " bytes");
       let coins = VarArray.repeat<Coin>({ vout = 0; amount = 0; script = "" }, count);
       var i = 0;
       while (i < count) {

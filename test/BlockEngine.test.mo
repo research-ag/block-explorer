@@ -310,6 +310,60 @@ suite(
     );
 
     test(
+      "a reorg displacing a block paused before its first step drops it, without a halt",
+      func() {
+        let w = W.World(12, 0);
+        ignore w.fund(p2wpkh(1));
+        let b1 = w.tip;
+        let b2 = w.block([(1, p2wpkh(2))], [], false);
+        // Stored, and paused before the coinbase's first output.
+        ignore B.get(B.pushBoth(D, w.raw, w.chain, w.engine, b2.hash, 0, [#whole(b2.txs[0].full)], B.steps(0)));
+        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #continue_;
+        switch (w.engine.block) {
+          case (?b) assert b.cursor != null and not BlockEngine.started(b);
+          case null Runtime.trap("no block in progress");
+        };
+        let x2 = B.mkBlock(D, b1, 2, [(1, p2wpkh(9))], [], false);
+        let x3 = B.mkBlock(D, x2.hash, 3, [(1, p2wpkh(9))], [], false);
+        B.addHeader(D, w.chain, x2);
+        B.addHeader(D, w.chain, x3);
+        let e = w.raw.expectedSet(w.chain, ?w.engine);
+        assert e.raw != #halted and e.raw != #continue_;
+        w.notHalted();
+        assert w.engine.status().in_progress == null;
+      },
+    );
+
+    test(
+      "a failed check answers #err, from push_raw and from continue_raw",
+      func() {
+        // One input of 50 BTC paying out 50 BTC + 1.
+        func world() : (W.World, B.Blk) {
+          let w = W.World(12, 0);
+          ignore w.fund(p2wpkh(1));
+          let c = w.take(0);
+          let t = B.tx(D, [(c.txid, 0)], [(c.amount + 1, p2wpkh(3))], null, 0);
+          w.height += 1;
+          let b = B.mkBlockWith(D, w.tip, w.height, [(BlockEngine.subsidy(w.height), p2wpkh(2))], [t], false, null);
+          B.add(D, w.chain, b);
+          w.tip := b.hash;
+          (w, b);
+        };
+        let why = "block 2 failed a check: transaction 1 pays out more than its inputs";
+        let (w, b) = world();
+        let entries = b.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
+        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.engine, b.hash, 0, entries, B.steps(1_000))) == why;
+        expectHalted(w, why);
+        // Paused after the coinbase, then failing in continue_raw.
+        let (w2, b2) = world();
+        ignore B.get(B.pushBoth(D, w2.raw, w2.chain, w2.engine, b2.hash, 0, b2.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1)));
+        assert w2.raw.expectedSet(w2.chain, ?w2.engine).raw == #continue_;
+        assert B.errText(w2.raw.continueRaw(w2.chain, D, w2.engine, B.steps(1_000))) == why;
+        expectHalted(w2, why);
+      },
+    );
+
+    test(
       "the uploads wait while the snapshot loads",
       func() {
         let w = W.World(12, 1);

@@ -97,8 +97,12 @@ actor SetHarness {
     engine := ?BlockEngine.new(UtxoSet.MAINNET, { root; count; height; hash });
   };
 
+  // A header, then a sync, so that a reorg it causes halts the set at once
+  // and set_status agrees with expected_next.
   public shared ({ caller }) func push_header(raw_header : Blob) : async Result.Result<Nat, Text> {
-    chain.pushUnchecked(sha, raw_header, Time.now() / 1_000_000_000, caller).mapOk(func(ok) = ok.height);
+    let r = chain.pushUnchecked(sha, raw_header, Time.now() / 1_000_000_000, caller).mapOk(func(ok) = ok.height);
+    raw.syncSet(chain, engine);
+    r;
   };
 
   public func push_body(block_hash_internal : Blob, txids : [Blob], coinbase_tx : Blob) : async Result.Result<Nat, Text> {

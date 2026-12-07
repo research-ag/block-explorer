@@ -54,6 +54,7 @@ import os
 import struct
 import sys
 import time
+import urllib.error
 import urllib.request
 from decimal import Decimal
 
@@ -84,7 +85,20 @@ def log(*a):
 # ---------------------------------------------------------------------------
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Bitcoin Core's RPC never redirects: a redirect is refused, so that the
+    credentials go to the configured node only."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"the RPC redirected to {newurl}; not followed", headers, fp)
+
+
 class Rpc:
+    """The node's JSON-RPC over HTTP, as Bitcoin Core serves it (it has no
+    TLS): run this next to the node, on loopback or a private network. No
+    proxy from the environment and no redirect is used, so the Basic
+    credentials reach the configured host only."""
+
     def __init__(self):
         host = os.environ.get("BTC_RPC_HOST", "127.0.0.1")
         port = os.environ.get("BTC_RPC_PORT", "8332")
@@ -92,10 +106,11 @@ class Rpc:
         user = os.environ.get("BTC_RPC_USER", "")
         password = os.environ.get("BTC_RPC_PASSWORD", "")
         self.auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
     def _post(self, body):
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers={"content-type": "application/json", "authorization": self.auth})
-        with urllib.request.urlopen(req, timeout=600) as r:
+        with self.opener.open(req, timeout=600) as r:
             return json.loads(r.read(), parse_float=Decimal)
 
     def call(self, method, *params):
@@ -225,9 +240,21 @@ def read_dump(path, keep):
 # ---------------------------------------------------------------------------
 
 
-def chain_counts(rpc, tip, cache):
+def chain_counts(rpc, tip, tip_hash, cache):
     """Block hashes (internal order) and transaction counts for heights
-    0..tip, from the node's headers, cached in `cache`."""
+    0..tip of the chain that ends in `tip_hash` (the dump's block, internal
+    order), from the node's headers, cached in `cache`.
+
+    The node's active chain must hold `tip_hash` at `tip`. A cached prefix
+    is kept as far as it agrees with that chain (a reorg since it was
+    written cuts it there), and every header fetched must link to the one
+    below, so the result is the dump's chain whatever the cache held."""
+
+    def active(h):
+        return bytes.fromhex(rpc.call("getblockhash", h))[::-1]
+
+    if active(tip) != tip_hash:
+        raise SystemExit(f"the node's block {tip:,} is not the dump's {tip_hash[::-1].hex()}: a reorg since the dump; dump again")
     hashes, ntx = [], []
     if os.path.exists(cache):
         with open(cache, "rb") as f:
@@ -237,18 +264,37 @@ def chain_counts(rpc, tip, cache):
             ntx.append(struct.unpack_from("<I", data, 36 * i + 32)[0])
     if len(hashes) > tip + 1:
         hashes, ntx = hashes[: tip + 1], ntx[: tip + 1]
+    if hashes and active(len(hashes) - 1) != hashes[-1]:
+        # The first height where the cache leaves the active chain: once
+        # two chains part they stay apart, so a binary search finds it.
+        lo, hi = -1, len(hashes) - 1  # agrees at lo (or nothing), not at hi
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if active(mid) == hashes[mid]:
+                lo = mid
+            else:
+                hi = mid
+        log(f"  the header cache leaves the active chain at {hi:,}: cut there")
+        hashes, ntx = hashes[:hi], ntx[:hi]
+    with open(cache, "wb") as f:
+        for x, n in zip(hashes, ntx):
+            f.write(x + struct.pack("<I", n))
     step = 2_000
     with open(cache, "ab") as f:
         for h0 in range(len(hashes), tip + 1, step):
             hs = list(range(h0, min(h0 + step, tip + 1)))
             got = rpc.batch([("getblockhash", [h]) for h in hs])
             heads = rpc.batch([("getblockheader", [x]) for x in got])
-            for x, head in zip(got, heads):
+            for h, x, head in zip(hs, got, heads):
+                if h > 0 and bytes.fromhex(head["previousblockhash"])[::-1] != hashes[h - 1]:
+                    raise SystemExit(f"block {h:,} doesn't link to the one below: the node reorganized; run again")
                 hashes.append(bytes.fromhex(x)[::-1])
                 ntx.append(head["nTx"])
                 f.write(hashes[-1] + struct.pack("<I", ntx[-1]))
             if (h0 // step) % 50 == 0:
                 log(f"  headers to {hs[-1]:,}")
+    if hashes[tip] != tip_hash:
+        raise SystemExit(f"the headers end in {hashes[tip][::-1].hex()}, not the dump's block: the node reorganized; run again")
     for h in NO_INDEX:
         assert ntx[h] == 1, f"block {h} has {ntx[h]} transactions"
     return hashes, ntx
@@ -378,7 +424,11 @@ def convert(args):
     if args.extra:
         with open(args.extra) as f:
             for line in f:
-                txid, vout, height, amount, script = line.split()
+                line = line.rstrip("\n")
+                if not line.strip():
+                    continue
+                # Five fields; the script's hex is empty for an empty script.
+                txid, vout, height, amount, script = line.split(" ")
                 extra.append((bytes.fromhex(txid)[::-1], int(vout), int(height), None, int(amount), bytes.fromhex(script)))
 
     def keep_snapshot(h):
@@ -400,12 +450,12 @@ def convert(args):
     for c in coins:
         if keep_snapshot(c[2]):
             snap.append(c)
-        if args.expected and (c[2] > max_height or (heights is not None and c[2] in heights and c[2] <= max_height)):
+        if args.expected and (keep_snapshot(c[2]) or c[2] > max_height):
             expected.append(c)
     log(f"kept {len(snap):,} coins for the snapshot, {len(expected):,} expected")
     snap += extra
 
-    hashes, ntx = chain_counts(rpc, tip, os.path.join(args.out, "..", "chain-counts.bin"))
+    hashes, ntx = chain_counts(rpc, tip, base, os.path.join(args.out, "..", "chain-counts.bin"))
     first = first_indexes(ntx)
     need = {c[2] for c in snap}
     if any(c[2] == BIP30_HELD_AT and c[0] == BIP30_COIN for c in snap):

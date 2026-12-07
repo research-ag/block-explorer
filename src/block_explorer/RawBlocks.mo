@@ -521,6 +521,15 @@ module {
     if (self.halted) return;
     switch (engine) {
       case (?e) {
+        // The loaded snapshot is the set at its block: once that block is
+        // displaced, the set belongs to another chain, whether or not a
+        // block has been applied on it since.
+        if (not e.loading() and e.halted == null) {
+          switch (chain.canonicalAt(e.pin.height)) {
+            case (?b) if (b.hash != e.pin.hash) e.halt("a reorg displaced the snapshot's block");
+            case null e.halt("a reorg displaced the snapshot's block");
+          };
+        };
         switch (self.newest) {
           case (?(h, height)) if (height > self.startHeight and not isCanonical(chain, h)) e.halt("a reorg displaced an applied block");
           case _ {};
@@ -1035,7 +1044,10 @@ module {
     p.outputs := outputs;
     p.entry.complete := i;
     switch engine {
-      case (?e) applyPending(self, chain, d, e, p, budget);
+      case (?e) switch (applyPending(self, chain, d, e, p, budget)) {
+        case (?msg) { evict(self); return #err(msg) };
+        case null {};
+      };
       case null if (i == p.txCount) complete(self, p, null);
     };
     evict(self);
@@ -1051,8 +1063,18 @@ module {
 
   // Apply the stored transactions of block `p` that the engine hasn't, while
   // `budget()` allows; complete the block when all are applied.
-  func applyPending(self : State, chain : Chain.State, d : Sha256.Digest, e : BlockEngine.State, p : Progress, budget : () -> Bool) {
-    if (e.halted != null) return;
+  //
+  // A failed check halts the set and flags the block, and the call answers
+  // #err with the reason (the halt and the flag stay: the update doesn't
+  // trap). Null when the block is applied or `budget()` paused it.
+  func applyPending(self : State, chain : Chain.State, d : Sha256.Digest, e : BlockEngine.State, p : Progress, budget : () -> Bool) : ?Text {
+    if (e.halted != null) return null;
+    func fail(why : Text) : ?Text {
+      let msg = "block " # p.height.toText() # " failed a check: " # why;
+      e.halt(msg);
+      self.invalid := ?p.hash;
+      ?msg;
+    };
     let b = e.beginBlock(p.hash, p.height, p.firstTx, p.txCount);
     while (b.applied < p.entry.complete) {
       let i = b.applied;
@@ -1062,23 +1084,17 @@ module {
       let bytes = ringRead(self, at, Nat.min(size, PIECE));
       switch (e.applyTx(chain, d, b, bytes, size, budget)) {
         case (#done) {};
-        case (#paused) return;
-        case (#failed why) {
-          e.halt("block " # p.height.toText() # ": " # why);
-          self.invalid := ?p.hash;
-          return;
-        };
+        case (#paused) return null;
+        case (#failed why) return fail(why);
       };
     };
     if (b.applied == p.txCount) {
       switch (e.finishBlock(b)) {
         case (#ok fees) complete(self, p, ?fees);
-        case (#err why) {
-          e.halt("block " # p.height.toText() # ": " # why);
-          self.invalid := ?p.hash;
-        };
+        case (#err why) return fail(why);
       };
     };
+    null;
   };
 
   // A `continue_raw()` call: apply the stored transactions the engine
@@ -1091,8 +1107,9 @@ module {
       case _ return #err("no continue_raw() work is pending");
     };
     let p = switch (self.progress) { case (?p) p; case null return #err("no block in progress") };
-    applyPending(self, chain, d, engine, p, budget);
+    let failed = applyPending(self, chain, d, engine, p, budget);
     evict(self);
+    switch failed { case (?msg) return #err(msg); case null {} };
     #ok(okAfter(self, p, { height = p.height; pos = p.pos; piece = nextPiece(p.big); complete = false }));
   };
 

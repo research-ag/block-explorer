@@ -250,9 +250,15 @@ module {
     b;
   };
 
-  // Whether the block in progress has applied anything: a reorg that
-  // displaces it then halts the set (until 1e).
-  public func started(b : Block) : Bool = b.applied > 0 or b.cursor != null;
+  // Whether the block in progress has changed the set: a reorg that
+  // displaces it then halts the set (until 1e). A cursor at input 0 and
+  // output 0 is a pause before the first step, which changed nothing.
+  public func started(b : Block) : Bool = b.applied > 0 or (
+    switch (b.cursor) {
+      case (?c) c.input > 0 or c.output > 0;
+      case null false;
+    }
+  );
 
   public type Step = { #done; #paused; #failed : Text };
 

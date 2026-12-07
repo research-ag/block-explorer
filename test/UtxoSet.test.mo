@@ -13,6 +13,7 @@ import Blob "mo:core/Blob";
 import List "mo:core/List";
 import Nat "mo:core/Nat";
 import Runtime "mo:core/Runtime";
+import Set "mo:core/Set";
 
 import Sha256 "mo:sha2/Sha256";
 import Script "mo:bitcoin-primitives/Script";
@@ -300,15 +301,23 @@ suite(
           f += 1;
         };
         let seen = List.empty<UtxoSet.DumpEntry>();
+        let outpoints = Set.empty<Nat>(); // f * 2^24 + vout
         for (high in [false, true].values()) {
           var from = 0;
           label pages loop {
             let p = set.dumpPage(high, from, 37);
-            for (e in p.entries.values()) seen.add(e);
+            for (e in p.entries.values()) {
+              let key = e.f * 0x100_0000 + e.vout;
+              if (outpoints.contains(Nat.compare, key)) Runtime.trap("listed twice: " # e.f.toText() # ":" # e.vout.toText());
+              outpoints.add(Nat.compare, key);
+              seen.add(e);
+            };
             from += 37;
             if (from >= p.leaves) break pages;
           };
         };
+        // No outpoint twice, as many as the model's, each the model's: so
+        // none is missing.
         assert seen.size() == model.size();
         for (e in seen.values()) expectCoin(?{ amount = e.amount; script = e.script }, model.get(e.f, e.vout), "dump");
       },

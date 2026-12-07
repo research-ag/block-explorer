@@ -232,7 +232,11 @@ suite(
         let head = B.join([B.le(7, 4), B.fill(32, 1)]);
         assert err(B.fill(38, 1)) == "truncated group header at byte 0";
         assert err(B.join([head, B.le(0, 3)])) == "a group without coins";
-        assert err(B.join([head, B.le(1, 3), B.le(0, 12)])) == "truncated coin at byte 39";
+        assert err(B.join([head, B.le(1, 3), B.le(0, 12)])) == "a group of 1 coins in 12 bytes";
+        assert err(B.join([head, B.le(0xFF_FFFF, 3)])) == "a group of 16777215 coins in 0 bytes";
+        // A count the bytes allow, the second coin cut short.
+        // 26 bytes allow two coins: the first takes 16 with its script.
+        assert err(B.join([head, B.le(2, 3), B.le(0, 3), B.le(1, 8), B.le(3, 2), "\51\51\51", B.le(0, 10)])) == "truncated coin at byte 55";
         assert err(B.join([head, B.le(1, 3), B.le(0, 3), B.le(1, 8), B.le(10_001, 2)])) == "a script of 10001 bytes";
         assert err(B.join([head, B.le(1, 3), B.le(0, 3), B.le(1, 8), B.le(3, 2), "\51\51"])) == "truncated script at byte 52";
         assert Snapshot.decodeChunk("") == #ok([]);
@@ -319,6 +323,33 @@ suite(
         replay(w, rng, pool, 10);
         w.checkSet();
         assert w.engine.blocks == 10;
+      },
+    );
+
+    test(
+      "a reorg displacing the snapshot's block once it is loaded halts, anchored or not",
+      func() {
+        let rng = M.Rng(8);
+        let pool = M.scriptPool(2);
+        let w = W.World(12, 0);
+        history(w, rng, pool, 4);
+        let chunks = chunksOf(w, 3, func(g) = g);
+        let pin = pinOf(w, chunks);
+        seat(w, pin);
+        // Loaded with no sync in between, so the raw upload has no anchor
+        // yet when the reorg comes.
+        for (i in chunks.keys()) ignore B.get(load(w, chunks, i, chunks[i], proofOf(chunks, i)));
+        assert w.raw.newest == null;
+        let parent = switch (w.chain.canonicalAt(pin.height - 1 : Nat)) {
+          case (?b) b.hash;
+          case null Runtime.trap("no parent");
+        };
+        let x = B.mkBlock(D, parent, pin.height, [(1, p2wpkh(9))], [], false);
+        let y = B.mkBlock(D, x.hash, pin.height + 1, [(1, p2wpkh(9))], [], false);
+        B.addHeader(D, w.chain, x);
+        B.addHeader(D, w.chain, y);
+        assert w.raw.expectedSet(w.chain, ?w.engine).raw == #halted;
+        assert w.engine.halted == ?"a reorg displaced the snapshot's block";
       },
     );
 

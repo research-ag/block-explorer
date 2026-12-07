@@ -25,6 +25,9 @@
  *
  *   CANISTER_ID=<id> IC_URL=http://localhost:8001 node dist/set-e2e.js WORK
  *
+ * (NO_FEE_ORACLE=1 runs without WORK/blockstats.json, the fee fields then
+ * not compared.)
+ *
  * Steps: the chain (placeholders below h, the prelude's txids, the root,
  * the headers and bodies above it); the snapshot pinned and loaded, with
  * hostile chunks that inspect must reject; the replay, as the uploaders
@@ -40,7 +43,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { Actor, AnonymousIdentity, HttpAgent } from "@icp-sdk/core/agent";
+import { Actor, AnonymousIdentity, HttpAgent, RejectError } from "@icp-sdk/core/agent";
 import { IDL } from "@icp-sdk/core/candid";
 
 import type { Entry } from "../block_explorer.did.js";
@@ -52,6 +55,14 @@ const CANISTER_ID = process.env.CANISTER_ID ?? "";
 const WORK = process.argv[2] ?? "";
 if (!CANISTER_ID || !WORK) {
   console.error("usage: CANISTER_ID=<harness> node dist/set-e2e.js WORK");
+  process.exit(2);
+}
+// The fee fields are compared with WORK/blockstats.json (e2e-prepare writes
+// it); a run without it fails, unless NO_FEE_ORACLE=1 skips the comparison.
+const noFeeOracle = process.env.NO_FEE_ORACLE === "1";
+const statsFile = join(WORK, "blockstats.json");
+if (!noFeeOracle && !existsSync(statsFile)) {
+  console.error(`${statsFile} is missing: utxo-snapshot.py e2e-prepare writes it (NO_FEE_ORACLE=1 skips the fee comparison)`);
   process.exit(2);
 }
 
@@ -189,12 +200,18 @@ function must<T>(r: Res<T>, what: string): T {
   return r.ok;
 }
 
-async function rejected(f: () => Promise<unknown>): Promise<string | null> {
+// Whether the canister refused the call in inspect: the replica's reject
+// for a refused message (IC0503, "canister_inspect_message explicitly
+// refused message"). Any other error, an encoding or a transport error or
+// another trap, is no evidence of that and fails the run.
+async function rejected(f: () => Promise<unknown>): Promise<boolean> {
   try {
     await f();
-    return null;
+    return false;
   } catch (e) {
-    return (e instanceof Error ? e.message : String(e)).split("\n").find((l) => /reject|inspect|error/i.test(l)) ?? "rejected";
+    const code = e instanceof RejectError ? (e.code as { rejectErrorCode?: string; rejectMessage?: string }) : null;
+    if (code?.rejectErrorCode === "IC0503" && code.rejectMessage?.includes("canister_inspect_message explicitly refused message")) return true;
+    throw e;
   }
 }
 
@@ -320,11 +337,14 @@ async function main() {
   const e0 = await h.expected_next();
   check("loading" in e0.raw && e0.raw.loading.chunk === 0n, `expected_next: loading, chunk 0 (${show(e0.raw)})`);
   const b1 = blocks.get(height + 1)!;
-  check((await rejected(() => h.push_raw(b1.hash, 0n, [{ whole: b1.txs[0].raw }]))) !== null, "a raw chunk is rejected while the snapshot loads");
-  check((await rejected(() => h.load_chunk(1n, chunks[1], pathOf(leaves, 1)))) !== null, "chunk 1 before chunk 0 is rejected");
+  check(await rejected(() => h.push_raw(b1.hash, 0n, [{ whole: b1.txs[0].raw }])), "a raw chunk is rejected while the snapshot loads");
+  // Index 1 first, with a chunk and proof that encode even for a snapshot of
+  // one chunk.
+  const one = chunks.length > 1 ? 1 : 0;
+  check(await rejected(() => h.load_chunk(1n, chunks[one], pathOf(leaves, one))), "chunk 1 before chunk 0 is rejected");
   const bad = Uint8Array.from(chunks[0]);
   bad[50] ^= 1;
-  check((await rejected(() => h.load_chunk(0n, bad, pathOf(leaves, 0)))) !== null, "a chunk with a byte changed is rejected");
+  check(await rejected(() => h.load_chunk(0n, bad, pathOf(leaves, 0))), "a chunk with a byte changed is rejected");
   const t0 = Date.now();
   for (let i = 0; i < chunks.length; i += 1) {
     const ok = must(await h.load_chunk(BigInt(i), chunks[i], pathOf(leaves, i)), `load_chunk ${i}`);
@@ -342,6 +362,7 @@ async function main() {
   let calls = 0;
   let continues = 0;
   let hostile = false;
+  let idleContinue = false;
   const t1 = Date.now();
   for (;;) {
     const e = await h.expected_next();
@@ -355,15 +376,18 @@ async function main() {
       const b = byHash.get(toHex(Uint8Array.from(e.raw.raw.hash)))!;
       const piece = e.raw.raw.piece.length ? Number(e.raw.raw.piece[0]) : null;
       const c = rawChunk(b, Number(e.raw.raw.pos), piece, undefined, true);
+      if (!idleContinue) {
+        // expected_next just said #raw: no continue_raw work is pending.
+        idleContinue = true;
+        check(await rejected(() => h.continue_raw()), "continue_raw without work pending is rejected");
+      }
       if (!hostile && c.entries.length > 1 && "whole" in c.entries[1]) {
         // A byte changed in a transaction: inspect rejects it, nothing changes.
         hostile = true;
         const x = Uint8Array.from((c.entries[1] as { whole: Uint8Array }).whole);
         x[x.length - 5] ^= 1;
-        check((await rejected(() => h.push_raw(b.hash, BigInt(c.pos), [c.entries[0], { whole: x }, ...c.entries.slice(2)]))) !== null,
+        check(await rejected(() => h.push_raw(b.hash, BigInt(c.pos), [c.entries[0], { whole: x }, ...c.entries.slice(2)])),
           "a raw chunk with a byte changed is rejected");
-        check((await rejected(() => h.continue_raw())) !== null || "continue" in (await h.expected_next()).raw,
-          "continue_raw without work pending is rejected");
       }
       const ok = must(await h.push_raw(b.hash, BigInt(c.pos), c.entries), `push_raw at ${c.pos}`);
       calls += 1;
@@ -389,8 +413,7 @@ async function main() {
   // The fee fields, against the node's (WORK/blockstats.json, written by
   // e2e-prepare): the fees exactly, the seven rates as BlockEngine
   // computes them.
-  const statsFile = join(WORK, "blockstats.json");
-  if (existsSync(statsFile)) {
+  if (!noFeeOracle) {
     const stats: Record<string, { fees: number; fee_rates: number[] }> = JSON.parse(readFileSync(statsFile, "utf8"));
     let same = 0;
     const off: string[] = [];
@@ -402,7 +425,7 @@ async function main() {
       else off.push(`${ht}: ${show(got)} vs the node's ${show(want)}`);
     }
     check(off.length === 0, `the fee fields of ${same} of ${tip - height} blocks equal the node's${off.length ? ": " + off.slice(0, 3).join("; ") : ""}`);
-  } else console.log("  (no blockstats.json: the fee fields not compared)");
+  } else console.log("  (NO_FEE_ORACLE=1: the fee fields not compared)");
 
   // 4. Costs.
   const costs = await h.costs_from(0n);

@@ -275,13 +275,20 @@ module {
     while (pos < n) {
       var end = pos;
       var bytes = 0;
+      var apply = 0; // the chunk's estimate of applying, as RawBlocks sums it
       label cut while (end < n and end < pos + perChunk) {
         let t = b.txs[end].full;
         if (end > pos and bytes + t.size() > 900_000) break cut;
+        let (ins, outs) = switch (Tx.scanHead(t)) { case (#ok s) (s.inputs, s.outputs); case (#err _) (0, 0) };
+        let own = BlockEngine.cost(ins, outs, t.size());
+        // A transaction over the limit on its own ends its chunk and counts
+        // its bytes only.
+        let counted = if (own > BlockEngine.APPLY_LIMIT) BlockEngine.bytesCost(t.size()) else own;
+        if (end > pos and apply + counted > BlockEngine.APPLY_LIMIT) break cut;
+        apply += counted;
         bytes += t.size();
         end += 1;
-        let (ins, outs) = switch (Tx.scanHead(t)) { case (#ok s) (s.inputs, s.outputs); case (#err _) (0, 0) };
-        if (BlockEngine.cost(ins, outs, t.size()) > BlockEngine.APPLY_LIMIT) break cut;
+        if (own > BlockEngine.APPLY_LIMIT) break cut;
       };
       let entries = Array.tabulate<RawBlocks.Entry>(end - pos : Nat, func(i) = #whole(b.txs[pos + i].full));
       let ok = get(pushBoth(d, raw, c, e, b.hash, pos, entries, steps(perCall)));
