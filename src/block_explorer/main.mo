@@ -1121,13 +1121,13 @@ actor BlockExplorer {
   // ---------------------------------------------------------------------
 
   public query func http_request(req : Esplora.Request) : async Esplora.Response {
-    // The metrics as status() sees the set: a reorg's halt is stored only
-    // at the next raw call, so the sync runs here first (in a query: kept
-    // for this response only).
-    func metrics() : Text {
-      raw.syncSet(chain, engine);
-      renderer.renderExposition();
-    };
-    Esplora.handle(chain, raw, metrics, req);
+    // The set-aware sync first, as in status(): a reorg's halt is stored
+    // only at the next raw call, and Esplora.handle's own sync doesn't know
+    // the set, so on a reorg of an applied block it would roll the records
+    // back to the fork point unseen and the metrics would read no halt.
+    // After this one it finds nothing to do. In a query: kept for this
+    // response only.
+    raw.syncSet(chain, engine);
+    Esplora.handle(chain, raw, renderer.renderExposition, req);
   };
 };
