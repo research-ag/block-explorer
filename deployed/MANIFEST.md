@@ -6,18 +6,51 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `a694e1f34bb080dd6c663c831bf6d6a9c7005c26` (`a694e1f`, `main`, squash of PR #38) |
-| date | 2026-12-07, 18:55 UTC |
-| canister upgraded | block_explorer only (stopped 18:55:24, started 18:55:32); header_fetcher and frontend unchanged |
-| module hash | `0x35a4d2ce7893efe5f76e62e91b94f0d11fcd663d6ce787fe499e87bad7fa3a38` |
+| commit | `c3a923048265ac78667055cf9e20a4d9a10970d7` (`c3a9230`, `main`, squash of PR #43) |
+| date | 2026-12-07, 20:50 UTC |
+| canister upgraded | block_explorer only (stopped 20:49:38, upgraded 20:49:59, started 20:50:04); header_fetcher and frontend unchanged |
+| module hash | `0x6adb8148540a7188ca59a61c8515faa458d717a9f2e66170fd3413efb6f20aab` |
 | moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `1586993`, esplora `main@a62c7eb`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
-| snapshot before the upgrade | none taken, and none exists: the earlier ones (the newest `00000000000000020000000000c0c6a50101`, 65.4 GiB, 09:10:10 UTC, before the step 1b deploy `eaffb5a`) were deleted on 2026-12-07 |
+| snapshot before the upgrade | `00000000000000030000000000c0c6a50101`, 65.5 GiB, 20:49:46 UTC (the canister stopped, still on `a694e1f`). Kept as the back-out point until the load, the catch-up and the comparison are done, then deleted |
 
-> Stable layout **unchanged** from the previous deploy (`37467ac`, module
+> Stable layout **extended** from the previous deploy (`a694e1f`, module
+> hash `0x35a4d2ce…3a38`): one new field, `stable var engine :
+> ?BlockEngine.State`, the UTXO set's block engine. No migration ran: the
+> field starts as `null`, and on start `main.mo` creates the engine
+> because `SnapshotPin.PIN` is set and the header chain is past the pin.
+> `raw.restartAt` checked that the canonical block at 979,170 is the
+> pinned hash and moved the raw upload's newest record back to it (it
+> had been at 979,195; the raw uploader re-sends the blocks above). The
+> other fields are unchanged; `--stable-compatible` passes, and
+> `block_explorer.most` is this build's.
+>
+> - **Right after the upgrade,** `status().set` showed the pin (height
+>   979,170, root `24c0de82…2656`, 5,687 chunks), `loading` chunk 0 of
+>   5,687, no halt, and `newest` 979,170. Of 158 Esplora answers fetched
+>   before and after the upgrade, none changed. Memory went from 70.3 GB
+>   to 143.1 GB, about 70 GB of it the snapshot (65.5 GiB), so the idle
+>   burn about doubles until the snapshot is deleted.
+> - **The raw uploader** was stopped at 20:49:29 UTC (newest block
+>   979,195) and runs PR #43's `dist/` since 20:51 UTC; it waits on
+>   `#loading`. The previous `dist/` and Candid files are in
+>   `~/raw-uploader-pre1d-backup.tgz` on the DAppNode.
+> - **The load** started at 20:52 UTC: `snapshot-loader` from
+>   `~/raw-uploader` on `~/utxo-1d/work` (`--check` passed: root over
+>   5,687 chunks, and `index.json` is the canister's pin), under nohup,
+>   log `~/utxo-1d/loader.log`, pid in `~/utxo-1d/loader.pid`. It runs
+>   with `POLL_INTERVAL=1`: after a chunk, a lagging replica's
+>   `expected_next` can still name it, the re-send is refused ("expects
+>   chunk n+1"), and the default 30 s wait after that halved the rate.
+>   Over the first 45 chunks (to 21:00 UTC): 6.9B instructions and 29.5K
+>   coins a chunk on average (0.24M a coin; 7.4B at most), about 22B
+>   cycles a chunk with the upload and the idle burn, and about 435
+>   chunks an hour: about 13 hours and about 120T cycles for the load.
+>
+> Before that, `a694e1f`'s stable layout was **unchanged** from the previous deploy (`37467ac`, module
 > hash `0xe47f1d5d…a447`); no migration ran. #38 (step 1c) adds the UTXO
 > set's code, but `main.mo` gives RawBlocks no engine, so the canister
 > behaves as in 1b and holds no set state. #41 (esplora pinned to
@@ -150,7 +183,9 @@ every deploy (the git history of this directory is the deploy log).
 
 - `stable-trie` (GitHub `research-ag/stable-trie`, branch `claude/map-leaf-index-572505`,
   pinned commit `f1ddcb0`, 0.2.1; 0.2.0 until the `a694e1f` deploy): the two
-  tries (`headerTrie`, `txTrie`) persist *as* this package's stable type. An earlier bump of it changed the trie's
+  tries (`headerTrie`, `txTrie`) persist *as* this package's stable type,
+  and since the `c3a9230` deploy so do the set's Maps (`engine.set`:
+  `utxos`, `utxosHigh`, `large`, `addr20`, `addrOther`). An earlier bump of it changed the trie's
   on-disk layout and caused a `Memory-incompatible program upgrade` trap.
   Bump it only with a migration plan.
 - `merkle` (GitHub `research-ag/mmr`, pinned commit): `chunkVerifier`, and
@@ -166,6 +201,10 @@ every deploy (the git history of this directory is the deploy log).
   `Peaks.Tree`, so its representation is part of the stable layout too.
 - `heaviest-chain` (`./packages/heaviest-chain`): `forks` persists as its
   `ForkStore`.
+- `buddy-alloc` (GitHub `research-ag/buddy-alloc`, branch
+  `initial-package-16`, pinned commit `980917e`): since the `c3a9230`
+  deploy, `engine.set.alloc` persists as its `State` (the long scripts'
+  allocator). Bump it only with a migration plan.
 
 ## Files
 
