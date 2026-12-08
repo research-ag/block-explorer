@@ -2608,7 +2608,7 @@ stay the public API; `get_view` and the other queries stay as they are.
   | `uploaders : ?Nat` | the top uploaders | `uploader_leaderboard(top)` |
   | `blocks : ?{ from; count }` | canonical blocks from a height (null: the tip) down | each one's height, hash, time, tx count, size, weight and fees (the total and Core's seven rates, in milli-sat/vB); at most 100 |
   | `block : ?{ id; txs }` | one block: `#tip`, `#height` or `#hash` | its `BlockInfo`, its siblings, its summary and median time; with `txs`, a page of its transactions from `start`, `max` of them (at most 1,000) |
-  | `txs : ?[Blob]` | transactions by txid | each with where it is and what can be read of it; at most 100 txids |
+  | `txs : ?[Blob]` | transactions by txid | each with where it is and what can be read of it; at most 100 txids, each of 32 bytes (else the part is `#invalid`) |
   | `script : ?{ script; after; max }` | a script's UTXOs | its unspent count and balance, and a page of its UTXOs newest first (at most 1,000), with the cursor for the next |
 
   The reply always holds the tip's height, hash and time.
@@ -2648,7 +2648,8 @@ stay the public API; `get_view` and the other queries stay as they are.
   starts only if its estimate fits what is left: per transaction 0.5M,
   per byte 400, per input's prevout 400K, per output's spent flag 50K
   (the bench's numbers, with room for the mainnet set's page reads:
-  Appendix A, "Calibration, the typed query"). The counter is real, so
+  Appendix A, "Calibration, the typed query"). A transaction's prevouts
+  take 16 bytes each and their scripts, counted as they are read. The counter is real, so
   the estimates' errors don't add up: a read traps the query only if it
   takes about 1B more than its estimate. The parts are read in this
   order: the fixed ones, the script's UTXOs, the transactions, and the
@@ -2656,7 +2657,8 @@ stay the public API; `get_view` and the other queries stay as they are.
   - **A page** holds at least its first transaction, with what fits of it
     (its prevouts or spent flags otherwise left out with `#too_large`).
     A later transaction comes whole, or the page ends before it, with
-    `next` there.
+    `next` there: also where its estimate fit (its prevout scripts
+    counted as P2TR's) and the reads didn't.
   - **A transaction asked for by txid** always comes, with what fits.
   - **What no query holds:** a body over the reply's 2.5 MiB (a
     transaction of about 2 MB); prevouts for more than about 9,500
@@ -2680,10 +2682,13 @@ stay the public API; `get_view` and the other queries stay as they are.
     prevouts, fee, spent flags), and through `Json.tx` against
     `/tx/:txid`'s body;
   - pages of 7 with `next`; a coinbase, an unknown and a malformed txid;
-    the list's limit;
+    the list's limit and a malformed txid in it;
   - where prevouts stop (a window of 3, an index made after block 3, a
-    halted set); the block in progress; the raw buffer evicted;
-  - the budget: reply bytes, instructions, spent scripts over the bytes;
+    halted set); the block in progress, a later transaction of it asked
+    for first; the raw buffer evicted;
+  - the budget: reply bytes, instructions, spent scripts over the bytes
+    (to the byte), and a page's later transaction whose scripts don't
+    fit;
   - a script's UTXOs in pages, against the route; a spent cursor; a
     halted set; the block list and its fees.
 

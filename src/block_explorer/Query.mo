@@ -204,8 +204,8 @@ module {
   public let COST_INPUT : Nat = 400_000;
   public let COST_OUTPUT : Nat = 50_000;
 
-  // A prevout's bytes in the reply, with its script.
-  let PREVOUT_BYTES : Nat = 16;
+  // A prevout's bytes in the reply, besides its script.
+  public let PREVOUT_BYTES : Nat = 16;
 
   // The most transactions a page holds; the most blocks a list holds; the
   // most UTXOs a page of a script's holds (and the default); the most
@@ -233,7 +233,7 @@ module {
   // bytes, Candid's framing of each input (at least 41 bytes, so a
   // quarter covers its 4 to 10) and output (at least 9 bytes), and the
   // record around it.
-  func bodyBytes(size : Nat) : Nat = size + size / 4 + 256;
+  public func bodyBytes(size : Nat) : Nat = size + size / 4 + 256;
 
   // ------------------------------------------------------------------
   // The reads of one query.
@@ -260,16 +260,22 @@ module {
       };
     };
 
-    var spendingCache : ?(Blob, { #ok : Esplora.Spending; #err : Esplora.Failure }) = null;
+    var spendingCache : ?(Blob, Esplora.Spending) = null;
     // The spending of canonical block `b`, found with transaction `pos`'s
-    // check (applied); a later transaction is checked by its own.
+    // check (applied); a later transaction is checked by its own. Only a
+    // spending found is kept: a failure may be `pos`'s alone (in the block
+    // in progress, not applied yet at `pos` but before it), and finding one
+    // again is cheap.
     public func spending(b : Chain.StoredBlock, pos : Nat) : { #ok : Esplora.Spending; #err : Esplora.Failure } {
       switch spendingCache {
-        case (?(h, s)) if (h == b.hash) return s;
+        case (?(h, sp)) if (h == b.hash) return #ok sp;
         case null {};
       };
       let s = Esplora.spendingOf(chain, raw, set, b, pos, "Prevouts");
-      spendingCache := ?(b.hash, s);
+      switch s {
+        case (#ok sp) spendingCache := ?(b.hash, sp);
+        case (#err _) {};
+      };
       s;
     };
   };
@@ -386,7 +392,10 @@ module {
     let prevoutCost = if (pos == 0) 0 else nIn * COST_INPUT;
     let flagCost = nOut * COST_OUTPUT;
     // A page's later transaction comes whole or not at all, its prevouts'
-    // scripts counted as P2TR's (34 bytes).
+    // scripts counted as P2TR's (34 bytes) here; where the budget runs out
+    // after all (longer scripts, instructions the reads took), it is null
+    // below. Its body's bytes, taken, stay taken: the page is the query's
+    // last part, and it ends there.
     if (not must and not budget.fits(bodyBytes(tx.size) + (if (pos == 0) 0 else nIn * (PREVOUT_BYTES + 34)), prevoutCost + flagCost)) return null;
     budget.take(bodyBytes(tx.size));
 
@@ -396,9 +405,15 @@ module {
     let prevoutsMissing : ?Error = if (pos == 0) null else switch (r.spending(b, pos)) {
       case (#err e) ?e;
       case (#ok sp) {
+        // Each prevout's fixed bytes first, then its script's.
+        let fixed = nIn * PREVOUT_BYTES;
         if (not Esplora.appliedAt(r.raw, sp.en, b.height, pos)) ?Esplora.notAppliedAt(r.raw, b.height) else if (prevoutCost > budget.instructionsLeft()) {
+          if (not must) return null;
           ?over("Prevouts", nIn, "inputs", budget.instructionsLeft() / COST_INPUT, prevoutCost + COST_TX <= INSTRUCTIONS.toNat());
-        } else switch (Esplora.spentOf(r.chain, b, pos, tx, sp, 2 * budget.bytesLeft())) {
+        } else if (fixed > budget.bytesLeft()) {
+          if (not must) return null;
+          ?over("Prevouts", fixed, "bytes", budget.bytesLeft(), bodyBytes(tx.size) + fixed <= REPLY_BYTES);
+        } else switch (Esplora.spentOf(r.chain, b, pos, tx, sp, 2 * (budget.bytesLeft() - fixed : Nat))) {
           case (#ok(spent, x)) {
             var n = 0;
             for (o in spent.values()) n += PREVOUT_BYTES + o.script.size();
@@ -407,7 +422,10 @@ module {
             fee := ?x;
             null;
           };
-          case (#over _) ?#too_large("Prevouts not read: their scripts are over the bytes this query had left; ask for the transaction in a query of its own");
+          case (#over _) {
+            if (not must) return null;
+            ?#too_large("Prevouts not read: their scripts are over the bytes this query had left; ask for the transaction in a query of its own");
+          };
           case (#err e) ?e;
         };
       };
@@ -419,6 +437,7 @@ module {
       case (#err e) ?e;
       case (#ok en) {
         if (not Esplora.appliedAt(r.raw, en, b.height, pos)) ?Esplora.notAppliedAt(r.raw, b.height) else if (flagCost > budget.instructionsLeft()) {
+          if (not must) return null;
           ?over("Spent flags", nOut, "outputs", budget.instructionsLeft() / COST_OUTPUT, flagCost + COST_TX <= INSTRUCTIONS.toNat());
         } else switch f {
           case null ?#internal("transaction " # pos.toText() # " of block " # b.height.toText() # " isn't in the txid index");
@@ -499,9 +518,11 @@ module {
   };
 
   // The transactions `txids`, each as `tx` answers it, in the order asked;
-  // more than TXS_LIMIT is #invalid.
+  // more than TXS_LIMIT, or one that isn't 32 bytes, is #invalid (so no
+  // answer echoes a txid the budget didn't count).
   public func txs(r : Reads, txids : [Blob]) : { #ok : [Tx]; #err : Error } {
     if (txids.size() > TXS_LIMIT) return #err(#invalid("at most " # TXS_LIMIT.toText() # " txids a query, " # txids.size().toText() # " given"));
+    for (k in txids.keys()) if (txids[k].size() != 32) return #err(#invalid("txid " # k.toText() # ": a txid is 32 bytes, " # txids[k].size().toText() # " given"));
     #ok(txids.map<Blob, Tx>(func(t) = tx(r, t)));
   };
 
@@ -512,7 +533,7 @@ module {
   public func page(r : Reads, b : Chain.StoredBlock, start : Nat, max : Nat) : { #ok : TxPage; #err : Error } {
     let ?n = r.chain.txCountOf(b) else return #err(#not_found("Block transactions not indexed"));
     if (not Chain.isOnCanonical(b)) return #err(#not_found("Block transactions are served for the best chain's blocks only"));
-    if (start >= n) return #err(#invalid("start index out of range: the block has " # n.toText() # " transactions"));
+    if (start >= n) return #err(#invalid("start index out of range: the block has " # n.toText() # (if (n == 1) " transaction" else " transactions")));
     let count = Nat.min(Nat.min(max, PAGE_LIMIT), n - start : Nat);
     let txids = r.chain.blockTxidsOf(b, start, count);
     let out = List.empty<Tx>();
