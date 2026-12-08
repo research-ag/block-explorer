@@ -25,8 +25,10 @@
  * LAG_MS; after that the query alone decides. A call refused in inspect
  * (the replica that took it may lag as well) goes again after RETRY_MS, up
  * to RETRIES times in a row, before the loop waits POLL_INTERVAL as after
- * any other error; the last of those goes from the query alone (the
- * canister isn't where the answer says: another uploader, or a reorg).
+ * any other error. After RETRIES retries in a row, whatever their cause, a
+ * loop forgets its answer and its completed block and goes from the query
+ * alone (the canister isn't where they say: another uploader, or a reorg
+ * that names the block again), so --until-idle's last try does too.
  *
  * With the UTXO set (step 1d of docs/utxo-set-spec.md), the canister
  * applies each block as its raw transactions come in: chunks are cut so
@@ -197,10 +199,11 @@ function justDone(d, hash) {
 function recent(a) {
     return a !== null && Date.now() - a.at < LAG_MS ? a : null;
 }
-// Refused in inspect this many times in a row, a loop drops its answer, so
-// the last retry goes from the query alone.
-function exhausted(refusals) {
-    return refusals >= RETRIES;
+// Each loop's retries in a row (kept by `guarded`): at RETRIES, the loop
+// goes from the query alone until it's past them.
+const retriesInRow = new Map();
+function queryOnly(loop) {
+    return (retriesInRow.get(loop) ?? 0) >= RETRIES;
 }
 function rawAfter(a, b) {
     if (a.pos !== b.pos)
@@ -210,10 +213,8 @@ function rawAfter(a, b) {
 // With the block's height, which continue_raw's answer names (not its hash).
 let rawAnswered = null;
 let rawDone = null;
-let rawRefusals = 0;
 let wtxidsAnswered = null;
 let wtxidsDone = null;
-let wtxidRefusals = 0;
 // Reported once per change, not on every poll.
 const lastWait = new Map();
 function waiting(loop, what) {
@@ -250,6 +251,10 @@ async function hasSet(actor) {
     return setKnown.has;
 }
 async function stepWtxids(actor) {
+    if (queryOnly("wtxids")) {
+        wtxidsAnswered = null;
+        wtxidsDone = null;
+    }
     const next = (await actor.expected_next()).wtxids;
     if ("halted" in next) {
         logErr("wtxids: the canister halted the uploads (a reorg went below the start height)");
@@ -279,19 +284,8 @@ async function stepWtxids(actor) {
         return "work";
     }
     const t0 = Date.now();
-    let r;
-    try {
-        r = await actor.push_wtxids(hash, start, chunk.wtxids, chunk.proof);
-    }
-    catch (e) {
-        if (refusedInInspect(e) && exhausted(++wtxidRefusals)) {
-            wtxidsAnswered = null;
-            wtxidRefusals = 0;
-        }
-        throw e;
-    }
+    const r = await actor.push_wtxids(hash, start, chunk.wtxids, chunk.proof);
     const ms = Date.now() - t0;
-    wtxidRefusals = 0;
     if ("err" in r) {
         wtxidsAnswered = null;
         logErr(`wtxids: ${what} (${ms} ms): ${r.err}`);
@@ -310,6 +304,10 @@ async function stepWtxids(actor) {
     return "work";
 }
 async function stepRaw(actor) {
+    if (queryOnly("raw")) {
+        rawAnswered = null;
+        rawDone = null;
+    }
     const next = (await actor.expected_next()).raw;
     if ("halted" in next || "invalidBlock" in next || "undo" in next)
         rawAnswered = null;
@@ -416,19 +414,8 @@ async function stepRaw(actor) {
         return "work";
     }
     const t0 = Date.now();
-    let r;
-    try {
-        r = await actor.push_raw(hash, BigInt(pos), chunk.entries);
-    }
-    catch (e) {
-        if (refusedInInspect(e) && exhausted(++rawRefusals)) {
-            rawAnswered = null;
-            rawRefusals = 0;
-        }
-        throw e;
-    }
+    const r = await actor.push_raw(hash, BigInt(pos), chunk.entries);
     const ms = Date.now() - t0;
-    rawRefusals = 0;
     if ("err" in r) {
         rawAnswered = null;
         logErr(`raw: ${what} (${ms} ms): ${r.err}`);
@@ -466,6 +453,11 @@ function sleep(ms) {
     });
 }
 async function guarded(name, step, actor) {
+    const outcome = await attempt(name, step, actor);
+    retriesInRow.set(name, outcome === "retry" ? (retriesInRow.get(name) ?? 0) + 1 : 0);
+    return outcome;
+}
+async function attempt(name, step, actor) {
     try {
         return await step(actor);
     }
