@@ -1,0 +1,12 @@
+# As experiments/ecdsa-rust (its README has the measurements).
+#
+# The `secp256k1` crate compiles the C libsecp256k1 with `cc`; Apple's clang
+# has no WebAssembly backend, so use Homebrew's LLVM (`brew install llvm`).
+[env]
+CC_wasm32_unknown_unknown = "/opt/homebrew/opt/llvm/bin/clang"
+AR_wasm32_unknown_unknown = "/opt/homebrew/opt/llvm/bin/llvm-ar"
+# clang defines __SIZEOF_INT128__ on wasm32, so libsecp256k1 would pick its
+# 5x52 field with 64x64->128-bit products, which wasm lacks (each becomes a
+# __multi3 call). The 10x26 field (32x32->64, native i64.mul) verifies about
+# 3x cheaper.
+CFLAGS_wasm32_unknown_unknown = "-DUSE_FORCE_WIDEMUL_INT64"

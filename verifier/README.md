@@ -1,0 +1,113 @@
+# verifier
+
+The explorer's signature verifier (step 2a in
+[docs/utxo-set-spec.md](../docs/utxo-set-spec.md), "The update verifies
+every signature, in a Rust canister"). A stateless canister with one
+query: it takes the signature checks the explorer's script interpreter
+collects (bitcoin-primitives' `Interpreter` and `Check`) and returns
+whether each passes. It gets no transactions and no prevouts; the
+explorer computes every signature hash itself.
+
+Not deployed yet: step 2b deploys it on the explorer's subnet.
+
+## Interface
+
+[verifier.did](verifier.did):
+
+```candid
+service : { verify : (vec Check) -> (vec bool) query }
+```
+
+Four kinds of check, the same as `Check.mo`:
+
+- **`ecdsa`:** a public key as pushed (33 or 65 bytes), the signature
+  hash, the DER signature without its hash-type byte. Verified as Bitcoin
+  Core's `CPubKey::Verify`: Core's lax DER parser (ported), then S
+  normalized to low S.
+- **`schnorr`:** BIP340, a 32-byte x-only key, the signature hash, a
+  64-byte signature.
+- **`multisig`:** legacy `CHECKMULTISIG` as one unit, keys and
+  signatures in the order Core tries them, each signature with its own
+  hash. A signature is tried against the next key; on a match both
+  advance, otherwise only the key; it fails when more signatures remain
+  than keys. An empty signature matches no key.
+- **`taptweak`:** a taproot script path's commitment (BIP341): for the
+  x-only internal key P, Q = P + tweak·G has x(Q) = `output` and odd y
+  iff `odd`.
+
+A call traps if its checks need more than 1,000 verifications, a
+multisig counting one per key. Malformed input (a bad size, an invalid
+key or signature) is a failing check, not a trap.
+
+## Build
+
+The `secp256k1` crate (0.33, without default features) compiles the C
+libsecp256k1 with `cc`. Apple's clang has no WebAssembly backend, so
+[.cargo/config.toml](.cargo/config.toml) points `cc` at Homebrew's LLVM
+(`brew install llvm`). It also sets `USE_FORCE_WIDEMUL_INT64`: clang
+defines `__SIZEOF_INT128__` on wasm32, so libsecp256k1 would pick its
+5x52 field, whose 64x64→128-bit products become `__multi3` calls in
+Wasm; the 10x26 field (native `i64.mul`) verifies about 3 times cheaper.
+
+```bash
+cargo build --release --target wasm32-unknown-unknown
+```
+
+The Wasm is about 1.9 MB.
+
+## Tests
+
+```bash
+cargo test
+```
+
+- **The interface:** the exported Candid equals `verifier.did`.
+- **ECDSA:** Core's lax DER cases, high S accepted, bad sizes rejected.
+- **Schnorr:** the BIP340 test vectors
+  ([tests/data/bip340-test-vectors.csv](tests/data/bip340-test-vectors.csv)).
+- **Multisig:** the in-order matching and the counts.
+- **The cross-check** ([tests/crosscheck.rs](tests/crosscheck.rs)): the
+  225 checks the Motoko interpreter collects from Bitcoin Core's and the
+  BIPs' vectors ([tests/data/checks-core.txt](tests/data/checks-core.txt),
+  68 of them failing), each verified here and compared with the Motoko
+  verifier's verdict.
+
+## Cross-checking mainnet blocks
+
+bitcoin-primitives' `scripts/stage-block.py` and `scripts/dump-blocks.mo`
+run every input of a block (from `getblock <hash> 3`, with its prevouts)
+through the Motoko interpreter and verifier, and dump each check with the
+Motoko verdict (the format is in [src/dump.rs](src/dump.rs)). Then:
+
+```bash
+cargo run --release --example crosscheck -- checks-450000.txt
+```
+
+prints a table per kind and exits 1 if Rust and Motoko disagree on any
+check. The dumps are large and are not checked in.
+
+## Cost
+
+Measured on a local replica (icp-cli 1.9.0) with the `bench` feature,
+which adds a `verify_counted` query returning the instructions spent:
+
+```bash
+cargo build --release --target wasm32-unknown-unknown --features bench --target-dir target/bench
+```
+
+| Call | Decoding | Verifying |
+|---|---|---|
+| No checks | 318K | — |
+| 1 ECDSA, compressed key | 334K | 1.90M |
+| 1 ECDSA, uncompressed key | 334K | 1.71M |
+| 1 ECDSA, failing | 334K | 1.81M |
+| 1 Schnorr | 334K | 1.79M |
+| 1 taptweak | 336K | 1.60M |
+| 1 multisig 2-of-3 (3 verifications) | 357K | 5.06M |
+| 10 ECDSA (mainnet, block 450,000) | 479K | 15.8M |
+| 100 ECDSA | 1.92M | 154M |
+| 1,000 ECDSA | 16.5M | 1.54B |
+
+So about 1.54M per ECDSA check in a full call, 16K to decode it, and a
+fixed 0.3M a call. The Motoko verifier in bitcoin-primitives takes about
+50M per check (`mops bench checks` there), about 33 times as much.

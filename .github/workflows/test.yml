@@ -119,6 +119,29 @@ jobs:
             echo "::endgroup::"
           done
 
+  verifier:
+    name: Verifier (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: verifier
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Rust stable
+        run: rustup update stable && rustup default stable
+
+      # Native: libsecp256k1 builds with the runner's C compiler (the Wasm
+      # build needs an LLVM with a wasm32 backend, see verifier/README.md).
+      # The interface against verifier.did, Core's lax DER, the BIP340
+      # vectors, and the cross-check with the Motoko verifier's verdicts on
+      # the checks of Core's and the BIPs' vectors.
+      - name: Test
+        run: cargo test --locked
+
   frontend:
     name: Frontend (bitcoin.js)
     runs-on: ubuntu-latest

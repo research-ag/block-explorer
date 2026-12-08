@@ -10,9 +10,10 @@ Status: design decided 2026-12-05. Stage 1 was reviewed twice, on
 2026-12-05 and 2026-12-06, and both reviews are folded in. It is built
 in seven steps, 1a to 1g (see "Stage 1 in steps"). Step 1a was done on
 2026-12-06; its packages stay on their branches. Stage 2, the mempool,
-is split into seven steps, 2a to 2g (see "Stage 2 in steps"), none
-started. Measurements are in Appendix A, and the model of access paths
-and page counts in Appendix B.
+is split into seven steps, 2a to 2g (see "Stage 2 in steps"). Step 2a
+was done on 2026-12-09; its package stays on its branch. Measurements
+are in Appendix A, and the model of access paths and page counts in
+Appendix B.
 
 ## Overview
 
@@ -1171,12 +1172,17 @@ mempool sync, or a single one through `POST /api/tx`.
   to keys in order, so which key a signature belongs to depends on
   earlier results. The verifier gets the keys, the signatures and each
   signature's hash, and does the matching itself.
+- **The taproot commitment too (added in step 2a):** a script-path
+  spend's commitment, Q = P + t·G, takes a point multiplication like a
+  signature, so it is a check of its own: the internal key, the tweak,
+  the output key and its parity.
 - **The verifier gets only the checks:** no transactions, no prevouts. The
   explorer computes every signature hash itself, from the transaction and
   the spent outputs in its own UTXO set or mempool.
 - **The verifier** is a stateless Rust canister on the explorer's subnet.
-  - **Speed:** C libsecp256k1 takes about 1.5M instructions per check
-    (`experiments/ecdsa-rust`), about 33 times less than our Motoko code.
+  - **Speed:** C libsecp256k1 takes about 1.55M instructions per
+    check, ECDSA or Schnorr, in a full call (measured in step 2a), about
+    34 times less than our Motoko code (about 52M).
   - **One call** holds up to about 1,000 checks, a batch's worth, so
     both sides stay within one round.
 - **Admission happens in the callback:**
@@ -1192,25 +1198,43 @@ mempool sync, or a single one through `POST /api/tx`.
 - **Trust:** the explorer accepts verdicts only as replies to its own
   calls.
 
-**Cost.** Figures for a 13-node subnet: 1 cycle per instruction, 1T
-cycles = 1 XDR ≈ $1.37; a 34-node subnet costs 2.6 times as much. Step
-1a measured 2 cycles per instruction for the Motoko canister, which is
-Wasm64. The figures below still use 1 and are to be redone with the
-mempool's design.
-- **Per transaction in a batch of about 300: about 15M cycles:**
-  - 2,000 per byte, about 1.2M for an average 600-byte transaction;
-  - about 10M for the update's own work, interpreter and signature hashes
-    included (an estimate, not measured);
-  - about 3.3M in the verifier, at 1.5M per check;
-  - under 0.1M as its share of the per-call fees: ingress 1.2M, the
-    update's base fee 5M, two message executions for the verifier and the
-    callback at 5M each, and the call fees of 260K plus 1,000 per byte.
-- **A single upload: about 31M,** since it pays the per-call fees alone,
-  or about 20M when the update shares the verifier call.
-- **Per day, at 500k transactions,** mostly in batches: about 7.5T cycles,
-  $10.
+**Cost (redone in step 2a).** Figures for a 13-node subnet at 2 cycles
+per instruction, as step 1a measured for the explorer, which is Wasm64;
+1T cycles = 1 XDR ≈ $1.37; a 34-node subnet costs 2.6 times as much. The
+instruction counts are step 2a's (Appendix A, "Calibration, step 2a").
+The verifier is Wasm32 and may be charged less per instruction; 2b
+measures it.
+- **Per transaction in a batch of about 300: about 12M cycles,** for an
+  average transaction of 600 bytes and 2.2 inputs of one signature each:
+  - 2,000 per byte, about 1.2M;
+  - about 2.2M for the interpreter and the signature hashes: 1.1M
+    instructions for 2.2 P2WPKH inputs (0.58M for the first, which
+    computes the transaction's shared hashes, and 0.44M for each next
+    one; 0.1M to 1.2M by input type);
+  - about 1M for the rest of the update's own work: parsing, the
+    prevouts' lookups with their page charges, the store (modeled from
+    Stage 1's figures; 2c measures it). Before 2a, the update's own work
+    was estimated at 10M, interpreter included;
+  - about 6.8M in the verifier, at 1.55M instructions per check;
+  - about 0.4M for the verifier call: 1,000 per byte of its checks,
+    about 150 bytes each, and under 0.1M as its share of the per-call
+    fees (ingress 1.2M, the update's base fee 5M, two message executions
+    for the verifier and the callback at 5M each, and the call fee of
+    260K).
+- **Each further input adds about 4M,** three quarters of it in the
+  verifier. The staged mainnet blocks of step 2a average 2.4 to 5.0
+  inputs a transaction.
+- **A single upload: about 28M,** since it pays the per-call fees alone,
+  or about 18M when the update shares the verifier call.
+- **Per day, at 500k transactions,** mostly in batches: about 6T cycles,
+  $8.
 - **Comparison:** verifying the same signatures in Motoko in the update
-  would add about 50T cycles ($68) a day.
+  would add about 110T cycles ($150) a day.
+- **The legacy signature hash** grows with the square of the
+  transaction's size. A transaction of P2PKH inputs takes 1.27B
+  instructions in the interpreter at 50 kB and 4.75B at 100 kB, the
+  standard limit; from about 60 kB, it is over a batch's 1.8B on its own
+  (see "Calibration, step 2a").
 - **Latency:** the uploader's call returns 1–2 rounds later.
 - **Hex bodies:** through `POST /api/tx` the body is hex, which doubles
   the byte fee.
@@ -2750,7 +2774,7 @@ the frontend follow each step.
   valid spam in 2d, the global cap's value in 2e, `POST /api/tx` in 2g.
 - **2g needs only 2c,** so it can move earlier.
 
-**2a. Groundwork.** No canister change.
+**2a. Groundwork.** No canister change. Done on 2026-12-09.
 - **The check format first:** a single check is a public key, a
   signature hash and a signature. Legacy `CHECKMULTISIG` goes as one
   unit: the keys, the signatures and each signature's hash (see "The
@@ -2766,7 +2790,7 @@ the frontend follow each step.
     (see "Collecting the checks");
   - ECDSA and Schnorr verification in Motoko, for `inspect`'s sample;
   - **which of Core's standardness rules it applies** beyond NULLFAIL is
-    open.
+    open (a proposal is under "Done" below).
 - **The Rust verifier:** C libsecp256k1 as measured in
   `experiments/ecdsa-rust`, with BIP340 Schnorr added; up to about 1,000
   checks a call; multisig matched in order.
@@ -2788,6 +2812,80 @@ the frontend follow each step.
     ECDSA in Rust).
 
   The figures under "Cost" are then redone at 2 cycles per instruction.
+
+**Done (2026-12-09).** Nothing is deployed.
+- **The package:** bitcoin-primitives' branch `script-interpreter`
+  (research-ag/bitcoin-primitives#8), not merged:
+  - `Sighash.mo`: the legacy, BIP143 and BIP341/342 hashes, each
+    transaction's shared hashes computed once;
+  - `Interpreter.mo`: Bitcoin Core v31.3's interpreter with all its
+    script flags, collecting the checks (`verifyTx`, `verifyInput`);
+  - `Check.mo`: the check format and the Motoko verifier;
+  - `Secp256k1.mo`: ECDSA as Core's `CPubKey::Verify` (lax DER, S
+    normalized) and BIP340, on motoko-bitcoin's field arithmetic.
+  - It now depends on `bitcoin` 0.3.1 (motoko-bitcoin) and on sha2
+    0.4.0, the explorer's. 2b adds `bitcoin` to the explorer's
+    `mops.toml`, since mops doesn't install a GitHub dependency's own
+    dependencies.
+- **A fourth kind of check, the taproot commitment** (see "The update
+  verifies every signature").
+- **Empty signatures in a multisig unit:** an empty signature matches no
+  key, so a unit with one fails. The interpreter collects such a unit
+  only without NULLFAIL. If signature 0 is empty, it collects nothing
+  and follows Core's loop to its result, false. A unit's keys stop
+  before the first key with a bad encoding, since Core errors on
+  reaching it.
+- **The verifier:** [verifier/](../verifier/README.md) in this
+  repository. The `secp256k1` crate's C libsecp256k1, built with 32-bit
+  limbs; one query, `verify : (vec Check) -> (vec bool)`, which traps
+  above 1,000 verifications.
+- **Tests:**
+  - Bitcoin Core v31.3's `script_tests.json` (1,222 tests, 13,847 runs
+    with Core's flag variations), `tx_valid.json` (2,662 runs),
+    `tx_invalid.json` (1,848) and `sighash.json` (500), and the BIP340
+    (19) and BIP341 vectors all pass, with Core's error name wherever
+    the script itself fails.
+  - **Listed, valid only because a non-empty signature fails:**
+    `script_tests.json` 591–593, 595–602, 1,049, 1,061, 1,066, 1,074,
+    1,090, 1,097, 1,101 and 1,268, and `tx_valid.json` 67 and 73. Each
+    is a CHECKSIG or CHECKMULTISIG on a failing signature, then NOT,
+    without NULLFAIL. None is in `tx_invalid.json`.
+  - **Staged mainnet blocks** 450,000, 700,000, 900,000 and 979,340,
+    with their prevouts (`getblock` at verbosity 3 from the DAppNode's
+    node): 20,206 inputs (legacy, P2SH, nested and native segwit,
+    taproot key and script paths), 20,382 distinct checks, all passing. None of the inputs fails under Core's standard flags.
+  - **Motoko and Rust agree** on every check: the 225 from the vectors
+    (68 of them failing) and all of the staged blocks', in the native
+    build and in the Wasm on a local replica.
+- **Calibration:** in Appendix A, "Calibration, step 2a", and folded
+  into "Cost".
+- **For 2b and 2c:**
+  - a 100 kB transaction of legacy inputs takes 4.75B instructions, near
+    a query's 5B. 2b's query of a transaction's checks may have to
+    answer such a transaction in parts, and 2c's batch limit of 1.8B
+    doesn't fit it;
+  - a standard transaction can need more checks than a verifier call's
+    1,000: about 1,700 P2TR key-path inputs fit in 100,000 vbytes.
+- **Still open: Core's standardness rules beyond NULLFAIL.** The
+  interpreter takes Core's script flags as a parameter, and nothing
+  else of Core's policy is built in. Proposed, not decided:
+  - **Core's standard flags,** all of them. NULLFAIL is needed anyway.
+    The DISCOURAGE flags keep out what a future soft fork may give a
+    meaning (OP_SUCCESS, unknown witness or leaf versions, unknown
+    tapscript key types): such scripts have no checks to collect, so
+    they would pass whatever their signatures. The uploader's
+    transactions come from Core's mempool and pass them.
+  - **Core's rules on inputs,** from `IsStandardTx`,
+    `AreInputsStandard`, `IsWitnessStandard` and the mempool's sigop
+    limit, which bound the work and match what Core relays: a weight of
+    at most 400,000 and a sigop cost of at most 16,000; spent outputs of
+    a standard type; at most 15 sigops in a P2SH redeem script; a P2WSH
+    witness of at most 100 items of 80 bytes and a script of 3,600;
+    tapscript items of 80 bytes; no annex; scriptSigs push-only and at
+    most 1,650 bytes; versions 1 to 3.
+  - **Not here:** the rules on outputs and fees (dust, OP_RETURN size,
+    bare multisig, the minimum fee rate) go with the fee rules in 2c and
+    2d.
 
 **2b. Script checks, stateless.** No new stable state.
 - **The verifier** is deployed on the explorer's subnet, where 2c calls
@@ -3388,6 +3486,87 @@ mainnet set's reads each touch pages of their own.
   9,500 inputs.
 - **To run it:** add PocketIC for the run (`mops toolchain use pocket-ic
   15.0.0`) and leave it out of the commit, as for the routes' bench.
+
+### Calibration, step 2a (2026-12-09)
+
+Step 2a's measurements. The interpreter, the signature hashes and the
+Motoko checks: bitcoin-primitives' `mops bench` (`interpreter`,
+`checks`, `legacy-sighash`) on its branch `script-interpreter`, moc
+2.2.8, wasm-opt -O3 as the explorer builds, PocketIC 15.0.0, on mainnet
+inputs with their prevouts (`bench/fixtures/Inputs.mo`). The package's
+own runs skip wasm-opt and count about 10% more for the interpreter, 1%
+for the checks. The Rust checks: the verifier built with
+`--features bench`, on a local replica (icp-cli 1.9.0), whose
+`verify_counted` reads the instruction counter.
+
+| Quantity | Modeled | Measured |
+|---|---|---|
+| The interpreter and the signature hashes, per transaction | part of 10M, the update's own work | 1.1M for 2.2 P2WPKH inputs |
+| An ECDSA or Schnorr check, Motoko | about 50M | 52.8M ECDSA, 51.6M Schnorr |
+| An ECDSA or Schnorr check, Rust | 1.5M (ECDSA, `experiments/ecdsa-rust`) | 1.54M, in a call of 100 |
+| A verifier call of 1,000 checks | about 1.5B | 1.54B, and 16.5M to decode its argument |
+
+Per input, checks collected and not verified. The first input of a
+transaction also computes its shared hashes; for a transaction of one
+input, it is the whole cost.
+
+| Input type (a mainnet transaction's) | The first input | Each next input |
+|---|---|---|
+| P2PKH | 563K | 478K |
+| P2PKH, uncompressed key | 618K | 506K |
+| P2SH 2-of-3 multisig | 1.16M | 1.05M |
+| P2SH-P2WPKH | 647K | 503K |
+| P2SH-P2WSH 2-of-3 | 1.06M | 866K |
+| P2WPKH | 576K | 436K |
+| P2WSH 2-of-3 | 964K | 791K |
+| P2TR key path | 260K | 99K |
+| P2TR script path, an inscription | 364K | — |
+
+A check of each kind. Rust: verification only; decoding the argument
+adds 0.32M a call and 16K a check.
+
+| Check | Motoko | Rust, in a call of 100 | Rust, alone in a call |
+|---|---|---|---|
+| ECDSA, compressed key | 52.8M | 1.54M | 1.90M |
+| ECDSA, uncompressed key | 47.4M | 1.40M | 1.71M |
+| ECDSA, failing | — | 1.54M | 1.81M |
+| Multisig 2-of-3, 3 verifications | 155M | 4.69M | 5.06M |
+| Schnorr, key path | 51.6M | 1.54M | 1.79M |
+| Schnorr, tapscript | 53.5M | — | — |
+| Taproot commitment | 31.9M | 1.31M | 1.60M |
+
+The legacy signature hash's worst case: synthetic transactions of copies
+of a mainnet P2PKH input (a 106-byte scriptSig), each spending its own
+outpoint, and one output.
+
+| Transaction | The first input | All inputs |
+|---|---|---|
+| 10 kB, 67 inputs | 2.49M | 75.8M |
+| 50 kB, 339 inputs | 10.5M | 1.27B |
+| 100 kB, 679 inputs | 20.5M | 4.75B |
+
+- **The interpreter is cheap** next to the verification: an input costs
+  0.1M to 1.2M, a check 1.5M in Rust. The update's own work was
+  estimated at 10M a transaction, interpreter included. The rest of it,
+  parsing, the prevouts' lookups and the store, is now modeled at about
+  1M cycles, and 2c measures it.
+- **The legacy hash grows with the square of the size,** about 7M an
+  input at 100 kB. Alone, such a transaction is over a batch's 1.8B from
+  about 60 kB, and at 100 kB it is near a query's 5B. Hashing the part
+  of the transaction that precedes each input once, for all inputs that
+  follow, would about halve it.
+- **Motoko against Rust:** 34 times for ECDSA and Schnorr, 24 for the
+  taproot commitment. Three Motoko checks, `inspect`'s sample, take
+  about 160M of its 200M.
+- **A call:** 1,000 ECDSA checks of block 450,000 take 1.54B, and 300
+  multisig 2-of-3 units (900 verifications) 1.41B. So the cap of 1,000
+  verifications holds a call to about 1.6B, well within a query's 5B. A
+  check alone in a call costs about 0.35M more, the first check's
+  setup.
+- **Not measured:** the rest of the update's work (2c); the cycles per
+  instruction of the verifier, a Wasm32 canister (2b); the mainnet
+  inputs per transaction in the mempool (2c). The staged blocks average
+  2.4 (450,000), 5.0 (700,000), 2.8 (900,000) and 4.4 (979,340).
 
 ## Appendix B: access paths and page counts
 

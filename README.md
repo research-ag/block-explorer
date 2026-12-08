@@ -10,6 +10,9 @@ Computer. Four canisters:
 | `header_fetcher` | [src/header_fetcher/header_fetcher.mo](src/header_fetcher/header_fetcher.mo) | Recurring timer that reconciles `block_explorer` with blockstream.info / mempool.space via HTTPS outcalls. |
 | `frontend`       | [frontend/](frontend/)              | Asset canister.                                       |
 
+The mempool's signature verifier, a stateless Rust canister, is in
+[verifier/](verifier/README.md); it is not deployed yet.
+
 Canister wiring is in [icp.yaml](icp.yaml). `block_bodies` and
 `header_fetcher` resolve `block_explorer`'s principal at startup from
 the `PUBLIC_CANISTER_ID:block_explorer` env var.

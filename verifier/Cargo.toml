@@ -1,0 +1,29 @@
+[package]
+name = "verifier"
+version = "0.1.0"
+edition = "2024"
+description = "Stateless canister that verifies the signature checks the explorer's script interpreter collects"
+publish = false
+
+[dependencies]
+candid = "0.10.41"
+ic-cdk = "0.20.3"
+secp256k1 = { version = "0.33.1", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11.19"
+
+[features]
+# Adds `verify_counted`, which also returns the instructions spent: for
+# calibration builds only (see README).
+bench = []
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[dev-dependencies]
+candid_parser = "0.2"
