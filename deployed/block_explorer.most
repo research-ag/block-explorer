@@ -4,6 +4,26 @@ type Big__597455761 =
 type BlobEnum__494823798 = BlobEnumeration__57647759;
 type BlobEnumeration__57647759 =
   {var array : [var Blob]; var size_ : Nat; var tree : Tree__772734212};
+type BlockLog__248985842 =
+  {
+    var begun : Nat;
+    var end : Nat64;
+    frees : List__971900258<Nat>;
+    hash : Blob;
+    height : Nat;
+    start : Nat64;
+    txStarts : [var Nat32]
+  };
+type Block__153635313 =
+  {
+    var bits : [var Nat8];
+    var complete : Bool;
+    var filter : Blob;
+    hash : Blob;
+    height : Nat;
+    pending : Map__708614415<Blob, ()>;
+    var sorted : Blob
+  };
 type Block__313063440 =
   {
     var applied : Nat;
@@ -150,6 +170,23 @@ type StableTrie__101096711 =
     zero_leaf : Blob
   };
 type StableTrie__784178577 = StableTrie__101096711;
+type State__211981919 =
+  {
+    var count : Nat;
+    var dropped : Nat;
+    var floor : Nat;
+    var floorHash : Blob;
+    var freed : Nat;
+    var head : Nat64;
+    queue : List__971900258<Nat>;
+    ring : Region__649326705;
+    ringBytes : Nat64;
+    slots : [var ?BlockLog__248985842];
+    var undoing : ?Blob;
+    var undone : Nat;
+    window : Nat
+  };
+type State__315104457 = {slots : [var ?Block__153635313]};
 type State__517055984 =
   {
     var block : ?Block__313063440;
@@ -236,6 +273,7 @@ actor {
       var workMemo : WorkMemo__1019139925
     };
   stable var engine : ?State__517055984;
+  stable var ratesFrom : ?Nat;
   stable raw :
     {
       entries : Map__708614415<Blob, BufEntry__315061345>;
@@ -252,5 +290,7 @@ actor {
       verifier : Verifier__864857947;
       var w2 : ?Blob;
       wtxids : Map__708614415<Blob, Wtxids__163923539>
-    }
+    };
+  stable var spentIndex : ?State__315104457;
+  stable var undoLog : ?State__211981919
 };
