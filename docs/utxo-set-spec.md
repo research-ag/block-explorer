@@ -873,7 +873,9 @@ instructions, and chunks are sized for 1.8B, leaving 10% headroom.
     bound by rounds, not by the wait for each answer. A chunk takes:
     - **its execution:** about 11B instructions on mainnet at the
       estimated 0.38M a coin (Appendix A, "Calibration, step 1d"), so
-      about 6 rounds; 12 at the formula's all-charged 0.78M;
+      about 6 rounds; 12 at the formula's all-charged 0.78M. Measured on
+      mainnet: 7.8B on average, about 267K a coin (Appendix A,
+      "Calibration, after step 1g");
     - **then a wait of 4–5 rounds** before the canister may run the next
       message, measured on PocketIC: the replica's heap-delta rate limit,
       which lets a canister dirty only so much memory a round. A chunk of
@@ -894,8 +896,8 @@ instructions, and chunks are sized for 1.8B, leaving 10% headroom.
   ingress byte (13-node subnet):
   - **Why 2:** the canister is Wasm64, as every moc 2.x canister is, and
     step 1a measured 2.0 cycles per instruction on PocketIC. The first
-    estimate assumed 1. To be confirmed against the live canister's
-    burn.
+    estimate assumed 1. The live canister's burn during the load gives
+    about 2.2 at most (Appendix A, "Calibration, after step 1g").
   - **The load:** about 125T at the estimated 0.38M a coin, at most
     about 255T at the formula (5,687 chunks of 22.4B on average), plus
     about 22T for 11 GB of ingress. The cut doesn't change it: 72,000
@@ -1054,6 +1056,28 @@ transactions back to the mempool after a reorg.
 - **Only complete transactions are read,** by the routes and later by the
   mempool's re-entry. A big transaction's slot holds old ring bytes at
   its front until its head arrives.
+- **Bodies over a reply go out in pieces (2026-12-08).** A canister's
+  reply is at most 3 MiB (`Esplora.MAX_BODY`, 3,144,704 bytes). 11 of
+  the 1,000 blocks 978,262 to 979,261 are larger (the largest 3,714,867
+  bytes), and so are a few transactions (block 774,628's, 3.9 MB). The
+  three byte routes stream them, as the IC's HTTP gateway does: the reply
+  carries the first `MAX_BODY` bytes (`MAX_BODY / 2` bytes, as hex, for
+  `/hex`) and a token, and the query `http_request_streaming_callback`
+  answers each next piece from the ring, with the next token. Each piece
+  is a query of its own, so the body's size doesn't bound one round.
+  - **The token** names the route, the block, the transaction's
+    position, the size and the offset. The callback checks that the
+    bytes are still in the ring with that size: a block evicted or
+    replaced since the first piece makes it trap, and the gateway ends
+    the body short. Anyone may call it.
+  - **Not streamed:** the JSON routes, and a coinbase rebuilt outside
+    the ring (at most a few hundred bytes). A JSON over a reply is still
+    a 404 that says so.
+  - **Checked end to end** through a local HTTP gateway's raw domain:
+    block 774,628's `/raw` in 2 pieces, its big transaction's `/raw` in
+    2 and `/hex` in 3, byte for byte against blockstream.info. The
+    certified domain answers 503, as for every route: the responses are
+    not certified.
 - **A lookup by txid:** the txid trie gives F and the height, the header
   chain the canonical hash at that height, the entry the offset of
   transaction F − F₀, where F₀ is the block's first index.
@@ -1337,25 +1361,40 @@ fixed-size record in its own Region:
 - **Fee rates** are 4-byte milli-sat/vB, which overflows above about
   4.29M sat/vB. Transactions in the past have paid more, so the value
   saturates at 2^32 − 1.
-- **Percentiles (decided in step 1c):** per transaction, of the plain
-  fee rate: the fee in milli-sat over the vsize, rounded down, where the
-  vsize is the weight over 4, rounded up (`BlockEngine.feeRate`). By
-  nearest rank: the value at rank ⌈q·n / 100⌉ of the n non-coinbase
-  transactions sorted by rate, with min and max at ranks 1 and n. A block
+- **Percentiles (decided 2026-12-08): Core's `getblockstats`,** which
+  is what mempool.space's `/api/v1/block/:hash` serves as `feeRange` and
+  `medianFee`. Per transaction, coinbase excluded, the rate is the fee
+  × 4 over the weight in whole sat/vB, rounded down, stored in milli-sat
+  (`BlockEngine.feeRate`). The 10th, 25th, 50th, 75th and 90th
+  percentiles are weighted by weight (Core's
+  `CalculatePercentilesByWeight`): with the transactions sorted by rate,
+  each is the rate of the first whose cumulative weight reaches q % of
+  the block's. Min and max are the lowest and the highest rate. A block
   of its coinbase alone has seven zeros. (`BlockEngine.percentiles`.)
-  - **Not Core's `getblockstats`:** its `feerate_percentiles` are weighted
-    by weight, and its rates are the fee over weight / 4, not over the
-    vsize. Step 1c's end-to-end test computes the record's seven values
-    from the node's per-transaction fee and vsize instead
-    (`utxo-snapshot.py e2e-prepare`), and checks the fees against
-    `totalfee`.
-  - **Still to check before the fields are served:** mempool.space's
-    `feeRange` appears to use the effective fee rate (with in-block
-    ancestors, as for CPFP). Matching it would change only how each
-    transaction's rate is computed, not the record.
-- **Weight is redundant (open):** BIP141 defines a block's weight as
-  3 × size without witnesses + total size, so the 4-byte field could be
-  dropped.
+  - **Checked:** mempool.space's `feeRange` and `medianFee` equal the
+    rule, from each transaction's fee and weight, on blocks 759,892,
+    978,500, 978,900, 979,150, 979,200 and 979,201. Its list route
+    `/api/v1/blocks` shows another variant for some blocks (decimals, a
+    CPFP-adjusted rate by count), even for 979,200; the block route is
+    the one matched. Step 1c's end-to-end test takes the seven values from
+    the node's `getblockstats` and checks them against the rule on each
+    transaction's fee and weight (`utxo-snapshot.py e2e-prepare`), and
+    the fees against `totalfee`.
+  - **Until 2026-12-08** the record held the plain rate over the vsize,
+    in milli-sat, by nearest rank by count (decided in step 1c). For
+    759,892 that gave `[1.014, 2.006, 2.31, 6.347, 10.741, 45.522,
+    100.52]` against mempool.space's `[1, 2, 2, 9, 33, 45, 100]`.
+  - **The weights:** the block in progress keeps a rate and a weight per
+    transaction in its list of rates, so its stable type doesn't change.
+    A block begun before the upgrade holds rates only, and its record
+    gets seven zeros.
+  - **Served from `ratesFrom`** (a stable variable of `main.mo`, set at
+    the upgrade to the first block whose rates follow the rule): the
+    records below it, written by the old rule, answer without `extras`.
+- **Weight is kept (decided 2026-12-08):** BIP141 makes a block's weight
+  3 × size without witnesses + total size, so the 4-byte field is
+  redundant. Dropping it would change the size of the records already
+  written on mainnet since step 1b, for 4 bytes a block.
 - **Written** when the raw upload completes the block, so H₀ plus the
   number of records is the newest applied block. W and the reserved value
   come from the wtxid upload and wait in the block's in-progress state
@@ -1755,7 +1794,6 @@ statistics from blocks alone.
   - The address and scripthash routes of "Address record": balance, UTXO
     count and UTXO lists, no history.
 - **Open in this stage:**
-  - the fee-rate percentiles (see "Per-block record");
   - recovery after a halt: new Regions or clear APIs;
   - an incremental rollback in the header push, for reorgs too deep for
     one message (see "A reorg too deep for one push");
@@ -1802,7 +1840,8 @@ reviews of 2026-12-05 and 2026-12-06.
      which don't exist yet and are measured in step 1c; and tries at
      mainnet size, which don't fit a 16 GB machine.
    - **To confirm on mainnet:** the 2 cycles per instruction, and that a
-     first read of untouched pages is free.
+     first read of untouched pages is free. The load's burn gives about
+     2.2 at most (Appendix A, "Calibration, after step 1g").
 2. **The stable-trie leaf-index API.** Written as stable-trie 0.2.1,
    with the shrink fix under it (see "stable-trie additions"). Imported
    by its branch in `mops.toml` in step 1c, and `--stable-compatible`
@@ -2290,8 +2329,8 @@ failed check now undoes its block and flags it (`#invalidBlock`).
 
 **Built (2026-12-08), not deployed.**
 - **The code:**
-  - The `esplora` package, research-ag/esplora#4 (`ee6a56a`, pinned by
-    URL in `mops.toml` as #41 pinned #2): `ScriptStats`, `ScriptSummary`,
+  - The `esplora` package, research-ag/esplora#4 (merged; `mops.toml`
+    pins its main by URL, `d1d6b5c` since step 1g): `ScriptStats`, `ScriptSummary`,
     `Utxo`, `Outspend` and `BlockFees` with their writers (`scriptSummary`,
     `utxos`, `outspend(s)`, `extras` in `block`), the parsers `vout`,
     `scripthash` and `address`, and electrs's three new error answers.
@@ -2360,7 +2399,17 @@ failed check now undoes its block and flags it (`#invalidBlock`).
   reads each, so under 0.5B at 80K a page read (Appendix A, "Calibration,
   step 1d"). An `/outspends` answer makes at most 10,000 lookups in the
   UTXO map of about 2.5 page reads each (Appendix B), under 3B, and
-  parses one stored transaction. Estimated, not measured on a replica.
+  parses one stored transaction.
+  - **The work, measured** with `mops bench` after step 1g (Appendix A,
+    "Calibration, after step 1g"): a page of 500 UTXOs 48M, whether of
+    one transaction or of 500 in 100 blocks; `/outspends` of 10,000
+    outputs 207M, of which parsing the transaction 84M. With the page
+    reads above, about 0.17B and 2.2B on mainnet: the page reads still
+    dominate, and stay modeled.
+  - **One `/outspend/:vout` parses every output** of a stored
+    transaction too: 84M at 10,000 outputs, so under 1B at the most a
+    block can hold (about 111K). Parsing only up to the vout would make
+    it small; not needed for the limits.
 - **Where the answers differ from blockstream.info:** `tx_count` null and
   nothing spent in `chain_stats`; no spender in a spent outspend; the
   missing-vout and not-stored cases above; the UTXO lists newest first,
@@ -2432,7 +2481,8 @@ applied after this step's upgrade, so it is complete 100 blocks later.
     against its Removed record, a negative fee, the index pointing at a
     record that isn't a deletion. Never seen; it would be a bug.
   - **A JSON over a reply** is refused before the spent outputs are read
-    (a 404 that says so, as `/hex`): a lower bound on its length from the
+    (a 404 that says so; only the byte routes stream, see "The
+    raw-transaction buffer"): a lower bound on its length from the
     parsed transaction (`leastJson`: per input 160 bytes, its scriptSig's
     hex and the prevout's fixed text; per witness item its hex; per
     output its script's hex and 77) bounds the work by the inputs a reply
@@ -2458,7 +2508,10 @@ applied after this step's upgrade, so it is complete 100 blocks later.
   1.42M estimate. `seal` runs in `finishBlock`, in the ~200M the 1.8B
   apply budget leaves under the round's 2B, with the fee percentiles'
   sort: a block's weight bounds its inputs and transactions together,
-  to about 125M for both.
+  to about 125M for both. With the percentiles by weight (2026-12-08:
+  81M at 24,000 transactions, against 54M before), about 140M: a block
+  of about 16,700 transactions of one input each, 85M to seal and 56M
+  for the percentiles.
 - **Where the answers differ from blockstream.info:** transactions below
   the window or before the index's coverage (but coinbases), and fork
   blocks' pages: 404; the 503s and the 500. Otherwise the same bytes:
@@ -2857,7 +2910,7 @@ address record read is a page charge (Appendix A, "Calibration, step
 |---|---|---|
 | Adding an entry (the map's insert, the filter's bits) | — | about 16K |
 | Sealing a block's entries (`seal`) | under 50M at 24,000 entries | 20M at 3,700; 122M at 24,000 |
-| The fee percentiles' sort, at 24,000 rates | — | 54M |
+| The fee percentiles' sort, at 24,000 rates | — | 54M (81M by weight since; "Calibration, after step 1g") |
 | A lookup, the key in no block of a full window | 100 binary searches | 39K with the filters; 846K without |
 | A lookup, the key in the first block searched | — | 21K |
 | `/tx/:txid`, 1 / 100 / 1,000 P2WPKH inputs with their witnesses (a 72-byte signature, a 33-byte key) | — | 1.33M / 32M / 310M |
@@ -2890,6 +2943,61 @@ address record read is a page charge (Appendix A, "Calibration, step
   the bound (about 1,040 instructions); a P2PKH input with its scriptSig
   is about 950, a P2TR output about 880, a scriptSig byte about 640 and
   a witness byte about 330 (each byte counts twice in the bound, as hex).
+
+### Calibration, after step 1g (2026-12-08)
+
+**Routes,** `mops bench routes --query` (`bench/routes.bench.mo`; moc
+2.2.5, wasm-opt -O3, PocketIC 16.1.0; each cell a query). A synthetic
+world (`test/support/World`): one transaction of 10,000 outputs, its
+first 500 to one script, then 100 blocks of 5 transactions, each paying
+a second script once. The work only: the world's stable memory is a few
+pages, where the mainnet set's reads each touch pages of their own.
+
+| Quantity | Modeled | Measured |
+|---|---|---|
+| `/scripthash/:hash`, 500 UTXOs | — | 0.84M |
+| `/scripthash/:hash/utxo`, a page of 500 UTXOs of one transaction | under 0.5B, with the page reads | 48M |
+| The same, 500 UTXOs of 500 transactions in 100 blocks | under 0.5B, with the page reads | 48M |
+| `/tx/:txid/outspends`, 10,000 outputs | under 3B, with the page reads | 207M |
+| `/tx/:txid/outspend/:vout`, an output of that transaction | — | 84M |
+| `/blocks`, 10 blocks with their fee fields | — | 3.1M |
+| `/block/:hash`, with its fee fields | — | 0.91M |
+| The fee percentiles by weight, 24,000 transactions, as `finishBlock` makes them (the pairs from the block's list, the sort, the walk) | — | 81M |
+
+- **Where `/outspends` goes:** parsing the transaction's outputs, 84M
+  (as for one `/outspend/:vout`), and 10,000 lookups of about 12K each.
+- **The percentiles:** about 3.4K a transaction, against step 1g's 2.25K
+  for sorting plain rates: the pairs are 64-bit, and read from the list.
+- **To run it:** PocketIC isn't in the root's `[toolchain]`, so CI
+  doesn't fetch it. Add it for the run (`mops toolchain use pocket-ic
+  16.1.0`) and leave it out of the commit.
+
+**Streaming, through a local HTTP gateway** (icp-cli 1.9.0's network,
+read from `x-instructions`): the first piece of block 774,628's `/raw`
+(3 MiB) 4.9M; of its 3.9 MB transaction's `/raw` 5.0M, and of its
+`/hex` (1.5 MiB of bytes as hex) 752M, about 480 a byte, as a witness's
+hex in step 1g. Each later piece is a query of its own and costs the
+same.
+
+**The mainnet load** (step 1d's code at `c3a9230`, the published cut;
+read from `/metrics`, nothing else touched):
+
+| Quantity | Estimated | Measured |
+|---|---|---|
+| A chunk, on average (5,498 of 5,687 chunks, 2026-12-08 09:09 UTC) | about 11B | 7.82B (42,997.6B in all) |
+| Per coin, the chunk less 130 per byte (155,859,296 coins, 10.66 GB) | 0.38M | 267K |
+| The 48 chunks from 09:10 to 09:18 UTC | — | 9.65B a chunk, 309K a coin |
+| Cycles per instruction | 2.0 (PocketIC, step 1a) | about 2.2 at most |
+
+- **Below the estimate:** reading step 1d's 30K a coin as work, the page
+  charges come to about 237K a coin, against the 350K estimated. They
+  rise as the set grows: 309K a coin in the last chunks read.
+- **Cycles per instruction:** over those 48 chunks the balance fell
+  1.208T while the instruction count grew 463.4B. Less the storage
+  (about 3.84T a day, 21G in the 8 minutes) and the ingress (91.2 MB at
+  2,000 cycles a byte, 182G), about 1,004G remain for 463.4B
+  instructions: 2.17. An upper bound: the cost of the memory the load
+  grew isn't separated.
 
 ## Appendix B: access paths and page counts
 
