@@ -1014,6 +1014,7 @@ actor BlockExplorer {
       #have_hashes : () -> (hashes_be_hex : [Text]);
       #header_db_memory_stats : () -> ();
       #http_request : () -> (req : Esplora.Request);
+      #http_request_streaming_callback : () -> (token : Esplora.Token);
       #load_chunk : () -> (index : Nat, chunk : Blob, proof : [Blob]);
       #lookup_txid : () -> (txid : Blob);
       #push_bodies : () -> (batch : [(Blob, [Blob], Blob)]);
@@ -1265,11 +1266,24 @@ actor BlockExplorer {
   // the PromHttp mixin) so the same handler can dispatch all routes.
   // ---------------------------------------------------------------------
 
-  public query func http_request(req : Esplora.Request) : async Esplora.Response {
+  public query func http_request(req : Esplora.Request) : async Esplora.HttpResponse {
     // Esplora.handle syncs as syncForRecords() does, the set-aware sync
     // first, as in status(): it sets the mark (or a halt) that the next
     // update would store, so the routes that read the set (step 1f) and the
     // metrics see it. In a query: kept for this response only.
-    Esplora.handle(chain, raw, live(), sha, renderer.renderExposition, req);
+    let r = Esplora.handle(chain, raw, live(), sha, renderer.renderExposition, req);
+    // With the instructions so far (`x-instructions`), and for a body over
+    // a reply the callback below.
+    Esplora.toHttp(r, BlockExplorer.http_request_streaming_callback, Prim.performanceCounter(0));
+  };
+
+  // The next piece of a body over a reply (Esplora's "Bodies over a
+  // reply"), for the HTTP gateway. Traps if the bytes have left the raw
+  // buffer since the first piece: the gateway then ends the body short.
+  public query func http_request_streaming_callback(token : Esplora.Token) : async Esplora.StreamingCallbackResponse {
+    switch (Esplora.piece(raw, token)) {
+      case (#ok p) p;
+      case (#err why) Runtime.trap(why);
+    };
   };
 };

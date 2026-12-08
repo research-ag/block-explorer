@@ -11,8 +11,10 @@
 //
 // Not deployed anywhere but a local replica; anyone can reset it.
 
+import Prim "mo:⛔";
 import Principal "mo:core/Principal";
 import Result "mo:core/Result";
+import Runtime "mo:core/Runtime";
 import Time "mo:core/Time";
 
 import Sha256 "mo:sha2/Sha256";
@@ -70,8 +72,17 @@ actor RawHarness {
 
   public query func status() : async RawBlocks.Status = raw.status(chain);
 
-  public query func http_request(req : Esplora.Request) : async Esplora.Response {
-    Esplora.handle(chain, raw, null, sha, func() = "", req);
+  public query func http_request(req : Esplora.Request) : async Esplora.HttpResponse {
+    let r = Esplora.handle(chain, raw, null, sha, func() = "", req);
+    Esplora.toHttp(r, RawHarness.http_request_streaming_callback, Prim.performanceCounter(0));
+  };
+
+  // As block_explorer's: the next piece of a body over a reply.
+  public query func http_request_streaming_callback(token : Esplora.Token) : async Esplora.StreamingCallbackResponse {
+    switch (Esplora.piece(raw, token)) {
+      case (#ok p) p;
+      case (#err why) Runtime.trap(why);
+    };
   };
 
   // As block_explorer's inspect for the two uploads.
@@ -81,6 +92,7 @@ actor RawHarness {
     msg : {
       #expected_next : () -> ();
       #http_request : () -> (req : Esplora.Request);
+      #http_request_streaming_callback : () -> (token : Esplora.Token);
       #push_body : () -> (block_hash_internal : Blob, txids : [Blob], coinbase_tx : Blob);
       #push_header : () -> (raw_header : Blob);
       #push_raw : () -> (block_hash_internal : Blob, pos : Nat, entries : [RawBlocks.Entry]);

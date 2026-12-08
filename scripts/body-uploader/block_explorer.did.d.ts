@@ -101,6 +101,12 @@ export interface Fork {
   'length' : bigint,
   'branch_height' : bigint,
 }
+export interface HttpResponse {
+  'body' : Uint8Array | number[],
+  'headers' : Array<[string, string]>,
+  'streaming_strategy' : [] | [StreamingStrategy],
+  'status_code' : number,
+}
 export interface LoadOk {
   'next' : bigint,
   'coins' : bigint,
@@ -174,11 +180,6 @@ export interface Request {
   'method' : string,
   'body' : Uint8Array | number[],
   'headers' : Array<[string, string]>,
-}
-export interface Response {
-  'body' : Uint8Array | number[],
-  'headers' : Array<[string, string]>,
-  'status_code' : number,
 }
 export type Result = { 'ok' : WtxidOk } |
   { 'err' : string };
@@ -266,6 +267,20 @@ export interface Status__2 {
   'pending_frees' : bigint,
   'undoing' : [] | [Uint8Array | number[]],
 }
+export interface StreamingCallbackResponse {
+  'token' : [] | [Token],
+  'body' : Uint8Array | number[],
+}
+export type StreamingStrategy = {
+    'Callback' : { 'token' : Token, 'callback' : [Principal, string] }
+  };
+export interface Token {
+  'pos' : bigint,
+  'hash' : Uint8Array | number[],
+  'size' : bigint,
+  'offset' : bigint,
+  'route' : string,
+}
 export interface TxLocation {
   'canonical_height' : [] | [bigint],
   'fork_block_hashes_be' : Array<string>,
@@ -345,7 +360,11 @@ export interface _SERVICE {
   'get_view' : ActorMethod<[[] | [bigint]], ChainView>,
   'have_hashes' : ActorMethod<[Array<string>], Array<boolean>>,
   'header_db_memory_stats' : ActorMethod<[], StableTrieStats>,
-  'http_request' : ActorMethod<[Request], Response>,
+  'http_request' : ActorMethod<[Request], HttpResponse>,
+  'http_request_streaming_callback' : ActorMethod<
+    [Token],
+    StreamingCallbackResponse
+  >,
   'load_chunk' : ActorMethod<
     [bigint, Uint8Array | number[], Array<Uint8Array | number[]>],
     Result_10

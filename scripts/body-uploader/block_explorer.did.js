@@ -135,9 +135,27 @@ export const idlFactory = ({ IDL }) => {
     'body' : IDL.Vec(IDL.Nat8),
     'headers' : IDL.Vec(IDL.Tuple(IDL.Text, IDL.Text)),
   });
-  const Response = IDL.Record({
+  const Token = IDL.Record({
+    'pos' : IDL.Nat,
+    'hash' : IDL.Vec(IDL.Nat8),
+    'size' : IDL.Nat,
+    'offset' : IDL.Nat,
+    'route' : IDL.Text,
+  });
+  const StreamingCallbackResponse = IDL.Record({
+    'token' : IDL.Opt(Token),
+    'body' : IDL.Vec(IDL.Nat8),
+  });
+  const StreamingStrategy = IDL.Variant({
+    'Callback' : IDL.Record({
+      'token' : Token,
+      'callback' : IDL.Func([Token], [StreamingCallbackResponse], ['query']),
+    }),
+  });
+  const HttpResponse = IDL.Record({
     'body' : IDL.Vec(IDL.Nat8),
     'headers' : IDL.Vec(IDL.Tuple(IDL.Text, IDL.Text)),
+    'streaming_strategy' : IDL.Opt(StreamingStrategy),
     'status_code' : IDL.Nat16,
   });
   const LoadOk = IDL.Record({
@@ -375,7 +393,12 @@ export const idlFactory = ({ IDL }) => {
         ['query'],
       ),
     'header_db_memory_stats' : IDL.Func([], [StableTrieStats], ['query']),
-    'http_request' : IDL.Func([Request], [Response], ['query']),
+    'http_request' : IDL.Func([Request], [HttpResponse], ['query']),
+    'http_request_streaming_callback' : IDL.Func(
+        [Token],
+        [StreamingCallbackResponse],
+        ['query'],
+      ),
     'load_chunk' : IDL.Func(
         [IDL.Nat, IDL.Vec(IDL.Nat8), IDL.Vec(IDL.Vec(IDL.Nat8))],
         [Result_10],

@@ -331,13 +331,36 @@ func pushSplit(raw : RawBlocks.State, c : Chain.State, b : Blk, pos : Nat, befor
   ignore get(pushBoth(raw, c, b.hash, pos, [#head(slice(tx, 0, P))]));
 };
 
-// A 404 for a body over a canister's 3 MiB reply.
-func tooLarge(r : Esplora.Response) {
-  assert r.status_code == 404;
-  switch (r.body.decodeUtf8()) {
-    case (?t) assert t.contains(#text "over the 3 MiB limit");
-    case null Runtime.trap("not UTF-8");
+// A body over a canister's 3 MiB reply: a 200 with the first piece, then
+// the pieces the callback gives (Esplora.piece), `pieces` in all, none
+// over MAX_BODY. The body put together.
+func streamedBody(raw : RawBlocks.State, r : Esplora.Response, pieces : Nat) : Blob {
+  assert r.status_code == 200;
+  let parts : [var Blob] = [var r.body, "", "", "", ""];
+  assert r.body.size() == Esplora.MAX_BODY;
+  var n = 1;
+  var next = r.next;
+  label follow while true {
+    let t = switch next { case (?t) t; case null break follow };
+    switch (Esplora.piece(raw, t)) {
+      case (#ok p) {
+        assert p.body.size() <= Esplora.MAX_BODY and p.body.size() > 0;
+        parts[n] := p.body;
+        n += 1;
+        next := p.token;
+      };
+      case (#err why) Runtime.trap("piece: " # why);
+    };
   };
+  assert n == pieces;
+  join(Array.tabulate<Blob>(n, func(i) = parts[i]));
+};
+
+func contentTypeOf(r : Esplora.Response) : Text = r.headers[0].1;
+
+func pieceErr(raw : RawBlocks.State, t : Esplora.Token) : Text = switch (Esplora.piece(raw, t)) {
+  case (#err why) why;
+  case (#ok _) Runtime.trap("a piece for a bad token");
 };
 
 // =============================================================================
@@ -686,7 +709,7 @@ suite(
     );
 
     test(
-      "the routes stay under a canister's 3 MiB reply",
+      "bodies over a canister's 3 MiB reply go out in pieces",
       func() {
         let (c, g) = newChain();
         let raw = RawBlocks.newState(0);
@@ -703,13 +726,28 @@ suite(
         assert raw.blockBytes(b1.hash) == ?serialized(b1);
         ignore checkRecord(raw, 1, b1, 0, 0);
 
-        // /raw: the transaction at the limit, not the one over it, nor the block.
+        // /raw: the transaction at the limit whole; the one over it, and
+        // the block, in pieces of MAX_BODY bytes.
         let r = http(c, raw, "/api/tx/" # be(b1.txids[1]) # "/raw");
-        assert r.status_code == 200 and r.body == atLimit.full;
-        tooLarge(http(c, raw, "/api/tx/" # be(b1.txids[2]) # "/raw"));
-        tooLarge(http(c, raw, "/api/block/" # be(b1.hash) # "/raw"));
-        // /hex is twice the bytes.
-        tooLarge(http(c, raw, "/api/tx/" # be(b1.txids[1]) # "/hex"));
+        assert r.status_code == 200 and r.body == atLimit.full and r.next == null;
+        assert streamedBody(raw, http(c, raw, "/api/tx/" # be(b1.txids[2]) # "/raw"), 2) == over.full;
+        let block = serialized(b1);
+        assert block.size() > 2 * Esplora.MAX_BODY;
+        assert streamedBody(raw, http(c, raw, "/api/block/" # be(b1.hash) # "/raw"), 3) == block;
+        // /hex is twice the bytes: pieces of MAX_BODY / 2 bytes, as hex.
+        let hexAt = streamedBody(raw, http(c, raw, "/api/tx/" # be(b1.txids[1]) # "/hex"), 2);
+        assert hexAt == Header.bytesToHex(atLimit.full).encodeUtf8();
+        let hexOver = streamedBody(raw, http(c, raw, "/api/tx/" # be(b1.txids[2]) # "/hex"), 3);
+        assert hexOver == Header.bytesToHex(over.full).encodeUtf8();
+        assert contentTypeOf(http(c, raw, "/api/tx/" # be(b1.txids[2]) # "/hex")) == "text/plain; charset=utf-8";
+        assert contentTypeOf(http(c, raw, "/api/block/" # be(b1.hash) # "/raw")) == "application/octet-stream";
+        // Tokens the callback refuses: anyone may call it.
+        let t : Esplora.Token = { route = "block"; hash = b1.hash; pos = 0; size = block.size(); offset = Esplora.MAX_BODY };
+        assert pieceErr(raw, { t with route = "json" }) == "no such route: json";
+        assert pieceErr(raw, { t with size = block.size() + 1 }) == "the bytes have left the raw buffer";
+        assert pieceErr(raw, { t with hash = b1.txids[1] }) == "the bytes have left the raw buffer";
+        assert pieceErr(raw, { t with offset = block.size() }) == "past the end";
+        assert pieceErr(raw, { t with route = "raw"; pos = 3; size = 1 }) == "the bytes have left the raw buffer";
         // The coinbase and the block's JSON as before.
         assert httpText(c, raw, "/api/tx/" # be(b1.txids[0]) # "/hex") == Header.bytesToHex(b1.txs[0]);
         assert httpText(c, raw, "/api/block/" # be(b1.hash)).contains(#text "\"size\"");
@@ -837,6 +875,14 @@ suite(
         // Everything still listed is intact; the first blocks are gone.
         assert raw.blockBytes(blocks[0].hash) == null and raw.txBytes(blocks[0].hash, 0) == null;
         assert raw.status(c).buffered_blocks < 6;
+        // A body streamed in pieces whose block the ring overwrote since:
+        // its next piece is refused (the callback traps).
+        let gone : Esplora.Token = { route = "block"; hash = blocks[0].hash; pos = 0; size = serialized(blocks[0]).size(); offset = 1 };
+        assert pieceErr(raw, gone) == "the bytes have left the raw buffer";
+        assert raw.sizeOf(blocks[0].hash, null) == null and raw.rangeOf(blocks[0].hash, ?0, 0, 1) == null;
+        let last = blocks[blocks.size() - 1 : Nat];
+        assert raw.sizeOf(last.hash, null) == ?serialized(last).size();
+        assert raw.rangeOf(last.hash, null, 1, 2) == ?Blob.fromArray([serialized(last)[1], serialized(last)[2]]);
         for (b in blocks.values()) switch (raw.blockBytes(b.hash)) {
           case (?bytes) assert bytes == serialized(b);
           case null {};
