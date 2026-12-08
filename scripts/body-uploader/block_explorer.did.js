@@ -65,6 +65,7 @@ export const idlFactory = ({ IDL }) => {
     }),
     'loading' : IDL.Record({ 'chunk' : IDL.Nat, 'count' : IDL.Nat }),
     'continue' : IDL.Null,
+    'undo' : IDL.Record({ 'hash' : IDL.Vec(IDL.Nat8) }),
     'invalidBlock' : IDL.Record({ 'hash' : IDL.Vec(IDL.Nat8) }),
     'halted' : IDL.Null,
     'waiting' : IDL.Record({
@@ -236,6 +237,15 @@ export const idlFactory = ({ IDL }) => {
     'new_tip_hash_be_hex' : IDL.Text,
     'displaced' : IDL.Nat,
   });
+  const Status__2 = IDL.Record({
+    'floor' : IDL.Nat,
+    'window_bytes' : IDL.Nat,
+    'window' : IDL.Nat,
+    'blocks_undone' : IDL.Nat,
+    'blocks_dropped' : IDL.Nat,
+    'pending_frees' : IDL.Nat,
+    'undoing' : IDL.Opt(IDL.Vec(IDL.Nat8)),
+  });
   const Pin = IDL.Record({
     'height' : IDL.Nat,
     'hash' : IDL.Vec(IDL.Nat8),
@@ -252,6 +262,7 @@ export const idlFactory = ({ IDL }) => {
   });
   const Status__1 = IDL.Record({
     'lag' : IDL.Nat,
+    'log' : Status__2,
     'pin' : Pin,
     'set' : Stats,
     'loading' : IDL.Opt(IDL.Record({ 'next' : IDL.Nat, 'count' : IDL.Nat })),

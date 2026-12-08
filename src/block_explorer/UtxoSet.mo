@@ -34,9 +34,13 @@
 // 12 keeps only that many bytes of each key and zeroes the rest: tests use
 // it to force collisions.
 //
-// What this module doesn't do (later steps): log changes for undo (1e),
-// free long scripts late (1e; until then a deleted record's script is freed
-// at once), and the routes' paging (1f).
+// Step 1e adds what the undo log needs (UndoLog, BlockEngine): `spendLate`,
+// which leaves a deleted record's long script allocated and reports what
+// the log records, and the four undo operations, `unadd`, `unspend`,
+// `recreate` and `unprobe`, each the inverse of one logged change. Undo
+// finds entries and records by key, never by a saved leaf index.
+//
+// What this module doesn't do (later steps): the routes' paging (1f).
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -124,12 +128,19 @@ module {
   public type Coin = { amount : Nat; script : Blob };
 
   // A spent output, as `spend` removed it: its amount and its address
-  // record, which `deleted` says is gone.
+  // record, which `deleted` says is gone; and what the undo log's Removed
+  // and Address deleted records hold (step 1e).
   public type Spent = {
     amount : Nat;
     addressKey : Blob;
     other : Bool; // the record is (was) in addrOther
     deleted : Bool;
+    key : Blob; // the entry's key, 6 or 7 bytes
+    prev : Blob; // its neighbors' keys; its own key when it was alone
+    next : Blob;
+    oldest : Bool; // it was its address's oldest
+    typ : Nat8; // the record's type and payload (for a deleted record)
+    payload : Blob;
   };
 
   // An address record, decoded, with where it lives.
@@ -146,7 +157,7 @@ module {
   };
 
   // What a find of an address record passed: the records whose probed
-  // flag an insert sets (already set when the find succeeded).
+  // flag an insert sets (already set when the find succeeded), each once.
   public type Found = { record : Record; passed : [Record]; created : Bool };
 
   public func new(config : Config) : State {
@@ -224,6 +235,31 @@ module {
   func slot(self : State, f : Nat, vout : Nat) : (Map.Map, Blob, Bool) {
     if (vout < VOUT_LIMIT6) (self.utxos, UtxoKey.key6(f.toNat32(), vout.toNat16()), false) else (self.utxosHigh, UtxoKey.key7(f.toNat32(), vout.toNat32()), true);
   };
+
+  // The key of outpoint (f, vout): 6 bytes, or 7 for a vout of 65,536 and
+  // up.
+  public func keyOf(f : Nat, vout : Nat) : Blob = slot_(f, vout).0;
+
+  func slot_(f : Nat, vout : Nat) : (Blob, Bool) {
+    if (vout < VOUT_LIMIT6) (UtxoKey.key6(f.toNat32(), vout.toNat16()), false) else (UtxoKey.key7(f.toNat32(), vout.toNat32()), true);
+  };
+
+  // The map of a UTXO key, by its length, and whether it's utxosHigh.
+  func mapOfKey(self : State, key : Blob) : (Map.Map, Bool) {
+    if (key.size() == 6) (self.utxos, false) else if (key.size() == 7) (self.utxosHigh, true) else Runtime.trap("UtxoSet: a UTXO key of " # key.size().toText() # " bytes");
+  };
+
+  // The link to the live entry at `key`.
+  func linkOfKey(self : State, key : Blob) : Nat32 {
+    let (m, high) = mapOfKey(self, key);
+    switch (m.lookupLeaf(key)) {
+      case (?(_, i)) link(high, i);
+      case null Runtime.trap("UtxoSet: no entry at a logged key");
+    };
+  };
+
+  // The key of the entry a link points to.
+  func keyAtLink(self : State, l : Nat32) : Blob = utxoMapOf(self, l).keyAt(linkIndex(l));
 
   type Entry = { amount6 : Nat; address : Nat32; prev : Nat32; next : Nat32 };
 
@@ -382,7 +418,9 @@ module {
         case (?(v, index)) {
           let r = decodeRecord(other, index, key, v);
           if (matches(self, r, c, script)) return ?{ record = r; passed = passed.toArray(); created = false };
-          passed.add(r);
+          // A short key can come round again in the sequence: each record
+          // is passed once (one Probed record each, step 1e).
+          if (passed.all(func(q : Record) : Bool = q.key != key)) passed.add(r);
         };
         case null {
           if (not insert) return null;
@@ -415,13 +453,29 @@ module {
     };
   };
 
-  // Delete record `r` (count 0, not probed) and free its long script.
-  func deleteRecord(self : State, r : Record) {
+  // Delete record `r` (count 0, not probed); free its long script when
+  // `free`, else leave it allocated (a late free, step 1e).
+  func deleteRecord(self : State, r : Record, free : Bool) {
     ignore recordMap(self, r.other).delete(r.key);
-    if (r.typ == AddressType.LONG) {
-      let (p, size) = AddressType.longRef(r.payload);
+    if (free) freeScript(self, r.typ, r.payload);
+  };
+
+  // Free the long script of a record of type `typ` with `payload`, if it
+  // has one.
+  public func freeScript(self : State, typ : Nat8, payload : Blob) {
+    if (typ == AddressType.LONG) {
+      let (p, size) = AddressType.longRef(payload);
       self.alloc.free(p, size);
     };
+  };
+
+  // Free a long script by its pointer and size (a late free).
+  public func free(self : State, pointer : Nat32, size : Nat) = self.alloc.free(pointer, size);
+
+  // The pointer and size of a long script that a late free must release,
+  // if the record of type `typ` with `payload` has one.
+  public func longScript(typ : Nat8, payload : Blob) : ?(Nat32, Nat) {
+    if (typ == AddressType.LONG) ?AddressType.longRef(payload) else null;
   };
 
   // ---------------------------------------------------------------------
@@ -475,9 +529,17 @@ module {
   };
 
   // Spend the output (f, vout): remove it, unlink it, update its address,
-  // and delete the record at count 0 unless it's probed. Null, and nothing
-  // changes, if it isn't in the set.
-  public func spend(self : State, f : Nat, vout : Nat) : ?Spent {
+  // and delete the record at count 0 unless it's probed, freeing its long
+  // script at once. Null, and nothing changes, if it isn't in the set.
+  public func spend(self : State, f : Nat, vout : Nat) : ?Spent = remove(self, f, vout, true);
+
+  // As `spend`, but a deleted record's long script stays allocated: the
+  // block engine frees it once the block's log leaves the window (step 1e,
+  // "Long scripts are freed late"), since undo re-creates the record with
+  // the same pointer.
+  public func spendLate(self : State, f : Nat, vout : Nat) : ?Spent = remove(self, f, vout, false);
+
+  func remove(self : State, f : Nat, vout : Nat, free : Bool) : ?Spent {
     let (m, key, high) = slot(self, f, vout);
     let (v, index) = switch (m.lookupLeaf(key)) {
       case (?x) x;
@@ -485,22 +547,141 @@ module {
     };
     let e = decodeEntry(v);
     let amount = amountOf(self, e, f, vout);
-    if (e.amount6 >= LARGE_FLAG) ignore self.large.delete(UtxoKey.key7(f.toNat32(), vout.toNat32()));
     let self_ = link(high, index);
+    let alone = e.prev == self_;
+    let (prev, next) = if alone (key, key) else (keyAtLink(self, e.prev), keyAtLink(self, e.next));
+    if (e.amount6 >= LARGE_FLAG) ignore self.large.delete(UtxoKey.key7(f.toNat32(), vout.toNat32()));
     ignore m.delete(key);
     let r = recordAtLink(self, e.address);
-    let oldest = if (e.prev == self_) {
+    let wasOldest = r.oldest == self_;
+    let oldest = if alone {
       if (r.count != 1) Runtime.trap("UtxoSet: a lone entry in a record of count " # r.count.toText());
       r.oldest;
     } else {
       setNext(self, e.prev, e.next);
       setPrev(self, e.next, e.prev);
-      if (r.oldest == self_) e.next else r.oldest;
+      if wasOldest e.next else r.oldest;
     };
     let updated = { r with oldest; balance = r.balance - amount : Nat; count = r.count - 1 : Nat };
     let deleted = updated.count == 0 and not updated.probed;
-    if (deleted) deleteRecord(self, updated) else storeRecord(self, updated);
-    ?{ amount; addressKey = r.key; other = r.other; deleted };
+    if (deleted) deleteRecord(self, updated, free) else storeRecord(self, updated);
+    ?{
+      amount;
+      addressKey = r.key;
+      other = r.other;
+      deleted;
+      key;
+      prev;
+      next;
+      oldest = wasOldest;
+      typ = r.typ;
+      payload = r.payload;
+    };
+  };
+
+  // ---------------------------------------------------------------------
+  // Undo (step 1e). Each operation is the inverse of one logged change,
+  // and runs on the set exactly as it was right after that change (the log
+  // is replayed in reverse). A state that contradicts the log traps: it can
+  // only be a bug, and a trap changes nothing.
+  // ---------------------------------------------------------------------
+
+  // Undo an Added record: remove the output at `key`, its address's newest
+  // entry, unlink it and subtract it; delete the record at count 0 unless
+  // it's probed, and free its long script at once (the record was created
+  // by this very output).
+  public func unadd(self : State, key : Blob) {
+    let (m, high) = mapOfKey(self, key);
+    let (v, index) = switch (m.lookupLeaf(key)) {
+      case (?x) x;
+      case null Runtime.trap("UtxoSet.unadd: no entry at the key");
+    };
+    let e = decodeEntry(v);
+    let (f, vout) = outpointOf(key);
+    let amount = amountOf(self, e, f, vout);
+    let self_ = link(high, index);
+    let r = recordAtLink(self, e.address);
+    let alone = e.prev == self_;
+    if (alone and r.count != 1) Runtime.trap("UtxoSet.unadd: a lone entry in a record of count " # r.count.toText());
+    if (not alone and e.next != r.oldest) Runtime.trap("UtxoSet.unadd: not its address's newest entry");
+    if (e.amount6 >= LARGE_FLAG) ignore self.large.delete(UtxoKey.key7(f.toNat32(), vout.toNat32()));
+    ignore m.delete(key);
+    if (not alone) {
+      setNext(self, e.prev, e.next);
+      setPrev(self, e.next, e.prev);
+    };
+    let updated = { r with balance = r.balance - amount : Nat; count = r.count - 1 : Nat };
+    if (updated.count == 0 and not updated.probed) deleteRecord(self, updated, true) else storeRecord(self, updated);
+  };
+
+  // Undo a Removed record: put the entry at `key` back with `amount`, under
+  // the address record at `addressKey` (in addrOther when `other`), between
+  // its logged neighbors, which are live and adjacent; or alone, when they
+  // are its own key. Restore `oldest` if it was the oldest.
+  public func unspend(self : State, key : Blob, amount : Nat, addressKey : Blob, other : Bool, prev : Blob, next : Blob, oldest : Bool) {
+    let am = recordMap(self, other);
+    let r = switch (am.lookupLeaf(addressKey)) {
+      case (?(rv, ri)) decodeRecord(other, ri, addressKey, rv);
+      case null Runtime.trap("UtxoSet.unspend: no address record at the key");
+    };
+    let (m, high) = mapOfKey(self, key);
+    let (f, vout) = outpointOf(key);
+    let amount6 = if (amount > MAX_SMALL_AMOUNT) {
+      if (not self.large.insert(UtxoKey.key7(f.toNat32(), vout.toNat32()), Array.tabulate<Nat8>(8, func(i) = ((amount / (256 ** i)) % 256).toNat8()).toBlob())) {
+        Runtime.trap("UtxoSet.unspend: large amount present already");
+      };
+      LARGE_FLAG;
+    } else amount;
+    let address = recordLink(r);
+    let newOldest = if (prev == key) {
+      if (next != key or r.count != 0) Runtime.trap("UtxoSet.unspend: alone, but the record has count " # r.count.toText());
+      let (isNew, index) = m.insertLeaf(key, encodeEntry({ amount6; address; prev = 0; next = 0 }));
+      if (not isNew) Runtime.trap("UtxoSet.unspend: outpoint present already");
+      let self_ = link(high, index);
+      m.setValueAt(index, encodeEntry({ amount6; address; prev = self_; next = self_ }));
+      self_;
+    } else {
+      let pl = linkOfKey(self, prev);
+      let nl = linkOfKey(self, next);
+      if (entryAt(self, pl).next != nl or entryAt(self, nl).prev != pl) Runtime.trap("UtxoSet.unspend: the neighbors aren't adjacent");
+      let (isNew, index) = m.insertLeaf(key, encodeEntry({ amount6; address; prev = pl; next = nl }));
+      if (not isNew) Runtime.trap("UtxoSet.unspend: outpoint present already");
+      let self_ = link(high, index);
+      setNext(self, pl, self_);
+      setPrev(self, nl, self_);
+      if oldest self_ else r.oldest;
+    };
+    storeRecord(self, { r with oldest = newOldest; balance = r.balance + amount; count = r.count + 1 });
+  };
+
+  // Undo an Address deleted record: the record at `key` again, of `typ`
+  // with `payload` (a long script's pointer still allocated), empty and not
+  // probed. The Removed records logged before it, undone next, refill it.
+  public func recreate(self : State, other : Bool, key : Blob, typ : Nat8, payload : Blob) {
+    let fresh : Record = {
+      other;
+      index = 0;
+      key;
+      typ;
+      probed = false;
+      payload;
+      oldest = 0;
+      balance = 0;
+      count = 0;
+    };
+    let (isNew, _) = recordMap(self, other).insertLeaf(key, encodeRecord(fresh));
+    if (not isNew) Runtime.trap("UtxoSet.recreate: the key is taken");
+  };
+
+  // Undo a Probed record: clear the probed flag of the record at `key`.
+  public func unprobe(self : State, other : Bool, key : Blob) {
+    let m = recordMap(self, other);
+    let r = switch (m.lookupLeaf(key)) {
+      case (?(v, i)) decodeRecord(other, i, key, v);
+      case null Runtime.trap("UtxoSet.unprobe: no record at the key");
+    };
+    if (not r.probed) Runtime.trap("UtxoSet.unprobe: the record isn't probed");
+    storeRecord(self, { r with probed = false });
   };
 
   // ---------------------------------------------------------------------
@@ -541,6 +722,34 @@ module {
       i += 1;
     };
     out.toArray();
+  };
+
+  // Every address record, both maps (addr20 first), in each map's key
+  // order: for tests that compare whole sets.
+  public func records(self : State) : Iter.Iter<Record> {
+    func of(other : Bool) : Iter.Iter<Record> {
+      let m = recordMap(self, other);
+      m.entries().map(
+        func((k, v) : (Blob, Blob)) : Record {
+          let i = switch (m.lookupLeaf(k)) { case (?(_, i)) i; case null Runtime.trap("UtxoSet: unreachable") };
+          decodeRecord(other, i, k, v);
+        }
+      );
+    };
+    of(false).concat(of(true));
+  };
+
+  // The amount and the address record's key of the live entry at `key`.
+  public func entryOfKey(self : State, key : Blob) : ?{ amount : Nat; address : Blob } {
+    let (m, _) = mapOfKey(self, key);
+    switch (m.get(key)) {
+      case (?v) {
+        let e = decodeEntry(v);
+        let (f, vout) = outpointOf(key);
+        ?{ amount = amountOf(self, e, f, vout); address = recordAtLink(self, e.address).key };
+      };
+      case null null;
+    };
   };
 
   public type Stats = {

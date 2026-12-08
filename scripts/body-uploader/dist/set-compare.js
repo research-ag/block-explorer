@@ -10,7 +10,10 @@
  *   2. here: `node dist/set-compare.js OUT/digest.json`.
  *
  * The canister must be at the dump's block: its raw upload's newest block
- * is the dump's, with no block in progress, before and after the read. The
+ * is the dump's, with no block in progress and none being undone, before
+ * and after the read, and no block applied or undone in between (step 1e:
+ * STOP_AT holds the raw upload, not a reorg's undo, which may undo the
+ * dump's block and apply it again while the set is read). The
  * set's invariants are checked page by page (check_page, check_totals);
  * then the set is read out (dump_page, in WORKERS ranges of leaves at once)
  * and digested as the converter digests the dump (set-digest.ts), and the
@@ -43,7 +46,8 @@ function log(msg) {
 const hex = (b) => Buffer.from(Uint8Array.from(b)).toString("hex");
 const display = (b) => Buffer.from(Uint8Array.from(b)).reverse().toString("hex");
 // The canister at the dump's block: the raw upload's newest block is the
-// dump's, nothing in progress, the set loaded and not halted.
+// dump's, nothing in progress, nothing being undone, the set loaded and not
+// halted.
 function atBlock(s, hash) {
     const why = [];
     const set = s.set[0];
@@ -56,6 +60,9 @@ function atBlock(s, hash) {
     const p = set.in_progress[0];
     if (p)
         why.push(`block ${p.height} is in progress`);
+    const u = set.log.undoing[0];
+    if (u)
+        why.push(`block ${display(u)} is being undone (a reorg)`);
     const newest = s.newest[0];
     if (!newest)
         why.push("the raw upload has no newest block");
@@ -151,6 +158,10 @@ async function main() {
     // The set stood still meanwhile.
     const after = await c.status();
     const moved = atBlock(after, want.hash);
+    const [s0, s1] = [before.set[0], after.set[0]];
+    if (s1 && (s1.blocks_applied !== s0.blocks_applied || s1.log.blocks_undone !== s0.log.blocks_undone)) {
+        moved.push(`blocks applied ${s0.blocks_applied} -> ${s1.blocks_applied}, undone ${s0.log.blocks_undone} -> ${s1.log.blocks_undone}`);
+    }
     if (moved.length > 0)
         failures.push(`the canister moved during the read: ${moved.join("; ")}`);
     // 3. Bucket by bucket.

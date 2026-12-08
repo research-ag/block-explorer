@@ -41,6 +41,7 @@ import Coinbases "Coinbases";
 import Esplora "Esplora";
 import RawBlocks "RawBlocks";
 import SnapshotPin "SnapshotPin";
+import UndoLog "UndoLog";
 import UtxoSet "UtxoSet";
 
 actor BlockExplorer {
@@ -183,21 +184,62 @@ actor BlockExplorer {
   // A stable `var`, so that a reload after a halt can replace it.
   var engine : ?BlockEngine.State = null;
 
-  // Until the undo log (1e): the raw upload takes a block only once this
-  // many headers are above it, so a reorg of fewer blocks displaces nothing
-  // applied. Set on every start, so 1e's upgrade ends the lag in the code.
-  transient let RAW_LAG : Nat = 6;
+  // Step 1e: the set's undo log (UndoLog.mo), a stable value of its own
+  // beside the engine, since the engine's stable type can't gain a field
+  // without a migration, and a migration must not rewrite or walk the set
+  // (about 161.6M coins). `live()` pairs the two for every raw call.
+  //
+  // Created by the statement below with the engine, its floor at the
+  // snapshot's block; or, on the upgrade that introduces it, beside the
+  // engine already there, its floor at the newest applied block (spec 1e:
+  // "At the upgrade the window is empty and floor is the newest applied
+  // block"). That upgrade traps if a block is applied in part, since what
+  // it applied has no log: the raw uploader stops at a block boundary
+  // first (STOP_AT). A block in progress that has changed nothing is
+  // dropped, so that it begins again with its log.
+  var undoLog : ?UndoLog.State = null;
+
+  // Until the undo log (1e), the raw upload took a block only once this
+  // many headers were above it. Set on every start: 0 since 1e, whose log
+  // makes every applied block undoable.
+  transient let RAW_LAG : Nat = 0;
 
   switch (engine, SnapshotPin.PIN) {
     case (null, ?pin) if (chain.tipHeight() >= pin.height) {
       switch (raw.restartAt(chain, pin.height, pin.hash)) {
-        case (#ok) engine := ?BlockEngine.new(UtxoSet.MAINNET, pin);
+        case (#ok) {
+          engine := ?BlockEngine.new(UtxoSet.MAINNET, pin);
+          undoLog := ?UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, pin.height, pin.hash);
+        };
         case (#err e) Runtime.trap("the snapshot's pin: " # e);
       };
     };
     case _ {};
   };
+  switch (engine, undoLog) {
+    case (?e, null) {
+      switch (e.block) {
+        case (?b) {
+          if (BlockEngine.started(b)) Runtime.trap("the undo log's upgrade: block " # b.height.toText() # " is applied in part; stop the raw upload at a block boundary first");
+          e.block := null;
+        };
+        case null {};
+      };
+      let (hash, height) = switch (raw.newest) {
+        case (?n) n;
+        case null Runtime.trap("the undo log's upgrade: no newest applied block");
+      };
+      undoLog := ?UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, height, hash);
+    };
+    case _ {};
+  };
   switch engine { case (?e) e.lag := RAW_LAG; case null {} };
+
+  // The engine with its undo log, for the raw upload (step 1e).
+  func live() : ?BlockEngine.Engine = switch (engine, undoLog) {
+    case (?state, ?log) ?{ state; log };
+    case _ null;
+  };
 
   // A raw call's budget for applying: the instructions of the message so
   // far, against BlockEngine.APPLY_LIMIT.
@@ -226,6 +268,20 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("set_utxos", [], engineValue(func(e) = e.set.utxos.size() + e.set.utxosHigh.size())));
   renderer.addValue(PT.newValue("set_blocks_applied", [], engineValue(func(e) = e.blocks)));
   renderer.addValue(PT.newValue("set_halted", [], engineValue(func(e) = if (e.halted == null) 0 else 1)));
+  // The undo log (step 1e): the floor, the logs in the window and their
+  // bytes, whether a block is being undone, the pending frees, and the
+  // blocks undone and dropped, ever.
+  func logValue(f : UndoLog.State -> Nat) : () -> Nat = func() = switch undoLog {
+    case (?l) f(l);
+    case null 0;
+  };
+  renderer.addValue(PT.newValue("set_log_floor", [], logValue(func(l) = l.floor)));
+  renderer.addValue(PT.newValue("set_log_blocks", [], logValue(func(l) = l.count)));
+  renderer.addValue(PT.newValue("set_log_bytes", [], logValue(UndoLog.bytes)));
+  renderer.addValue(PT.newValue("set_undoing", [], logValue(func(l) = if (l.undoing == null) 0 else 1)));
+  renderer.addValue(PT.newValue("set_pending_frees", [], logValue(UndoLog.pendingFrees)));
+  renderer.addValue(PT.newValue("set_blocks_undone", [], logValue(func(l) = l.undone)));
+  renderer.addValue(PT.newValue("set_blocks_dropped", [], logValue(func(l) = l.dropped)));
 
   // ---------------------------------------------------------------------
   // Candid-facing types & projections.
@@ -260,7 +316,17 @@ actor BlockExplorer {
     #committed : { w : Blob; reserved : Blob };
   };
 
-  // Call raw.sync(chain) first, so the records are the canonical blocks'.
+  // Before a query reads the per-block records: the set-aware sync (the
+  // mark, or a halt), the marked block's record left out (spec "In
+  // transition"), then the records rolled back to the canonical chain.
+  // Kept for this response only.
+  func syncForRecords() {
+    raw.syncSet(chain, live());
+    raw.hideMarked(live());
+    raw.sync(chain);
+  };
+
+  // Call syncForRecords() first, so the records are the canonical blocks'.
   func witnessOf(b : Chain.StoredBlock, isCanonical_ : Bool) : BlockWitness {
     if (not isCanonical_) return #none;
     let ?r = raw.recordAt(b.height) else return #none;
@@ -321,7 +387,7 @@ actor BlockExplorer {
   // be stored only by a raw call that gets past inspect, which refuses
   // them once the set is halted, and status would report a halt that
   // nothing keeps.
-  func syncAfterHeaders() = raw.syncSet(chain, engine);
+  func syncAfterHeaders() = raw.syncSet(chain, live());
 
   // Standard single push: raw 80-byte header in, raw hash out.
   public shared ({ caller }) func push_header(raw_header : Blob) : async Result.Result<Chain.PushOk, Text> {
@@ -684,7 +750,7 @@ actor BlockExplorer {
     wtxids : [Blob],
     proof : [Blob],
   ) : async Result.Result<RawBlocks.WtxidOk, Text> {
-    raw.pushWtxidsSet(chain, sha, block_hash_internal, start, wtxids, proof, true, engine);
+    raw.pushWtxidsSet(chain, sha, block_hash_internal, start, wtxids, proof, true, live());
   };
 
   // The next raw chunk of the block `expected_next` names in `raw`, from
@@ -698,17 +764,20 @@ actor BlockExplorer {
     pos : Nat,
     entries : [RawBlocks.Entry],
   ) : async Result.Result<RawBlocks.RawOk, Text> {
-    let r = raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, engine, budget);
+    let r = raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, live(), budget);
     switch engine { case (?_) pushRawInsns.update(Prim.performanceCounter(0).toNat()); case null {} };
     r;
   };
 
   // Step 1d: work the raw upload has pending that needs no bytes, while
-  // `expected_next` says #continue: the rest of a block or a transaction
-  // whose bytes are stored but not applied, up to the call's budget.
+  // `expected_next` says #continue or (step 1e) #undo, up to the call's
+  // budget, in this order: undo steps of a block a reorg displaced or that
+  // failed a check, the long-script frees of logs leaving the window, the
+  // rest of a block or a transaction whose bytes are stored but not
+  // applied.
   public func continue_raw() : async Result.Result<RawBlocks.RawOk, Text> {
-    let ?e = engine else return #err("no UTXO set");
-    let r = raw.continueRaw(chain, sha, e, budget);
+    let ?en = live() else return #err("no UTXO set");
+    let r = raw.continueRaw(chain, sha, en, budget);
     continueRawInsns.update(Prim.performanceCounter(0).toNat());
     r;
   };
@@ -735,21 +804,23 @@ actor BlockExplorer {
     r;
   };
 
-  public query func expected_next() : async RawBlocks.Expected = raw.expectedSet(chain, engine);
+  public query func expected_next() : async RawBlocks.Expected = raw.expectedSet(chain, live());
 
   // The newest stored block, the block in progress and its cursor, and
   // whether the uploads are halted or the raw upload stands before an
   // invalid block; with the UTXO set (step 1d), its pin, whether it loads,
   // whether it halted and why, the block being applied and its cursor, and
-  // the maps' sizes. With the set, the newest stored block is the newest
-  // applied one.
+  // the maps' sizes; and (step 1e) its undo log: the floor, the window,
+  // the pending frees, and the block being undone, if any (`undoing`: the
+  // set is in transition). With the set, the newest stored block is the
+  // newest applied one, in transition or not.
   public type Status = RawBlocks.Status and { set : ?BlockEngine.Status };
 
   public query func status() : async Status {
-    raw.syncSet(chain, engine);
+    let en = live();
     {
-      raw.status(chain) with set = switch engine {
-        case (?e) ?e.status();
+      raw.statusSet(chain, en) with set = switch en {
+        case (?x) ?BlockEngine.status(x);
         case null null;
       }
     };
@@ -855,7 +926,8 @@ actor BlockExplorer {
   //                                    and the cost limits, with the set
   //                                    counting inputs and outputs, no
   //                                    parse.
-  //   continue_raw                   — `expected_next` says #continue.
+  //   continue_raw                   — `expected_next` says #continue or
+  //                                    #undo.
   //   load_chunk                     — accept, no check (step 1d). The
   //                                    update refuses a wrong index, size
   //                                    or proof length before it hashes
@@ -952,13 +1024,16 @@ actor BlockExplorer {
       };
       case (#push_wtxids fetch) {
         let (hash, start, wtxids, proof) = fetch();
-        isOk(raw.pushWtxidsSet(chain, sha, hash, start, wtxids, proof, false, engine));
+        isOk(raw.pushWtxidsSet(chain, sha, hash, start, wtxids, proof, false, live()));
       };
       case (#push_raw fetch) {
         let (hash, pos, entries) = fetch();
-        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, engine, func() = true));
+        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, live(), func() = true));
       };
-      case (#continue_raw _) raw.expectedSet(chain, engine).raw == #continue_;
+      case (#continue_raw _) switch (raw.expectedSet(chain, live()).raw) {
+        case (#continue_ or #undo _) true;
+        case _ false;
+      };
       case (#load_chunk _) true;
       case (#push_coinbases_backfill fetch) {
         let (start_height, coinbases) = fetch();
@@ -996,7 +1071,7 @@ actor BlockExplorer {
   };
 
   public query func get_view(height : ?Nat) : async ChainView {
-    raw.sync(chain);
+    syncForRecords();
     let tipBlock = chain.tipBlock();
     let h : Nat = switch height {
       case (?x) x;
@@ -1018,7 +1093,7 @@ actor BlockExplorer {
 
   // Single-block lookup by hash (for the search box).
   public query func get_by_hash(hash_be_hex : Text) : async ?BlockInfo {
-    raw.sync(chain);
+    syncForRecords();
     switch (chain.byHashBE(hash_be_hex)) {
       case (?b) ?toBlockInfo(b, Chain.isOnCanonical(b));
       case null null;
@@ -1091,7 +1166,7 @@ actor BlockExplorer {
   // response sizes bounded. Returns [] for the anonymous principal
   // (we don't track its individual blocks; see Chain.uploaders).
   public query func blocks_by_uploader(p : Principal, offset : Nat, limit : Nat) : async [BlockInfo] {
-    raw.sync(chain);
+    syncForRecords();
     let cap : Nat = if (limit > 1000) 1000 else limit;
     let hashes = chain.blocksByUploader(p, offset, cap);
     Array.tabulate<BlockInfo>(
@@ -1141,13 +1216,15 @@ actor BlockExplorer {
   // ---------------------------------------------------------------------
 
   public query func http_request(req : Esplora.Request) : async Esplora.Response {
-    // The set-aware sync first, as in status(): a reorg's halt is stored
-    // only at the next raw call, and Esplora.handle's own sync doesn't know
-    // the set, so on a reorg of an applied block it would roll the records
-    // back to the fork point unseen and the metrics would read no halt.
-    // After this one it finds nothing to do. In a query: kept for this
-    // response only.
-    raw.syncSet(chain, engine);
+    // The set-aware sync first, as in status(): it sets the mark (or a
+    // halt) that the next update would store, so the metrics read it.
+    // Esplora.handle's own sync doesn't know the set: while a block above
+    // the fork point is still applied, it rolls the records back to the
+    // fork point, so the routes show the canonical chain's records only. In
+    // a query: kept for this response only. While a block is undone, its
+    // record is left out (syncForRecords), also after a switch back to
+    // its branch before the undo is done.
+    syncForRecords();
     Esplora.handle(chain, raw, renderer.renderExposition, req);
   };
 };

@@ -3,7 +3,9 @@
 // wallet of the unspent outpoints to build transactions from.
 
 import Array "mo:core/Array";
+import Iter "mo:core/Iter";
 import List "mo:core/List";
+import Map "mo:core/Map";
 import Nat "mo:core/Nat";
 import Runtime "mo:core/Runtime";
 
@@ -13,6 +15,7 @@ import Script "mo:bitcoin-primitives/Script";
 import BlockEngine "../../src/block_explorer/BlockEngine";
 import Chain "../../src/block_explorer/Chain";
 import RawBlocks "../../src/block_explorer/RawBlocks";
+import UndoLog "../../src/block_explorer/UndoLog";
 import UtxoSet "../../src/block_explorer/UtxoSet";
 import B "Blocks";
 import M "SetModel";
@@ -22,6 +25,10 @@ module {
   public type Coin = { txid : Blob; f : Nat; vout : Nat; amount : Nat; script : Blob };
 
   public func p2wpkh(seed : Nat) : Blob = Script.witness(0, M.bytes(20, seed));
+
+  // Where a world stands: its tip, the wallet and the model, to build a
+  // competing branch from (World.back).
+  public type Mark = { tip : Blob; height : Nat; nextF : Nat; wallet : [Coin]; coins : [(M.Outpoint, UtxoSet.Coin)] };
 
   // A transaction with its outputs and its fee.
   public type Paid = (B.Tx, [B.Out], Nat);
@@ -37,8 +44,52 @@ module {
     // Re-seated by the loader's tests, for a snapshot above genesis.
     public var raw = RawBlocks.newState(0);
     public var engine = BlockEngine.new(UtxoSet.testConfig(keyBytes), { root = ""; count = pinCount; height = 0; hash = cg.1 });
+    // The undo log (step 1e), its floor at the snapshot's block. Re-seated
+    // with the engine (`seat`), or for a smaller window or ring.
+    public var log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 0, cg.1);
     public let model = M.Model();
     public let wallet = List.empty<Coin>();
+
+    // The engine with its log, as the raw upload takes it.
+    public func eng() : BlockEngine.Engine = { state = engine; log };
+
+    // A new engine, its log's floor at `height` and `hash` (the snapshot's
+    // block), with the window and ring of the log before.
+    public func seat(e : BlockEngine.State, height : Nat, hash : Blob) {
+      engine := e;
+      log := UndoLog.new(log.window, log.ringBytes, height, hash);
+    };
+
+    // Where the world stands (Mark).
+    public func mark() : Mark = {
+      tip;
+      height;
+      nextF;
+      wallet = wallet.toArray();
+      coins = model.coins.entries().toArray();
+    };
+
+    // Back to `m`: the next block builds on its tip, from its wallet and
+    // model. The chain and the uploads are untouched.
+    public func back(m : Mark) {
+      tip := m.tip;
+      height := m.height;
+      nextF := m.nextF;
+      wallet.clear();
+      for (c in m.wallet.values()) wallet.add(c);
+      model.coins.clear();
+      for ((o, c) in m.coins.values()) model.coins.add(M.compareOutpoint, o, c);
+    };
+
+    // The set's full dump (M.fullDump).
+    public func dump() : [Text] = M.fullDump(engine.set);
+
+    // A log with a window of `n` blocks and a ring of `ringBytes`, before
+    // any block is applied.
+    public func window(n : Nat, ringBytes : Nat64) {
+      if (log.count != 0) Runtime.trap("World.window: blocks are logged already");
+      log := UndoLog.new(n, ringBytes, log.floor, log.floorHash);
+    };
 
     // Take the coin at `i` of the wallet (swapped with the last).
     public func take(i : Nat) : Coin {
@@ -104,7 +155,7 @@ module {
     };
 
     // Upload block `b` (the next): see B.uploadRaw. The number of calls.
-    public func upload(b : B.Blk, perChunk : Nat, perCall : Nat) : Nat = B.uploadRaw(d, raw, chain, engine, b, perChunk, perCall);
+    public func upload(b : B.Blk, perChunk : Nat, perCall : Nat) : Nat = B.uploadRaw(d, raw, chain, eng(), b, perChunk, perCall);
 
     // A block of its coinbase alone, taking the subsidy to `script`,
     // uploaded.
@@ -114,6 +165,9 @@ module {
       notHalted();
       b;
     };
+
+    // The set's invariants (UtxoSet.check), without the model.
+    public func checkInvariants() = M.expectClean(engine.set.check(d));
 
     public func checkSet() {
       M.expectClean(engine.set.check(d));

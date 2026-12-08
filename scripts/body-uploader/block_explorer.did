@@ -75,6 +75,16 @@ type TxLocation =
    canonical_height: opt nat;
    fork_block_hashes_be: vec text;
  };
+type Status__2 = 
+ record {
+   blocks_dropped: nat;
+   blocks_undone: nat;
+   floor: nat;
+   pending_frees: nat;
+   undoing: opt blob;
+   window: nat;
+   window_bytes: nat;
+ };
 type Status__1 = 
  record {
    blocks_applied: nat;
@@ -96,6 +106,7 @@ type Status__1 =
                   count: nat;
                   next: nat;
                 };
+   log: Status__2;
    outputs_applied: nat;
    pin: Pin;
    set: Stats;
@@ -245,6 +256,7 @@ type RawNext =
           piece: opt nat;
           pos: nat;
         };
+   undo: record {hash: blob;};
    waiting: record {reason: variant {
                               coinbase;
                               depth;

@@ -20,8 +20,12 @@
  * that applying them fits a call too (rawChunk's `withSet`), a block that
  * a call's budget leaves unfinished goes on with `continue_raw` (expected
  * next: #continue), and both uploads wait while the snapshot loads
- * (#loading) and while fewer than 6 headers are above the next block
- * (#waiting #depth).
+ * (#loading). With the undo log (step 1e), a reorg that displaces applied
+ * blocks, or a block that fails a check, is undone through `continue_raw`
+ * too (expected next: #undo, with the hash of the block being undone),
+ * before the winning branch's blocks are sent; the canister no longer
+ * waits for 6 headers above a block (#waiting #depth, which only a 1d
+ * canister answers).
  *
  * Environment variables (all optional with shown defaults):
  *   BTC_RPC_HOST=127.0.0.1
@@ -36,7 +40,9 @@
  *   UPLOADS=wtxids,raw                    # which loops to run
  *   STOP_AT=                              # a height: the raw upload stores no
  *                                         # block above it (to compare the
- *                                         # set with a node's dump there)
+ *                                         # set with a node's dump there, or
+ *                                         # to stop at a block boundary for
+ *                                         # an upgrade); undo work still runs
  *
  * Flags:
  *   --once         one step of each loop, then exit
@@ -169,7 +175,18 @@ function waiting(loop, what) {
 }
 let wtxidBlocks = 0;
 let rawBlocks = 0;
+// The height of the block last counted complete, so that a continue_raw
+// that only frees (and answers the newest block, complete) isn't counted
+// again; cleared by an undo, after which a height comes again.
+let lastComplete = null;
+function countComplete(ok) {
+    if (!ok.complete || ok.height === lastComplete)
+        return;
+    rawBlocks += 1;
+    lastComplete = ok.height;
+}
 let continues = 0;
+let undos = 0;
 // Whether the canister has the UTXO set (status().set), asked again every
 // 10 minutes: with it, raw chunks must fit the cost of applying too.
 const SET_RECHECK_MS = 10 * 60_000;
@@ -235,8 +252,32 @@ async function stepRaw(actor) {
     }
     if ("loading" in next)
         return waiting("raw", `the UTXO snapshot loads (chunk ${next.loading.chunk} of ${next.loading.count})`);
+    if ("undo" in next) {
+        // A block a reorg displaced, or one that failed a check, is undone
+        // (step 1e): continue_raw takes it back to its start, then the next
+        // one the reorg displaced, if any. Not held by STOP_AT, which only
+        // keeps new blocks out.
+        lastWait.delete("raw");
+        const what = `block ${displayHex(Uint8Array.from(next.undo.hash))}`;
+        if (DRY_RUN) {
+            log(`raw: dry run: would call continue_raw to undo ${what}`);
+            return "work";
+        }
+        const t0 = Date.now();
+        const r = await actor.continue_raw();
+        const ms = Date.now() - t0;
+        if ("err" in r) {
+            logErr(`raw: continue_raw undoing ${what} (${ms} ms): ${r.err}`);
+            return "error";
+        }
+        undos += 1;
+        lastComplete = null;
+        log(`raw: continue_raw undoing ${what}: newest applied height=${r.ok.height} (${ms} ms) | undo calls: ${undos}`);
+        return "work";
+    }
     if ("continue" in next) {
-        // The block's bytes are stored; applying it goes on (step 1d).
+        // The block's bytes are stored; applying it goes on (step 1d), or the
+        // long-script frees of logs leaving the window (step 1e).
         lastWait.delete("raw");
         if (DRY_RUN) {
             log("raw: dry run: would call continue_raw");
@@ -250,8 +291,7 @@ async function stepRaw(actor) {
             return "error";
         }
         continues += 1;
-        if (r.ok.complete)
-            rawBlocks += 1;
+        countComplete(r.ok);
         log(`raw: continue_raw height=${r.ok.height}${r.ok.complete ? " complete" : ""} (${ms} ms) | blocks since start: ${rawBlocks}, continue_raw calls: ${continues}`);
         return "work";
     }
@@ -282,8 +322,7 @@ async function stepRaw(actor) {
         logErr(`raw: ${what} (${ms} ms): ${r.err}`);
         return "error";
     }
-    if (r.ok.complete)
-        rawBlocks += 1;
+    countComplete(r.ok);
     log(`raw: accepted ${what} height=${r.ok.height}${r.ok.complete ? " complete" : ""} (${ms} ms) | blocks since start: ${rawBlocks}`);
     return "work";
 }

@@ -163,6 +163,39 @@ module {
     null;
   };
 
+  // The set as a full dump (spec "Undo log", Exactness): every address
+  // record of both maps in key order, with its type, script, probed flag,
+  // balance and count, and its UTXOs oldest first with their amounts; then
+  // the maps' sizes. Links are resolved to outpoints and long scripts to
+  // their bytes, so sets that differ only in leaf indexes or the
+  // allocator's layout dump alike, and every list's order counts.
+  public func fullDump(set : UtxoSet.State) : [Text] {
+    let out = List.empty<Text>();
+    for (r in set.records()) {
+      let utxos = List.empty<Text>();
+      for ((f, v) in set.outpointsOf(r).values()) {
+        let amount = switch (set.get(f, v)) { case (?c) c.amount.toText(); case null "missing" };
+        utxos.add(f.toText() # ":" # v.toText() # "=" # amount);
+      };
+      out.add(
+        hex(r.key) # (if (r.other) " other" else "") # " type " # r.typ.toText() # (if (r.probed) " probed" else "") # " script " # hex(set.scriptOf(r)) # " balance " # r.balance.toText() # " count " # r.count.toText() # " [" # Text.join(utxos.values(), ", ") # "]"
+      );
+    };
+    let st = set.stats();
+    out.add("utxos " # st.utxos.toText() # ", high " # st.high.toText() # ", large " # st.large.toText() # ", addr20 " # st.addresses20.toText() # ", other " # st.addressesOther.toText());
+    out.toArray();
+  };
+
+  // Two full dumps are equal; else the first line that differs.
+  public func expectSameDump(got : [Text], want : [Text]) {
+    var i = 0;
+    while (i < got.size() and i < want.size()) {
+      if (got[i] != want[i]) Runtime.trap("dumps differ at line " # i.toText() # ": " # got[i] # ", expected " # want[i]);
+      i += 1;
+    };
+    if (got.size() != want.size()) Runtime.trap("dumps of " # got.size().toText() # " and " # want.size().toText() # " lines");
+  };
+
   public func expectNone(what : ?Text) = switch what {
     case null {};
     case (?t) Runtime.trap(t);

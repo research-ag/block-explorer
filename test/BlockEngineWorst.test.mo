@@ -1,7 +1,7 @@
 // @testmode wasi
 // The block engine's synthetic worst cases (step 1c.3 of
-// docs/utxo-set-spec.md): 24K inputs, 111K outputs, 100 scripts of 10 KB,
-// and a block emptying 24K multisig addresses. Each transaction is over
+// docs/utxo-set-spec.md): 24K inputs, 111K outputs, 100 scripts of 10 KB
+// (freed late since step 1e), and a block emptying 24K multisig addresses. Each transaction is over
 // the limit of applying, ends its chunk, and is applied across
 // continue_raw() calls; the set is then compared with the model.
 //
@@ -15,10 +15,13 @@ import Nat "mo:core/Nat";
 import Runtime "mo:core/Runtime";
 
 import Sha256 "mo:sha2/Sha256";
+import BuddyAlloc "mo:buddy-alloc";
 
 import RawBlocks "../src/block_explorer/RawBlocks";
+import UndoLog "../src/block_explorer/UndoLog";
 import UtxoSet "../src/block_explorer/UtxoSet";
 import B "support/Blocks";
+import M "support/SetModel";
 import W "support/World";
 
 let D = Sha256.new(#sha256);
@@ -37,6 +40,14 @@ func upload(w : W.World, b : B.Blk, perCall : Nat) : Nat {
   let calls = w.upload(b, 10, perCall);
   w.notHalted();
   calls;
+};
+
+// The allocator's live blocks: one per long script, of a record or
+// waiting for its late free.
+func liveAllocs(w : W.World) : Nat {
+  var n = 0;
+  for (k in BuddyAlloc.stats(w.engine.set.alloc).liveBlocks.values()) n += k;
+  n;
 };
 
 func expectCalls(calls : Nat, atLeast : Nat) {
@@ -98,9 +109,10 @@ suite(
     );
 
     test(
-      "100 scripts of 10 KB, spent, and their space reused",
+      "100 scripts of 10 KB, spent, freed once their block leaves the window, and their space reused",
       func() {
         let w = W.World(12, 0);
+        w.window(1, UndoLog.RING_BYTES);
         ignore w.fund(p2wpkh(1));
         let c = w.take(0);
         let outs = Array.tabulate<B.Out>(101, func(i) = if (i < 100) (1_000, longScript(10_000, i)) else (c.amount - 110_000 : Nat, p2wpkh(8)));
@@ -110,12 +122,17 @@ suite(
         w.checkSet();
         let pages = w.engine.set.stats().allocPages;
 
-        // Spent: the scripts are freed at once (no undo window until 1e).
+        // Spent: the records go, but their scripts stay allocated while
+        // block 3 is in the window (step 1e: an undo re-creates them).
         let coins = w.takeWhere(func(x) = x.script.size() == 10_000, 100);
         let b3 = w.blockOf([w.pay(coins, [(90_000, p2wpkh(9))], null, 1)], p2wpkh(2), false);
         ignore upload(w, b3, 30);
         for (i in Nat.range(0, 100)) assert w.engine.set.addressOf(D, longScript(10_000, i)) == null;
         w.checkSet();
+        assert liveAllocs(w) == 100;
+        // The next block drops block 3's log and frees them.
+        ignore w.fund(p2wpkh(3));
+        assert liveAllocs(w) == 0 and w.log.floor == 3 and UndoLog.pendingFrees(w.log) == 0;
 
         // 100 new ones take the freed space.
         let change = w.takeWhere(func(x) = x.script == p2wpkh(8), 1);
@@ -128,7 +145,7 @@ suite(
     );
 
     test(
-      "a block emptying 24K multisig addresses",
+      "a block emptying 24K multisig addresses, and its undo",
       func() {
         let w = W.World(12, 0);
         ignore w.fund(p2wpkh(1));
@@ -145,11 +162,24 @@ suite(
 
         let coins = w.takeWhere(func(x) = x.script.size() == 37, 24_000);
         assert coins.size() == 24_000;
+        let before = w.dump();
+        let parent = w.tip;
         let b4 = w.blockOf([w.pay(coins, [(24_000_000, p2wpkh(9))], null, 2)], p2wpkh(2), false);
         expectCalls(upload(w, b4, 4_000), 6);
         assert w.engine.set.stats().addressesOther == s.addressesOther - 24_000;
         for (i in Nat.range(0, 24_000)) if (i % 97 == 0) assert w.engine.set.addressOf(D, multisig(i)) == null;
         w.checkSet();
+        assert liveAllocs(w) >= 24_000; // freed late
+
+        // Undone (step 1e): two headers on block 3 displace it; 24K
+        // Removed and Address deleted pairs, 4,000 a call.
+        let x4 = B.mkBlock(D, parent, 4, [(1, p2wpkh(99))], [], false);
+        B.addHeader(D, w.chain, x4);
+        B.addHeader(D, w.chain, B.mkBlock(D, x4.hash, 5, [(1, p2wpkh(99))], [], false));
+        expectCalls(B.drain(D, w.raw, w.chain, w.eng(), 4_000), 6);
+        w.notHalted();
+        M.expectSameDump(w.dump(), before);
+        w.checkInvariants();
       },
     );
   },

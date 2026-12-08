@@ -219,7 +219,7 @@ module {
     func() : Bool { k += 1; k <= n };
   };
 
-  public func uploadWtxids(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.State, b : Blk) {
+  public func uploadWtxids(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, b : Blk) {
     if (not b.committed) return;
     let n = b.wtxids.size();
     var off = 0;
@@ -236,7 +236,7 @@ module {
   // A raw chunk as inspect and then the update see it. Parity: inspect
   // accepts what the update accepts and rejects what it rejects, except the
   // second checks and the engine's checks, which only the update makes.
-  public func pushBoth(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.State, hash : Blob, pos : Nat, entries : [RawBlocks.Entry], budget : () -> Bool) : Result.Result<RawBlocks.RawOk, Text> {
+  public func pushBoth(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, hash : Blob, pos : Nat, entries : [RawBlocks.Entry], budget : () -> Bool) : Result.Result<RawBlocks.RawOk, Text> {
     let i = raw.pushRawSet(c, d, hash, pos, entries, false, ?e, budget);
     let u = raw.pushRawSet(c, d, hash, pos, entries, true, ?e, budget);
     switch (i, u) {
@@ -248,13 +248,13 @@ module {
     u;
   };
 
-  // `continue_raw()` while expected, each call with a budget of `perCall`.
-  // The number of calls.
-  public func drain(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.State, perCall : Nat) : Nat {
+  // `continue_raw()` while expected (#continue, or #undo since step 1e),
+  // each call with a budget of `perCall`. The number of calls.
+  public func drain(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, perCall : Nat) : Nat {
     var calls = 0;
     loop {
       switch (raw.expectedSet(c, ?e).raw) {
-        case (#continue_) {
+        case (#continue_ or #undo _) {
           ignore get(raw.continueRaw(c, d, e, steps(perCall)));
           calls += 1;
         };
@@ -267,7 +267,7 @@ module {
   // transaction whose own estimate is over the limit ends its chunk), each
   // call with a budget of `perCall` steps, draining continue_raw() work
   // after each. The number of calls. The block must be next.
-  public func uploadRaw(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.State, b : Blk, perChunk : Nat, perCall : Nat) : Nat {
+  public func uploadRaw(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, b : Blk, perChunk : Nat, perCall : Nat) : Nat {
     uploadWtxids(d, raw, c, e, b);
     let n = b.txs.size();
     var pos = 0;
