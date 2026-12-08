@@ -50,8 +50,9 @@ every deploy (the git history of this directory is the deploy log).
 >   - **Since 21:04 UTC** the loader runs PR #46's `dist/snapshot-loader.js`
 >     (with `POLL_INTERVAL=5`): it sends the chunk the last update named
 >     and asks the query only at the start and after errors. No re-sends
->     since, and about 575 chunks an hour (48 chunks in 5 minutes), so the
->     load ends about 06:45 UTC on 2026-12-08. The previous copy is
+>     in its first 5 minutes, and 48 chunks in them (about 575 an hour);
+>     the average to 23:19 UTC (chunk 1,141) was about 470 an hour, so the
+>     load ends about 09:00 UTC on 2026-12-08. The previous copy is
 >     `~/raw-uploader/snapshot-loader.js.bak-query`.
 >   - **Measured over the first 45 chunks** (to 21:00 UTC): 6.9B
 >     instructions and 29.5K coins a chunk on average (0.24M a coin; 7.4B
