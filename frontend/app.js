@@ -2242,7 +2242,9 @@ function renderStrip(r, txidTip) {
     note.textContent = "the UTXO set is halted (see Canister)";
     note.className = "warn";
   } else if (undoing) {
-    note.replaceChildren("reorg: undoing block ", blockLink(undoing, shortHex(hashToHex(undoing))), " (not in the best chain)");
+    // The mark stays until the undo is done, also if its branch wins back
+    // meanwhile: the note says what the set does, not where the block is.
+    note.replaceChildren("reorg: the UTXO set is undoing block ", blockLink(undoing, shortHex(hashToHex(undoing))));
     note.className = "warn";
   } else if (ctx.newest !== null && lowest !== null && ctx.newest + 1n < lowest) {
     note.textContent = `the raw upload is at ${fmtNat(ctx.newest)}, ${plural(r.tip.height - ctx.newest, "block")} behind`;
