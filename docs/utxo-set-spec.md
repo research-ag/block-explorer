@@ -458,10 +458,25 @@ canonical blocks made:
       in order, and takes the first hit;
     - **sorting and merging** count in the call's cost (under 50M for 24K
       entries). Undoing or dropping a block discards its buffer.
+    - **As built (1g):** the block in progress keeps its entries in an
+      ordered map, not in runs: an insert is about 16K instructions, and
+      the block's end walks the map once into the sorted buffer, with no
+      sort or merge: 20M at 3,700 entries, 122M at 24,000 (measured, more
+      than the 50M modeled). Beside each buffer, a Bloom filter of the
+      block's keys, 2^18 bits (32 KiB), two bits a key, set as entries are
+      added: a lookup skips the blocks whose filter rules the key out, so
+      a key that no block of a full window deleted costs 39K, not the 846K
+      of 100 binary searches. The index is a stable variable of its own,
+      `spentIndex`, beside the log (`UndoLog.State` can't gain a field
+      without a migration).
   - **Finding an input's record:** the transaction's start offset in its
     block's log, then its inputs' Removed records in input order. Every
     input logs exactly one Removed record; Address deleted records follow
     their Removed record.
+    As built (1g): when the record right after an input's Removed record
+    is the Address deleted record of its key (the input emptied its
+    address, as most do), that is the first deletion after it, and no
+    lookup is made.
   - **Long scripts** are still allocated: a deletion's frees wait until
     its block leaves the window, which is after any earlier block has
     left it.
@@ -2386,6 +2401,100 @@ failed check now undoes its block and flags it (`#invalidBlock`).
 and `/block/:hash/txs` for the last 100 blocks, with their spent outputs,
 script disassembly and address encoding. The index covers the blocks
 applied after this step's upgrade, so it is complete 100 blocks later.
+- **As built (1g): the index** (`DeletionIndex.mo`; see "Spent outputs of
+  recent transactions" for its form) has a slot per log slot, by height.
+  A block is indexed if its log opened after the index was made: at the
+  upgrade, `spentIndex` is made for the log, and the blocks then in the
+  window and a block in progress have no entries. `coveredFrom` is the
+  lowest height from which every log up to the newest is indexed; the
+  routes serve the transactions of those blocks only. An undone block's
+  entries go with its log; a block's entries are sealed in
+  `finishBlock`, before the window's oldest log leaves. Metrics:
+  `spent_index_blocks`, `spent_index_entries`, `spent_index_from`.
+- **The routes** (`Esplora.mo`, "Transactions"; the spent outputs read by
+  `SpentOutputs.mo`):
+  - `/tx/:txid`: Esplora's JSON with each input's `prevout` and the fee
+    (inputs minus outputs), for the window's transactions the index
+    covers; a coinbase at any height, as before.
+  - `/block/:hash/txs[/:start_index]`: electrs's pages of 25, its checks
+    in its order (400 `start index must be a multiple of 25`, then 400
+    `start index out of range`; a start that isn't a u32 is 0, as Rust
+    parses it); then a block whose txids aren't indexed, or a fork block,
+    is a 404. A page reads spent outputs unless it holds only the
+    coinbase.
+  - **Refused:** a block below the window: 404 `… not available: block h
+    is older than the last blocks the UTXO set applied (its undo log's
+    window, blocks f+1 and up) …`; a block before the index's coverage:
+    404 `… older than the deletion index, which covers blocks x and up
+    …`, or `… the deletion index covers no block yet …`; the set not
+    readable or the transaction not applied: 503, as for 1f's routes.
+  - **A mismatch is a 500** (`Internal error: …`): an input's outpoint
+    against its Removed record, a negative fee, the index pointing at a
+    record that isn't a deletion. Never seen; it would be a bug.
+  - **A JSON over a reply** is refused before the spent outputs are read
+    (a 404 that says so, as `/hex`): a lower bound on its length from the
+    parsed transaction (`leastJson`: per input 160 bytes, its scriptSig's
+    hex and the prevout's fixed text; per witness item its hex; per
+    output its script's hex and 77) bounds the work by the inputs a reply
+    holds, about 13,000. Checked on 251 transactions of blockstream.info:
+    the JSON is at least 1.43 times the bound.
+- **Within one round, as queries** (measured with `mops bench`, not on a
+  replica: Appendix A, "Calibration, step 1g"): `/tx/:txid` with 1,000
+  inputs 252M (P2WPKH prevouts) to 271M (P2PKH); a page of 25 transactions
+  of 40 inputs 256M. An input costs at most about 310K: a P2PKH prevout's
+  address and a 100-block lookup. A reply-sized answer, about 13,000
+  inputs with the smallest scriptSigs, stays under 3.5B (the calibration's
+  last note); a standard transaction (400K weight, at most about 2,400
+  inputs) under 0.8B. Most
+  of it is the JSON: script disassembly, hex and addresses (an address
+  44K to 70K, Base58Check the dearer).
+- **Applying:** an entry is about 16K instructions, inside an input's
+  1.42M estimate. `seal` runs in `finishBlock`, in the ~200M the 1.8B
+  apply budget leaves under the round's 2B, with the fee percentiles'
+  sort: a block's weight bounds its inputs and transactions together,
+  to about 125M for both.
+- **Where the answers differ from blockstream.info:** transactions below
+  the window or before the index's coverage (but coinbases), and fork
+  blocks' pages: 404; the 503s and the 500. Otherwise the same bytes:
+  block 759,892's page and each of its 14 transactions (17 inputs) are
+  Blockstream's answers but for the height of the test's chain.
+- **The upgrade:** one new stable variable, `spentIndex`, null in the
+  deployed canister and made for the log at the upgrade; `moc
+  --stable-compatible` passes against `deployed/`. The Candid interface
+  is unchanged.
+- **Packages** (pinned by commit, unmerged): research-ag/esplora#5,
+  `Json.tx` with each input's prevout and inner scripts (electrs's
+  `get_innerscripts`), and `Json.txs`; research-ag/bitcoin-primitives#4,
+  `Script.lastPush` (a P2SH spend's redeem script) and `Base58.encode` on
+  limbs of 58^5 (39K instructions for an address's 25 bytes, from 146K).
+- **Tests** (`mops test`):
+  - `Esplora`, block 759,892 (fetched from blockstream.info 2026-12-08)
+    on a chain rooted at 759,891, applied over a set of the outputs it
+    spends: `/block/:hash/txs` and every `/tx/:txid` byte for byte but
+    the height; electrs's start-index answers.
+  - `Esplora`, on synthetic worlds, against what the world knows each
+    input spent: pages of 25 over a block of 31 transactions, spending
+    P2WPKH, P2WSH, P2PKH and P2TR outputs, some with witnesses; the
+    script of a deleted address record whose 1-byte key another script
+    (a template's or a long one) took since, in later blocks, in either
+    map; the block in progress
+    (its deletions read from the map; before the cursor answered, from
+    it 503); a reorg (503 in transition, then the new branch, the old
+    transactions 404); where the answers stop (a window of 3, an index
+    made after block 3, a halted set).
+  - `DeletionIndex`: the entry's form; the first deletion after a
+    position, in its block, in later ones, per map, in the block in
+    progress; coverage through undo and the window's move; against a
+    model with random keys, both maps and repeated keys, sealed and in
+    progress.
+  - The packages' tests: esplora's 9 transactions from blockstream.info,
+    one per kind of output spent (p2pk, p2pkh, P2SH multisig,
+    P2SH-P2WPKH, P2SH-P2WSH, v0_p2wpkh, v0_p2wsh, v1_p2tr by key and by
+    script path), byte for byte; `InnerScripts` case by case;
+    bitcoin-primitives' `Base58.encode` against Core's byte-at-a-time
+    algorithm at every length to 64.
+  - A test hook, `Chain.pushRootBodyForTest`, gives the test chain's root
+    a body (its txids), so a real block can be applied on it.
 
 **Stage 2: the mempool.** Everything that needs a script interpreter:
 - the upload endpoint, batches of about 300 transactions per call or a
@@ -2722,6 +2831,40 @@ set's mainnet roots and the log's window and ring. The undo figures are
 - **The header pushes** are the trie's own work here. Step 1a's 1.8B a
   block is the mainnet estimate, and with it about 21 displaced blocks
   a push (see "A reorg too deep for one push").
+
+### Calibration, step 1g (2026-12-08)
+
+Step 1g's `mops bench` runs (moc 2.2.5, wasm-opt -O3, PocketIC 16.1.0),
+on synthetic worlds (`test/support/World`, a two-block window) and, for
+the lookups, a window of 100 sealed blocks of 3,700 entries built
+directly. Not on a replica with the mainnet set: there a log record or an
+address record read is a page charge (Appendix A, "Calibration, step
+1d"), so the reads of `SpentOutputs` cost more.
+
+| Quantity | Modeled | Measured |
+|---|---|---|
+| Adding an entry (the map's insert, the filter's bits) | — | about 16K |
+| Sealing a block's entries (`seal`) | under 50M at 24,000 entries | 20M at 3,700; 122M at 24,000 |
+| The fee percentiles' sort, at 24,000 rates | — | 54M |
+| A lookup, the key in no block of a full window | 100 binary searches | 39K with the filters; 846K without |
+| A lookup, the key in the first block searched | — | 21K |
+| `/tx/:txid`, 1 / 100 / 1,000 inputs (P2WPKH prevouts) | — | 1.25M / 27M / 252M |
+| `/tx/:txid`, 1,000 inputs, P2PKH prevouts | — | 271M (363M before the faster Base58) |
+| `/block/:hash/txs`, 25 transactions of 40 inputs | — | 256M |
+| `/block/:hash/txs/25`, 3 transactions of 1,101 inputs | — | 290M |
+| `Base58.encode`, 25 bytes / 82 bytes | — | 39K / 161K (Core's algorithm: 146K / 1.43M) |
+
+- **Where 1,000 inputs' 252M go** (P2WPKH prevouts): the JSON 146M, of
+  which the prevouts 94M (an address 44K, disassembly 21K, hex); the spent
+  outputs 43M (`SpentOutputs`, no lookup: each input emptied its
+  address); parsing 9M; the txid lookups for the outpoints 4M.
+- **A reply holds about 13,000 inputs at most** (`leastJson`), with the
+  smallest scriptSigs. An input with a P2PKH prevout and a key no later
+  block deleted costs about 310K, but its scriptSig (over 100 bytes)
+  leaves room for about 7,000: 2.2B. The smallest inputs (no witness, a
+  scriptSig of a byte or two) spend P2SH outputs of a one-byte redeem
+  script, anchors, or scripts without an address: about 250K each at
+  most, 3.3B for 13,000.
 
 ## Appendix B: access paths and page counts
 

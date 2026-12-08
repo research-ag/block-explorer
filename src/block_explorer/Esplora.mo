@@ -21,8 +21,6 @@
 //   GET /api/block/:hash/raw              -> bytes (while in the raw buffer)
 //   GET /api/blocks                       -> json (10 latest, descending)
 //   GET /api/blocks/:start_height         -> json (10 ending at start_height, desc)
-//   GET /api/tx/:txid                     -> json (coinbases only: see
-//                                            "Transactions" below)
 //   GET /api/tx/:txid/status              -> json {confirmed, block_height?,
 //                                            block_hash?, block_time?}
 //   GET /api/tx/:txid/merkle-proof        -> json {block_height, merkle, pos}
@@ -42,6 +40,13 @@
 //   and in /api/block/:hash and /api/blocks, mempool.space's fee fields
 //   (`extras`: totalFees, medianFee, feeRange) for blocks above the
 //   snapshot's height S.
+//
+// From the UTXO set's undo log and its deletion index (step 1g; see
+// "Transactions" below), and for a coinbase from the stored coinbases:
+//   GET /api/tx/:txid                     -> json (each input with its prevout;
+//                                            the fee)
+//   GET /api/block/:hash/txs              -> json [tx, ...], 25 from
+//   GET /api/block/:hash/txs/:start_index    :start_index (0 by default)
 //
 // The tx routes see the canonical chain up to the body tip (the txid
 // index): a txid that isn't there is unconfirmed as far as these routes
@@ -69,12 +74,32 @@
 // fee fields: for blocks above S only, the blocks the set applied
 // (`extras`; the records at or below S hold no fees).
 //
-// Transactions: `/tx/:txid` is Esplora's transaction JSON (esplora's
-// Json.tx) for a canonical block's coinbase, whenever `/hex` serves it
-// and the JSON fits in a reply (see MAX_BODY below: else a 404 that says
-// so, as for `/hex`).
-// Other transactions are 404: electrs writes each input's spent output
-// (`prevout`) and the fee, which need the UTXO set.
+// Transactions (step 1g): `/tx/:txid` and `/block/:hash/txs` are
+// Esplora's transaction JSON (esplora's Json.tx), each input with the
+// output it spent (`prevout`), and the fee. A coinbase spends nothing: its
+// JSON is served for any canonical block, whenever `/hex` serves it. The
+// outputs another transaction spent are read from the UTXO set's undo log
+// (SpentOutputs), for the blocks of its window (the last 100 the set
+// applied, and what it applied of the block in progress) that the deletion
+// index covers: it began at step 1g's upgrade, and covers the whole window
+// 100 blocks later. Else a 404 that says why (a block below the window, or
+// one the index doesn't cover), or a 503 while the set can't be read (see
+// "The UTXO set" below) or hasn't applied the transaction. A page needs
+// its last transaction's (and so every one's), unless it holds only the
+// coinbase.
+//   - `/block/:hash/txs`: electrs's pages of 25 and its checks, in its
+//     order: a start index that isn't a multiple of 25, then one at or past
+//     the transaction count, is a 400; one that isn't a number is 0 (as
+//     electrs parses it). Then ours: a block whose txids aren't indexed is
+//     a 404, and so is a fork block (the set follows the best chain).
+//   - A JSON over a reply is refused (a 404 that says so, as for `/hex`)
+//     before the spent outputs are read: a lower bound on its length
+//     (leastJson) bounds a query's work by the inputs a reply can hold,
+//     about 13,000, at about 310K instructions an input at most (a P2PKH
+//     prevout, its key searched through 100 blocks): under 5B.
+//   - Each input's outpoint is checked against the Removed record read
+//     for it, and the fee against the outputs: a mismatch is a bug, a
+//     500 that says so.
 //
 // A canister's reply is at most 3 MiB, and one over it traps. So a block
 // over about 3 MiB (`/block/:hash/raw`), a transaction over 3 MiB (`/raw`)
@@ -117,9 +142,9 @@
 //     `/outspend` and a 404 for `/outspends`, as electrs.
 //
 // Not implemented (would require full tx / mempool / address history):
-//   /block/:hash/txs[/...], /tx/:txid but for coinbases,
-//   /address/:address/txs[/...], /scripthash/:hash/txs[/...], /mempool*,
-//   /fee-estimates, /asset/...
+//   /tx/:txid and /block/:hash/txs below the undo log's window (but
+//   coinbases), /address/:address/txs[/...], /scripthash/:hash/txs[/...],
+//   /mempool*, /fee-estimates, /asset/...
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
