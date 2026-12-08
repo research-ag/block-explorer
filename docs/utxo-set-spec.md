@@ -1392,9 +1392,11 @@ fixed-size record in its own Region:
     the upgrade to the first block whose rates follow the rule): the
     records below it, written by the old rule, answer without `extras`.
   - **A rollback** of this upgrade restores the canister snapshot taken
-    before it, state and code together. The old code alone on the new
-    state would serve the new records' rates as its own, and read the
-    block in progress's pairs as rates.
+    before it, state and code together (with the headers pushed after
+    it, if it's over 1,000 blocks old: see "Before each step's upgrade"
+    under Stage 1). The old code alone on the new state would serve the
+    new records' rates as its own, and read the block in progress's
+    pairs as rates.
 - **Weight is kept (decided 2026-12-08):** BIP141 makes a block's weight
   3 × size without witnesses + total size, so the 4-byte field is
   redundant. Dropping it would change the size of the records already
@@ -1761,6 +1763,12 @@ statistics from blocks alone.
   - **The initial fill:** the converter, the loader and the pinned root.
   - **Before each step's upgrade:** an IC canister snapshot, so a
     failed upgrade can be rolled back.
+    - **Headers after a restore:** the header fetcher finds the common
+      ancestor at most 1,000 blocks back (100 batches of 10 a tick). A
+      snapshot further behind the tip than that leaves it bailing on
+      every tick: push the gap first with `scripts/push-headers.py`
+      and a `blockchain_headers` file that covers it. The uploads then
+      catch up from the restored state on their own.
 - **Routes it unlocks:**
   - In `/block/:hash`: `size` and `weight` for blocks above the start
     height, and mempool.space-style fee fields for blocks above the
