@@ -39,10 +39,11 @@ buddy-alloc = "https://github.com/research-ag/buddy-alloc#initial-package-16@980
 enumeration = "0.3.1"
 # Bitcoin codecs and header rules (headers, transactions, scripts, addresses,
 # merkleblocks). Not on mops yet: pinned to a commit of its main branch
-# (7ba0e46: research-ag/bitcoin-primitives#4, step 1g's Script.lastPush and
-# Base58 on limbs). mops does not install a GitHub dependency's own
-# dependencies; its core and sha2 are the ones above.
-bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@7ba0e46bd0c8bbabdbadef468530f114be3650e4"
+# (74433de: research-ag/bitcoin-primitives#6, segwit addresses in one pass,
+# 3.0-3.9x fewer instructions; on #4, step 1g's Script.lastPush and Base58
+# on limbs). mops does not install a GitHub dependency's own dependencies;
+# its core and sha2 are the ones above.
+bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@74433de4b9c356949770cef4497c6f4b448a7437"
 # Esplora's HTTP API formats (records, JSON writers, error answers, path
 # parsing, scriptpubkey_type names, transaction JSON with each input's
 # prevout and inner scripts, address stats, UTXO lists, outspends, block
