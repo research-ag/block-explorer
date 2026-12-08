@@ -39,7 +39,8 @@
 //   GET /api/tx/:txid/outspends           -> json [{spent}, ...]
 //   and in /api/block/:hash and /api/blocks, mempool.space's fee fields
 //   (`extras`: totalFees, medianFee, feeRange) for blocks above the
-//   snapshot's height S.
+//   snapshot's height S (and from `ratesFrom`, see blockOf); the rates as
+//   Core's getblockstats computes them, whole sat/vB weighted by weight.
 //
 // From the UTXO set's undo log and its deletion index (step 1g; see
 // "Transactions" below), and for a coinbase from the stored coinbases:
@@ -72,7 +73,7 @@
 // than Esplora's.
 // `size` and `weight` come from the per-block record too, and so do the
 // fee fields: for blocks above S only, the blocks the set applied
-// (`extras`; the records at or below S hold no fees).
+// (`extras`; the records at or below S hold no fees), from `ratesFrom`.
 //
 // Transactions (step 1g): `/tx/:txid` and `/block/:hash/txs` are
 // Esplora's transaction JSON (esplora's Json.tx), each input with the
@@ -273,7 +274,9 @@ module {
   // The fee fields (step 1f) also come from the record, for blocks above
   // the snapshot's height S: those the set applied. The records from H0 + 1
   // to S hold no fees (written before the set, or with none since 1d's
-  // restart). A fork block has no record (it would be another block's),
+  // restart). And from `ratesFrom` (main.mo): the blocks applied before the
+  // rates followed Core's getblockstats, as mempool.space's block API, hold
+  // other rates (by vsize and by count), so they have no `extras`. A fork block has no record (it would be another block's),
   // and the records follow the canonical chain through reorgs: those above
   // the fork point are dropped, and the block being undone hides its own
   // (RawBlocks.hideMarked).
@@ -281,7 +284,7 @@ module {
     let v = b.value;
     let record = recordOf(raw, b);
     let fees : ?Types.BlockFees = switch (record, set) {
-      case (?r, ?en) if (b.height > en.state.pin.height) ?{ totalFees = r.fees; feeRange = r.feeRates } else null;
+      case (?r, ?en) if (b.height > en.state.pin.height and b.height >= en.ratesFrom) ?{ totalFees = r.fees; feeRange = r.feeRates } else null;
       case _ null;
     };
     {

@@ -53,8 +53,12 @@ module {
     public let model = M.Model();
     public let wallet = List.empty<Coin>();
 
+    // From which height the records' fee rates are served (main.mo's
+    // `ratesFrom`): every block here, unless a test sets it.
+    public var ratesFrom = 0;
+
     // The engine with its log and index, as the raw upload takes it.
-    public func eng() : BlockEngine.Engine = { state = engine; log; index };
+    public func eng() : BlockEngine.Engine = { state = engine; log; index; ratesFrom };
 
     // A new engine, its log's floor at `height` and `hash` (the snapshot's
     // block), with the window and ring of the log before.

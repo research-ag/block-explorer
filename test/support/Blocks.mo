@@ -114,7 +114,7 @@ module {
   };
 
   // The vsize of a transaction, rounded up.
-  public func vsize(t : Tx) : Nat = (3 * t.stripped.size() + t.full.size() + 3) / 4;
+  public func weight(t : Tx) : Nat = 3 * t.stripped.size() + t.full.size();
 
   // ---------------------------------------------------------------------
   // Blocks.
@@ -304,11 +304,12 @@ module {
   // transaction i >= 1).
   public func expectedFees(b : Blk, fee : Nat -> Nat) : (Nat, [Nat]) {
     var total = 0;
-    let rates = List.empty<Nat32>();
+    let rates = List.empty<Nat64>();
     var i = 1;
     while (i < b.txs.size()) {
       total += fee(i);
-      rates.add(BlockEngine.feeRate(fee(i), vsize(b.txs[i])));
+      let w = weight(b.txs[i]);
+      rates.add(BlockEngine.pack(BlockEngine.feeRate(fee(i), w), w.toNat32()));
       i += 1;
     };
     (total, BlockEngine.percentiles(rates.toArray()));

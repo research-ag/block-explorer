@@ -802,7 +802,7 @@ func realSet() : RealSet {
   };
   let state = BlockEngine.new(UtxoSet.testConfig(12), { root = ""; count = 0; height = 1; hash = hashOf(h) });
   let log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 1, hashOf(h));
-  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log) };
+  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log); ratesFrom = 0 };
   let script = switch (Address.toScript(Address.MAINNET, ADDR_14XB)) {
     case (?s) s;
     case null Runtime.trap("14xb's script");
@@ -993,6 +993,14 @@ suite(
         assert wok(w, "/api/blocks").contains(#text extras);
         // A block of its coinbase alone: no fees.
         assert wok(w, "/api/block/" # be(b2.hash)).contains(#text ",\"extras\":{\"totalFees\":0,");
+        // Below `ratesFrom`, the blocks begun before the rates followed
+        // Core's rule: no `extras`, in both routes.
+        w.ratesFrom := 4;
+        assert not wok(w, "/api/block/" # be(b3.hash)).contains(#text "extras");
+        assert not wok(w, "/api/blocks/3").contains(#text "extras");
+        w.ratesFrom := 3;
+        assert wok(w, "/api/block/" # be(b3.hash)).contains(#text extras);
+        w.ratesFrom := 0;
         // A sibling of block 3 with its body: a fork block has no record
         // (the record at 3 is block 3's), so no size, weight or fee fields.
         let f3 = B.mkBlock(SHA, b2.hash, 3, [(1, p2wpkh(77))], [], false);
@@ -1212,7 +1220,7 @@ func real759892() : RealSet {
   };
   let state = BlockEngine.new(UtxoSet.testConfig(12), { root = ""; count = 0; height = 0; hash = hashOf(root) });
   let log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 0, hashOf(root));
-  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log) };
+  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log); ratesFrom = 0 };
   // The outputs it spends, in (F, vout) order as blocks add them.
   let outs = F759892.PREVOUTS.map<(Text, Nat, Nat, Text), (Nat, Nat, Nat, Blob)>(func((txid, vout, value, script)) = (fOf(c, txid), vout, value, Header.hexToBlob(script)));
   let sorted = outs.sort(func(a, b) = if (a.0 != b.0) Nat.compare(a.0, b.0) else Nat.compare(a.1, b.1));
@@ -1598,6 +1606,16 @@ suite(
           e("/api/tx/" # txid, 200, want[i]);
         };
         assert s.en.index.coveredFrom(s.en.log) == ?1;
+        // The fee fields: mempool.space's extras of block 759,892 (fetched
+        // 2026-12-08) begin with these three, Core's getblockstats rates.
+        // The rule before (by count, fee over vsize) gave a medianFee of
+        // 6.347.
+        let block = getSet(s.c, s.raw, ?s.en, "/api/block/" # F759892.HASH);
+        assert block.status_code == 200;
+        switch (block.body.decodeUtf8()) {
+          case (?j) assert j.contains(#text ",\"extras\":{\"totalFees\":51025,\"medianFee\":9,\"feeRange\":[1,2,2,9,33,45,100]}");
+          case null assert false;
+        };
       },
     );
 
