@@ -726,6 +726,11 @@ setupAgeTicker();
 // (RawBlocks.AHEAD).
 const AHEAD = 6n;
 
+// The set's check against Bitcoin Core (deployed/MANIFEST.md, the e66dd27
+// deploy): built from the snapshot pinned at `pin`, its coins were Core's
+// `dumptxoutset` at `at`, bucket for bucket. Said only of a set with that pin.
+const SET_CHECKED = { pin: 979_170n, at: 979_264n };
+
 function caughtUp(height) {
   return [el("span", { class: "ok" }, "caught up"), `: waiting for block ${fmtNat(height)} to be mined`];
 }
@@ -849,47 +854,35 @@ function renderSync(s, tip, txidHeight) {
   let state;
   if (!set) state = "no UTXO set";
   else if (opt(set.halted) !== null) state = "the UTXO set is halted";
-  else if (opt(set.loading)) {
-    const l = opt(set.loading);
-    state = `the UTXO set is loading (chunk ${fmtNat(l.next)} of ${fmtNat(l.count)})`;
-  } else state = `the UTXO set holds ${fmtNat(set.set.utxos)} unspent outputs`;
+  else state = `the UTXO set holds ${fmtNat(set.set.utxos)} unspent outputs`;
   $("sync-summary").textContent = ` — ${state}` + (newest ? `, at block ${fmtNat(newest.height)}` : "");
 
   const body = [];
   if (set) {
-    const loading = opt(set.loading);
     const halted = opt(set.halted);
     const applying = opt(set.in_progress);
+    const checked = set.pin.height === SET_CHECKED.pin;
     body.push(
       el("h3", {}, "The UTXO set"),
       kvTable([
+        ["State", halted !== null ? el("span", { class: "warn" }, `halted: ${halted}`) : "following the tip"],
         [
-          "State",
-          halted !== null
-            ? el("span", { class: "warn" }, `halted: ${halted}`)
-            : loading
-              ? `loading the snapshot: chunk ${fmtNat(loading.next)} of ${fmtNat(loading.count)}`
-              : "following the tip",
+          "Built from",
+          "Bitcoin Core's UTXO snapshot at block ",
+          heightLink(set.pin.height),
+          ", then applied block by block",
+          checked ? ["; matched Bitcoin Core's set at block ", heightLink(SET_CHECKED.at)] : "",
         ],
         ["Unspent outputs", fmtNat(set.set.utxos), el("span", { class: "muted" }, ` (of them with a vout of 65,536 or more: ${fmtNat(set.set.high)})`)],
         [
           "Address records",
           fmtNat(set.set.addresses20 + set.set.addressesOther),
-          el("span", { class: "muted" }, ` (20-byte keys: ${fmtNat(set.set.addresses20)}; other: ${fmtNat(set.set.addressesOther)}; long scripts stored apart: ${fmtNat(set.set.large)})`),
+          el("span", { class: "muted" }, ` (20-byte keys: ${fmtNat(set.set.addresses20)}; other: ${fmtNat(set.set.addressesOther)}, the long scripts' among them)`),
         ],
-        ["Pages allocated", fmtNat(set.set.allocPages)],
         [
-          "Snapshot pin",
-          "height ",
-          heightLink(set.pin.height),
-          `, ${plural(set.pin.count, "chunk")}, block `,
-          blockLink(set.pin.hash),
-        ],
-        ["Snapshot root", el("span", { class: "hash" }, toHex(set.pin.root))],
-        ["Coins loaded", fmtNat(set.loaded_coins)],
-        [
-          "Applied since the snapshot",
-          `${plural(set.blocks_applied, "block")}, ${plural(set.inputs_applied, "input")} spent, ${plural(set.outputs_applied, "output")} added`,
+          "Long scripts",
+          `${plural(set.set.allocPages, "page")} of 64 KiB, ${fmtBytes(set.set.allocPages * 65536n)}`,
+          el("span", { class: "muted" }, " (scripts of 33 to 10,000 bytes with no short form, such as bare multisig and uncompressed-key P2PK, stored whole)"),
         ],
         applying && [
           "Applying",
@@ -922,7 +915,6 @@ function renderSync(s, tip, txidHeight) {
       ["Newest stored", ...(newest ? [heightLink(newest.height), " ", blockLink(newest.hash)] : ["—"])],
       ["Raw buffer", `transactions of the last ${plural(st.buffered_blocks, "block")} (ring position ${fmtNat(st.ring_position)})`],
       ["Per-block records", fmtNat(st.records)],
-      ["Blocks with wtxids", fmtNat(st.wtxid_blocks)],
       rawProgress && [
         "Uploading",
         "block ",
