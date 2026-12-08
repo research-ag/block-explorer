@@ -363,8 +363,8 @@ suite(
         // Its transactions but the coinbase need the set.
         expect(c, "/api/block/" # B100002_HASH # "/txs", 503, "Unavailable: this canister has no UTXO set");
         // Not a coinbase: no raw bytes.
-        expect(c, "/api/tx/" # be(txids[4]) # "/hex", 404, "Raw transaction not stored (the raw buffer holds about the last 100 blocks)");
-        expect(c, "/api/tx/" # be(txids[4]) # "/raw", 404, "Raw transaction not stored (the raw buffer holds about the last 100 blocks)");
+        expect(c, "/api/tx/" # be(txids[4]) # "/hex", 404, "Raw transaction not stored (the raw buffer keeps the newest 512 MiB of blocks: at least the last 100, about 280 at 1.9 MB a block)");
+        expect(c, "/api/tx/" # be(txids[4]) # "/raw", 404, "Raw transaction not stored (the raw buffer keeps the newest 512 MiB of blocks: at least the last 100, about 280 at 1.9 MB a block)");
       },
     );
     test(
@@ -912,7 +912,7 @@ suite(
         // outputs aren't counted.
         e("/api/tx/" # T_71B3 # "/outspend/2", 200, "{\"spent\":true}");
         e("/api/tx/" # T_71B3 # "/outspend/4294967295", 200, "{\"spent\":true}");
-        e("/api/tx/" # T_71B3 # "/outspends", 404, "Outspends not available: the transaction's bytes aren't stored (the raw buffer holds about the last 100 blocks), so its output count isn't known; /tx/:txid/outspend/:vout answers per output");
+        e("/api/tx/" # T_71B3 # "/outspends", 404, "Outspends not available: the transaction's bytes aren't stored (the raw buffer keeps the newest 512 MiB of blocks: at least the last 100, about 280 at 1.9 MB a block), so its output count isn't known; /tx/:txid/outspend/:vout answers per output");
         // The coinbases are stored: 100003's output unspent, 100002's spent
         // (in block 142,621, Blockstream says; not in this set).
         e("/api/tx/" # T_5BAC # "/outspends", 200, "[{\"spent\":false}]");

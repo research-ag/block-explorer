@@ -20,8 +20,9 @@
 //     covers, as `/tx/:txid`; else `prevouts_missing` says why (an older
 //     block, the index not covering it yet, the set not readable or not
 //     there yet). A coinbase spends nothing: no prevouts, no fee.
-//   - A transaction's bytes while the raw buffer holds them (about the
-//     last 100 to 300 blocks), and every canonical coinbase's; else
+//   - A transaction's bytes while the raw buffer holds them (at least
+//     the last 100 blocks, about 280 at today's sizes), and every
+//     canonical coinbase's; else
 //     `body` is the error. A block's page then lists its txids only.
 //   - Whether each output is spent, while the set can be read and holds
 //     what the transaction did; else `spent_missing` says why. Not who
