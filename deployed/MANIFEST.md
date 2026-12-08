@@ -6,19 +6,64 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `c3a923048265ac78667055cf9e20a4d9a10970d7` (`c3a9230`, `main`, squash of PR #43) |
-| date | 2026-12-07, 20:50 UTC |
-| canister upgraded | block_explorer only (stopped 20:49:38, upgraded 20:49:59, started 20:50:04); header_fetcher and frontend unchanged |
-| module hash | `0x6adb8148540a7188ca59a61c8515faa458d717a9f2e66170fd3413efb6f20aab` |
-| moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `1586993`, esplora `main@a62c7eb`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
+| commit | `e66dd27` (`main`, squash of PR #52; the canister's code is that of `a69c9fd`, #51, on #47 to #50: steps 1e, 1f and 1g) |
+| date | 2026-12-08, 12:52 UTC |
+| canister upgraded | block_explorer only (stopped 12:51:44, upgraded 12:51:59–12:52:02, started 12:52:10); header_fetcher and frontend unchanged |
+| module hash | `0x253ade2483b8d93adabff9a78e746ed12dc29b68efbeffd851f361efae8f3e42` |
+| moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@7ba0e46`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
-| snapshot before the upgrade | `00000000000000030000000000c0c6a50101`, 65.5 GiB, 20:49:46 UTC (the canister stopped, still on `a694e1f`). Kept as the back-out point until the load, the catch-up and the comparison are done, then deleted |
+| snapshot before the upgrade | `00000000000000040000000000c0c6a50101`, 75.6 GiB, 12:51:50 UTC (the canister stopped, still on `c3a9230`, newest block 979,275). The back-out point; the previous deploy's snapshot (`…0030…0101`, 65.5 GiB) was deleted at 12:51:40, before it was taken |
 
-> Stable layout **extended** from the previous deploy (`a694e1f`, module
-> hash `0x35a4d2ce…3a38`): one new field, `stable var engine :
+> Stable layout **extended** from the previous deploy (`c3a9230`, module
+> hash `0x6adb8148…0aab`): three new fields, each created on the first
+> start that has an engine, so no migration ran.
+>
+> - `undoLog : ?UndoLog.State` (step 1e): the undo log, opened at the
+>   newest applied block, 979,275 (its floor). A reorg can undo blocks
+>   above it; the window fills as blocks are applied. The upgrade traps
+>   if a block is applied in part, so the raw uploader was stopped at a
+>   block boundary first (12:50:40 UTC, newest 979,275, nothing in
+>   progress).
+> - `spentIndex : ?DeletionIndex.State` (step 1g): the deletion index,
+>   which indexes the blocks whose logs open after it, so `/tx/:txid` and
+>   `/block/:hash/txs` answer for 979,276 and up, and cover the whole
+>   window about 100 blocks later.
+> - `ratesFrom : ?Nat` (Stage 1's leftovers, #51): 979,276, the first
+>   block whose record's fee rates follow Core's rule, so the first whose
+>   `extras` are served.
+>
+> `--stable-compatible` passes, and `block_explorer.most` is this build's.
+> The engine's lag is 0 (`RAW_LAG`): the raw upload no longer waits for 6
+> headers above a block.
+>
+> - **Before the upgrade**, the comparison of the spec ("The comparison")
+>   passed: at 979,264 the set's invariants held, and its 161,516,932
+>   coins were the node's (`dumptxoutset`), bucket for bucket (12:28 UTC).
+>   The snapshot load had ended at 09:41 UTC (5,687 chunks, about 128T
+>   cycles), and the catch-up to the tip at 10:21 UTC.
+> - **Right after the upgrade,** `status().set` showed the log's floor at
+>   979,275, an empty window, no halt and nothing loading, and
+>   `expected_next` named block 979,276 at position 0. Of 158 Esplora
+>   answers fetched before and after the upgrade, only the 8 non-coinbase
+>   `/tx/:txid` answers changed: still 404, now saying that the block is
+>   older than the undo log's window. For block 979,276, `/tx/:txid` of
+>   transactions 1, 2, 50 and 400 and `/block/:hash/txs` are byte for
+>   byte Blockstream's JSON; `/tx/:txid` of transaction 1 (4 inputs) took
+>   7.85M instructions (`x-instructions`). Memory went from 151.5 GB (with
+>   the previous snapshot) to 81.2 GB after deleting it, and to 162.4 GB
+>   with the new snapshot (81.2 GB of it). Cycles: 235.0T.
+> - **The raw uploader** runs `e66dd27`'s `dist/` (PR #52: it keeps the
+>   position its last accepted call answered, so a lagging replica no
+>   longer causes refusals) since 12:53 UTC; the previous `dist/` and
+>   Candid files are in `~/raw-uploader-pre-e66dd27-backup.tgz` on the
+>   DAppNode. Its first 38 chunks (blocks 979,276 to 979,278 and part
+>   of 979,279) had no refusal and no error, at about 25 s a block.
+>
+> Before that, `c3a9230`'s stable layout was **extended** from the deploy
+> before it (`a694e1f`, module hash `0x35a4d2ce…3a38`): one new field, `stable var engine :
 > ?BlockEngine.State`, the UTXO set's block engine. No migration ran: the
 > field starts as `null`, and on start `main.mo` creates the engine
 > because `SnapshotPin.PIN` is set and the header chain is past the pin.
@@ -214,6 +259,9 @@ every deploy (the git history of this directory is the deploy log).
   `initial-package-16`, pinned commit `980917e`): since the `c3a9230`
   deploy, `engine.set.alloc` persists as its `State` (the long scripts'
   allocator). Bump it only with a migration plan.
+- `core` 2.7.2: since the `e66dd27` deploy, the undo log persists core's
+  `List` (a block log's `frees`) and a `Region` (the ring), and the
+  deletion index core's `Map` (`pending`).
 
 ## Files
 
