@@ -40,7 +40,9 @@
 // `recreate` and `unprobe`, each the inverse of one logged change. Undo
 // finds entries and records by key, never by a saved leaf index.
 //
-// What this module doesn't do (later steps): the routes' paging (1f).
+// Step 1f adds the routes' reads: `has` (outspends), `recordOfScripthash`
+// (`/scripthash/:hash`) and `listNewest`, an address's UTXOs newest first
+// in pages (`.../utxo`).
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -707,6 +709,81 @@ module {
       case (?x) ?x.record;
       case null null;
     };
+  };
+
+  // Whether the output (f, vout) is in the set. A vout of 2^24 or more
+  // never is (no key has room for it).
+  public func has(self : State, f : Nat, vout : Nat) : Bool {
+    if (vout > UtxoKey.MAX_VOUT7.toNat()) return false;
+    let (m, key, _) = slot(self, f, vout);
+    m.get(key) != null;
+  };
+
+  // The record whose script hashes to `sh` (SHA-256, 32 bytes), if it has
+  // one: the probe sequence of `sh` in each address map, addr20 first,
+  // each to its first absent key (a probed record is never deleted, so a
+  // sequence has no gap), checking that a record's script hashes to all
+  // 32 bytes (spec "Lookups": by scripthash). Its class, and with it its
+  // map, isn't known, so both are searched.
+  public func recordOfScripthash(self : State, d : Sha256.Digest, sh : Blob) : ?Record {
+    if (sh.size() != 32) return null;
+    for (other in [false, true].values()) {
+      let m = recordMap(self, other);
+      var i = 0;
+      label probe while (i <= MAX_PROBE) {
+        let key = addressKey(self, d, sh, i);
+        switch (m.lookupLeaf(key)) {
+          case (?(v, index)) {
+            let r = decodeRecord(other, index, key, v);
+            if (sha256(d, scriptOf(self, r)) == sh) return ?r;
+          };
+          case null break probe;
+        };
+        i += 1;
+      };
+    };
+    null;
+  };
+
+  // A UTXO of a listing: its outpoint and amount.
+  public type Listed = { f : Nat; vout : Nat; amount : Nat };
+
+  // Up to `n` of record `r`'s UTXOs, newest first (the spec's
+  // `/address/:address/utxo`): from its newest, or with `after`, the key
+  // of one of its UTXOs, from the one before it. Null if `after` isn't
+  // one of `r`'s UTXOs: spent since, or another address's. Each step
+  // follows a `prev` link, and the walk ends at `oldest`.
+  public func listNewest(self : State, r : Record, after : ?Blob, n : Nat) : ?[Listed] {
+    let out = List.empty<Listed>();
+    var l : Nat32 = switch after {
+      case null {
+        if (r.count == 0) return ?[];
+        entryAt(self, r.oldest).prev;
+      };
+      case (?k) {
+        if (r.count == 0 or (k.size() != 6 and k.size() != 7)) return null;
+        let (m, high) = mapOfKey(self, k);
+        switch (m.lookupLeaf(k)) {
+          case null return null;
+          case (?(v, index)) {
+            let e = decodeEntry(v);
+            if (e.address != recordLink(r)) return null;
+            if (link(high, index) == r.oldest) return ?[];
+            e.prev;
+          };
+        };
+      };
+    };
+    while (out.size() < n) {
+      let m = utxoMapOf(self, l);
+      let index = linkIndex(l);
+      let (f, vout) = outpointOf(m.keyAt(index));
+      let e = decodeEntry(m.valueAt(index));
+      out.add({ f; vout; amount = amountOf(self, e, f, vout) });
+      if (l == r.oldest) return ?out.toArray();
+      l := e.prev;
+    };
+    ?out.toArray();
   };
 
   // The outpoints of a record's UTXOs, oldest first.

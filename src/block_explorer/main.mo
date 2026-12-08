@@ -169,11 +169,12 @@ actor BlockExplorer {
   // Coinbases.RESERVED_SCANNED_TO must be at least H0 (see there).
   let raw : RawBlocks.State = RawBlocks.newState(Nat.max(Coinbases.SEGWIT_HEIGHT, if (chain.bodiesHeight() == 0) 0 else chain.bodiesHeight() - 1 : Nat));
 
-  // Step 1d of docs/utxo-set-spec.md: the UTXO set on mainnet, unused (no
-  // route reads it). The block engine (BlockEngine.mo) with the set's
-  // mainnet roots, the snapshot SnapshotPin.PIN pinned, loaded chunk by
-  // chunk (load_chunk), then the raw upload applying every block above the
-  // snapshot's height S. Null until then: the canister behaves as in 1b.
+  // Step 1d of docs/utxo-set-spec.md: the UTXO set on mainnet, read by
+  // step 1f's routes (Esplora.mo). The block engine (BlockEngine.mo) with
+  // the set's mainnet roots, the snapshot SnapshotPin.PIN pinned, loaded
+  // chunk by chunk (load_chunk), then the raw upload applying every block
+  // above the snapshot's height S. Null until then: the canister behaves
+  // as in 1b.
   //
   // Created by the statement below, which runs on every start: when a pin
   // is set and the header chain has reached S, so a fresh install stays as
@@ -828,7 +829,7 @@ actor BlockExplorer {
 
   // ---------------------------------------------------------------------
   // The UTXO set read out, for step 1d's comparison with a node's
-  // dumptxoutset (no route reads the set yet). Queries: anyone can call.
+  // dumptxoutset. Queries: anyone can call.
   // The set is a set at one height only while `status` shows no block in
   // progress; a reader pages it while the raw upload stands still.
   // ---------------------------------------------------------------------
@@ -1216,15 +1217,10 @@ actor BlockExplorer {
   // ---------------------------------------------------------------------
 
   public query func http_request(req : Esplora.Request) : async Esplora.Response {
-    // The set-aware sync first, as in status(): it sets the mark (or a
-    // halt) that the next update would store, so the metrics read it.
-    // Esplora.handle's own sync doesn't know the set: while a block above
-    // the fork point is still applied, it rolls the records back to the
-    // fork point, so the routes show the canonical chain's records only. In
-    // a query: kept for this response only. While a block is undone, its
-    // record is left out (syncForRecords), also after a switch back to
-    // its branch before the undo is done.
-    syncForRecords();
-    Esplora.handle(chain, raw, renderer.renderExposition, req);
+    // Esplora.handle syncs as syncForRecords() does, the set-aware sync
+    // first, as in status(): it sets the mark (or a halt) that the next
+    // update would store, so the routes that read the set (step 1f) and the
+    // metrics see it. In a query: kept for this response only.
+    Esplora.handle(chain, raw, live(), sha, renderer.renderExposition, req);
   };
 };

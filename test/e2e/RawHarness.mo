@@ -71,7 +71,7 @@ actor RawHarness {
   public query func status() : async RawBlocks.Status = raw.status(chain);
 
   public query func http_request(req : Esplora.Request) : async Esplora.Response {
-    Esplora.handle(chain, raw, func() = "", req);
+    Esplora.handle(chain, raw, null, sha, func() = "", req);
   };
 
   // As block_explorer's inspect for the two uploads.

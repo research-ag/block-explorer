@@ -151,7 +151,9 @@ codes and error texts as its electrs backend):
 - `GET /api/block/:hash` / `:hash/header` / `:hash/status` — Esplora
   schema. `tx_count` appears once the block's body is indexed; `size`
   and `weight` once the raw upload has stored the block (above the start
-  height H₀), omitted before.
+  height H₀), omitted before; mempool.space's fee fields (`extras`:
+  `totalFees`, `medianFee`, `feeRange`) once the UTXO set has applied it
+  (above the snapshot's height S).
 - `GET /api/block/:hash/txids` (JSON array, block order) and
   `/api/block/:hash/txid/:index` (text) — canonical and fork blocks
   whose body is stored; 404 otherwise.
@@ -177,6 +179,19 @@ codes and error texts as its electrs backend):
   `/hex` serves it and the JSON fits in a reply (3 MiB; a 404 that says
   so otherwise). Other transactions are 404: their inputs' spent outputs
   (`prevout`) and fee need the UTXO set.
+- From the UTXO set (step 1f), which keeps the unspent outputs, not the
+  history; 503 with the reason while the set loads, is halted or is in
+  transition after a reorg:
+  - `GET /api/address/:address` and `/api/scripthash/:hash` — Esplora's
+    stats with `funded_txo_count`/`funded_txo_sum` the UTXO count and
+    balance, nothing spent, `tx_count` null.
+  - `GET /api/address/:address/utxo` and `/api/scripthash/:hash/utxo` —
+    newest first, in pages: `?limit=` (default and most 500) and
+    `&after=<txid>:<vout>`, the last of the page before.
+  - `GET /api/tx/:txid/outspend/:vout` and `/api/tx/:txid/outspends` —
+    whether each output is spent, not by whom (`{"spent":true}`);
+    `/outspends` for transactions whose bytes are stored (the raw
+    buffer's, and every coinbase).
 
 A block whose body isn't completely indexed (above the body tip, or mid
 chunked upload) has no txids yet, and its txids count as unconfirmed.

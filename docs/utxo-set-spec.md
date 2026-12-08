@@ -221,6 +221,9 @@ in about 2^48 hashes, hours on a GPU, and pay to both. So:
   - **Parameters:** `limit` (at most a few hundred, bounded by the query's
     instruction budget) and `after`, a cursor `txid:vout` from the last
     item of the previous page.
+    As built (1f): `limit` defaults to 500 and is cut to 500, electrs's
+    cap, so an address with up to 500 UTXOs gets them all in one answer,
+    as from electrs.
   - **Resuming:** one lookup in the UTXO map finds the cursor's entry. Its
     address link must point to the record being listed, or the cursor is
     rejected; that catches a cursor from another address. Then the walk
@@ -230,6 +233,8 @@ in about 2^48 hashes, hours on a GPU, and pay to both. So:
     takes many pages.
 - **While the set is in transition** after a reorg, or halted, these
   routes answer "unavailable" (see "Reorgs" under the undo log).
+  As built (1f): a 503 whose text says why, also while the snapshot
+  loads.
 - **They lag the header tip** by the raw upload's cursor, thousands of
   blocks during the catch-up. A status route reports the newest applied
   block, and the block in progress with its cursor.
@@ -1721,6 +1726,7 @@ statistics from blocks alone.
       `vin` or `status`, documented as "not in the UTXO set": spent,
       unspendable, or no such output. `/outspends` answers
       "unavailable", because the output count isn't known.
+      As built (1f): a 404 that says so, not a 503: waiting doesn't help.
     - **Not applied yet:** the txid trie gives the transaction's height.
       A transaction above the newest applied block is neither of the
       two: its outputs aren't in the set yet. It answers "not applied
@@ -2266,6 +2272,112 @@ failed check now undoes its block and flags it (`#invalidBlock`).
   test/Esplora.test.mo (routes) and the esplora package's tests (formats).
   Also outspends and address answers for transactions above the newest
   applied block and during a block, and `/block/:hash` for a fork block.
+
+**Built (2026-12-08), not deployed.**
+- **The code:**
+  - The `esplora` package, research-ag/esplora#4 (`ee6a56a`, pinned by
+    URL in `mops.toml` as #41 pinned #2): `ScriptStats`, `ScriptSummary`,
+    `Utxo`, `Outspend` and `BlockFees` with their writers (`scriptSummary`,
+    `utxos`, `outspend(s)`, `extras` in `block`), the parsers `vout`,
+    `scripthash` and `address`, and electrs's three new error answers.
+    A null `tx_count` is written `null` and a spender that isn't known
+    `{"spent":true}`.
+  - `UtxoSet.mo`: `has` (outspends), `recordOfScripthash` (both maps,
+    addr20 first, each probe sequence to its first absent key, the full
+    32 bytes checked) and `listNewest` (newest first along `prev`; a
+    cursor must be one of the record's UTXOs, by its address link).
+  - `Esplora.mo`: the routes, below. `handle` takes the set with its log
+    and a digest, and makes the three syncs `syncForRecords` made in
+    `http_request` itself (the set-aware sync, `hideMarked`, `sync`), so
+    every test of a route runs them too.
+  - `main.mo`: `http_request` passes `live()` and the digest.
+- **Gating.** The routes that read the set check, in this order, after
+  electrs's checks of the path (a malformed address, scripthash, txid or
+  vout is electrs's 400 in every state): no set, the engine halted, the
+  raw upload halted, loading, in transition (the mark set, or the newest
+  log not canonical). Each answers 503 `Unavailable: …` with the reason,
+  e.g. `the UTXO set is loading its snapshot (812 of 5687 chunks loaded)`.
+  The header, txid and status routes answer as before.
+- **The fee fields aren't gated:** each block's come from its record,
+  and only an applied block above S has one with fees: the restart at S
+  drops the records above it, a halted or loading set stores none, and
+  1e's rules drop or hide the record of a block being undone. A fork
+  block has no record. `extras` follows electrs's fields in
+  `/block/:hash` and in `/blocks`: `totalFees`, `medianFee` (the 50th
+  percentile) and the seven `feeRange` rates in sat/vB, written exactly
+  with up to three decimals where mempool.space writes a JavaScript
+  number (`1.062124248496994`).
+- **Addresses and scripthashes** as under "Address record", the key
+  echoed as given (an upper-case scripthash too, as electrs). The UTXO
+  list's items carry their transaction's status: the txid trie gives
+  txid and height, the canonical block at that height its hash and time
+  (cached for the next item, often of the same block).
+  - **Paging errors:** a malformed `limit` is 400 `Invalid number`; a
+    malformed `after` 400 `Invalid after: expected <txid>:<vout>, …`; a
+    cursor that isn't one of the record's UTXOs (spent since, another
+    address's, an unknown txid) 400 `after=<txid>:<vout> is not an
+    unspent output of this address (spent since the page before?): start
+    over`.
+  - **`/txs` and below** answer 404 `Address history is not kept …`.
+- **Outspends:**
+  - **An unknown txid** (not in the txid trie, or above the body tip):
+    `/outspend/:vout` is `{"spent":false}` and `/outspends` 404
+    `Transaction not found`, as electrs.
+  - **Not applied yet** (above the newest applied block, or in the block
+    in progress at or after the cursor's transaction): 503 `Unavailable:
+    the UTXO set hasn't applied this transaction yet (block h; the newest
+    applied block is c)`.
+  - **Bytes stored** (the raw buffer's blocks, and every canonical
+    coinbase): the outputs are known. An unspendable one
+    (`AddressType.classify`) is unspent; a vout past the last is 404
+    `Transaction output not found` (electrs: `{"spent":false}`).
+    `/outspends` lists every output, up to `MAX_OUTSPENDS` = 10,000
+    (above, a 404 that points to `/outspend/:vout`; the largest vout in
+    the set at 978,844 was 13,106).
+  - **Bytes not stored:** the set alone. An output not in it is
+    `{"spent":true}`, also a vout past the last (electrs:
+    `{"spent":false}`); `/outspends` is 404 `Outspends not available: …`.
+- **Within one round, as queries.** A UTXO page reads at most 500 UTXOs,
+  each an entry, a txid-trie leaf and now and then a block: a few page
+  reads each, so under 0.5B at 80K a page read (Appendix A, "Calibration,
+  step 1d"). An `/outspends` answer makes at most 10,000 lookups in the
+  UTXO map of about 2.5 page reads each (Appendix B), under 3B, and
+  parses one stored transaction. Estimated, not measured on a replica.
+- **Where the answers differ from blockstream.info:** `tx_count` null and
+  nothing spent in `chain_stats`; no spender in a spent outspend; the
+  missing-vout and not-stored cases above; the UTXO lists newest first,
+  in pages (electrs: in its index's order, refused over 500); the 503s;
+  and `extras`, which is mempool.space's.
+- **The upgrade:** no stable variable changes; `moc --stable-compatible`
+  passes against `deployed/`. The Candid interface is unchanged.
+- **Tests** (`mops test`):
+  - `Esplora`, against Blockstream's answers (fetched 2026-12-08):
+    blocks 100002 and 100003 at heights 0 and 1, a set at 100003 holding
+    the six UTXOs of 14xb2HATmkBzrHf4CR2hZczEtjYpTh92d2 and 100003's
+    coinbase output. `/address`, `/scripthash` (also upper case) and their
+    `/utxo` are Blockstream's answers but for `tx_count` and the order;
+    the pages with `limit` and `after`, a walk two at a time, and every
+    paging error; an address without UTXOs; the outspends of 71b3…3f4e
+    (output 0 unspent, 1 spent: `{"spent":true}`), of both coinbases and
+    of an unknown txid; electrs's 400s for malformed addresses (a bad
+    checksum, Bech32, testnet), scripthashes, txids and vouts, with a set
+    and without; 503 without a set.
+  - `Esplora`, on synthetic chains (`support/World`): the fee fields equal
+    the record's above S and are left out at or below it (the snapshot
+    moved to the block); a fork block without size, weight or fees;
+    outspends of a stored transaction with an `OP_RETURN` output, before
+    and after an output is spent, and a vout past the last; a block whose
+    txids are indexed but not uploaded (503 for its transactions, the
+    coins it spends still unspent, its scripts empty), then in progress
+    with the cursor in its third transaction (the coinbase and the first
+    answered, the rest 503, the scripts showing the prefix), then
+    complete; the set loading, halted by the engine and by the raw
+    upload, and in transition after a longer branch (503, while the
+    header routes answer and the displaced block shows no record); 40
+    scripts with 1-byte keys, colliding in both maps, each found by its
+    scripthash with its own UTXO.
+  - The package's tests: the formats against Blockstream's and
+    mempool.space's answers, the parsers and the errors (32 tests).
 
 **1g. Recent spent outputs.** The deletion index, and with it `/tx/:txid`
 and `/block/:hash/txs` for the last 100 blocks, with their spent outputs,

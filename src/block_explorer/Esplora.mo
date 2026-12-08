@@ -32,6 +32,17 @@
 //   GET /api/tx/:txid/hex                 -> text  (see "Raw transactions"
 //   GET /api/tx/:txid/raw                 -> bytes  below)
 //
+// From the UTXO set (step 1f; see "The UTXO set" below):
+//   GET /api/address/:address             -> json {address, chain_stats, mempool_stats}
+//   GET /api/scripthash/:hash             -> json {chain_stats, mempool_stats, scripthash}
+//   GET /api/address/:address/utxo        -> json [{txid, vout, status, value}, ...],
+//   GET /api/scripthash/:hash/utxo           newest first, in pages: ?limit=&after=
+//   GET /api/tx/:txid/outspend/:vout      -> json {spent}
+//   GET /api/tx/:txid/outspends           -> json [{spent}, ...]
+//   and in /api/block/:hash and /api/blocks, mempool.space's fee fields
+//   (`extras`: totalFees, medianFee, feeRange) for blocks above the
+//   snapshot's height S.
+//
 // The tx routes see the canonical chain up to the body tip (the txid
 // index): a txid that isn't there is unconfirmed as far as these routes
 // know, as with Esplora for one it hasn't indexed. `/block/:hash/txids`,
@@ -54,7 +65,9 @@
 // RESERVED_SCANNED_TO = 979,139, while the scanned block 979,139 is
 // canonical), and is 404 where neither has it, rather than other bytes
 // than Esplora's.
-// `size` and `weight` come from the per-block record too.
+// `size` and `weight` come from the per-block record too, and so do the
+// fee fields: for blocks above S only, the blocks the set applied
+// (`extras`; the records at or below S hold no fees).
 //
 // Transactions: `/tx/:txid` is Esplora's transaction JSON (esplora's
 // Json.tx) for a canonical block's coinbase, whenever `/hex` serves it
@@ -68,15 +81,51 @@
 // or over 1.5 MiB (`/hex`, twice the bytes) is a 404 that says so, like
 // bytes the buffer no longer holds.
 //
-// Not implemented (would require full tx / mempool / address data):
+// The UTXO set (docs/utxo-set-spec.md, "Address record" and Stage 1's
+// "Routes it unlocks"): the address and scripthash routes and the
+// outspends read it, while it can be read; else they answer 503 with why:
+// there is no set, it is loading the snapshot, it halted (a reorg below
+// its window), or it is in transition (a block is being undone after a
+// reorg, or the newest applied block isn't canonical). The header, txid
+// and status routes keep working. The set lags the header tip by the raw
+// upload, thousands of blocks during the catch-up; between the calls of
+// one block it holds the newest applied block plus a prefix of the next
+// (`status` reports both).
+//   - Addresses and scripthashes: the set keeps the unspent outputs, not
+//     the history. So `chain_stats` has `funded_txo_count` = the UTXO
+//     count, `funded_txo_sum` = the balance, `spent_txo_count` =
+//     `spent_txo_sum` = 0 and `tx_count` null; funded - spent is the
+//     balance, as with electrs. An address with no UTXOs answers zeros.
+//     `mempool_stats` is zeros (no mempool yet). The scripthash is the
+//     script's plain SHA-256, not reversed (as Esplora's).
+//   - UTXO lists, our own paging (electrs has none and refuses over 500):
+//     newest first, `limit` of them (UTXO_LIMIT, the default and the
+//     most), and with `after=<txid>:<vout>`, the last of the page before,
+//     from the one after it. A cursor that isn't one of the address's
+//     UTXOs (spent since) is a 400: start over.
+//   - Outspends say whether an output is unspent, not who spent it: a
+//     spent output is `{"spent":true}` without txid, vin and status. Where
+//     the transaction's bytes are stored (the raw buffer's blocks, and
+//     every canonical coinbase), its outputs are known: an unspendable one
+//     is unspent (as Esplora has it) and a vout past the last a 404.
+//     Otherwise an output not in the set is `{"spent":true}`: spent,
+//     unspendable, or no such output; and `/outspends` is a 404, since the
+//     output count isn't known. A transaction the set hasn't applied yet
+//     (above the newest applied block, or in the block in progress at or
+//     after its cursor) is a 503. An unknown txid is unspent for
+//     `/outspend` and a 404 for `/outspends`, as electrs.
+//
+// Not implemented (would require full tx / mempool / address history):
 //   /block/:hash/txs[/...], /tx/:txid but for coinbases,
-//   /tx/:txid/outspend[s], /address/...,
-//   /scripthash/..., /mempool*, /fee-estimates, /asset/...
+//   /address/:address/txs[/...], /scripthash/:hash/txs[/...], /mempool*,
+//   /fee-estimates, /asset/...
 
+import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Iter "mo:core/Iter";
 import List "mo:core/List";
 import Nat "mo:core/Nat";
+import Nat32 "mo:core/Nat32";
 import Text "mo:core/Text";
 
 import Bitcoin "mo:merkle/Bitcoin";
@@ -87,15 +136,22 @@ import Json "mo:esplora/Json";
 import Parse "mo:esplora/Parse";
 import Types "mo:esplora/Types";
 
+import Sha256 "mo:sha2/Sha256";
+
 import Address "mo:bitcoin-primitives/Address";
 import Header "mo:bitcoin-primitives/Header";
 import MerkleBlock "mo:bitcoin-primitives/MerkleBlock";
 import BitcoinTx "mo:bitcoin-primitives/Tx";
 
+import AddressType "AddressType";
+import BlockEngine "BlockEngine";
+import UndoLog "UndoLog";
 import Chain "Chain";
 import Coinbases "Coinbases";
 import RawBlocks "RawBlocks";
 import HeaderValue "HeaderValue";
+import UtxoKey "UtxoKey";
+import UtxoSet "UtxoSet";
 
 module {
 
@@ -180,9 +236,21 @@ module {
   // are stored (from the per-block record, so for canonical blocks above
   // the start height only). Genesis (height 0) has no
   // `previousblockhash`.
-  func blockOf(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock) : Types.Block {
+  //
+  // The fee fields (step 1f) also come from the record, for blocks above
+  // the snapshot's height S: those the set applied. The records from H0 + 1
+  // to S hold no fees (written before the set, or with none since 1d's
+  // restart). A fork block has no record (it would be another block's),
+  // and the records follow the canonical chain through reorgs: those above
+  // the fork point are dropped, and the block being undone hides its own
+  // (RawBlocks.hideMarked).
+  func blockOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock) : Types.Block {
     let v = b.value;
     let record = recordOf(raw, b);
+    let fees : ?Types.BlockFees = switch (record, set) {
+      case (?r, ?en) if (b.height > en.state.pin.height) ?{ totalFees = r.fees; feeRange = r.feeRates } else null;
+      case _ null;
+    };
     {
       id = b.hash;
       height = b.height;
@@ -196,6 +264,7 @@ module {
       mediantime = chain.mediantimeOf(b);
       nonce = HeaderValue.nonceOf(v);
       bits = HeaderValue.bitsOf(v);
+      fees;
     };
   };
 
@@ -214,7 +283,7 @@ module {
   // `/blocks/:start_height`: the canonical blocks from `startHeight` down,
   // 10 of them (fewer near genesis), each record built as the list is
   // written.
-  func blocksList(chain : Chain.State, raw : RawBlocks.State, startHeight : Nat) : Text {
+  func blocksList(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, startHeight : Nat) : Text {
     let n : Nat = if (startHeight + 1 < 10) startHeight + 1 else 10;
     var i : Nat = 0;
     Json.blocks({
@@ -223,7 +292,7 @@ module {
           let h : Nat = startHeight - i;
           i += 1;
           switch (chain.canonicalAt(h)) {
-            case (?b) return ?blockOf(chain, raw, b);
+            case (?b) return ?blockOf(chain, raw, set, b);
             case null {};
           };
         };
@@ -287,22 +356,319 @@ module {
   };
 
   // ------------------------------------------------------------------
+  // The UTXO set (step 1f).
+  // ------------------------------------------------------------------
+
+  // The most UTXOs a page of `/address/:address/utxo` lists, and the
+  // default: electrs's cap (it refuses a longer list), so an address with
+  // up to 500 UTXOs gets all of them at once, as from electrs. A UTXO costs
+  // a few page reads (its entry, its txid, its block), so a page stays far
+  // under a query's instruction limit.
+  public let UTXO_LIMIT : Nat = 500;
+
+  // The most outputs `/tx/:txid/outspends` answers for: each is a lookup
+  // in the UTXO map, about 2.5 page reads (Appendix A), so 10,000 stay
+  // well under a query's 5B instructions. The largest vout in the set at
+  // 978,844 was 13,106; a transaction with more outputs answers per vout.
+  public let MAX_OUTSPENDS : Nat = 10_000;
+
+  // A route that reads the set, while the set can't be read.
+  func unavailable(why : Text) : Response = plain(503, "Unavailable: " # why);
+
+  func isCanonical(chain : Chain.State, hash : Blob) : Bool = switch (chain.byHashInternal(hash)) {
+    case (?b) b.isCanonical;
+    case null false;
+  };
+
+  // The set, if it can be read (spec "Reorgs", "In transition"; "Initial
+  // fill": loading; "Reorgs deeper than the window": halted), or the 503
+  // that says why not. In transition: the mark is set, or the newest log
+  // (the newest applied block, or the block in progress) isn't canonical;
+  // both checked after the set-aware sync, which sets the mark in the
+  // query's copy.
+  func readySet(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine) : { #ok : BlockEngine.Engine; #err : Response } {
+    let ?en = set else return #err(unavailable("this canister has no UTXO set"));
+    let e = en.state;
+    switch (e.halted) {
+      case (?why) return #err(unavailable("the UTXO set halted: " # why));
+      case null {};
+    };
+    if (raw.halted) return #err(unavailable("the UTXO set halted: a reorg went below the raw upload's start height"));
+    if (e.loading()) return #err(unavailable("the UTXO set is loading its snapshot (" # e.loaded.toText() # " of " # e.pin.count.toText() # " chunks loaded)"));
+    let transition = switch (en.log.undoing) {
+      case (?h) ?h;
+      case null switch (en.log.newest()) {
+        case (?l) if (isCanonical(chain, l.hash)) null else ?l.hash;
+        case null null;
+      };
+    };
+    switch transition {
+      case (?h) #err(unavailable("the UTXO set is in transition after a reorg (block " # hashHex(h) # " is being undone)"));
+      case null #ok en;
+    };
+  };
+
+  // Whether the set holds what transaction `l` did: its block is applied
+  // (at or below the newest applied block, which while the set can be read
+  // is canonical and is the newest stored block), or it is the block in
+  // progress and the transaction lies before the cursor. A transaction the
+  // cursor is in is applied in part, so not yet.
+  func isApplied(raw : RawBlocks.State, en : BlockEngine.Engine, l : Chain.TxCanonLoc) : Bool {
+    switch (raw.newest) {
+      case (?(_, c)) if (l.height <= c) return true;
+      case null return false;
+    };
+    switch (en.state.block) {
+      case (?b) b.height == l.height and l.position < b.applied;
+      case null false;
+    };
+  };
+
+  func notApplied(raw : RawBlocks.State, l : Chain.TxCanonLoc) : Response {
+    let c = switch (raw.newest) { case (?(_, c)) c.toText(); case null "none" };
+    unavailable("the UTXO set hasn't applied this transaction yet (block " # l.height.toText() # "; the newest applied block is " # c # ")");
+  };
+
+  // The output scripts of the transaction at `pos` in canonical block `b`,
+  // if its bytes are stored: in the raw buffer, or for a coinbase its
+  // stored bytes (stripped of the witness, which outputs don't need).
+  func outputsOf(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock, pos : Nat) : ?[Blob] {
+    let bytes_ = switch (raw.txBytes(b.hash, pos)) {
+      case (?t) t;
+      case null if (pos == 0) switch (chain.getCanonicalCoinbase(b.height)) {
+        case (?cb) cb;
+        case null return null;
+      } else return null;
+    };
+    switch (BlockEngine.parseIO(bytes_)) {
+      case (?io) ?io.outputs.map<(Nat, Blob), Blob>(func((_, script)) = script);
+      case null null;
+    };
+  };
+
+  // Output `vout` of the transaction at F `f`, by the set alone.
+  func outspendInSet(en : BlockEngine.Engine, f : Nat, vout : Nat) : Types.Outspend = if (en.state.set.has(f, vout)) #unspent else #spent null;
+
+  // An output whose script is known: an unspendable one never enters the
+  // set and is unspent, as Esplora has it.
+  func outspendOf(en : BlockEngine.Engine, f : Nat, vout : Nat, script : Blob) : Types.Outspend {
+    if (AddressType.classify(script) == #unspendable) #unspent else outspendInSet(en, f, vout);
+  };
+
+  // The `name=value` pairs of a URL's query string (after '?'), in order.
+  func queryParams(url : Text) : [(Text, Text)] {
+    let parts = url.split(#char '?');
+    ignore parts.next();
+    let q = Text.join(parts, "?");
+    let out = List.empty<(Text, Text)>();
+    for (pair in q.split(#char '&')) {
+      if (pair.size() > 0) {
+        let kv = pair.split(#char '=');
+        let k = switch (kv.next()) { case (?k) k; case null "" };
+        let v = switch (kv.next()) { case (?v) v; case null "" };
+        out.add((k, v));
+      };
+    };
+    out.toArray();
+  };
+
+  func param(params : [(Text, Text)], name : Text) : ?Text {
+    for ((k, v) in params.values()) if (k == name) return ?v;
+    null;
+  };
+
+  // The script's summary (`/address/:address`, `/scripthash/:hash`): its
+  // UTXOs as everything it was paid, nothing spent, no transaction count
+  // (see "The UTXO set" above).
+  func summaryOf(key : { #address : Text; #scripthash : Text }, r : ?UtxoSet.Record) : Types.ScriptSummary {
+    let (count, balance) = switch r { case (?r) (r.count, r.balance); case null (0, 0) };
+    {
+      key;
+      chainStats = { fundedTxoCount = count; fundedTxoSum = balance; spentTxoCount = 0; spentTxoSum = 0; txCount = null };
+      mempoolStats = { fundedTxoCount = 0; fundedTxoSum = 0; spentTxoCount = 0; spentTxoSum = 0; txCount = ?0 };
+    };
+  };
+
+  // `.../utxo`: a page of record `r`'s UTXOs, newest first (see "The UTXO
+  // set" above): `limit` (at most UTXO_LIMIT) from the newest, or from the
+  // one after `after=<txid>:<vout>`.
+  func utxoPage(chain : Chain.State, en : BlockEngine.Engine, r : ?UtxoSet.Record, url : Text) : Response {
+    let params = queryParams(url);
+    let limit = switch (param(params, "limit")) {
+      case (?t) switch (Parse.nat(t)) {
+        case (?n) Nat.min(n, UTXO_LIMIT);
+        case null return error(#invalidNumber);
+      };
+      case null UTXO_LIMIT;
+    };
+    // The cursor, as the key of its UTXO; `gone` when it isn't one of the
+    // record's (spent since, or never this address's).
+    let (after, gone) : (?Blob, Response) = switch (param(params, "after")) {
+      case null (null, badRequest(""));
+      case (?t) {
+        let bad = badRequest("Invalid after: expected <txid>:<vout>, the last UTXO of the page before");
+        let parts = t.split(#char ':');
+        let ?txid = do ? { Parse.hash(parts.next()!)! } else return bad;
+        let ?vout = do ? { Parse.vout(parts.next()!)! } else return bad;
+        if (parts.next() != null) return bad;
+        let gone = badRequest("after=" # t # " is not an unspent output of this address (spent since the page before?): start over");
+        let ?(f, _) = chain.txIndexOf(txid) else return gone;
+        if (vout > UtxoKey.MAX_VOUT7.toNat()) return gone;
+        (?UtxoSet.keyOf(f, vout), gone);
+      };
+    };
+    let listed = switch (r, after) {
+      case (null, null) [];
+      case (null, ?_) return gone;
+      case (?rec, _) switch (en.state.set.listNewest(rec, after, limit)) {
+        case (?l) l;
+        case null return gone;
+      };
+    };
+    // The block of the last UTXO's height, for the next one: a page's UTXOs
+    // are in (F, vout) order, so neighbors often share a block.
+    var cached : ?Chain.StoredBlock = null;
+    var i = 0;
+    let body = Json.utxos({
+      next = func() : ?Types.Utxo {
+        if (i >= listed.size()) return null;
+        let u = listed[i];
+        i += 1;
+        let (txid, height) = switch (chain.txidAtIndex(u.f)) {
+          case (?x) x;
+          case null return ?{ txid = ""; vout = u.vout; status = #unconfirmed; value = u.amount }; // unreachable while the set can be read
+        };
+        let b = switch cached {
+          case (?b) if (b.height == height) ?b else chain.canonicalAt(height);
+          case null chain.canonicalAt(height);
+        };
+        cached := b;
+        let status : Types.TxStatus = switch b {
+          case (?b) #confirmed { blockHeight = height; blockHash = b.hash; blockTime = HeaderValue.timeOf(b.value) };
+          case null #unconfirmed;
+        };
+        ?{ txid; vout = u.vout; status; value = u.amount };
+      };
+    });
+    json(200, body);
+  };
+
+  // `/api/address/:address[/utxo]` and `/api/scripthash/:hash[/utxo]`
+  // (p: the path after /api).
+  func scriptRoute(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, sha : Sha256.Digest, p : [Text], url : Text) : Response {
+    // Parse errors first, then the set, then the lookup: electrs's order.
+    let byAddress = p[0] == "address";
+    let lookup : { #script : Blob; #scripthash : Blob } = if (byAddress) switch (Parse.address(Address.MAINNET, p[1])) {
+      case (#script s) #script s;
+      case (#otherNetwork) return error(#addressOnInvalidNetwork);
+      case (#invalid) return error(#invalidAddress);
+    } else switch (Parse.scripthash(p[1])) {
+      case (?h) #scripthash h;
+      case null return error(#invalidScripthash);
+    };
+    let en = switch (readySet(chain, raw, set)) {
+      case (#ok en) en;
+      case (#err r) return r;
+    };
+    let r = switch lookup {
+      case (#script s) en.state.set.addressOf(sha, s);
+      case (#scripthash h) en.state.set.recordOfScripthash(sha, h);
+    };
+    if (p.size() == 2) {
+      let key = if (byAddress) #address(p[1]) else #scripthash(p[1]);
+      return json(200, Json.scriptSummary(summaryOf(key, r)));
+    };
+    utxoPage(chain, en, r, url);
+  };
+
+  // `/api/tx/:txid/outspend/:vout` and `/api/tx/:txid/outspends` (p: the
+  // path after /api).
+  func outspendRoute(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, p : [Text]) : Response {
+    let one = p.size() == 4;
+    let txid = switch (Parse.hash(p[1])) {
+      case (?t) t;
+      case null return error(#invalidHex);
+    };
+    let vout = if (one) switch (Parse.vout(p[3])) {
+      case (?v) v;
+      case null return error(#invalidNumber);
+    } else 0;
+    let en = switch (readySet(chain, raw, set)) {
+      case (#ok en) en;
+      case (#err r) return r;
+    };
+    // An unknown txid: electrs answers that its outputs are unspent, and
+    // has no outspends for it.
+    let l = switch (chain.indexedTxLocation(txid)) {
+      case (?l) l;
+      case null return if (one) json(200, Json.outspend(#unspent)) else error(#txNotFound);
+    };
+    if (not isApplied(raw, en, l)) return notApplied(raw, l);
+    let b = switch (chain.canonicalAt(l.height)) {
+      case (?b) b;
+      case null return error(#txNotFound);
+    };
+    let scripts = outputsOf(chain, raw, b, l.position);
+    if (one) {
+      let o = switch scripts {
+        case (?s) {
+          if (vout >= s.size()) return notFound("Transaction output not found");
+          outspendOf(en, l.index, vout, s[vout]);
+        };
+        // Not stored: the set alone (see "The UTXO set" above).
+        case null outspendInSet(en, l.index, vout);
+      };
+      return json(200, Json.outspend(o));
+    };
+    let s = switch scripts {
+      case (?s) s;
+      case null return notFound("Outspends not available: the transaction's bytes aren't stored (the raw buffer holds about the last 100 blocks), so its output count isn't known; /tx/:txid/outspend/:vout answers per output");
+    };
+    if (s.size() > MAX_OUTSPENDS) return notFound("Outspends not available for over " # MAX_OUTSPENDS.toText() # " outputs (this transaction has " # s.size().toText() # "); /tx/:txid/outspend/:vout answers per output");
+    var v = 0;
+    json(
+      200,
+      Json.outspends({
+        next = func() : ?Types.Outspend {
+          if (v >= s.size()) return null;
+          let o = outspendOf(en, l.index, v, s[v]);
+          v += 1;
+          ?o;
+        };
+      }),
+    );
+  };
+
+  // ------------------------------------------------------------------
   // Router.
   // ------------------------------------------------------------------
 
   // `metricsBody` is the prerendered Prometheus exposition (called
   // lazily by main.mo when the route matches `/metrics`). Passing a
   // thunk avoids the cost when serving Esplora routes.
+  //
+  // `set` is the UTXO set with its undo log (null without one), and `sha`
+  // a digest for the address routes' hashing.
   public func handle(
     chain : Chain.State,
     raw : RawBlocks.State,
+    set : ?BlockEngine.Engine,
+    sha : Sha256.Digest,
     metricsBody : () -> Text,
     req : Request,
   ) : Response {
     if (req.method == "OPTIONS") return plain(204, "");
     if (req.method != "GET") return badRequest("method not allowed");
-    // The records must match the header chain (a reorg since the last
-    // upload). In a query what this changes is discarded.
+    // The set-aware sync first: it sets the mark (or a halt) that an update
+    // would store, which the set's routes and the metrics read. Then, while
+    // a block is undone, its record is left out (hideMarked), also after a
+    // switch back to its branch before the undo is done. Then the records
+    // must match the header chain: while a block above the fork point is
+    // still applied, the set-unaware sync rolls the records back to the
+    // fork point, so the routes show the canonical chain's records only.
+    // In a query what this changes is discarded.
+    raw.syncSet(chain, set);
+    raw.hideMarked(set);
     raw.sync(chain);
 
     let segs = splitPath(req.url);
@@ -337,7 +703,7 @@ module {
         case null return badRequest("invalid height");
       };
       if (start > chain.tipHeight()) return notFound("height out of range");
-      return json(200, blocksList(chain, raw, start));
+      return json(200, blocksList(chain, raw, set, start));
     };
 
     // /api/block-height/:height
@@ -375,7 +741,7 @@ module {
         case (?b) b;
         case null return error(#blockNotFound);
       };
-      if (route == "") return json(200, Json.block(blockOf(chain, raw, b)));
+      if (route == "") return json(200, Json.block(blockOf(chain, raw, set, b)));
       if (route == "raw") return switch (raw.blockBytes(b.hash)) {
         case (?bytes_) if (bytes_.size() > MAX_BODY) tooLarge("Raw block", bytes_.size()) else bytes(200, "application/octet-stream", bytes_);
         case null notFound("Raw block not stored (the raw buffer holds about the last 100 blocks)");
@@ -394,6 +760,18 @@ module {
       };
       if (index >= n) return error(#txIndexOutOfRange);
       return plain(200, hashHex(chain.blockTxidsOf(b, index, 1)[0]));
+    };
+
+    // /api/address/:address[/utxo], /api/scripthash/:hash[/utxo]
+    if (p[0] == "address" or p[0] == "scripthash") {
+      if (p.size() == 2 or (p.size() == 3 and p[2] == "utxo")) return scriptRoute(chain, raw, set, sha, p, req.url);
+      if (p.size() >= 3 and p[2] == "txs") return notFound("Address history is not kept (the explorer keeps the unspent outputs only): /" # p[0] # "/:" # p[0] # "/txs is not served");
+      return notFound("not found");
+    };
+
+    // /api/tx/:txid/outspend/:vout, /api/tx/:txid/outspends
+    if (p[0] == "tx" and ((p.size() == 4 and p[2] == "outspend") or (p.size() == 3 and p[2] == "outspends"))) {
+      return outspendRoute(chain, raw, set, p);
     };
 
     // /api/tx/:txid: a coinbase's JSON.

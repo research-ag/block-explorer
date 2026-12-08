@@ -13,6 +13,16 @@
 // its merkleblock-proof against bitcoin-primitives' MerkleBlock (tested
 // there against bitcoind's PartialMerkleTree::ExtractMatches). The JSON writers and
 // the parsing are tested in the esplora package (research-ag/esplora).
+//
+// The UTXO set's routes (step 1f): blocks 100002 and 100003 at heights 0
+// and 1, with a set at 100003 that holds the six UTXOs of
+// 14xb2HATmkBzrHf4CR2hZczEtjYpTh92d2, answer the address, scripthash, UTXO
+// list and outspend routes as Blockstream does, but where the spec differs
+// (no tx_count, no spender, our paging). Synthetic worlds (support/World)
+// check the rest: the fee fields above the snapshot's height only, a fork
+// block, outspends of stored transactions, a block above the newest
+// applied one and a block in progress, and the set's states (loading,
+// halted, in transition).
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
@@ -32,14 +42,22 @@ import Sha256 "mo:sha2/Sha256";
 import Bitcoin "mo:merkle/Bitcoin";
 import MerkleTree "mo:merkle/MerkleTree";
 
+import Json "mo:esplora/Json";
+
+import Address "mo:bitcoin-primitives/Address";
 import Header "mo:bitcoin-primitives/Header";
 import MerkleBlock "mo:bitcoin-primitives/MerkleBlock";
+import BlockEngine "../src/block_explorer/BlockEngine";
 import Chain "../src/block_explorer/Chain";
 import Coinbases "../src/block_explorer/Coinbases";
 import Esplora "../src/block_explorer/Esplora";
 import Headers "../src/block_explorer/Headers";
 import HeaderValue "../src/block_explorer/HeaderValue";
 import RawBlocks "../src/block_explorer/RawBlocks";
+import UndoLog "../src/block_explorer/UndoLog";
+import UtxoSet "../src/block_explorer/UtxoSet";
+import B "support/Blocks";
+import W "support/World";
 
 // --- Harness -------------------------------------------------------------
 
@@ -55,6 +73,8 @@ let NO_RAW = RawBlocks.newState(1_000_000_000);
 func get(c : Chain.State, url : Text) : Esplora.Response = Esplora.handle(
   c,
   NO_RAW,
+  null,
+  SHA,
   func() = "",
   { method = "GET"; url; headers = []; body = "" },
 );
@@ -654,7 +674,483 @@ suite(
         expect(c, "/api/tx/" # unknown, 404, "Transaction not found");
         // Genesis's coinbase, at its real height 0: Blockstream's JSON verbatim.
         expect(c, "/api/tx/" # be(dSha(GENESIS_COINBASE)), 200, GENESIS_TX_JSON);
-        expect(c, "/api/tx/" # unknown # "/outspends", 404, "not found");
+        // The set's routes, without a set (see the UTXO set's suites below).
+        expect(c, "/api/tx/" # unknown # "/outspends", 503, "Unavailable: this canister has no UTXO set");
+      },
+    );
+  },
+);
+
+// --- The UTXO set's routes (step 1f) --------------------------------------
+
+func getSet(c : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, url : Text) : Esplora.Response = Esplora.handle(
+  c,
+  raw,
+  set,
+  SHA,
+  func() = "",
+  { method = "GET"; url; headers = []; body = "" },
+);
+
+func expectSet(c : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, url : Text, status : Nat16, body : Text) {
+  let r = getSet(c, raw, set, url);
+  let t = bodyText(r);
+  if (r.status_code != status or t != body) {
+    Runtime.trap("GET " # url # "\n  got:      " # r.status_code.toText() # " " # t # "\n  expected: " # status.toText() # " " # body);
+  };
+};
+
+func okSet(c : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, url : Text) : Text {
+  let r = getSet(c, raw, set, url);
+  let t = bodyText(r);
+  if (r.status_code != 200) Runtime.trap("GET " # url # " -> " # r.status_code.toText() # " " # t);
+  t;
+};
+
+// The objects of a JSON array of objects, where "},{" only separates
+// items (no nested object ends right before another begins).
+func items(arrayJson : Text) : [Text] {
+  let inner = arrayJson.trimStart(#text "[{").trimEnd(#text "}]");
+  inner.split(#text "},{").map(func(t : Text) : Text = "{" # t # "}").toArray();
+};
+
+func txidsOf(txidsJson : Text) : [Blob] {
+  let inner = txidsJson.trimStart(#char '[').trimEnd(#char ']');
+  inner.split(#char ',').map(func(t : Text) : Blob = internal(t.trim(#char '\"'))).toArray();
+};
+
+// The scripthash of `script`: its plain SHA-256, as hex.
+func shaHex(script : Blob) : Text {
+  let d = Sha256.new(#sha256);
+  d.writeBlob(script);
+  Header.bytesToHex(d.sum());
+};
+
+// `/scripthash/:hash` for a script with `count` UTXOs worth `sum`.
+func shSummary(sh : Text, count : Nat, sum : Nat) : Text = "{\"chain_stats\":{\"funded_txo_count\":" # count.toText() # ",\"funded_txo_sum\":" # sum.toText() # ",\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":null},\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":0},\"scripthash\":\"" # sh # "\"}";
+
+// Block 100003, the child of 100002 (fetched from Blockstream 2026-12-08).
+let B100003_HASH = "000000000002a0a74129007b1481d498d0ff29725e9f403837d517683abac5e1";
+let B100003_HEADER = "01000000aff7e0c7dc29d227480c2aa79521419640a161023b51cdb28a3b0100000000003779fc09d638c4c6da0840c41fa625a90b72b125015fd0273f706d61f3be175faa271b4d4c86041b142dca82";
+let B100003_TXIDS_JSON = "[\"5baccea82a0c35772f2fe7019627f17fe464fcd3ef0189d70dc15fa7aecf426a\",\"9996f5ad442be27bdc8c05ba32c0837185a36626fd8bc1c9cd0a4a2576277ec2\",\"563ea83f9641d37a36f9294d172fdb4fb86c19b0e9cac45e0b27610331138775\",\"12f1af4a30af57c69d0d4c2db3435dad50f3a3b179d4a70a612c51dab61fac58\",\"b643b753deec27b1d15b674b75bbc9751de96ba5996271d3806f65c38d5bef23\",\"971af80218684017722429be08548d1f30a2f1f220abc064380cbca5cabf7623\",\"fe09b2906ad4c63ee8ea3c126f80260b2a87171d13b40047eeb53883c885ac90\",\"b1ec9c44009147f3cee26caba45abec2610c74df9751fad14074119b5314da21\",\"d9a574cca50973c09fb2df1c798e459711bf263e3d0815f7afc6fb2ea006e727\",\"d523483bcf84974e0c9881907996531cf41b7af520740565f5b193319dc4007b\",\"22e7721cdb38772016ddc246fcb37c88cb07b710823467f7f3705443ccbbc78c\",\"7d8eda75a7c7fa2a4ca550a654d8d25b22a7c3dbc4cd5343e13363394c929dd3\"]";
+let B100003_COINBASE = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff07044c86041b0105ffffffff0100f2052a01000000434104354eab02700b9adfae0e1254241a5d50c910c7c43388a91d135049d61608d57b27766ea3e2e00bf33f42e0c866d468d72d70c25a8f458d224a9cfa98f4c61640ac00000000";
+
+// An address whose six UTXOs, all it was ever paid, are in blocks 100002
+// and 100003, and Blockstream's answers for it (fetched 2026-12-08).
+let ADDR_14XB = "14xb2HATmkBzrHf4CR2hZczEtjYpTh92d2";
+let SH_14XB = "989cdbfec177ff64a01148755a8f5fa0c9c21ca23d90dae2f190ff5a79a2be94";
+let ADDR_14XB_BS = "{\"address\":\"14xb2HATmkBzrHf4CR2hZczEtjYpTh92d2\",\"chain_stats\":{\"funded_txo_count\":6,\"funded_txo_sum\":30000000,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":6},\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":0}}";
+let SH_14XB_BS = "{\"chain_stats\":{\"funded_txo_count\":6,\"funded_txo_sum\":30000000,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":6},\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":0},\"scripthash\":\"989cdbfec177ff64a01148755a8f5fa0c9c21ca23d90dae2f190ff5a79a2be94\"}";
+// Electrs's order, which is arbitrary.
+let UTXOS_14XB_BS = "[{\"txid\":\"21d2eb195736af2a40d42107e6abd59c97eb6cffd4a5a7a7709e86590ae61987\",\"vout\":0,\"status\":{\"confirmed\":true,\"block_height\":100002,\"block_hash\":\"0000000000013b8ab2cd513b0261a14096412195a72a0c4827d229dcc7e0f7af\",\"block_time\":1293625051},\"value\":5000000},{\"txid\":\"71b3dbaca67e9f9189dad3617138c19725ab541ef0b49c05a94913e9f28e3f4e\",\"vout\":0,\"status\":{\"confirmed\":true,\"block_height\":100002,\"block_hash\":\"0000000000013b8ab2cd513b0261a14096412195a72a0c4827d229dcc7e0f7af\",\"block_time\":1293625051},\"value\":5000000},{\"txid\":\"74d681e0e03bafa802c8aa084379aa98d9fcd632ddc2ed9782b586ec87451f20\",\"vout\":1,\"status\":{\"confirmed\":true,\"block_height\":100002,\"block_hash\":\"0000000000013b8ab2cd513b0261a14096412195a72a0c4827d229dcc7e0f7af\",\"block_time\":1293625051},\"value\":5000000},{\"txid\":\"b1ec9c44009147f3cee26caba45abec2610c74df9751fad14074119b5314da21\",\"vout\":0,\"status\":{\"confirmed\":true,\"block_height\":100003,\"block_hash\":\"000000000002a0a74129007b1481d498d0ff29725e9f403837d517683abac5e1\",\"block_time\":1293625258},\"value\":5000000},{\"txid\":\"971af80218684017722429be08548d1f30a2f1f220abc064380cbca5cabf7623\",\"vout\":1,\"status\":{\"confirmed\":true,\"block_height\":100003,\"block_hash\":\"000000000002a0a74129007b1481d498d0ff29725e9f403837d517683abac5e1\",\"block_time\":1293625258},\"value\":5000000},{\"txid\":\"563ea83f9641d37a36f9294d172fdb4fb86c19b0e9cac45e0b27610331138775\",\"vout\":0,\"status\":{\"confirmed\":true,\"block_height\":100003,\"block_hash\":\"000000000002a0a74129007b1481d498d0ff29725e9f403837d517683abac5e1\",\"block_time\":1293625258},\"value\":5000000}]";
+// 71b3's outputs: 0 unspent, 1 spent by 74d6 in block 100002.
+let OUTSPENDS_71B3_BS = "[{\"spent\":false},{\"spent\":true,\"txid\":\"74d681e0e03bafa802c8aa084379aa98d9fcd632ddc2ed9782b586ec87451f20\",\"vin\":0,\"status\":{\"confirmed\":true,\"block_height\":100002,\"block_hash\":\"0000000000013b8ab2cd513b0261a14096412195a72a0c4827d229dcc7e0f7af\",\"block_time\":1293625051}}]";
+
+let T_71B3 = "71b3dbaca67e9f9189dad3617138c19725ab541ef0b49c05a94913e9f28e3f4e";
+let T_21D2 = "21d2eb195736af2a40d42107e6abd59c97eb6cffd4a5a7a7709e86590ae61987";
+let T_74D6 = "74d681e0e03bafa802c8aa084379aa98d9fcd632ddc2ed9782b586ec87451f20";
+let T_563E = "563ea83f9641d37a36f9294d172fdb4fb86c19b0e9cac45e0b27610331138775";
+let T_971A = "971af80218684017722429be08548d1f30a2f1f220abc064380cbca5cabf7623";
+let T_B1EC = "b1ec9c44009147f3cee26caba45abec2610c74df9751fad14074119b5314da21";
+let T_EF1D = "ef1d870d24c85b89d92ad50f4631026f585d6a34e972eaf427475e5d60acf3a3"; // 100002's coinbase
+let T_5BAC = "5baccea82a0c35772f2fe7019627f17fe464fcd3ef0189d70dc15fa7aecf426a"; // 100003's coinbase
+let UNKNOWN_TX = "00000000000000000000000000000000000000000000000000000000000000aa";
+
+// Blockstream's answer at the test chain's heights: 100002 at 0, 100003 at 1.
+func atHeights(t : Text) : Text = t.replace(#text "\"block_height\":100002", "\"block_height\":0").replace(#text "\"block_height\":100003", "\"block_height\":1");
+
+// The chain-stats' tx_count: the set keeps no history, so null.
+func noTxCount(t : Text) : Text = t.replace(#text "\"spent_txo_sum\":0,\"tx_count\":6}", "\"spent_txo_sum\":0,\"tx_count\":null}");
+
+type RealSet = { c : Chain.State; raw : RawBlocks.State; en : BlockEngine.Engine };
+
+func fOf(c : Chain.State, txHex : Text) : Nat = switch (c.txIndexOf(internal(txHex))) {
+  case (?(f, _)) f;
+  case null Runtime.trap("no F for " # txHex);
+};
+
+// Blocks 100002 and 100003 at heights 0 and 1, and a set at 100003 (S = 1,
+// no raw blocks: the raw upload starts above it) of 14xb's six UTXOs,
+// added in F order as blocks add them, and of 100003's coinbase output.
+func realSet() : RealSet {
+  let (c, _) = realChain(B100002_HEADER, B100002_TXIDS_JSON, B100002_COINBASE);
+  let h = Header.hexToBlob(B100003_HEADER);
+  pushHeader(c, h);
+  assert be(hashOf(h)) == B100003_HASH;
+  switch (c.pushBody(hashOf(h), txidsOf(B100003_TXIDS_JSON), Header.hexToBlob(B100003_COINBASE))) {
+    case (#ok _) {};
+    case (#err e) Runtime.trap("100003's body: " # e);
+  };
+  let state = BlockEngine.new(UtxoSet.testConfig(12), { root = ""; count = 0; height = 1; hash = hashOf(h) });
+  let en : BlockEngine.Engine = {
+    state;
+    log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 1, hashOf(h));
+  };
+  let script = switch (Address.toScript(Address.MAINNET, ADDR_14XB)) {
+    case (?s) s;
+    case null Runtime.trap("14xb's script");
+  };
+  assert shaHex(script) == SH_14XB;
+  for ((t, vout) in [(T_71B3, 0), (T_21D2, 0), (T_74D6, 1), (T_563E, 0), (T_971A, 1), (T_B1EC, 0)].values()) {
+    ignore state.set.add(SHA, fOf(c, t), vout, 5_000_000, script);
+  };
+  let (amount, cbScript) = switch (BlockEngine.parseIO(Header.hexToBlob(B100003_COINBASE))) {
+    case (?io) io.outputs[0];
+    case null Runtime.trap("100003's coinbase");
+  };
+  ignore state.set.add(SHA, fOf(c, T_5BAC), 0, amount, cbScript);
+  { c; raw = RawBlocks.newState(1); en };
+};
+
+suite(
+  "Esplora: the UTXO set's routes match Blockstream's answers",
+  func() {
+    test(
+      "address and scripthash summaries, UTXO lists and their pages",
+      func() {
+        let s = realSet();
+        func e(url : Text, status : Nat16, body : Text) = expectSet(s.c, s.raw, ?s.en, url, status, body);
+        e("/api/address/" # ADDR_14XB, 200, noTxCount(ADDR_14XB_BS));
+        e("/api/scripthash/" # SH_14XB, 200, noTxCount(SH_14XB_BS));
+        // Upper-case hex finds the same record, and the key is echoed as
+        // given, as by electrs.
+        let upper = SH_14XB.toUpper();
+        e("/api/scripthash/" # upper, 200, noTxCount(SH_14XB_BS).replace(#text SH_14XB, upper));
+        // The lists: Blockstream's objects, newest (largest F) first.
+        let bs = items(UTXOS_14XB_BS);
+        assert bs.size() == 6;
+        func list(idx : [Nat]) : Text = atHeights("[" # idx.map(func(i : Nat) : Text = bs[i]).values().join(",") # "]");
+        let all = [3, 4, 5, 2, 0, 1]; // b1ec, 971a, 563e, 74d6, 21d2, 71b3
+        for (base in ["/api/address/" # ADDR_14XB, "/api/scripthash/" # SH_14XB, "/api/scripthash/" # upper].values()) {
+          let u = base # "/utxo";
+          e(u, 200, list(all));
+          e(u # "?limit=500", 200, list(all));
+          e(u # "?limit=1000000", 200, list(all)); // UTXO_LIMIT at most
+          e(u # "?limit=2", 200, list([3, 4]));
+          e(u # "?limit=2&after=" # T_971A # ":1", 200, list([5, 2]));
+          e(u # "?after=" # T_74D6 # ":1&limit=10", 200, list([0, 1]));
+          e(u # "?after=" # T_21D2 # ":0", 200, list([1]));
+          e(u # "?after=" # T_71B3 # ":0", 200, "[]");
+          e(u # "?limit=0", 200, "[]");
+          e(u # "?limit=x", 400, "Invalid number");
+          e(u # "?limit=-1", 400, "Invalid number");
+          for (bad in [T_71B3, T_71B3 # ":", T_71B3 # ":x", "zz:0", T_71B3 # ":0:0", T_71B3 # ":4294967296"].values()) {
+            e(u # "?after=" # bad, 400, "Invalid after: expected <txid>:<vout>, the last UTXO of the page before");
+          };
+          // Cursors that aren't its UTXOs: spent (71b3:1, by 74d6), another
+          // script's (100003's coinbase), past the set's vouts, an unknown
+          // txid.
+          for (gone in [T_71B3 # ":1", T_5BAC # ":0", T_71B3 # ":4294967295", UNKNOWN_TX # ":0"].values()) {
+            e(u # "?after=" # gone, 400, "after=" # gone # " is not an unspent output of this address (spent since the page before?): start over");
+          };
+        };
+        // Page by page, two at a time: each page's last is the next cursor.
+        var after = "";
+        let got = List.empty<Text>();
+        label pages loop {
+          let body = okSet(s.c, s.raw, ?s.en, "/api/scripthash/" # SH_14XB # "/utxo?limit=2" # after);
+          if (body == "[]") break pages;
+          let page = items(body);
+          for (u in page.values()) got.add(u);
+          // {"txid":"<txid>","vout":<vout>,...: split at the quotes.
+          let parts = page[page.size() - 1].split(#char '\"').toArray();
+          after := "&after=" # parts[3] # ":" # parts[6].trim(#predicate(func(c) = c == ':' or c == ','));
+        };
+        assert "[" # got.values().join(",") # "]" == list(all);
+        // An address without UTXOs: zeros, an empty list.
+        let none = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2";
+        e("/api/address/" # none, 200, "{\"address\":\"" # none # "\",\"chain_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":null},\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":0}}");
+        e("/api/address/" # none # "/utxo", 200, "[]");
+        e("/api/address/" # none # "/utxo?after=" # T_71B3 # ":0", 400, "after=" # T_71B3 # ":0 is not an unspent output of this address (spent since the page before?): start over");
+        // At or below S, no fee fields.
+        assert not okSet(s.c, s.raw, ?s.en, "/api/block/" # B100003_HASH).contains(#text "extras");
+      },
+    );
+
+    test(
+      "outspends: whether spent, not by whom; stored transactions' outputs are known",
+      func() {
+        let s = realSet();
+        func e(url : Text, status : Nat16, body : Text) = expectSet(s.c, s.raw, ?s.en, url, status, body);
+        let os = items(OUTSPENDS_71B3_BS);
+        e("/api/tx/" # T_71B3 # "/outspend/0", 200, os[0]);
+        assert os[1].startsWith(#text "{\"spent\":true,");
+        e("/api/tx/" # T_71B3 # "/outspend/1", 200, "{\"spent\":true}");
+        // 71b3's bytes aren't stored (block 100002 is below the raw
+        // upload): an output not in the set is spent as far as the set
+        // knows, whether it exists or not (electrs: unspent), and the
+        // outputs aren't counted.
+        e("/api/tx/" # T_71B3 # "/outspend/2", 200, "{\"spent\":true}");
+        e("/api/tx/" # T_71B3 # "/outspend/4294967295", 200, "{\"spent\":true}");
+        e("/api/tx/" # T_71B3 # "/outspends", 404, "Outspends not available: the transaction's bytes aren't stored (the raw buffer holds about the last 100 blocks), so its output count isn't known; /tx/:txid/outspend/:vout answers per output");
+        // The coinbases are stored: 100003's output unspent, 100002's spent
+        // (in block 142,621, Blockstream says; not in this set).
+        e("/api/tx/" # T_5BAC # "/outspends", 200, "[{\"spent\":false}]");
+        e("/api/tx/" # T_5BAC # "/outspend/0", 200, "{\"spent\":false}");
+        e("/api/tx/" # T_5BAC # "/outspend/1", 404, "Transaction output not found");
+        e("/api/tx/" # T_EF1D # "/outspends", 200, "[{\"spent\":true}]");
+        // An unknown txid: unspent, and no outspends, as electrs.
+        e("/api/tx/" # UNKNOWN_TX # "/outspend/0", 200, "{\"spent\":false}");
+        e("/api/tx/" # UNKNOWN_TX # "/outspends", 404, "Transaction not found");
+      },
+    );
+
+    test(
+      "malformed input is electrs's 400 with or without a set; without one, 503",
+      func() {
+        let s = realSet();
+        for (set in [?s.en, null].values()) {
+          func e(url : Text, status : Nat16, body : Text) = expectSet(s.c, s.raw, set, url, status, body);
+          for (route in ["", "/utxo"].values()) {
+            for (a in ["14xb2HATmkBzrHf4CR2hZczEtjYpTh92d3", "xyz", "bc1qxyz"].values()) {
+              e("/api/address/" # a # route, 400, "base58 error");
+            };
+            for (a in ["mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"].values()) {
+              e("/api/address/" # a # route, 400, "Address on invalid network");
+            };
+            for (h in [SH_14XB.trimEnd(#char '4'), "zz" # SH_14XB.trimStart(#text "98"), SH_14XB # "00"].values()) {
+              e("/api/scripthash/" # h # route, 400, "Invalid scripthash");
+            };
+          };
+          for (route in ["/outspend/x", "/outspend/-1", "/outspend/4294967296"].values()) {
+            e("/api/tx/" # T_71B3 # route, 400, "Invalid number");
+          };
+          e("/api/tx/abc/outspend/0", 400, "Invalid hex string");
+          e("/api/tx/abc/outspends", 400, "Invalid hex string");
+          e("/api/address/" # ADDR_14XB # "/txs", 404, "Address history is not kept (the explorer keeps the unspent outputs only): /address/:address/txs is not served");
+          e("/api/scripthash/" # SH_14XB # "/txs/chain", 404, "Address history is not kept (the explorer keeps the unspent outputs only): /scripthash/:scripthash/txs is not served");
+        };
+        let none = "Unavailable: this canister has no UTXO set";
+        for (url in ["/api/address/" # ADDR_14XB, "/api/address/" # ADDR_14XB # "/utxo", "/api/scripthash/" # SH_14XB, "/api/scripthash/" # SH_14XB # "/utxo", "/api/tx/" # T_71B3 # "/outspend/0", "/api/tx/" # T_5BAC # "/outspends", "/api/tx/" # UNKNOWN_TX # "/outspend/0"].values()) {
+          expectSet(s.c, s.raw, null, url, 503, none);
+        };
+        expectSet(s.c, s.raw, null, "/api/blocks/tip/height", 200, "1");
+      },
+    );
+  },
+);
+
+// --- The same routes on synthetic chains (support/World) -------------------
+
+func wexpect(w : W.World, url : Text, status : Nat16, body : Text) = expectSet(w.chain, w.raw, ?w.eng(), url, status, body);
+
+func wok(w : W.World, url : Text) : Text = okSet(w.chain, w.raw, ?w.eng(), url);
+
+// The scripthash summary of `script`: `count` UTXOs worth `sum`.
+func balance(w : W.World, script : Blob, count : Nat, sum : Nat) {
+  let sh = shaHex(script);
+  wexpect(w, "/api/scripthash/" # sh, 200, shSummary(sh, count, sum));
+};
+
+func p2wpkh(seed : Nat) : Blob = W.p2wpkh(seed);
+
+func p2wsh(seed : Nat) : Blob = B.join(["\00\20", B.fill(32, seed)]);
+
+suite(
+  "Esplora: the UTXO set's routes on synthetic chains",
+  func() {
+    test(
+      "fee fields above the snapshot's height only; a fork block has no record",
+      func() {
+        let w = W.World(12, 0);
+        ignore w.fund(p2wpkh(1));
+        let b2 = w.fund(p2wpkh(2));
+        let c1 = w.take(0);
+        let c2 = w.take(0);
+        let t1 = w.pay([c1], [(c1.amount - 1_000 : Nat, p2wpkh(3))], null, 0);
+        let t2 = w.pay([c2], [(c2.amount - 5_000 : Nat, p2wpkh(4))], null, 1);
+        let b3 = w.blockOf([t1, t2], p2wpkh(5), false);
+        ignore w.upload(b3, 10, 1_000);
+        w.notHalted();
+        w.expectFees(b3, func(i) = if (i == 1) 1_000 else 5_000);
+        // mempool.space's fields, from the record (the rates' format is the
+        // esplora package's, tested there).
+        let r = w.record(3);
+        let extras = ",\"extras\":{\"totalFees\":6000,\"medianFee\":" # Json.feeRate(r.feeRates[3]) # ",\"feeRange\":[" # r.feeRates.map(Json.feeRate).values().join(",") # "]}";
+        assert wok(w, "/api/block/" # be(b3.hash)).contains(#text extras);
+        assert wok(w, "/api/blocks/3").contains(#text extras);
+        assert wok(w, "/api/blocks").contains(#text extras);
+        // A block of its coinbase alone: no fees.
+        assert wok(w, "/api/block/" # be(b2.hash)).contains(#text ",\"extras\":{\"totalFees\":0,");
+        // A sibling of block 3 with its body: a fork block has no record
+        // (the record at 3 is block 3's), so no size, weight or fee fields.
+        let f3 = B.mkBlock(SHA, b2.hash, 3, [(1, p2wpkh(77))], [], false);
+        B.add(SHA, w.chain, f3);
+        let fork = wok(w, "/api/block/" # be(f3.hash));
+        assert fork.contains(#text "\"tx_count\":1,");
+        assert not fork.contains(#text "\"size\"") and not fork.contains(#text "\"weight\"") and not fork.contains(#text "extras");
+        expect(w.chain, "/api/block/" # be(f3.hash) # "/status", 200, "{\"in_best_chain\":false,\"height\":3,\"next_best\":null}");
+        assert wok(w, "/api/block/" # be(b3.hash)).contains(#text extras);
+        // The same chain with the snapshot at block 3 (S = 3): the records
+        // at or below S get no fee fields; size and weight stay.
+        w.seat(BlockEngine.new(UtxoSet.testConfig(12), { root = ""; count = 0; height = 3; hash = b3.hash }), 3, b3.hash);
+        for (b in [b2, b3].values()) {
+          let j = wok(w, "/api/block/" # be(b.hash));
+          assert j.contains(#text "\"size\":") and j.contains(#text "\"weight\":") and not j.contains(#text "extras");
+        };
+      },
+    );
+
+    test(
+      "outspends of stored transactions: an unspendable output, a spent one, a vout past the last",
+      func() {
+        let w = W.World(12, 0);
+        let b1 = w.fund(p2wpkh(1));
+        let c = w.take(0);
+        let opReturn : Blob = "\6a\04\de\ad\be\ef";
+        let t = w.pay([c], [(1_000_000, p2wpkh(2)), (0, opReturn), (c.amount - 1_010_000 : Nat, p2wpkh(3))], null, 0);
+        let b2 = w.blockOf([t], p2wpkh(4), false);
+        ignore w.upload(b2, 10, 1_000);
+        w.notHalted();
+        let tx = "/api/tx/" # be(t.0.txid);
+        wexpect(w, tx # "/outspends", 200, "[{\"spent\":false},{\"spent\":false},{\"spent\":false}]");
+        wexpect(w, tx # "/outspend/1", 200, "{\"spent\":false}");
+        wexpect(w, tx # "/outspend/3", 404, "Transaction output not found");
+        wexpect(w, tx # "/outspend/4294967295", 404, "Transaction output not found");
+        // Block 1's coinbase, spent by t.
+        wexpect(w, "/api/tx/" # be(b1.txs[0].txid) # "/outspends", 200, "[{\"spent\":true}]");
+        // Output 0 spent in block 3.
+        let spent = w.takeWhere(func(x) = x.txid == t.0.txid and x.vout == 0, 1);
+        let t3 = w.pay(spent, [(spent[0].amount - 500 : Nat, p2wpkh(5))], null, 1);
+        let b3 = w.blockOf([t3], p2wpkh(4), false);
+        ignore w.upload(b3, 10, 1_000);
+        w.notHalted();
+        wexpect(w, tx # "/outspends", 200, "[{\"spent\":true},{\"spent\":false},{\"spent\":false}]");
+        wexpect(w, tx # "/outspend/0", 200, "{\"spent\":true}");
+        wexpect(w, "/api/tx/" # be(b2.txs[0].txid) # "/outspends", 200, "[{\"spent\":false}]");
+        // Block 2's and block 3's coinbases pay p2wpkh(4): newest first.
+        balance(w, p2wpkh(4), 2, BlockEngine.subsidy(2) + 10_000 + BlockEngine.subsidy(3) + 500);
+        balance(w, p2wpkh(2), 0, 0);
+        let list = wok(w, "/api/scripthash/" # shaHex(p2wpkh(4)) # "/utxo");
+        let first = "[{\"txid\":\"" # be(b3.txs[0].txid) # "\",\"vout\":0,\"status\":{\"confirmed\":true,\"block_height\":3,\"block_hash\":\"" # be(b3.hash) # "\"";
+        assert list.startsWith(#text first) and list.contains(#text ("},{\"txid\":\"" # be(b2.txs[0].txid) # "\""));
+      },
+    );
+
+    test(
+      "a block above the newest applied one, then in progress: 503 for what the set hasn't applied",
+      func() {
+        let w = W.World(12, 0);
+        for (_ in Nat.range(0, 3)) ignore w.fund(p2wpkh(1));
+        let coins = w.takeWhere(func(_) = true, 3);
+        let ts = Array.tabulate<W.Paid>(3, func(i) = w.pay([coins[i]], [(coins[i].amount - 1_000 : Nat, p2wpkh(11 + i))], null, i));
+        let b4 = w.blockOf(ts, p2wpkh(2), false);
+        // Block 4 is in the chain (header and txids), not uploaded.
+        let later = "Unavailable: the UTXO set hasn't applied this transaction yet (block 4; the newest applied block is 3)";
+        for (t in ts.values()) {
+          wexpect(w, "/api/tx/" # be(t.0.txid) # "/outspend/0", 503, later);
+          wexpect(w, "/api/tx/" # be(t.0.txid) # "/outspends", 503, later);
+        };
+        wexpect(w, "/api/tx/" # be(b4.txs[0].txid) # "/outspends", 503, later);
+        // What it spends is still unspent; what it pays isn't there yet.
+        for (i in Nat.range(0, 3)) {
+          wexpect(w, "/api/tx/" # be(coins[i].txid) # "/outspend/0", 200, "{\"spent\":false}");
+          balance(w, p2wpkh(11 + i), 0, 0);
+        };
+        balance(w, p2wpkh(1), 3, 3 * BlockEngine.subsidy(1));
+        // Block 4 in progress: its transactions in one chunk, the call
+        // paused after the coinbase and ts[0], in ts[1].
+        let entries = b4.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
+        ignore B.get(B.pushBoth(SHA, w.raw, w.chain, w.eng(), b4.hash, 0, entries, B.steps(4)));
+        switch (BlockEngine.status(w.eng()).in_progress) {
+          case (?p) if (p.applied != 2) Runtime.trap("applied " # p.applied.toText() # ", expected 2");
+          case null Runtime.trap("nothing in progress");
+        };
+        // Before the cursor: answered. From it on: 503.
+        wexpect(w, "/api/tx/" # be(b4.txs[0].txid) # "/outspends", 200, "[{\"spent\":false}]");
+        wexpect(w, "/api/tx/" # be(ts[0].0.txid) # "/outspends", 200, "[{\"spent\":false}]");
+        for (i in [1, 2].values()) {
+          wexpect(w, "/api/tx/" # be(ts[i].0.txid) # "/outspend/0", 503, later);
+          wexpect(w, "/api/tx/" # be(ts[i].0.txid) # "/outspends", 503, later);
+        };
+        // The scripts see the block's prefix.
+        wexpect(w, "/api/tx/" # be(coins[0].txid) # "/outspend/0", 200, "{\"spent\":true}");
+        wexpect(w, "/api/tx/" # be(coins[2].txid) # "/outspend/0", 200, "{\"spent\":false}");
+        balance(w, p2wpkh(11), 1, coins[0].amount - 1_000);
+        balance(w, p2wpkh(13), 0, 0);
+        // The rest of the block: all of it answered.
+        ignore B.drain(SHA, w.raw, w.chain, w.eng(), 1_000);
+        w.notHalted();
+        for (i in Nat.range(0, 3)) {
+          wexpect(w, "/api/tx/" # be(ts[i].0.txid) # "/outspends", 200, "[{\"spent\":false}]");
+          wexpect(w, "/api/tx/" # be(coins[i].txid) # "/outspend/0", 200, "{\"spent\":true}");
+          balance(w, p2wpkh(11 + i), 1, coins[i].amount - 1_000);
+        };
+        balance(w, p2wpkh(1), 0, 0);
+      },
+    );
+
+    test(
+      "the set's states: loading, halted, in transition; the other routes keep working",
+      func() {
+        let sh = shaHex(p2wpkh(1));
+        // Loading the snapshot.
+        let l = W.World(12, 3);
+        wexpect(l, "/api/scripthash/" # sh, 503, "Unavailable: the UTXO set is loading its snapshot (0 of 3 chunks loaded)");
+        wexpect(l, "/api/blocks/tip/height", 200, "0");
+        // Halted by the engine (a failed check, a reorg below the window).
+        let h = W.World(12, 0);
+        let h1 = h.fund(p2wpkh(1));
+        h.engine.halt("a test's halt");
+        for (url in ["/api/scripthash/" # sh, "/api/scripthash/" # sh # "/utxo", "/api/tx/" # be(h1.txs[0].txid) # "/outspends"].values()) {
+          wexpect(h, url, 503, "Unavailable: the UTXO set halted: a test's halt");
+        };
+        wexpect(h, "/api/blocks/tip/height", 200, "1");
+        // Halted by the raw upload (a reorg below its start height).
+        let r = W.World(12, 0);
+        ignore r.fund(p2wpkh(1));
+        r.raw.halted := true;
+        wexpect(r, "/api/scripthash/" # sh, 503, "Unavailable: the UTXO set halted: a reorg went below the raw upload's start height");
+        // In transition: a longer branch displaces the newest applied block.
+        let w = W.World(12, 0);
+        let a1 = w.fund(p2wpkh(1));
+        let a2 = w.fund(p2wpkh(2));
+        balance(w, p2wpkh(2), 1, BlockEngine.subsidy(2));
+        var prev = a1.hash;
+        for (i in Nat.range(0, 2)) {
+          let b = B.mkBlock(SHA, prev, 2 + i, [(1, p2wpkh(900))], [], false);
+          B.add(SHA, w.chain, b);
+          prev := b.hash;
+        };
+        let undone = "Unavailable: the UTXO set is in transition after a reorg (block " # be(a2.hash) # " is being undone)";
+        for (url in ["/api/scripthash/" # sh, "/api/scripthash/" # shaHex(p2wpkh(2)) # "/utxo", "/api/tx/" # be(a1.txs[0].txid) # "/outspend/0"].values()) {
+          wexpect(w, url, 503, undone);
+        };
+        wexpect(w, "/api/blocks/tip/height", 200, "3");
+        // A2 is a fork block now: no record. A1 keeps its own.
+        let j2 = wok(w, "/api/block/" # be(a2.hash));
+        assert not j2.contains(#text "\"size\"") and not j2.contains(#text "extras");
+        assert wok(w, "/api/block/" # be(a1.hash)).contains(#text "\"extras\":");
+      },
+    );
+
+    test(
+      "scripthashes whose keys collide (1-byte keys): each finds its own record, in either map",
+      func() {
+        let w = W.World(1, 0);
+        let scripts = Array.tabulate<Blob>(40, func(i) = if (i % 2 == 0) p2wpkh(100 + i) else p2wsh(100 + i));
+        // Collisions in both maps: a key is the scripthash's first byte.
+        for (parity in [0, 1].values()) {
+          let seen = VarArray.repeat<Bool>(false, 256);
+          var collided = false;
+          for (i in scripts.keys()) if (i % 2 == parity) {
+            let k = Header.hexToBlob(shaHex(scripts[i]))[0].toNat();
+            if (seen[k]) collided := true;
+            seen[k] := true;
+          };
+          assert collided;
+        };
+        let blocks = scripts.map(func(s : Blob) : B.Blk = w.fund(s));
+        for (i in scripts.keys()) {
+          let (s, b) = (scripts[i], blocks[i]);
+          balance(w, s, 1, BlockEngine.subsidy(b.height));
+          let list = wok(w, "/api/scripthash/" # shaHex(s) # "/utxo");
+          assert list.startsWith(#text ("[{\"txid\":\"" # be(b.txs[0].txid) # "\",\"vout\":0,\"status\":{\"confirmed\":true,\"block_height\":" # b.height.toText() # ",\"block_hash\":\"" # be(b.hash) # "\""));
+          assert list.endsWith(#text (",\"value\":" # BlockEngine.subsidy(b.height).toText() # "}]"));
+        };
+        balance(w, p2wpkh(99), 0, 0);
+        balance(w, p2wsh(99), 0, 0);
+        w.checkInvariants();
       },
     );
   },
