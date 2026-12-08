@@ -1,5 +1,5 @@
 // @testmode wasi
-// Tests for the typed query's parts (Query.mo; main.mo's `query`) on
+// Tests for the typed query's parts (Query.mo; main.mo's `get`) on
 // synthetic worlds (support/World), against what each world knows and
 // against the Esplora routes, which read the same state:
 //   - a window's transactions: every field from the bytes, each input's
@@ -56,7 +56,7 @@ func p2wsh(seed : Nat) : Blob = B.join(["\00\20", B.fill(32, seed)]);
 func p2pkh(seed : Nat) : Blob = B.join(["\76\a9\14", B.fill(20, seed), "\88\ac"]);
 func p2tr(seed : Nat) : Blob = B.join(["\51\20", B.fill(32, seed)]);
 
-// The reads of one query on world `w`, as main.mo's `query` makes them
+// The reads of one query on world `w`, as main.mo's `get` makes them
 // (the records synced first), with `budget`.
 func readsWith(w : W.World, budget : Query.Budget) : Query.Reads {
   w.raw.syncSet(w.chain, ?w.eng());

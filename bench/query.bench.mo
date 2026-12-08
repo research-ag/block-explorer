@@ -1,4 +1,4 @@
-// What the typed query's parts (Query.mo; main.mo's `query`) cost, with
+// What the typed query's parts (Query.mo; main.mo's `get`) cost, with
 // their Candid encoding (`to_candid`), beside the JSON routes that read
 // the same (Esplora.handle), on a synthetic world (test/support/World):
 //   - a transaction of 14,000 outputs to 7,000 scripts, two each (P2WPKH,

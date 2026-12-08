@@ -121,7 +121,7 @@ Update calls:
 
 Query calls:
 
-- `query(req : QueryRequest)` — the typed query: one call for all a view
+- `get(req : QueryRequest)` — the typed query: one call for all a view
   needs. The request's optional fields name the parts (the header chain,
   the uploads and the set's status, blocks with their fees, a block and
   a page of its transactions, transactions by txid with their prevouts

@@ -1,4 +1,4 @@
-// The typed query (main.mo's `query`): Stage 1's data as Candid records,
+// The typed query (main.mo's `get`): Stage 1's data as Candid records,
 // for the frontend, beside the Esplora JSON routes (Esplora.mo), which
 // stay the public API. One query call answers everything a view needs:
 // its request names the parts the caller wants, each a field (null: not

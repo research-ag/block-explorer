@@ -2592,13 +2592,12 @@ applied after this step's upgrade, so it is complete 100 blocks later.
     a body (its txids), so a real block can be applied on it.
 
 **After Stage 1: the typed query (2026-12-08).** One Candid query
-method, `query` (`query_` in Motoko, where `query` is a keyword), gives
-the frontend Stage 1's data without the JSON. Its argument is a record
-of optional fields, one per part, and the reply holds the parts asked
-for, the others null. So a view is one call: one round trip, and its
-parts come from one state, where separate queries can be answered by
-replicas at different heights. The Esplora routes stay the public API;
-`get_view` and the other queries stay as they are.
+method, `get`, gives the frontend Stage 1's data without the JSON. Its
+argument is a record of optional fields, one per part, and the reply
+holds the parts asked for, the others null. So a view is one call: one
+round trip, and its parts come from one state, where separate queries
+can be answered by replicas at different heights. The Esplora routes
+stay the public API; `get_view` and the other queries stay as they are.
 - **The parts** (`main.mo`'s `QueryRequest` and `QueryResponse`, read by
   `Query.mo`):
 
@@ -2671,7 +2670,10 @@ replicas at different heights. The Esplora routes stay the public API;
   100 blocks 10M.
 - **The upgrade:** no stable variable added or changed; `moc
   --stable-compatible` passes against `deployed/`. The Candid interface
-  gains `query`.
+  gains `get`.
+- **Why not `query`:** it's a Motoko keyword, and moc 2.2.5 exports a
+  method `query_` under that name while the Candid it writes says
+  `query`, so a client following the `.did` finds no such method.
 - **Tests** (`test/Query.test.mo`, 11):
   - every transaction of a block of 31, spending P2WPKH, P2WSH, P2PKH and
     P2TR outputs, against the world's coins and the set (fields,

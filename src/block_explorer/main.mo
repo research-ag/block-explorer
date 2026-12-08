@@ -1032,7 +1032,7 @@ actor BlockExplorer {
       #push_headers : () -> (headers : [Blob]);
       #push_raw : () -> (block_hash_internal : Blob, pos : Nat, entries : [RawBlocks.Entry]);
       #push_wtxids : () -> (block_hash_internal : Blob, start : RawBlocks.WtxidStart, wtxids : [Blob], proof : [Blob]);
-      #query_ : () -> (req : QueryRequest);
+      #get : () -> (req : QueryRequest);
       #rehash : () -> (start : Nat, n : Nat);
       #reorg_log : () -> (offset : Nat, limit : Nat);
       #status : () -> ();
@@ -1265,8 +1265,9 @@ actor BlockExplorer {
   // The typed query (Query.mo): one call for everything a view needs, read
   // from one state. The request names the parts the caller wants, each a
   // field (null: not wanted); the reply holds those parts, the others null.
-  // Candid exports `query_` as `query` (an identifier with a trailing
-  // underscore loses it in Candid; `query` itself is a Motoko keyword).
+  // Named `get`, not `query`: `query` is a Motoko keyword, and moc 2.2.5
+  // exports a method `query_` as `query_` while its Candid says `query`,
+  // so a client following the .did would find no such method.
   //
   //   chain     the tip and the header chain: get_view's tip, block count
   //             and forks, and txid_status;
@@ -1336,7 +1337,7 @@ actor BlockExplorer {
     script : ?{ #ok : Query.ScriptUtxos; #err : Query.Error };
   };
 
-  public query func query_(req : QueryRequest) : async QueryResponse {
+  public query func get(req : QueryRequest) : async QueryResponse {
     syncForRecords();
     let en = live();
     let budget = Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = Prim.performanceCounter(0));
