@@ -101,8 +101,9 @@
 //   - UTXO lists, our own paging (electrs has none and refuses over 500):
 //     newest first, `limit` of them (UTXO_LIMIT, the default and the
 //     most), and with `after=<txid>:<vout>`, the last of the page before,
-//     from the one after it. A cursor that isn't one of the address's
-//     UTXOs (spent since) is a 400: start over.
+//     from the one after it (the colon may come as `%3A`: the query's
+//     names and values are percent-decoded). A cursor that isn't one of
+//     the address's UTXOs (spent since) is a 400: start over.
 //   - Outspends say whether an output is unspent, not who spent it: a
 //     spent output is `{"spent":true}` without txid, vin and status. Where
 //     the transaction's bytes are stored (the raw buffer's blocks, and
@@ -455,7 +456,8 @@ module {
     if (AddressType.classify(script) == #unspendable) #unspent else outspendInSet(en, f, vout);
   };
 
-  // The `name=value` pairs of a URL's query string (after '?'), in order.
+  // The `name=value` pairs of a URL's query string (after '?'), in order,
+  // each name and value percent-decoded.
   func queryParams(url : Text) : [(Text, Text)] {
     let parts = url.split(#char '?');
     ignore parts.next();
@@ -465,11 +467,41 @@ module {
       if (pair.size() > 0) {
         let kv = pair.split(#char '=');
         let k = switch (kv.next()) { case (?k) k; case null "" };
-        let v = switch (kv.next()) { case (?v) v; case null "" };
-        out.add((k, v));
+        let v = Text.join(kv, "=");
+        out.add((unescape(k), unescape(v)));
       };
     };
     out.toArray();
+  };
+
+  func hexValue(b : Nat8) : ?Nat8 {
+    if (b >= 0x30 and b <= 0x39) ?(b - 0x30) else if (b >= 0x61 and b <= 0x66) ?(b - 0x57) else if (b >= 0x41 and b <= 0x46) ?(b - 0x37) else null;
+  };
+
+  // A query name or value as sent percent-encoded, decoded: `%3A` is ':'
+  // (URLSearchParams encodes the cursor's colon so), and '+' a space, as
+  // forms encode it. A malformed escape stays as it is, and so does the
+  // whole text if the decoded bytes aren't UTF-8: the parameter's own
+  // parsing then refuses it.
+  func unescape(t : Text) : Text {
+    if (not t.contains(#char '%') and not t.contains(#char '+')) return t;
+    let bytes = t.encodeUtf8().toArray();
+    let out = List.empty<Nat8>();
+    var i = 0;
+    while (i < bytes.size()) {
+      let b = bytes[i];
+      i += 1;
+      if (b == 0x2b) out.add(0x20 : Nat8) else if (b == 0x25 and i + 1 < bytes.size()) {
+        switch (hexValue(bytes[i]), hexValue(bytes[i + 1])) {
+          case (?h, ?l) { out.add(h * 16 + l); i += 2 };
+          case _ out.add(b);
+        };
+      } else out.add(b);
+    };
+    switch (out.toArray().toBlob().decodeUtf8()) {
+      case (?d) d;
+      case null t;
+    };
   };
 
   func param(params : [(Text, Text)], name : Text) : ?Text {

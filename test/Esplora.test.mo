@@ -828,13 +828,17 @@ suite(
           e(u # "?limit=1000000", 200, list(all)); // UTXO_LIMIT at most
           e(u # "?limit=2", 200, list([3, 4]));
           e(u # "?limit=2&after=" # T_971A # ":1", 200, list([5, 2]));
+          // Percent-encoded, as URLSearchParams sends the colon.
+          e(u # "?limit=2&after=" # T_971A # "%3A1", 200, list([5, 2]));
+          e(u # "?limit=2&after=" # T_971A # "%3a1", 200, list([5, 2]));
+          e(u # "?%6cimit=%32", 200, list([3, 4]));
           e(u # "?after=" # T_74D6 # ":1&limit=10", 200, list([0, 1]));
           e(u # "?after=" # T_21D2 # ":0", 200, list([1]));
           e(u # "?after=" # T_71B3 # ":0", 200, "[]");
           e(u # "?limit=0", 200, "[]");
           e(u # "?limit=x", 400, "Invalid number");
           e(u # "?limit=-1", 400, "Invalid number");
-          for (bad in [T_71B3, T_71B3 # ":", T_71B3 # ":x", "zz:0", T_71B3 # ":0:0", T_71B3 # ":4294967296"].values()) {
+          for (bad in [T_71B3, T_71B3 # ":", T_71B3 # ":x", "zz:0", T_71B3 # ":0:0", T_71B3 # ":4294967296", T_71B3 # "%3", T_71B3 # "%zz0", T_71B3 # "%FF0"].values()) {
             e(u # "?after=" # bad, 400, "Invalid after: expected <txid>:<vout>, the last UTXO of the page before");
           };
           // Cursors that aren't its UTXOs: spent (71b3:1, by 74d6), another

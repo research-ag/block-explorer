@@ -2312,6 +2312,9 @@ failed check now undoes its block and flags it (`#invalidBlock`).
   list's items carry their transaction's status: the txid trie gives
   txid and height, the canonical block at that height its hash and time
   (cached for the next item, often of the same block).
+  - **The query string** is percent-decoded, name and value, so a
+    cursor whose colon comes as `%3A` (as URLSearchParams sends it)
+    works.
   - **Paging errors:** a malformed `limit` is 400 `Invalid number`; a
     malformed `after` 400 `Invalid after: expected <txid>:<vout>, …`; a
     cursor that isn't one of the record's UTXOs (spent since, another
