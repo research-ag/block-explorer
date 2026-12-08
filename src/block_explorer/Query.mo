@@ -529,8 +529,10 @@ module {
   // A page of canonical block `b`'s transactions from `start`: `max` of
   // them (at most PAGE_LIMIT), fewer where the budget ends (`next`), at
   // least one. Errors as `/block/:hash/txs`: a block whose txids aren't
-  // indexed, a fork block; a start past the last.
+  // indexed, a fork block; a start past the last. A `max` of 0 is
+  // #invalid: its page would hold nothing, and its `next` be its start.
   public func page(r : Reads, b : Chain.StoredBlock, start : Nat, max : Nat) : { #ok : TxPage; #err : Error } {
+    if (max == 0) return #err(#invalid("max is 0: a page holds at least one transaction"));
     let ?n = r.chain.txCountOf(b) else return #err(#not_found("Block transactions not indexed"));
     if (not Chain.isOnCanonical(b)) return #err(#not_found("Block transactions are served for the best chain's blocks only"));
     if (start >= n) return #err(#invalid("start index out of range: the block has " # n.toText() # (if (n == 1) " transaction" else " transactions")));

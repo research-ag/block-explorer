@@ -2607,7 +2607,7 @@ stay the public API; `get_view` and the other queries stay as they are.
   | `sync : ?()` | the uploads and the set | `status`, what the uploads wait for (`expected_next`'s answer), the cycle balance, `spent_index_from` (the deletion index's coverage: the lowest height whose transactions have prevouts), `rates_from` (the lowest whose fee fields are served) |
   | `uploaders : ?Nat` | the top uploaders | `uploader_leaderboard(top)` |
   | `blocks : ?{ from; count }` | canonical blocks from a height (null: the tip) down | each one's height, hash, time, tx count, size, weight and fees (the total and Core's seven rates, in milli-sat/vB); at most 100 |
-  | `block : ?{ id; txs }` | one block: `#tip`, `#height` or `#hash` | its `BlockInfo`, its siblings, its summary and median time; with `txs`, a page of its transactions from `start`, `max` of them (at most 1,000) |
+  | `block : ?{ id; txs }` | one block: `#tip`, `#height` or `#hash` | its `BlockInfo`, its siblings, its summary and median time; with `txs`, a page of its transactions from `start`, `max` of them (1 to 1,000; 0 is `#invalid`) |
   | `txs : ?[Blob]` | transactions by txid | each with where it is and what can be read of it; at most 100 txids, each of 32 bytes (else the part is `#invalid`) |
   | `script : ?{ script; after; max }` | a script's UTXOs | its unspent count and balance, and a page of its UTXOs newest first (at most 1,000), with the cursor for the next |
 

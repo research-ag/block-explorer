@@ -218,9 +218,11 @@ suite(
           let one = Query.tx(reads(w), b.txs[i].txid);
           assert all.at(i) == one;
         };
-        // The whole block in one page; a start past the last; not indexed.
+        // The whole block in one page; a start past the last; a page of
+        // none, whose `next` would be its start.
         assert pageOf(Query.page(reads(w), sb, 0, 1_000)).txs.size() == 31;
         assert Query.page(reads(w), sb, 31, 10) == #err(#invalid("start index out of range: the block has 31 transactions"));
+        assert Query.page(reads(w), sb, 0, 0) == #err(#invalid("max is 0: a page holds at least one transaction"));
       },
     );
 
