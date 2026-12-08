@@ -6,20 +6,68 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `ba3fa43` (`claude/typed-query`, PR #54's head at the deploy: main at `fa4e2b9` plus the typed query `get` and the `Headers.lookup` fix). #54 was squash-merged as `ce9c7fb` with one commit more, **not deployed**: `b9686ec`, a page of `max` 0 is `#invalid` |
-| date | 2026-12-08, 15:55 UTC |
-| canister upgraded | block_explorer (stopped 15:55:05, upgraded 15:55:06–15:55:11, started 15:55:12); header_fetcher unchanged |
-| frontend | assets of `1d3f706` (`claude/frontend-typed-query`, PR #55's head, **not yet merged**) synced 17:40:50–17:40:56 UTC (`icp sync frontend -e ic`), asset state hash `de6e6276…0097`; before them, `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
-| module hash | `0x95dd62a77509ce98828436f1194238c2e9a303b972c0e702a9e98e5f6f94d449` |
+| commit | `e08a1dc` (`main`, squash of PR #57, on `ce9c7fb`, the squash of #54): the typed query `get`, the `Headers.lookup` fix, a page of `max` 0 `#invalid`, and the raw buffer's 404 texts |
+| date | 2026-12-08, 17:46 UTC |
+| canister upgraded | block_explorer (stopped 17:45:49, upgraded 17:45:50–17:45:55, started 17:45:56); header_fetcher unchanged |
+| frontend | assets of `b231247` (`claude/frontend-typed-query`, PR #55's head, **not yet merged**) synced 17:58:35–17:58:41 UTC (`icp sync frontend -e ic`), asset state hash `5683e4b8…4aed`; before them, `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
+| module hash | `0xa2a480b88a1bd3169ca3297aaa2cfa8997bcc9e8e835ec99ebb3f0c49a6bd258` |
 | moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@7ba0e46`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
-| snapshot before the upgrade | none taken: the stable layout is unchanged, so the back-out is an upgrade back to module `0x253ade24…3e42` (`e66dd27`). The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
+| snapshot before the upgrade | none taken: the stable layout is unchanged, so the back-out is an upgrade back to module `0x95dd62a7…d449` (`ba3fa43`), or `0x253ade24…3e42` (`e66dd27`). The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
 
-> Stable layout **unchanged** from the previous deploy (`e66dd27`, module
-> hash `0x253ade24…3e42`): `block_explorer.most` is identical, and no
+> Stable layout **unchanged** from the previous deploy (`ba3fa43`, module
+> hash `0x95dd62a7…d449`): `block_explorer.most` is identical, and no
+> migration ran. Since `ba3fa43`, two changes:
+> - A page of `max` 0 is `#invalid` (`b9686ec`, #54's last commit). It
+>   used to answer no transactions, with `next` at its own start.
+> - The raw buffer's 404 texts (#57). They now say "the raw buffer keeps
+>   the newest 512 MiB of blocks: about 280 at 1.9 MB a block, fewer
+>   after a reorg", not "about the last 100 blocks".
+>
+> CI passed on `e08a1dc` (main), including `--stable-compatible` against
+> this directory, and so did the 173 tests run locally before the
+> upgrade.
+>
+> - **Esplora answers:** of the 158 (the same set as earlier deploys),
+>   152 were byte for byte the same before and after the upgrade. The
+>   other 6 are `/tx/:txid/hex` 404s for transactions whose bytes aren't
+>   stored. Only their text changed, to the one above; every status code
+>   is the same.
+> - **`status().set`** was unchanged across the upgrade: floor 979,275,
+>   a window of 35 blocks, no halt, nothing undoing, newest 979,310.
+>   Memory: 162.5 GB.
+> - **`get` on mainnet:**
+>   - A page of `max` 0 answers `#invalid` ("max is 0: a page holds at
+>     least one transaction").
+>   - The blocks from the tip have the same fees as before the upgrade
+>     (979,310: 896,850 sat).
+> - **The uploaders** were left running. The raw uploader's calls were
+>   refused (IC0508) only from 17:45:52 to 17:45:56. Both uploads are
+>   caught up, waiting for block 979,311 to be mined.
+> - **The frontend** (`1d3f706`) was checked at `bitcoin.ic0.info` after
+>   the upgrade, with no console errors:
+>   - the home page's recent blocks;
+>   - the tip block and its page of transactions;
+>   - the sync panel.
+> - **At 17:58 UTC the frontend moved to `b231247`** (#55 with
+>   CodeRabbit's ten further findings fixed, and the sync panel without
+>   the snapshot's fields). Its four files match `b231247`'s byte for
+>   byte, at the canister's URL and at `bitcoin.ic0.info`; the module is
+>   unchanged. Checked at `bitcoin.ic0.info`, with no console errors:
+>   - the home page at the tip, 979,312, with its fees and transactions;
+>   - the sync panel: the set's provenance line and long scripts, and no
+>     snapshot fields;
+>   - the genesis address's first and second pages;
+>   - the fork block at 962,722, whose txids list.
+>
+>   The back-out is a sync of `1d3f706`'s `frontend/`.
+>
+> Before that, `ba3fa43` (15:55 UTC, module `0x95dd62a7…d449`, no
+> snapshot) left the stable layout **unchanged** from `e66dd27` (module
+> hash `0x253ade24…3e42`): `block_explorer.most` was identical, and no
 > migration ran. #54 adds the typed query `get` (`Query.mo`; the Candid
 > interface gains it, nothing else changes) and fixes `Headers.lookup`,
 > which trapped on a 32-byte hash whose bytes 28 to 31 (internal order)
