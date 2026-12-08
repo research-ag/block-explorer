@@ -685,6 +685,58 @@ suite(
     );
 
     test(
+      "two uploaders racing on every piece: the second copy, and a late one, are refused",
+      func() {
+        let (c, g) = newChain();
+        let raw = RawBlocks.newState(0);
+        let big = segwit(84, 3 * P + 100_000);
+        let L = big.full.size();
+        assert L > 3 * P and L <= 4 * P; // four pieces: two middle ones
+        let b1 = mkBlock(g, 1, [legacy(85), big, legacy(86)]);
+        let b2 = mkBlock(b1.hash, 2, [legacy(87)]);
+        add(c, b1);
+        add(c, b2);
+        uploadWtxids(raw, c, b1, 4);
+        uploadWtxids(raw, c, b2, 4);
+        let tailChunk : [RawBlocks.Entry] = [
+          #whole(b1.txs[0]),
+          #whole(b1.txs[1]),
+          #tail { bytes = slice(big.full, 3 * P, L - 3 * P : Nat); midstate = midstate(big.full, 3 * P); length = L },
+        ];
+        func middle(k : Nat) : [RawBlocks.Entry] = [#middle { bytes = slice(big.full, k * P, P); midstate = midstate(big.full, k * P) }];
+        let headChunk : [RawBlocks.Entry] = [#head(slice(big.full, 0, P)), #whole(b1.txs[3])];
+
+        // The tail: the second copy is refused.
+        ignore get(pushBoth(raw, c, b1.hash, 0, tailChunk));
+        ignore rejectBoth(raw, c, b1.hash, 0, tailChunk);
+        expectRaw(raw, c, b1.hash, 2, ?2);
+        // Each middle piece: the second copy, and the chunk before it
+        // from an uploader one step behind.
+        ignore get(pushBoth(raw, c, b1.hash, 2, middle(2)));
+        ignore rejectBoth(raw, c, b1.hash, 2, middle(2));
+        ignore rejectBoth(raw, c, b1.hash, 0, tailChunk);
+        expectRaw(raw, c, b1.hash, 2, ?1);
+        ignore get(pushBoth(raw, c, b1.hash, 2, middle(1)));
+        ignore rejectBoth(raw, c, b1.hash, 2, middle(1));
+        ignore rejectBoth(raw, c, b1.hash, 2, middle(2));
+        expectRaw(raw, c, b1.hash, 2, ?0);
+        // The head, which completes the block: the second copy, and the
+        // last middle piece late, are refused, and the next block is
+        // untouched.
+        let h = get(pushBoth(raw, c, b1.hash, 2, headChunk));
+        assert h.complete;
+        ignore rejectBoth(raw, c, b1.hash, 2, headChunk);
+        ignore rejectBoth(raw, c, b1.hash, 2, middle(1));
+        expectRaw(raw, c, b2.hash, 0, null);
+        assert raw.txBytes(b1.hash, 2) == ?big.full;
+        assert raw.blockBytes(b1.hash) == ?serialized(b1);
+        ignore checkRecord(raw, 1, b1, 0, 0);
+        uploadRaw(raw, c, b2, 2);
+        assert newest(raw, c) == ?(b2.hash, 2);
+      },
+    );
+
+    test(
       "tails shorter than the locktime: the piece before gives the rest",
       func() {
         let (c, g) = newChain();
