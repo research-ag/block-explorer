@@ -20,10 +20,24 @@
 // 16-byte entries, K (12 bytes) then the record's offset in its block's
 // log (31 bits, big-endian) with the map in the top bit (set for the map
 // of other addresses). Sorted bytewise, that is by (K, map, offset), when
-// the block completes. The block in progress keeps its entries unsorted,
-// one Blob each; a query that reads them sorts a copy (Reader), at most
-// about 24,000 of them (a block's inputs). About 3,700 entries a block,
-// 59 KB; 100 blocks, 6 MB.
+// the block completes. The block in progress keeps its entries in an
+// ordered map instead (a deviation from the spec's sorted run per call,
+// merged at the end): the block's end walks the map once, linear, rather
+// than sort or merge; a query reads the map as it is. About 3,700 entries
+// a block, 59 KB; 100 blocks, 6 MB; at most about 24,000 in a block (its
+// inputs). Beside them a filter of the block's keys (below), 32 KiB a
+// block, 3.3 MB in all, so that a search passes most blocks without a
+// binary search.
+//
+// Costs, measured with mops bench (moc 2.2.5, -O3): an entry about 16,000
+// instructions as it is added (the map's insert, the filter's two bits),
+// next to an input's 1.4M; `seal` 20M at 3,700 entries and 122M at
+// 24,000 (it runs in BlockEngine.finishBlock, in the ~200M the apply
+// budget leaves a call, with the fee percentiles' sort: at most about
+// 125M together, as a block's weight bounds its inputs and transactions
+// together). A query's search for a key that no block of a full window
+// deleted: 39K (100 filters, a binary search for one in about 1,300); in
+// the block in progress, the map, about 20K.
 //
 // Which blocks are indexed: those whose log opened after the index was
 // created (`open`, with the log, in BlockEngine.beginBlock). At step 1g's
@@ -35,7 +49,7 @@
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
-import List "mo:core/List";
+import Map "mo:core/Map";
 import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
 import Nat8 "mo:core/Nat8";
@@ -58,7 +72,9 @@ module {
     hash : Blob;
     height : Nat;
     var sorted : Blob; // once complete: the entries, sorted
-    pending : List.List<Blob>; // while in progress: each entry, unsorted
+    var filter : Blob; // once complete: the filter of their keys
+    pending : Map.Map<Blob, ()>; // while in progress: the entries, ordered
+    var bits : [var Nat8]; // while in progress: the filter
     var complete : Bool;
   };
 
@@ -101,18 +117,72 @@ module {
     if (key.size() != KEY_BYTES) Runtime.trap("DeletionIndex: a key of " # key.size().toText() # " bytes");
     if (offset > OFFSET_MASK.toNat()) Runtime.trap("DeletionIndex: an offset past 2^31");
     let tail : Nat32 = offset.toNat32() | (if other OTHER else 0 : Nat32);
-    Array.tabulate<Nat8>(
-      ENTRY_BYTES,
-      func(i) = if (i < KEY_BYTES) key[i] else ((tail >> (8 * (15 - i : Nat)).toNat32()) & 0xff).toNat().toNat8(),
-    ).toBlob();
+    let buf = VarArray.repeat<Nat8>(0, ENTRY_BYTES);
+    var i = 0;
+    while (i < KEY_BYTES) { buf[i] := key[i]; i += 1 };
+    while (i < ENTRY_BYTES) {
+      buf[i] := ((tail >> (8 * (ENTRY_BYTES - 1 - i : Nat)).toNat32()) & 0xff).toNat().toNat8();
+      i += 1;
+    };
+    buf.toBlob();
   };
 
-  // Entries sorted and packed into one Blob.
-  func pack(entries : [Blob]) : Blob {
-    let sorted = entries.sort(Blob.compare);
-    let buf = VarArray.repeat<Nat8>(0, sorted.size() * ENTRY_BYTES);
+  // ---------------------------------------------------------------------
+  // The filter: a block's keys in a Bloom filter of 2^18 bits (32 KiB), two
+  // bits a key, set as each entry is added. A key the block has no entry
+  // for passes it one time in 1,300 at 3,700 entries, one in 36 at 24,000,
+  // and only then is searched for: a query passes most blocks for the price
+  // of two byte reads. The bits come from a hash of the key's 12 bytes,
+  // not the bytes themselves, as short keys (a test's) are zero-padded.
+  // ---------------------------------------------------------------------
+
+  let FILTER_BYTES : Nat = 32_768;
+  let FILTER_MASK : Nat32 = 0x3_ffff; // its bits, less one
+
+  // A key's two bits: their bytes and masks.
+  public type Probe = { i1 : Nat; m1 : Nat8; i2 : Nat; m2 : Nat8 };
+
+  // MurmurHash3's finalizer: every bit of `h` reaches every bit.
+  func fmix(h0 : Nat32) : Nat32 {
+    var h = h0;
+    h ^= h >> 16;
+    h *%= 0x85eb_ca6b;
+    h ^= h >> 13;
+    h *%= 0xc2b2_ae35;
+    h ^ (h >> 16);
+  };
+
+  // The bits of `key` (its first 12 bytes): FNV-1a of its bytes, mixed two
+  // ways.
+  public func probeOf(key : Blob) : Probe {
+    var h : Nat32 = 0x811c_9dc5;
+    var i = 0;
+    while (i < KEY_BYTES) {
+      h := (h ^ key[i].toNat().toNat32()) *% 0x0100_0193;
+      i += 1;
+    };
+    let b1 = fmix(h) & FILTER_MASK;
+    let b2 = fmix(h ^ 0x9e37_79b9) & FILTER_MASK;
+    {
+      i1 = (b1 >> 3).toNat();
+      m1 = (1 : Nat8) << (b1 & 7).toNat().toNat8();
+      i2 = (b2 >> 3).toNat();
+      m2 = (1 : Nat8) << (b2 & 7).toNat().toNat8();
+    };
+  };
+
+  // Whether a complete block whose filter is `filter` may have an entry
+  // with the key of `p`: false means it has none.
+  func maybe(filter : Blob, p : Probe) : Bool = filter[p.i1] & p.m1 != 0 and filter[p.i2] & p.m2 != 0;
+
+  // The same for the block in progress.
+  func maybeIn(bits : [var Nat8], p : Probe) : Bool = bits[p.i1] & p.m1 != 0 and bits[p.i2] & p.m2 != 0;
+
+  // The entries of an ordered map packed into one Blob, in order.
+  func pack(entries : Map.Map<Blob, ()>) : Blob {
+    let buf = VarArray.repeat<Nat8>(0, entries.size() * ENTRY_BYTES);
     var j = 0;
-    for (e in sorted.values()) {
+    for (e in entries.keys()) {
       var i = 0;
       while (i < ENTRY_BYTES) { buf[j] := e[i]; j += 1; i += 1 };
     };
@@ -131,7 +201,9 @@ module {
       hash;
       height;
       var sorted = "";
-      pending = List.empty<Blob>();
+      var filter = "";
+      pending = Map.empty<Blob, ()>();
+      var bits = VarArray.repeat<Nat8>(0, FILTER_BYTES);
       var complete = false;
     };
   };
@@ -143,19 +215,22 @@ module {
     switch (blockAt(self, hash, height)) {
       case (?b) {
         if (b.complete) Runtime.trap("DeletionIndex: an entry for a complete block");
-        b.pending.add(entry(key, other, offset));
+        b.pending.add(Blob.compare, entry(key, other, offset), ());
+        let p = probeOf(key);
+        b.bits[p.i1] := b.bits[p.i1] | p.m1;
+        b.bits[p.i2] := b.bits[p.i2] | p.m2;
       };
       case null {};
     };
   };
 
-  // The block is applied whole: its entries are sorted into one Blob.
-  // About 2 Blob comparisons per entry per halving, under 50M
-  // instructions for a block's most, about 24,000.
+  // The block is applied whole: its entries, in order, into one Blob.
   public func seal(self : State, hash : Blob, height : Nat) {
     switch (blockAt(self, hash, height)) {
       case (?b) {
-        b.sorted := pack(b.pending.toArray());
+        b.sorted := pack(b.pending);
+        b.filter := b.bits.toBlob();
+        b.bits := [var];
         b.pending.clear();
         b.complete := true;
       };
@@ -228,17 +303,9 @@ module {
     #equal;
   };
 
-  // The first entry of sorted `buf` at or after `probe`, if it has `key`
-  // and map `other`: its offset.
-  func firstFrom(buf : Blob, probe : Blob, key : Blob, other : Bool) : ?Nat {
-    var lo = 0;
-    var hi = buf.size() / ENTRY_BYTES;
-    while (lo < hi) {
-      let mid = (lo + hi) / 2;
-      if (compareAt(buf, mid, probe) == #less) lo := mid + 1 else hi := mid;
-    };
-    if (lo == buf.size() / ENTRY_BYTES) return null;
-    let at = lo * ENTRY_BYTES;
+  // The offset of the entry at `at` in `buf`, if it has `key` and map
+  // `other`.
+  func offsetIf(buf : Blob, at : Nat, key : Blob, other : Bool) : ?Nat {
     var j = 0;
     while (j < KEY_BYTES) {
       if (buf[at + j] != key[j]) return null;
@@ -249,26 +316,52 @@ module {
     ?(tail & OFFSET_MASK).toNat();
   };
 
+  // The first entry of sorted `buf` at or after `probe`, if it has `key`
+  // and map `other`: its offset.
+  func firstFrom(buf : Blob, probe : Blob, key : Blob, other : Bool) : ?Nat {
+    var lo = 0;
+    var hi = buf.size() / ENTRY_BYTES;
+    while (lo < hi) {
+      let mid = (lo + hi) / 2;
+      if (compareAt(buf, mid, probe) == #less) lo := mid + 1 else hi := mid;
+    };
+    if (lo == buf.size() / ENTRY_BYTES) return null;
+    offsetIf(buf, lo * ENTRY_BYTES, key, other);
+  };
+
+  // The same in the ordered map of a block in progress.
+  func firstIn(entries : Map.Map<Blob, ()>, probe : Blob, key : Blob, other : Bool) : ?Nat {
+    switch (entries.entriesFrom(Blob.compare, probe).next()) {
+      case (?(e, _)) offsetIf(e, 0, key, other);
+      case null null;
+    };
+  };
+
   // A reader for one query (Reader).
   public func reader(self : State, log : UndoLog.State) : Reader = Reader(self, log);
 
-  // A query's reader of the index and the log. It sorts a copy of the
-  // block in progress's entries the first time it needs them.
+  // A query's reader of the index and the log.
   public class Reader(self : State, log : UndoLog.State) {
 
-    var inProgress : ?(Blob, Nat, Blob) = null; // hash, height, its entries sorted
+    // The window's blocks as the index has them, from the floor up, found
+    // once a query.
+    var window : ?[?Block] = null;
 
-    // The sorted entries of indexed log `l`.
-    func entriesOf(l : UndoLog.BlockLog) : ?Blob {
-      let ?b = blockAt(self, l.hash, l.height) else return null;
-      if (b.complete) return ?b.sorted;
-      switch inProgress {
-        case (?(h, height, sorted)) if (h == l.hash and height == l.height) return ?sorted;
-        case null {};
+    func blocks() : [?Block] {
+      switch window {
+        case (?w) w;
+        case null {
+          let w = Array.tabulate<?Block>(
+            log.count,
+            func(i) = switch (log.at(log.floor + 1 + i)) {
+              case (?l) blockAt(self, l.hash, l.height);
+              case null null;
+            },
+          );
+          window := ?w;
+          w;
+        };
       };
-      let sorted = pack(b.pending.toArray());
-      inProgress := ?(l.hash, l.height, sorted);
-      ?sorted;
     };
 
     // The first Address deleted record of `key` in map `other` after
@@ -277,17 +370,22 @@ module {
     // its log. Null if there is none, or a log on the way isn't indexed
     // (the caller checks `coveredFrom` first).
     public func firstAfter(height : Nat, after : Nat, key : Blob, other : Bool) : ?(Nat, Nat) {
-      let first = entry(key, other, after + 1);
-      let later = entry(key, other, 0);
-      var h = height;
-      while (h <= log.floor + log.count) {
-        let ?l = log.at(h) else return null;
-        let ?buf = entriesOf(l) else return null;
-        switch (firstFrom(buf, if (h == height) first else later, key, other)) {
-          case (?offset) return ?(h, offset);
+      if (height <= log.floor) return null;
+      let w = blocks();
+      let p = probeOf(key);
+      var i = height - log.floor - 1 : Nat;
+      while (i < w.size()) {
+        let ?b = w[i] else return null;
+        let found = if (b.complete) {
+          if (maybe(b.filter, p)) firstFrom(b.sorted, entry(key, other, if (i == height - log.floor - 1) after + 1 else 0), key, other) else null;
+        } else {
+          if (maybeIn(b.bits, p)) firstIn(b.pending, entry(key, other, if (i == height - log.floor - 1) after + 1 else 0), key, other) else null;
+        };
+        switch found {
+          case (?offset) return ?(log.floor + 1 + i, offset);
           case null {};
         };
-        h += 1;
+        i += 1;
       };
       null;
     };

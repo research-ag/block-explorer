@@ -12,11 +12,14 @@
 // "Address deleted K" after it within the window (DeletionIndex), or else
 // the live record at K.
 //
-// Reads, per input: one or two log records, a binary search in each
-// indexed block from the transaction's up to the newest, and either a
-// log record or one lookup in an address map, plus a long script from the
-// allocator. The caller checks that the set can be read, that the
-// transaction is applied, and that its block and every later one are
+// Reads, per input: its Removed record and the record after it, which is
+// the Address deleted record when the input emptied its address (most do:
+// no search then); else a search of the index from the transaction's
+// block up to the newest, which most blocks' filters answer without a
+// binary search, and either a log record or one lookup in an address map;
+// plus a long script from the allocator. The caller checks that the set
+// can be read, that the transaction is applied, and that its block and
+// every later one are
 // indexed (DeletionIndex.coveredFrom).
 
 import List "mo:core/List";
@@ -33,6 +36,18 @@ import UtxoSet "UtxoSet";
 module {
 
   public type Spent = { amount : Nat; script : Blob };
+
+  // The Address deleted record at `at`, before `end`, if it deleted the
+  // record at `key` in map `other`: the input whose Removed record is just
+  // before it emptied its address, and this is the first deletion of the
+  // key after it, found without the index.
+  func deletedNext(log : UndoLog.State, at : Nat64, end : Nat64, key : Blob, other : Bool) : ?{ typ : Nat8; payload : Blob } {
+    if (at >= end or log.peek(at).0 != UndoLog.DELETED) return null;
+    switch (log.read(at).0) {
+      case (#deleted d) if (d.key == key and d.other == other) ?{ typ = d.typ; payload = d.payload } else null;
+      case _ null;
+    };
+  };
 
   // The outputs transaction `pos` (not the coinbase) of block log `l`
   // spent, one per input in input order; `outpoints` are the inputs'
@@ -58,17 +73,20 @@ module {
         };
         let i = out.size();
         if (UtxoSet.outpointOf(x.key) != outpoints[i]) return #err(where_ # ", input " # i.toText() # ": the Removed record is another output's");
-        let script = switch (reader.firstAfter(l.height, (at - l.start).toNat(), x.address, x.other)) {
-          case (?(h, offset)) {
-            let ?dl = log.at(h) else return #err(where_ # ", input " # i.toText() # ": no log at " # h.toText());
-            switch (log.read(dl.start + offset.toNat64()).0) {
-              case (#deleted d) set.scriptOfPayload(d.typ, d.payload);
-              case _ return #err(where_ # ", input " # i.toText() # ": the index points at a record that isn't Address deleted");
+        let script = switch (deletedNext(log, at + n.toNat64(), end, x.address, x.other)) {
+          case (?d) set.scriptOfPayload(d.typ, d.payload);
+          case null switch (reader.firstAfter(l.height, (at - l.start).toNat(), x.address, x.other)) {
+            case (?(h, offset)) {
+              let ?dl = log.at(h) else return #err(where_ # ", input " # i.toText() # ": no log at " # h.toText());
+              switch (log.read(dl.start + offset.toNat64()).0) {
+                case (#deleted d) set.scriptOfPayload(d.typ, d.payload);
+                case _ return #err(where_ # ", input " # i.toText() # ": the index points at a record that isn't Address deleted");
+              };
             };
-          };
-          case null switch (set.recordAt(x.other, x.address)) {
-            case (?r) set.scriptOf(r);
-            case null return #err(where_ # ", input " # i.toText() # ": its address record is gone and no deletion is logged");
+            case null switch (set.recordAt(x.other, x.address)) {
+              case (?r) set.scriptOf(r);
+              case null return #err(where_ # ", input " # i.toText() # ": its address record is gone and no deletion is logged");
+            };
           };
         };
         out.add({ amount = x.amount; script });

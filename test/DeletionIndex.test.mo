@@ -11,6 +11,7 @@ import Array "mo:core/Array";
 import Nat "mo:core/Nat";
 import Nat8 "mo:core/Nat8";
 import Runtime "mo:core/Runtime";
+import VarArray "mo:core/VarArray";
 
 import DeletionIndex "../src/block_explorer/DeletionIndex";
 import UndoLog "../src/block_explorer/UndoLog";
@@ -161,6 +162,58 @@ suite(
         // A newest log that isn't indexed: nothing is covered.
         ignore begin(log, idx, 0, false);
         assert idx.coveredFrom(log) == null;
+      },
+    );
+
+    test(
+      "against a model: random keys, both maps, repeated keys, sealed and in progress",
+      func() {
+        // Keys from a small pool (repeats, and keys that share their first
+        // bytes), offsets in random order: every lookup is the model's
+        // smallest offset after the position, in the block or a later one.
+        var x = 12345;
+        func rand(n : Nat) : Nat { x := (x * 1103515245 + 12345) % 2147483648; x % n };
+        let pool = Array.tabulate<Blob>(300, func(i) = Array.tabulate<Nat8>(12, func(j) = if (j < 2) (i % 7).toNat8() else if (j == 11) (i / 7).toNat8() else if (j == 5) (i % 3).toNat8() else 0).toBlob());
+        let log = newLog(10);
+        let idx = DeletionIndex.forLog(log);
+        // The model: (height, key index, other, offset).
+        let model = VarArray.repeat<(Nat, Nat, Bool, Nat)>((0, 0, false, 0), 4 * 2_000);
+        var m = 0;
+        for (block in Nat.range(0, 4)) {
+          let bk = begin(log, idx, 0, true);
+          // Distinct offsets in a random order.
+          let offsets = VarArray.tabulate<Nat>(2_000, func(i) = i * 37 + 1 + (if (i % 5 == 0) 0x1_0000 * (i % 4) else 0));
+          var i = offsets.size();
+          while (i > 1) { let j = rand(i); i -= 1; let t = offsets[i]; offsets[i] := offsets[j]; offsets[j] := t };
+          for (o in offsets.values()) {
+            let k = rand(pool.size());
+            let other = rand(2) == 1;
+            idx.add(bk.0, bk.1, pool[k], other, o);
+            model[m] := (bk.1, k, other, o);
+            m += 1;
+          };
+          // The last block stays in progress.
+          if (block < 3) finish(log, idx, bk);
+        };
+        let r = idx.reader(log);
+        for (q in Nat.range(0, 600)) {
+          let height = 1 + rand(4);
+          let after = rand(80_000);
+          let k = rand(pool.size());
+          let other = rand(2) == 1;
+          var want : ?(Nat, Nat) = null;
+          for (e in model.values()) {
+            let (h, ek, eo, off) = e;
+            if (ek == k and eo == other and (h > height or (h == height and off > after))) {
+              switch want {
+                case (?(wh, wo)) if (h < wh or (h == wh and off < wo)) want := ?(h, off);
+                case null want := ?(h, off);
+              };
+            };
+          };
+          found(r.firstAfter(height, after, pool[k], other), want, "query " # q.toText());
+        };
+        assert idx.size(log) == { blocks = 4; entries = 8_000 };
       },
     );
 
