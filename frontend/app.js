@@ -914,7 +914,6 @@ function renderSync(s, tip, txidHeight) {
       ["Start height", fmtNat(st.start_height), el("span", { class: "muted" }, " (raw blocks are uploaded from the next height on)")],
       ["Newest stored", ...(newest ? [heightLink(newest.height), " ", blockLink(newest.hash)] : ["—"])],
       ["Raw buffer", `transactions of the last ${plural(st.buffered_blocks, "block")} (ring position ${fmtNat(st.ring_position)})`],
-      ["Per-block records", fmtNat(st.records)],
       rawProgress && [
         "Uploading",
         "block ",
