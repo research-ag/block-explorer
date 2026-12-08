@@ -1058,7 +1058,9 @@ let currentHash = null; // internal byte order
 
 // `push`: the URL the block's view gets is a new history entry (the view
 // that asked isn't a block's URL, e.g. Jump to tip). `home`: the block is
-// home's tip, paged there; home stays, with its URL.
+// home's tip, paged there. Home stays, with its URL, while the block is
+// still in the best chain: its recent blocks are the block's ancestors, so
+// they are too. One a reorg made a fork block since gets its own view.
 async function loadBlock(id, txStart = 0, push = false, home = false) {
   const current = startNav();
   setStatus($("search-status"), "Loading…");
@@ -1071,12 +1073,12 @@ async function loadBlock(id, txStart = 0, push = false, home = false) {
     return false;
   }
   renderBlock(d, txStart);
-  if (home) {
+  if (home && d.info.is_canonical) {
     show("home");
     setUrl("");
   } else {
     show("block");
-    setUrl(d.info.is_canonical ? `#h=${d.info.height}` : `#hash=${d.info.hash_be_hex}`, push);
+    setUrl(d.info.is_canonical ? `#h=${d.info.height}` : `#hash=${d.info.hash_be_hex}`, push || home);
   }
   setStatus($("search-status"), "");
   loadForkPage();
