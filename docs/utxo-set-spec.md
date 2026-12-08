@@ -2558,6 +2558,18 @@ applied after this step's upgrade, so it is complete 100 blocks later.
     bitcoin-primitives' `Base58.encode` against Core's byte-at-a-time
     algorithm at every length to 64, and `decode` against Core's
     digit-at-a-time one at every length to 90.
+  - **The codec on a sample** (2026-12-08, `scripts/codec-sample/run.sh`,
+    not in CI: it fetches from blockstream.info, and the data stays
+    outside the repository). Each transaction parsed (`Tx.parse`) and
+    written as `/tx/:txid` (`Json.tx`, with Blockstream's prevouts and
+    status) against Blockstream's JSON: 1,604 transactions of 26 blocks
+    from 100,000 to 978,403, per block its first page, one from the
+    middle and the pages with unusual scripts (bare multisig, 33-byte
+    P2PK, anchors). Every output type electrs names, 348 P2SH and 220
+    witness-script inner scripts, 26 coinbases, JSON up to 785 KB: all
+    equal, byte for byte. A planted one-byte change is caught. Malformed
+    scripts (a push past the end) appear in none of these blocks; they
+    are rust-bitcoin's own asm test cases in bitcoin-primitives.
   - A test hook, `Chain.pushRootBodyForTest`, gives the test chain's root
     a body (its txids), so a real block can be applied on it.
 
