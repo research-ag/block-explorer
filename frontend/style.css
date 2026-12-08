@@ -17,29 +17,9 @@ body {
     -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
   color: var(--fg);
-  padding: 2rem;
-  max-width: 1100px;
+  padding: 0 2rem 2rem;
+  max-width: 1200px;
   margin-inline: auto;
-}
-
-header h1 {
-  margin: 0 0 1rem;
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.tip-row {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 1rem;
-  margin-bottom: 2rem;
-}
-
-.tip-row > div {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 0.75rem 1rem;
 }
 
 .label {
@@ -168,28 +148,8 @@ code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-#bi-canonical.ok {
-  color: #3fb950;
-}
-#bi-canonical.warn {
-  color: #d29922;
-}
-
 .block-table tbody tr.selected {
   background: rgba(247, 147, 26, 0.12);
-}
-
-.tip-refresh {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 0.4rem;
-  background: transparent !important;
-  border: none !important;
-  padding: 0.75rem 0 !important;
-}
-.tip-refresh .status {
-  margin-top: 0;
 }
 
 /* Clickable rows / hash cells. */
@@ -362,6 +322,215 @@ button.secondary {
   max-width: 60ch;
 }
 
-#sync-details > summary #sync-summary {
-  margin-left: 0.5rem;
+
+/* The header: brand, the two pages, search. */
+header.top {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  flex-wrap: wrap;
+  padding: 1rem 0 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+header.top .brand {
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 1.25rem;
+  text-decoration: none;
+}
+header.top nav {
+  display: flex;
+  gap: 1rem;
+}
+header.top nav a {
+  color: var(--muted);
+  text-decoration: none;
+  padding: 0.25rem 0;
+  border-bottom: 2px solid transparent;
+}
+header.top nav a:hover {
+  color: var(--fg);
+}
+header.top nav a.active {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+}
+header.top .search {
+  display: flex;
+  gap: 0.5rem;
+  flex: 1;
+  min-width: 300px;
+}
+
+.tip-line {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin: 0.6rem 0 1rem;
+  font-size: 0.9rem;
+}
+.tip-line .status {
+  margin-top: 0;
+}
+.spacer {
+  flex: 1;
+}
+button.small {
+  padding: 0.2rem 0.6rem;
+  font-size: 0.85rem;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+}
+.card-head h2 {
+  margin: 0;
+}
+.badge {
+  font-size: 0.8rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+}
+.badge:empty {
+  display: none;
+}
+.hashline {
+  color: var(--muted);
+  margin-bottom: 0.75rem;
+}
+
+/* The common facts, as tiles; the rest under "Details". */
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.75rem;
+}
+.tile {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.6rem 0.8rem;
+  min-width: 0;
+}
+.tile .value {
+  display: block;
+  font-size: 1.05rem;
+  overflow-wrap: anywhere;
+}
+.tile .value .muted {
+  font-size: 0.8rem;
+}
+.tile .value .sub {
+  display: block;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.tile[title],
+.tile .value[title],
+td[title] {
+  cursor: help;
+}
+details.more {
+  margin-top: 0.75rem;
+}
+details.more > summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+details.more > summary:hover {
+  color: var(--fg);
+}
+details.more .block-table {
+  margin-top: 0.5rem;
+}
+
+/* Near the tip: a bar per block, filled stage by stage. */
+.legend {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.legend .key {
+  display: inline-block;
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 2px;
+  margin: 0 0.25rem 0 0.6rem;
+  vertical-align: -1px;
+}
+.key.txids,
+.seg.txids .fill {
+  background: #388bfd;
+}
+.key.wtxids,
+.seg.wtxids .fill {
+  background: #a371f7;
+}
+.key.raw,
+.seg.raw .fill {
+  background: #3fb950;
+}
+.strip {
+  display: grid;
+  grid-template-columns: max-content minmax(160px, 1fr) max-content max-content;
+  gap: 0.35rem 0.9rem;
+  align-items: center;
+}
+.strip .height {
+  font-variant-numeric: tabular-nums;
+}
+.strip .what {
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+.strip .age {
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.bar {
+  display: flex;
+  gap: 3px;
+  height: 0.9rem;
+  cursor: pointer;
+}
+.seg {
+  flex: 1;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.seg .fill {
+  height: 100%;
+  width: 0;
+  transition: width 0.6s ease;
+}
+/* A share known only from below: the txids so far of a block whose count
+   isn't known yet. */
+.seg .fill.partial {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.25) 0 4px,
+    transparent 4px 8px
+  );
+  background-size: 11.3px 11.3px;
+  animation: stripes 1s linear infinite;
+}
+@keyframes stripes {
+  to {
+    background-position: 11.3px 0;
+  }
+}
+.seg.skip .fill {
+  opacity: 0.45;
+}
+.strip .done {
+  color: var(--muted);
 }

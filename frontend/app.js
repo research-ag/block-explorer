@@ -13,6 +13,7 @@
 import { Actor, HttpAgent } from "https://esm.sh/@dfinity/agent@2.4.1";
 import { Principal } from "https://esm.sh/@dfinity/principal@2.4.1";
 import { addressToScript, classifyScript, hashToHex, hexToHash, printable, toHex } from "./bitcoin.js";
+import { blockStages } from "./stages.js";
 
 // ---------------------------------------------------------------------------
 // Read canister IDs / root key from the `ic_env` cookie set by the asset
@@ -288,6 +289,9 @@ const idlFactory = ({ IDL }) => {
     txid_at_index: IDL.Func([IDL.Nat], [IDL.Opt(IDL.Text)], ["query"]),
     block_txids: IDL.Func([IDL.Text, IDL.Nat, IDL.Nat], [IDL.Vec(IDL.Text)], ["query"]),
     blocks_by_uploader: IDL.Func([IDL.Principal, IDL.Nat, IDL.Nat], [IDL.Vec(BlockInfo)], ["query"]),
+    // Where the next txid upload goes: the block at `height`, from
+    // transaction `offset` (0 unless a chunked upload is under way).
+    txid_tip: IDL.Func([], [IDL.Record({ height: IDL.Nat, offset: IDL.Nat })], ["query"]),
   });
 };
 
@@ -438,6 +442,25 @@ function fmtAge(unixSecs) {
   }
   return `(${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")} ago)`;
 }
+
+// A short age for tables and tiles: "40 s ago", "5 min ago", "2 h 5 min
+// ago", "3 days ago".
+function fmtAgo(unixSecs) {
+  const t = Math.max(0, Math.floor(Date.now() / 1000 - Number(unixSecs)));
+  if (t < 60) return `${t} s ago`;
+  if (t < 3600) return `${Math.floor(t / 60)} min ago`;
+  if (t < 86400) return `${Math.floor(t / 3600)} h ${Math.floor((t % 3600) / 60)} min ago`;
+  return plural(Math.floor(t / 86400), "day") + " ago";
+}
+
+// Bytes, short: "1.23 MB", "512.0 kB", "300 B".
+function fmtBytesShort(n) {
+  const x = Number(n);
+  return x >= 1e6 ? `${(x / 1e6).toFixed(2)} MB` : x >= 1e3 ? `${(x / 1e3).toFixed(1)} kB` : `${x} B`;
+}
+
+// A hash cut to its ends, for tables: the link's title has it whole.
+const shortHex = (hex) => `${hex.slice(0, 8)}…${hex.slice(-8)}`;
 
 function fmtDifficulty(x1e8) {
   const whole = x1e8 / 100000000n;
@@ -623,6 +646,9 @@ const addressLink = (address) => link(`#address=${address}`, "View address", add
 // Which cards a view shows.
 function show(kind) {
   shownKind = kind;
+  $("status-page").style.display = kind === "status" ? "" : "none";
+  $("nav-status").classList.toggle("active", kind === "status");
+  $("nav-explorer").classList.toggle("active", kind !== "status");
   $("recent-card").style.display = kind === "home" ? "" : "none";
   $("block-card").style.display = kind === "home" || kind === "block" ? "" : "none";
   $("tx-view-card").style.display = kind === "tx" ? "" : "none";
@@ -659,9 +685,10 @@ async function askView(current, parts) {
   }
 }
 
-// The parts each view asks for besides its own: the tip and the header
-// chain, the sync status, the top uploaders (their card is on every view).
-const VIEW = { chain: true, sync: true, uploaders: LEADERBOARD_TOP };
+// The parts each view asks for besides its own: the header chain and the
+// sync status (a block's notes read the raw start and the fee heights from
+// it). The poll below keeps them current between views.
+const VIEW = { chain: true, sync: true };
 
 // ---------------------------------------------------------------------------
 // Parts every view gets: the tip and the header chain, the sync status.
@@ -674,6 +701,11 @@ let sync = null; // the last SyncInfo
 
 function renderCommon(r) {
   tipHeight = r.tip.height;
+  const tipLink = $("tip-height");
+  tipLink.textContent = fmtNat(r.tip.height);
+  tipLink.href = `#h=${r.tip.height}`;
+  tipTimeSecs = Number(r.tip.time);
+  $("tip-age").textContent = `mined ${fmtAgo(tipTimeSecs)}`;
   const chain = opt(r.chain);
   if (chain) {
     renderTip(chain.tip, chain.total_blocks);
@@ -689,30 +721,28 @@ function renderCommon(r) {
   if (u) renderLeaderboard(u);
 }
 
+// The tip line's difficulty, and the Canister page's header chain.
 function renderTip(tip, totalBlocks) {
-  $("tip-height").textContent = fmtNat(tip.height);
-  $("tip-hash").textContent = tip.hash_be_hex;
-  $("tip-time").textContent = fmtTime(tip.time);
-  tipTimeSecs = Number(tip.time);
-  $("tip-time-age").textContent = fmtAge(tipTimeSecs);
   $("tip-difficulty").textContent = fmtDifficultyShort(tip.difficulty_x1e8);
+  $("st-tip-height").replaceChildren(heightLink(tip.height));
+  $("st-tip-time").textContent = `${fmtTime(tip.time)} UTC ${fmtAge(tip.time)}`;
+  $("tip-hash").textContent = tip.hash_be_hex;
   $("tip-stored").textContent = fmtNat(totalBlocks);
 }
 
 function renderTxidStatus(s) {
   $("tip-txids").textContent = fmtNat(s.total_txids);
-  $("tip-txid-height").textContent = s.txid_height.length ? fmtNat(s.txid_height[0]) : "—";
-  $("tip-txid-time").textContent = s.txid_tip_time.length ? fmtTime(s.txid_tip_time[0]) : "—";
+  const h = opt(s.txid_height);
+  $("tip-txid-height").replaceChildren(h !== null ? heightLink(h) : "—");
   txidTipTimeSecs = s.txid_tip_time.length ? Number(s.txid_tip_time[0]) : null;
-  $("tip-txid-time-age").textContent = txidTipTimeSecs !== null ? fmtAge(txidTipTimeSecs) : "";
+  $("tip-txid-time").textContent = txidTipTimeSecs !== null ? `${fmtTime(txidTipTimeSecs)} UTC ${fmtAge(txidTipTimeSecs)}` : "";
 }
 
-// Ticks the two age lines once a second from the timestamps already
-// rendered; torn down on page unload.
+// Ticks the tip's age once a second from the timestamp already rendered;
+// torn down on page unload.
 function setupAgeTicker() {
   const tick = () => {
-    if (tipTimeSecs !== null) $("tip-time-age").textContent = fmtAge(tipTimeSecs);
-    if (txidTipTimeSecs !== null) $("tip-txid-time-age").textContent = fmtAge(txidTipTimeSecs);
+    if (tipTimeSecs !== null) $("tip-age").textContent = `mined ${fmtAgo(tipTimeSecs)}`;
   };
   const id = setInterval(tick, 1000);
   window.addEventListener("pagehide", () => clearInterval(id));
@@ -985,10 +1015,7 @@ async function loadHome() {
   });
   if (!r) return null;
   renderCommon(r);
-  recentList++;
-  $("recent-body").replaceChildren();
-  recentLowest = null;
-  appendRecent(opt(r.blocks) ?? []);
+  showRecent(opt(r.blocks) ?? []);
   const [k, d] = variant(opt(r.block));
   if (k === "ok") renderBlock(d);
   show("home");
@@ -996,6 +1023,27 @@ async function loadHome() {
   setStatus($("search-status"), "");
   return true;
 }
+
+// Home's list from its newest page, as loadHome and the poll get it.
+// `recentSig` is what the rows show, so the poll rebuilds them only when
+// that changed: a new block, a block's txids, raw transactions or fees
+// arriving, an age's text.
+let recentSig = null;
+const recentSigOf = (blocks) =>
+  blocks.map((b) => [hashToHex(b.hash), opt(b.tx_count), opt(b.size), opt(b.fees)?.total, fmtAgo(b.time)].join()).join("|");
+function showRecent(blocks) {
+  recentList++;
+  $("recent-body").replaceChildren();
+  recentLowest = null;
+  appendRecent(blocks);
+  recentSig = recentSigOf(blocks);
+}
+
+// Whether the poll refreshes home's list: while it is shown with its
+// newest page only (not once Older added one, nor while Older adds one).
+let recentOlderBusy = false;
+const recentLive = () =>
+  shownKind === "home" && urlNamesShown() && !recentOlderBusy && $("recent-body").children.length <= RECENT_BLOCKS;
 
 function rateCell(fees) {
   return fees ? fmtRate(fees.rates[3]) : "—";
@@ -1013,14 +1061,20 @@ function appendRecent(blocks) {
         "tr",
         {},
         el("td", {}, heightLink(b.height)),
-        el("td", {}, fmtTime(b.time)),
+        el("td", { title: `${fmtTime(b.time)} UTC` }, fmtAgo(b.time)),
         el("td", {}, txCount !== null ? fmtNat(txCount) : "—"),
-        el("td", {}, size !== null ? fmtNat(size) : "—"),
-        el("td", {}, weight !== null ? fmtNat(weight) : "—"),
+        el(
+          "td",
+          { title: size !== null ? `${fmtBytes(size)}${weight !== null ? `, ${fmtNat(weight)} WU` : ""}` : null },
+          size !== null ? fmtBytesShort(size) : "—",
+        ),
         el("td", {}, fees ? fmtBtc(fees.total) : "—"),
-        el("td", {}, rateCell(fees)),
-        el("td", {}, fees ? `${fmtRate(fees.rates[0])} – ${fmtRate(fees.rates[6])}` : "—"),
-        el("td", {}, blockLink(b.hash)),
+        el(
+          "td",
+          { title: fees ? `${fmtRate(fees.rates[0])} – ${fmtRate(fees.rates[6])} sat/vB` : null },
+          fees ? `${rateCell(fees)} sat/vB` : "—",
+        ),
+        el("td", {}, blockLink(b.hash, shortHex(hashToHex(b.hash)))),
       ),
     );
     recentLowest = b.height;
@@ -1036,6 +1090,7 @@ $("recent-older").addEventListener("click", async () => {
   btn.disabled = true;
   const list = recentList;
   const shown = stillShown();
+  recentOlderBusy = true;
   try {
     const r = await ask({ blocks: { from: recentLowest - 1n, count: RECENT_BLOCKS } });
     if (list !== recentList) return;
@@ -1045,6 +1100,8 @@ $("recent-older").addEventListener("click", async () => {
     btn.disabled = false;
     // The status line is the view's: a view opened since keeps its own.
     if (shown()) setStatus($("search-status"), `Query failed: ${e.message || e}`, "error");
+  } finally {
+    recentOlderBusy = false;
   }
 });
 
@@ -1090,14 +1147,14 @@ function renderBlock(d, txStart = 0) {
   const sum = d.summary;
   currentHeight = bi.height;
   currentHash = sum.hash;
-  $("block-title").textContent = `#${fmtNat(bi.height)}`;
-  $("bi-height").textContent = fmtNat(bi.height);
+  $("block-title").textContent = fmtNat(bi.height);
   $("bi-hash").textContent = bi.hash_be_hex;
   $("bi-prev").textContent = bi.prev_hash_be_hex;
   $("bi-merkle").textContent = bi.merkle_root_be_hex;
-  $("bi-time").textContent = `${fmtTime(bi.time)}  (unix ${bi.time})`;
+  setCell("bi-time", fmtTime(bi.time), el("span", { class: "sub" }, fmtAgo(bi.time)));
+  $("bi-time").title = `unix ${bi.time}`;
   $("bi-mediantime").textContent = fmtTime(d.mediantime);
-  $("bi-confirmations").textContent = bi.is_canonical ? fmtNat(tipHeight - bi.height + 1n) : "— (not in the best chain)";
+  setCell("bi-confirmations", bi.is_canonical ? fmtNat(tipHeight - bi.height + 1n) : missing("not in the best chain"));
   $("bi-version").textContent = "0x" + Number(bi.version).toString(16);
   $("bi-bits").textContent = fmtBits(bi.bits);
   $("bi-difficulty").textContent = fmtDifficulty(bi.difficulty_x1e8);
@@ -1106,8 +1163,8 @@ function renderBlock(d, txStart = 0) {
   $("bi-first-seen").textContent = Number(bi.first_seen) === 0 ? "—" : fmtTime(bi.first_seen);
   $("bi-uploader").textContent = bi.uploader.toText();
   const can = $("bi-canonical");
-  can.textContent = bi.is_canonical ? "yes" : "no (fork block)";
-  can.className = bi.is_canonical ? "ok" : "warn";
+  can.textContent = bi.is_canonical ? "best chain" : "fork block";
+  can.className = bi.is_canonical ? "badge ok" : "badge warn";
 
   const txCount = opt(sum.tx_count);
   setCell("bi-tx-count", txCount !== null ? fmtNat(txCount) : missing("its txids aren't indexed"));
@@ -1119,7 +1176,8 @@ function renderBlock(d, txStart = 0) {
       : "not uploaded yet";
   const size = opt(sum.size);
   const weight = opt(sum.weight);
-  setCell("bi-size", size !== null ? fmtBytes(size) : missing(rawNote));
+  setCell("bi-size", size !== null ? fmtBytesShort(size) : missing(rawNote));
+  $("bi-size").title = size !== null ? fmtBytes(size) + (weight !== null ? `, ${fmtNat(weight)} WU (${fmtNat(vsizeOf(weight))} vB)` : "") : "";
   setCell("bi-weight", weight !== null ? `${fmtNat(weight)} WU (${fmtNat(vsizeOf(weight))} vB)` : missing(rawNote));
 
   const subsidy = subsidyAt(bi.height);
@@ -1130,6 +1188,7 @@ function renderBlock(d, txStart = 0) {
     setCell("bi-reward", `${fmtBtc(subsidy + fees.total)} BTC`, el("span", { class: "muted" }, " (subsidy + fees)"));
     setCell("bi-median-rate", `${fmtRate(fees.rates[3])} sat/vB`);
     const [mn, p10, p25, p50, p75, p90, mx] = fees.rates.map(fmtRate);
+    $("bi-median-rate").title = `${mn} – ${mx} sat/vB; by weight: 10th ${p10}, 25th ${p25}, 75th ${p75}, 90th ${p90}`;
     setCell(
       "bi-fee-range",
       `${mn} – ${mx} sat/vB`,
@@ -1140,6 +1199,7 @@ function renderBlock(d, txStart = 0) {
     setCell("bi-fees", missing(note));
     setCell("bi-reward", missing("subsidy + fees; the fees aren't known"));
     setCell("bi-median-rate", missing(note));
+    $("bi-median-rate").title = "";
     setCell("bi-fee-range", missing(note));
   }
 
@@ -1437,11 +1497,13 @@ function renderTx(tx) {
   const [bk, body] = variant(tx.body);
 
   if (block) {
-    setCell("tx-view-status-cell", el("span", { class: "ok" }, `confirmed, ${plural(tipHeight - block.height + 1n, "confirmation")}`));
-    setCell("tx-view-block", ...txBlockCell(block));
+    setCell("tx-view-status-cell", el("span", { class: "ok" }, `${plural(tipHeight - block.height + 1n, "confirmation")}`));
+    setCell("tx-view-block", heightLink(block.height), el("span", { class: "sub" }, `transaction ${fmtNat(block.position)}, ${fmtAgo(block.time)}`));
+    setCell("tx-view-block-hash", blockLink(block.hash));
   } else {
     setCell("tx-view-status-cell", el("span", { class: "warn" }, bk === "err" ? errorText(body) : "not in the best chain"));
     setCell("tx-view-block", missing(tx.forks.length ? "only in fork blocks" : "not in an indexed block"));
+    setCell("tx-view-block-hash", "—");
   }
   const index = opt(tx.index);
   setCell("tx-view-index", index !== null ? fmtNat(index) : "—");
@@ -1449,6 +1511,7 @@ function renderTx(tx) {
   setCell("tx-view-forks", ...tx.forks.flatMap((f, i) => [i ? el("br") : null, ...txBlockCell(f)]));
 
   const limits = [];
+  for (const e of card.querySelectorAll(".body-only")) e.style.display = bk === "err" ? "none" : "";
   if (bk === "err") {
     $("tx-view-body").style.display = "none";
     if (block) setStatus($("tx-view-status"), `Transaction bytes ${errorText(body)}`, "error");
@@ -2010,6 +2073,168 @@ async function loadUploaderPage(principalText, panelTr) {
 }
 
 // ---------------------------------------------------------------------------
+// Near the tip: the newest blocks, a bar each, filled by the three uploads
+// in turn, a third each: the txids, the wtxids, the raw transactions. The
+// bar is empty while the canister has only the header. Polled.
+// ---------------------------------------------------------------------------
+
+const STRIP_BLOCKS = 6;
+const POLL_MS = 2000;
+
+const pct = (f) => `${Math.floor(f * 100)}%`;
+
+// A block's three stages (stages.js), each with its text for the bar's
+// title. `ctx` is the poll's view of the uploads.
+function stagesOf(b, ctx) {
+  const n = opt(b.tx_count);
+  const st = blockStages({ height: b.height, txCount: n }, ctx);
+  const text = (x, all, part) => (x.f === 1 ? all : x.f > 0 || x.low ? part : "none yet");
+  st.txids.text = text(st.txids, n !== null ? `all ${fmtNat(n)}` : "all", st.txids.low ? `${fmtNat(st.txids.offset ?? 0n)} so far, at least ${pct(st.txids.f)}` : "");
+  st.wtxids.text = text(st.wtxids, "all", st.wtxids.offset !== undefined && n !== null ? `${fmtNat(st.wtxids.offset)} of ${fmtNat(n)}` : "");
+  st.raw.text = text(st.raw, "all", st.raw.pos !== undefined ? `${fmtNat(st.raw.pos)} of ${fmtNat(st.raw.txCount)}` : "");
+  return { ...st, n, size: opt(b.size) };
+}
+
+// The bar's short line: the furthest stage under way. While a reorg is
+// undone, the wtxid upload waits (#waiting #ahead) until the undo is done.
+function stageLine(st, undoing) {
+  if (st.raw.f === 1) {
+    const parts = [st.n !== null ? plural(st.n, "tx", "txs") : null, st.size !== null ? fmtBytesShort(st.size) : null].filter(Boolean);
+    return el("span", { class: "done" }, "✓ ", parts.join(", "));
+  }
+  if (st.raw.f > 0) return `raw transactions ${st.raw.text} (${pct(st.raw.f)})`;
+  if (st.wtxids.f === 1) return `wtxids done; raw transactions next`;
+  if (st.wtxids.f > 0) return `wtxids ${st.wtxids.text} (${pct(st.wtxids.f)})`;
+  if (st.txids.f === 1) return `${st.n !== null ? plural(st.n, "txid") : "txids"} in; wtxids ${undoing ? "after the reorg's undo" : "next"}`;
+  if (st.txids.low) return `txids ${st.txids.text}`;
+  return el("span", { class: "muted" }, "header only");
+}
+
+// Rows by block hash, kept across polls so that a fill grows smoothly.
+const stripRows = new Map();
+
+function stripRow(b) {
+  const hex = hashToHex(b.hash);
+  let row = stripRows.get(hex);
+  if (row) return row;
+  const seg = (cls) => {
+    const fill = el("div", { class: "fill" });
+    return [el("div", { class: `seg ${cls}` }, fill), fill];
+  };
+  const [s1, f1] = seg("txids");
+  const [s2, f2] = seg("wtxids");
+  const [s3, f3] = seg("raw");
+  const bar = el("a", { class: "bar", href: `#hash=${hex}` }, s1, s2, s3);
+  row = {
+    cells: [el("span", { class: "height" }, link(`#hash=${hex}`, "View block", fmtNat(b.height))), bar, el("span", { class: "what" }), el("span", { class: "age" })],
+    bar,
+    fills: [f1, f2, f3],
+  };
+  stripRows.set(hex, row);
+  return row;
+}
+
+function renderStrip(r, txidTip) {
+  const blocks = (opt(r.blocks) ?? []).slice(0, STRIP_BLOCKS);
+  const s = opt(r.sync);
+  const chain = opt(r.chain);
+  if (!s || !chain) return;
+  const st = s.status;
+  const set = opt(st.set);
+  const newest = opt(st.newest);
+  const [wk, wv] = variant(s.expected.wtxids);
+  const inProgress = opt(st.in_progress);
+  const ctx = {
+    newest: newest ? newest.height : null,
+    txidHeight: opt(chain.txids.txid_height),
+    txidTip,
+    wtxids:
+      wk === "wtxids"
+        ? { kind: wk, hashHex: hashToHex(wv.hash), offset: wv.offset }
+        : wk === "waiting"
+          ? { kind: wk, reason: variant(wv.reason)[0] }
+          : { kind: wk },
+    raw: inProgress ? { height: inProgress.height, pos: inProgress.pos, txCount: inProgress.tx_count } : null,
+    undoing: set ? opt(set.log.undoing) !== null : false,
+    heightOf: new Map(blocks.map((b) => [hashToHex(b.hash), b.height])),
+  };
+  const shown = new Set();
+  const cells = [];
+  for (const b of blocks) {
+    const row = stripRow(b);
+    shown.add(hashToHex(b.hash));
+    const stg = stagesOf(b, ctx);
+    [stg.txids, stg.wtxids, stg.raw].forEach((x, i) => {
+      row.fills[i].style.width = `${(x.f * 100).toFixed(1)}%`;
+      row.fills[i].classList.toggle("partial", (x.f > 0 && x.f < 1) || Boolean(x.low));
+    });
+    row.bar.title =
+      `Block ${fmtNat(b.height)} ${hashToHex(b.hash)}\n` +
+      `txids: ${stg.txids.text}\nwtxids: ${stg.wtxids.text}\nraw transactions: ${stg.raw.text}`;
+    row.cells[2].replaceChildren(stageLine(stg, ctx.undoing));
+    row.cells[3].textContent = fmtAgo(b.time);
+    cells.push(...row.cells);
+  }
+  for (const k of [...stripRows.keys()]) if (!shown.has(k)) stripRows.delete(k);
+  $("strip").replaceChildren(...cells);
+
+  // What holds the uploads up, when it isn't the next block. During a
+  // reorg's undo, `get` already rolls `newest` back to the fork point (the
+  // records of the displaced blocks are left out), so the bars above are
+  // the best chain's; the note names the block the set is taking off, one
+  // continue_raw() call after another.
+  const note = $("strip-note");
+  const lowest = blocks.length ? blocks[blocks.length - 1].height : null;
+  const undoing = set ? opt(set.log.undoing) : null;
+  if (set && opt(set.halted) !== null) {
+    note.textContent = "the UTXO set is halted (see Canister)";
+    note.className = "warn";
+  } else if (undoing) {
+    note.replaceChildren("reorg: undoing block ", blockLink(undoing, shortHex(hashToHex(undoing))), " (not in the best chain)");
+    note.className = "warn";
+  } else if (ctx.newest !== null && lowest !== null && ctx.newest + 1n < lowest) {
+    note.textContent = `the raw upload is at ${fmtNat(ctx.newest)}, ${plural(r.tip.height - ctx.newest, "block")} behind`;
+    note.className = "warn";
+  } else {
+    note.textContent = `updated ${new Date().toISOString().slice(11, 19)} UTC`;
+    note.className = "muted";
+  }
+}
+
+// The poll: the header chain, the uploads and the newest blocks every
+// POLL_MS while the page is visible, with the txid upload's position (a
+// query of its own). The Canister page's panels are rendered from it too,
+// and home's list of the newest blocks.
+let pollTimer = null;
+let polling = false;
+async function poll() {
+  if (polling) return;
+  polling = true;
+  clearTimeout(pollTimer);
+  // On home, the poll's blocks are its list's too.
+  const list = recentLive();
+  const parts = { ...VIEW, blocks: { count: list ? RECENT_BLOCKS : STRIP_BLOCKS } };
+  if (shownKind === "status") parts.uploaders = LEADERBOARD_TOP;
+  try {
+    const [r, tt] = await Promise.all([ask(parts), actor.txid_tip().catch(() => null)]);
+    renderCommon(r);
+    renderStrip(r, tt);
+    const blocks = opt(r.blocks) ?? [];
+    if (list && recentLive() && blocks.length && recentSigOf(blocks) !== recentSig) showRecent(blocks);
+  } catch (e) {
+    const note = $("strip-note");
+    note.textContent = `update failed: ${e.message || e}`;
+    note.className = "warn";
+  } finally {
+    polling = false;
+    if (document.visibilityState === "visible") pollTimer = setTimeout(poll, POLL_MS);
+  }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") poll();
+});
+
+// ---------------------------------------------------------------------------
 // Wire up controls; load the view the URL names.
 // ---------------------------------------------------------------------------
 
@@ -2032,7 +2257,22 @@ async function loadFromUrl() {
   if ((m = h.match(/^#hash=([0-9a-f]{64})$/i))) return loadBlock({ hash: hexToHash(m[1]) });
   if ((m = h.match(/^#tx=([0-9a-f]{64})$/i))) return loadTx(m[1].toLowerCase());
   if ((m = h.match(/^#address=(.+)$/))) return loadAddress(m[1]);
+  if (h === "#status") return loadStatus();
   return loadHome();
+}
+
+// The Canister page: the header chain, the UTXO set and the uploads, forks,
+// the top uploaders. The poll keeps it current while it's shown.
+async function loadStatus() {
+  const current = startNav();
+  setStatus($("search-status"), "Loading…");
+  const r = await askView(current, { ...VIEW, uploaders: LEADERBOARD_TOP });
+  if (!r) return null;
+  renderCommon(r);
+  show("status");
+  setUrl("#status");
+  setStatus($("search-status"), "");
+  return true;
 }
 
 // Back and forward between views change the hash too.
@@ -2044,19 +2284,8 @@ function clampHeight(h) {
   return h;
 }
 
-$("btn-home").addEventListener("click", () => go(""));
 $("btn-prev").addEventListener("click", () => currentHeight !== null && go(`#h=${clampHeight(currentHeight - 1n)}`));
 $("btn-next").addEventListener("click", () => currentHeight !== null && go(`#h=${clampHeight(currentHeight + 1n)}`));
-// The tip when the query runs, not the one the page last saw.
-$("btn-tip").addEventListener("click", () => loadBlock({ tip: null }, 0, true).catch(queryFailed));
-$("btn-genesis").addEventListener("click", () => go("#h=0"));
-$("btn-goto").addEventListener("click", () => {
-  const v = $("goto-input").value.trim();
-  if (/^\d+$/.test(v)) go(`#h=${clampHeight(BigInt(v))}`);
-});
-$("goto-input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") $("btn-goto").click();
-});
 
 $("btn-refresh").addEventListener("click", async () => {
   const status = $("refresh-status");
@@ -2079,4 +2308,5 @@ $("btn-refresh").addEventListener("click", async () => {
   }
 });
 
+poll();
 await loadFromUrl().catch(queryFailed);

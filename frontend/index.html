@@ -7,98 +7,60 @@
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <header>
-      <h1>Bitcoin Block Explorer</h1>
-      <div class="tip-row">
-        <div>
-          <span class="label">Tip height</span>
-          <span id="tip-height" class="value">…</span>
-        </div>
-        <div>
-          <span class="label">Tip hash</span>
-          <span id="tip-hash" class="hash">…</span>
-          <button class="copy-btn" data-copy-target="tip-hash" title="Copy">⎘</button>
-        </div>
-        <div>
-          <span class="label">Tip time (UTC)</span>
-          <span id="tip-time" class="value">…</span>
-          <span id="tip-time-age" class="age"></span>
-        </div>
-        <div>
-          <span class="label">Difficulty</span>
-          <span id="tip-difficulty" class="value">…</span>
-        </div>
-        <div>
-          <span class="label">Blocks stored</span>
-          <span id="tip-stored" class="value">…</span>
-        </div>
-        <div>
-          <span class="label">Txids stored</span>
-          <span id="tip-txids" class="value">…</span>
-        </div>
-        <div>
-          <span class="label">Txid height</span>
-          <span id="tip-txid-height" class="value">…</span>
-        </div>
-        <div>
-          <span class="label">Txid tip time (UTC)</span>
-          <span id="tip-txid-time" class="value">…</span>
-          <span id="tip-txid-time-age" class="age"></span>
-        </div>
-        <div class="tip-refresh">
-          <button id="btn-refresh" title="Refresh the tip and the current view">
-            ↻ Refresh
-          </button>
-          <span id="refresh-status" class="status"></span>
-        </div>
+    <header class="top">
+      <a class="brand" href="#" title="Latest blocks">₿ Block Explorer</a>
+      <nav>
+        <a id="nav-explorer" href="#">Explorer</a>
+        <a id="nav-status" href="#status" title="The canister's state: the UTXO set, the uploads, forks, uploaders">Canister</a>
+      </nav>
+      <div class="search">
+        <input id="search-input" type="text" placeholder="Height, block hash, txid or address" />
+        <button id="btn-search">Search</button>
       </div>
     </header>
 
-    <section class="card">
-      <h2>Browse chain</h2>
-      <div class="button-row">
-        <button id="btn-home" title="Recent blocks and the tip">home</button>
-        <button id="btn-prev">◀ prev</button>
-        <button id="btn-next">next ▶</button>
-        <button id="btn-tip">jump to tip</button>
-        <button id="btn-genesis">jump to genesis</button>
-        <input id="goto-input" type="number" min="0" placeholder="height" />
-        <button id="btn-goto">go</button>
+    <div class="tip-line">
+      <span>Tip <a id="tip-height" class="linkish" href="#" title="The best chain's newest header">…</a></span>
+      <span id="tip-age" class="muted"></span>
+      <span class="muted">difficulty <span id="tip-difficulty">…</span></span>
+      <span class="spacer"></span>
+      <span id="refresh-status" class="status"></span>
+      <button id="btn-refresh" class="secondary small" title="Load the view shown again">↻ Refresh</button>
+    </div>
+
+    <section class="card" id="strip-card">
+      <div class="card-head">
+        <h2>Near the tip</h2>
+        <span class="legend">
+          <span class="key txids"></span>txids <span class="key wtxids"></span>wtxids
+          <span class="key raw"></span>raw transactions
+        </span>
+        <span class="spacer"></span>
+        <span id="strip-note" class="muted"></span>
       </div>
-      <div class="button-row">
-        <input
-          id="search-input"
-          type="text"
-          placeholder="block height or hash, transaction id, or mainnet address"
-        />
-        <button id="btn-search">search</button>
-        <input id="txindex-input" type="number" min="0" placeholder="tx index" />
-        <button id="btn-find-txindex">tx by index</button>
-      </div>
-      <div id="search-status" class="status"></div>
+      <div id="strip" class="strip"></div>
     </section>
 
+    <div id="search-status" class="status"></div>
+
+    <!-- The explorer: what the user browsed to. -->
+
     <section class="card" id="recent-card" style="display: none">
-      <h2>Recent blocks</h2>
-      <p class="muted">
-        The canonical chain's newest blocks. Size and weight come from the
-        raw upload, fees from the UTXO set: a "—" says the canister doesn't
-        hold it for that block (see "UTXO set and sync" for what it holds).
-        Fee rates in sat/vB, as Bitcoin Core's <code>getblockstats</code>
-        counts them.
-      </p>
+      <div class="card-head">
+        <h2>Latest blocks</h2>
+        <span class="spacer"></span>
+        <span class="muted" title="Size and weight come from the raw upload, fees from the UTXO set: a — says the canister doesn't hold it for that block. Fee rates in sat/vB, as Bitcoin Core's getblockstats counts them.">ⓘ</span>
+      </div>
       <div class="table-wrap">
         <table class="block-table wide">
           <thead>
             <tr>
               <th>Height</th>
-              <th>Time (UTC)</th>
+              <th>Age</th>
               <th>Txs</th>
               <th>Size</th>
-              <th>Weight</th>
               <th>Fees (BTC)</th>
-              <th>Median fee rate</th>
-              <th>Fee range</th>
+              <th title="Hover a rate for the block's range">Median fee rate</th>
               <th>Hash</th>
             </tr>
           </thead>
@@ -112,115 +74,98 @@
     </section>
 
     <section class="card" id="block-card" style="display: none">
-      <h2>Block <span id="block-title" class="muted"></span></h2>
-      <table class="block-table">
-        <tbody>
-          <tr>
-            <th>Height</th>
-            <td id="bi-height"></td>
-          </tr>
-          <tr>
-            <th>Hash</th>
-            <td><span id="bi-hash" class="hash"></span><button class="copy-btn" data-copy-target="bi-hash" title="Copy">⎘</button></td>
-          </tr>
-          <tr>
-            <th>Prev hash</th>
-            <td id="bi-prev" class="hash linkish" title="Click to view parent block"></td>
-          </tr>
-          <tr>
-            <th>Merkle root</th>
-            <td id="bi-merkle" class="hash"></td>
-          </tr>
-          <tr>
-            <th>Time (UTC)</th>
-            <td id="bi-time"></td>
-          </tr>
-          <tr>
-            <th>Median time (UTC)</th>
-            <td id="bi-mediantime"></td>
-          </tr>
-          <tr>
-            <th>Confirmations</th>
-            <td id="bi-confirmations"></td>
-          </tr>
-          <tr>
-            <th>Version</th>
-            <td id="bi-version"></td>
-          </tr>
-          <tr>
-            <th>nBits</th>
-            <td id="bi-bits"></td>
-          </tr>
-          <tr>
-            <th>Difficulty</th>
-            <td id="bi-difficulty"></td>
-          </tr>
-          <tr>
-            <th>Nonce</th>
-            <td id="bi-nonce"></td>
-          </tr>
-          <tr>
-            <th>Cumulative work</th>
-            <td id="bi-cum-work"></td>
-          </tr>
-          <tr>
-            <th>Canonical?</th>
-            <td id="bi-canonical"></td>
-          </tr>
-          <tr>
-            <th>Tx count</th>
-            <td id="bi-tx-count"></td>
-          </tr>
-          <tr>
-            <th>Size</th>
-            <td id="bi-size"></td>
-          </tr>
-          <tr>
-            <th>Weight</th>
-            <td id="bi-weight"></td>
-          </tr>
-          <tr>
-            <th>Subsidy</th>
-            <td id="bi-subsidy"></td>
-          </tr>
-          <tr>
-            <th>Fees</th>
-            <td id="bi-fees"></td>
-          </tr>
-          <tr>
-            <th>Reward</th>
-            <td id="bi-reward"></td>
-          </tr>
-          <tr>
-            <th>Median fee rate</th>
-            <td id="bi-median-rate"></td>
-          </tr>
-          <tr>
-            <th>Fee rates</th>
-            <td id="bi-fee-range"></td>
-          </tr>
-          <tr>
-            <th>First seen (UTC)</th>
-            <td id="bi-first-seen"></td>
-          </tr>
-          <tr>
-            <th>Uploader</th>
-            <td><span id="bi-uploader" class="hash"></span><button class="copy-btn" data-copy-target="bi-uploader" title="Copy">⎘</button></td>
-          </tr>
-          <tr>
-            <th>Coinbase scriptSig</th>
-            <td id="bi-coinbase-scriptsig" class="muted"></td>
-          </tr>
-          <tr>
-            <th title="Witness merkle root, internal byte order: SHA256d(W ‖ reserved) is the coinbase's witness commitment">Witness root (W)</th>
-            <td id="bi-witness-root" class="muted"></td>
-          </tr>
-          <tr>
-            <th>Witness reserved value</th>
-            <td id="bi-witness-reserved" class="muted"></td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="card-head">
+        <button id="btn-prev" class="secondary small" title="The block below">◀</button>
+        <h2>Block <span id="block-title"></span></h2>
+        <button id="btn-next" class="secondary small" title="The block above">▶</button>
+        <span id="bi-canonical" class="badge"></span>
+      </div>
+      <div class="hashline">
+        <span id="bi-hash" class="hash"></span><button class="copy-btn" data-copy-target="bi-hash" title="Copy">⎘</button>
+      </div>
+      <div class="tiles">
+        <div class="tile"><span class="label">Time (UTC)</span><span id="bi-time" class="value"></span></div>
+        <div class="tile"><span class="label">Transactions</span><span id="bi-tx-count" class="value"></span></div>
+        <div class="tile"><span class="label">Size</span><span id="bi-size" class="value"></span></div>
+        <div class="tile"><span class="label">Fees</span><span id="bi-fees" class="value"></span></div>
+        <div class="tile"><span class="label">Median fee rate</span><span id="bi-median-rate" class="value"></span></div>
+        <div class="tile"><span class="label">Confirmations</span><span id="bi-confirmations" class="value"></span></div>
+      </div>
+      <details class="more">
+        <summary>Details</summary>
+        <table class="block-table">
+          <tbody>
+            <tr>
+              <th>Previous block</th>
+              <td id="bi-prev" class="hash linkish" title="View the parent block"></td>
+            </tr>
+            <tr>
+              <th>Merkle root</th>
+              <td id="bi-merkle" class="hash"></td>
+            </tr>
+            <tr>
+              <th>Median time (UTC)</th>
+              <td id="bi-mediantime"></td>
+            </tr>
+            <tr>
+              <th>Weight</th>
+              <td id="bi-weight"></td>
+            </tr>
+            <tr>
+              <th>Subsidy</th>
+              <td id="bi-subsidy"></td>
+            </tr>
+            <tr>
+              <th>Reward</th>
+              <td id="bi-reward"></td>
+            </tr>
+            <tr>
+              <th>Fee rates</th>
+              <td id="bi-fee-range"></td>
+            </tr>
+            <tr>
+              <th>Version</th>
+              <td id="bi-version"></td>
+            </tr>
+            <tr>
+              <th>nBits</th>
+              <td id="bi-bits"></td>
+            </tr>
+            <tr>
+              <th>Difficulty</th>
+              <td id="bi-difficulty"></td>
+            </tr>
+            <tr>
+              <th>Nonce</th>
+              <td id="bi-nonce"></td>
+            </tr>
+            <tr>
+              <th>Cumulative work</th>
+              <td id="bi-cum-work"></td>
+            </tr>
+            <tr>
+              <th>First seen (UTC)</th>
+              <td id="bi-first-seen"></td>
+            </tr>
+            <tr>
+              <th>Uploader</th>
+              <td><span id="bi-uploader" class="hash"></span><button class="copy-btn" data-copy-target="bi-uploader" title="Copy">⎘</button></td>
+            </tr>
+            <tr>
+              <th>Coinbase scriptSig</th>
+              <td id="bi-coinbase-scriptsig" class="muted"></td>
+            </tr>
+            <tr>
+              <th title="Witness merkle root, internal byte order: SHA256d(W ‖ reserved) is the coinbase's witness commitment">Witness root (W)</th>
+              <td id="bi-witness-root" class="muted"></td>
+            </tr>
+            <tr>
+              <th>Witness reserved value</th>
+              <td id="bi-witness-reserved" class="muted"></td>
+            </tr>
+          </tbody>
+        </table>
+      </details>
 
       <div id="tx-list-wrap" style="display: none">
         <h3>Transactions</h3>
@@ -252,76 +197,76 @@
       <div id="block-status" class="status"></div>
     </section>
 
-    <section class="card" id="tx-view-card" style="display: none">
-      <h2>Transaction</h2>
+    <section class="card" id="siblings-card" style="display: none">
+      <h2>Other blocks at this height</h2>
+      <p class="muted">Same height, different hashes: fork siblings. ★ marks the canonical block.</p>
       <table class="block-table">
-        <tbody>
+        <thead>
           <tr>
-            <th>Txid</th>
-            <td>
-              <span id="tx-view-id" class="hash"></span
-              ><button class="copy-btn" data-copy-target="tx-view-id" title="Copy">⎘</button>
-            </td>
+            <th></th>
+            <th>Hash</th>
+            <th>Time (UTC)</th>
           </tr>
-          <tr>
-            <th>Status</th>
-            <td id="tx-view-status-cell"></td>
-          </tr>
-          <tr>
-            <th>Block</th>
-            <td id="tx-view-block"></td>
-          </tr>
-          <tr>
-            <th>Canonical index</th>
-            <td id="tx-view-index"></td>
-          </tr>
-          <tr id="tx-view-forks-row">
-            <th>Fork blocks</th>
-            <td id="tx-view-forks"></td>
-          </tr>
-        </tbody>
+        </thead>
+        <tbody id="siblings-body"></tbody>
       </table>
-      <div id="tx-view-body">
+    </section>
+
+    <section class="card" id="tx-view-card" style="display: none">
+      <div class="card-head">
+        <h2>Transaction</h2>
+      </div>
+      <div class="hashline">
+        <span id="tx-view-id" class="hash"></span><button class="copy-btn" data-copy-target="tx-view-id" title="Copy">⎘</button>
+      </div>
+      <div class="tiles">
+        <div class="tile"><span class="label">Status</span><span id="tx-view-status-cell" class="value"></span></div>
+        <div class="tile"><span class="label">Block</span><span id="tx-view-block" class="value"></span></div>
+        <div class="tile body-only"><span class="label">Fee</span><span id="tx-view-fee" class="value"></span></div>
+        <div class="tile body-only"><span class="label">Fee rate</span><span id="tx-view-feerate" class="value"></span></div>
+        <div class="tile body-only"><span class="label">Output total</span><span id="tx-view-out-total" class="value"></span></div>
+        <div class="tile body-only"><span class="label">Virtual size</span><span id="tx-view-vsize" class="value"></span></div>
+      </div>
+      <details class="more">
+        <summary>Details</summary>
         <table class="block-table">
           <tbody>
             <tr>
-              <th>Fee</th>
-              <td id="tx-view-fee"></td>
+              <th>Block hash</th>
+              <td id="tx-view-block-hash"></td>
             </tr>
             <tr>
-              <th>Fee rate</th>
-              <td id="tx-view-feerate"></td>
+              <th>Canonical index</th>
+              <td id="tx-view-index"></td>
             </tr>
-            <tr>
+            <tr id="tx-view-forks-row">
+              <th>Fork blocks</th>
+              <td id="tx-view-forks"></td>
+            </tr>
+            <tr class="body-only">
               <th>Input total</th>
               <td id="tx-view-in-total"></td>
             </tr>
-            <tr>
-              <th>Output total</th>
-              <td id="tx-view-out-total"></td>
-            </tr>
-            <tr>
+            <tr class="body-only">
               <th>Size</th>
               <td id="tx-view-size"></td>
             </tr>
-            <tr>
-              <th>Virtual size</th>
-              <td id="tx-view-vsize"></td>
-            </tr>
-            <tr>
+            <tr class="body-only">
               <th>Weight</th>
               <td id="tx-view-weight"></td>
             </tr>
-            <tr>
+            <tr class="body-only">
               <th>Version</th>
               <td id="tx-view-version"></td>
             </tr>
-            <tr>
+            <tr class="body-only">
               <th>Locktime</th>
               <td id="tx-view-locktime"></td>
             </tr>
           </tbody>
         </table>
+      </details>
+      <div id="tx-view-body">
         <div id="tx-view-limits" class="limits"></div>
         <h3>Inputs (<span id="tx-view-in-count">0</span>)</h3>
         <div class="table-wrap">
@@ -358,43 +303,31 @@
     </section>
 
     <section class="card" id="address-card" style="display: none">
-      <h2>Address</h2>
-      <table class="block-table">
-        <tbody>
-          <tr>
-            <th>Address</th>
-            <td>
-              <span id="addr-text" class="hash"></span
-              ><button class="copy-btn" data-copy-target="addr-text" title="Copy">⎘</button>
-            </td>
-          </tr>
-          <tr>
-            <th>Type</th>
-            <td id="addr-type"></td>
-          </tr>
-          <tr>
-            <th>Script</th>
-            <td id="addr-script" class="hash"></td>
-          </tr>
-          <tr>
-            <th>Unspent outputs</th>
-            <td id="addr-count"></td>
-          </tr>
-          <tr>
-            <th>Balance</th>
-            <td id="addr-balance"></td>
-          </tr>
-          <tr>
-            <th>As of</th>
-            <td id="addr-height"></td>
-          </tr>
-        </tbody>
-      </table>
-      <p class="limits">
-        Unspent outputs only, as the UTXO set holds them: no transaction
-        history (spent outputs, past payments) and no mempool (unconfirmed
-        payments don't show).
-      </p>
+      <div class="card-head">
+        <h2>Address</h2>
+        <span class="spacer"></span>
+        <span class="muted" title="Unspent outputs only, as the UTXO set holds them: no transaction history (spent outputs, past payments) and no mempool (unconfirmed payments don't show).">unspent outputs only ⓘ</span>
+      </div>
+      <div class="hashline">
+        <span id="addr-text" class="hash"></span><button class="copy-btn" data-copy-target="addr-text" title="Copy">⎘</button>
+      </div>
+      <div class="tiles">
+        <div class="tile"><span class="label">Balance</span><span id="addr-balance" class="value"></span></div>
+        <div class="tile"><span class="label">Unspent outputs</span><span id="addr-count" class="value"></span></div>
+        <div class="tile"><span class="label">Type</span><span id="addr-type" class="value"></span></div>
+        <div class="tile"><span class="label">As of</span><span id="addr-height" class="value"></span></div>
+      </div>
+      <details class="more">
+        <summary>Details</summary>
+        <table class="block-table">
+          <tbody>
+            <tr>
+              <th>Script</th>
+              <td id="addr-script" class="hash"></td>
+            </tr>
+          </tbody>
+        </table>
+      </details>
       <div class="table-wrap">
         <table class="block-table wide">
           <thead>
@@ -417,128 +350,126 @@
       <div id="addr-status" class="status"></div>
     </section>
 
-    <section class="card" id="siblings-card" style="display: none">
-      <h2>Other blocks at this height</h2>
-      <p class="muted">
-        Same height, different hashes — i.e. fork siblings. ★ marks the
-        canonical block. Click a row to view that block.
-      </p>
-      <table class="block-table">
-        <thead>
-          <tr>
-            <th></th>
-            <th>Hash</th>
-            <th>Time (UTC)</th>
-          </tr>
-        </thead>
-        <tbody id="siblings-body"></tbody>
-      </table>
-    </section>
+    <!-- The canister's state (#status): its database, not what was browsed. -->
 
-    <section class="card">
-      <details id="sync-details">
-        <summary>
-          <h2 style="display: inline">UTXO set and sync</h2>
-          <span id="sync-summary" class="muted"></span>
-        </summary>
-        <div id="sync-body"></div>
-      </details>
-    </section>
-
-    <section class="card">
-      <details id="forks-details">
-        <summary>
-          <h2 style="display: inline">
-            Forks (<span id="forks-count">0</span>)
-          </h2>
-        </summary>
-        <p class="muted">
-          Non-canonical chain tips currently tracked. Each row is a tip; the
-          branch point is where it diverged from the canonical chain. Click a
-          row to view that fork tip.
-        </p>
-        <div class="button-row">
-          <input
-            id="forks-filter"
-            type="text"
-            placeholder="filter by tip hash (substring)"
-          />
-          <label class="muted"
-            >sort:
-            <select id="forks-sort">
-              <option value="length-desc">length ↓</option>
-              <option value="tipheight-desc">tip height ↓</option>
-              <option value="branchheight-desc">branch height ↓</option>
-              <option value="branchheight-asc">
-                branch height ↑ (deepest)
-              </option>
-            </select>
-          </label>
-          <label class="muted"
-            >per page:
-            <select id="forks-page-size">
-              <option value="10">10</option>
-              <option value="25" selected>25</option>
-              <option value="50">50</option>
-              <option value="100">100</option>
-            </select>
-          </label>
-          <span id="forks-shown" class="muted"></span>
-        </div>
-        <p id="forks-empty" class="muted">No forks observed.</p>
+    <div id="status-page" style="display: none">
+      <section class="card">
+        <h2>Header chain</h2>
         <table class="block-table">
-          <thead>
+          <tbody>
             <tr>
-              <th>Tip height</th>
-              <th>Length</th>
-              <th>Branch height</th>
+              <th>Tip</th>
+              <td><span id="st-tip-height"></span> <span id="st-tip-time" class="muted"></span></td>
+            </tr>
+            <tr>
               <th>Tip hash</th>
+              <td><span id="tip-hash" class="hash"></span><button class="copy-btn" data-copy-target="tip-hash" title="Copy">⎘</button></td>
             </tr>
-          </thead>
-          <tbody id="forks-body"></tbody>
-        </table>
-        <div id="forks-pager" class="button-row" style="display: none">
-          <button id="forks-first" type="button">« first</button>
-          <button id="forks-prev" type="button">‹ prev</button>
-          <span id="forks-page-info" class="muted"></span>
-          <button id="forks-next" type="button">next ›</button>
-          <button id="forks-last" type="button">last »</button>
-        </div>
-      </details>
-    </section>
-
-    <section class="card">
-      <details id="leaderboard-details" open>
-        <summary>
-          <h2 style="display: inline">
-            Uploader leaderboard
-            <span class="muted" style="font-weight: normal; font-size: 0.85em">
-              (top <span id="leaderboard-shown">0</span>)
-            </span>
-          </h2>
-        </summary>
-        <p class="muted">
-          Top 10 principals by number of distinct block headers stored.
-          A header counts toward the principal who first pushed it (later
-          duplicates are rejected). Click a principal to list its blocks
-          (newest first); the anonymous principal is shown but its
-          individual blocks are not tracked.
-        </p>
-        <table class="block-table">
-          <thead>
             <tr>
-              <th>#</th>
-              <th>Principal</th>
-              <th>Headers</th>
+              <th>Headers stored</th>
+              <td id="tip-stored"></td>
             </tr>
-          </thead>
-          <tbody id="leaderboard-body"></tbody>
+            <tr>
+              <th>Txids stored</th>
+              <td id="tip-txids"></td>
+            </tr>
+            <tr>
+              <th>Txid height</th>
+              <td><span id="tip-txid-height"></span> <span id="tip-txid-time" class="muted"></span></td>
+            </tr>
+          </tbody>
         </table>
-        <p id="leaderboard-empty" class="muted" style="display: none">
-          No uploads yet.
-        </p>
-      </details>
-    </section>
+        <div class="button-row">
+          <input id="txindex-input" type="number" min="0" placeholder="tx index" />
+          <button id="btn-find-txindex" class="secondary">transaction at index</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>UTXO set and sync <span id="sync-summary" class="muted"></span></h2>
+        <div id="sync-body"></div>
+      </section>
+
+      <section class="card">
+        <details id="forks-details" open>
+          <summary>
+            <h2 style="display: inline">Forks (<span id="forks-count">0</span>)</h2>
+          </summary>
+          <p class="muted">
+            Non-canonical chain tips currently tracked. Each row is a tip; the
+            branch point is where it diverged from the canonical chain.
+          </p>
+          <div class="button-row">
+            <input id="forks-filter" type="text" placeholder="filter by tip hash (substring)" />
+            <label class="muted"
+              >sort:
+              <select id="forks-sort">
+                <option value="length-desc">length ↓</option>
+                <option value="tipheight-desc">tip height ↓</option>
+                <option value="branchheight-desc">branch height ↓</option>
+                <option value="branchheight-asc">branch height ↑ (deepest)</option>
+              </select>
+            </label>
+            <label class="muted"
+              >per page:
+              <select id="forks-page-size">
+                <option value="10">10</option>
+                <option value="25" selected>25</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+              </select>
+            </label>
+            <span id="forks-shown" class="muted"></span>
+          </div>
+          <p id="forks-empty" class="muted">No forks observed.</p>
+          <table class="block-table">
+            <thead>
+              <tr>
+                <th>Tip height</th>
+                <th>Length</th>
+                <th>Branch height</th>
+                <th>Tip hash</th>
+              </tr>
+            </thead>
+            <tbody id="forks-body"></tbody>
+          </table>
+          <div id="forks-pager" class="button-row" style="display: none">
+            <button id="forks-first" type="button">« first</button>
+            <button id="forks-prev" type="button">‹ prev</button>
+            <span id="forks-page-info" class="muted"></span>
+            <button id="forks-next" type="button">next ›</button>
+            <button id="forks-last" type="button">last »</button>
+          </div>
+        </details>
+      </section>
+
+      <section class="card">
+        <details id="leaderboard-details" open>
+          <summary>
+            <h2 style="display: inline">
+              Uploader leaderboard
+              <span class="muted" style="font-weight: normal; font-size: 0.85em">(top <span id="leaderboard-shown">0</span>)</span>
+            </h2>
+          </summary>
+          <p class="muted">
+            Principals by the number of block headers they stored first. Click
+            a principal to list its blocks, newest first; the anonymous
+            principal's blocks aren't tracked.
+          </p>
+          <table class="block-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Principal</th>
+                <th>Headers</th>
+              </tr>
+            </thead>
+            <tbody id="leaderboard-body"></tbody>
+          </table>
+          <p id="leaderboard-empty" class="muted" style="display: none">No uploads yet.</p>
+        </details>
+      </section>
+    </div>
 
     <script type="module" src="/app.js"></script>
   </body>
