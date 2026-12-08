@@ -1050,8 +1050,11 @@ transactions back to the mempool after a reorg.
   the coinbase included. Average blocks take about 1.6 MB, and 100
   maximum-size blocks 400 MB. So the ring holds at least the last 100
   blocks, and as many more as fit: about 280 at December 2026's
-  1.9 MB a block, and, until it first wraps, every block from H₀ on (158
-  at 979,297).
+  1.9 MB a block, and, until it first wraps, every block from H₀+1 on
+  (158 at 979,297). Blocks a reorg displaced keep their bytes until the
+  ring wraps over them, so they take room from the canonical ones: the
+  floor of 100 holds while they total under 137 MB (512 MiB less
+  400 MB). The routes' texts therefore name no floor.
 - **Per-block entries,** on the heap and keyed by block hash: the height,
   the start offset in the ring, the transaction count, each
   transaction's offset (4 B each, about 16 KB a block), and how many of

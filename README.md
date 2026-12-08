@@ -177,7 +177,7 @@ codes and error texts as its electrs backend):
   (bitcoind's `gettxoutproof` hex), computed from the block's txids.
 - `GET /api/tx/:txid/hex` / `/raw` — byte for byte Esplora's: any
   transaction while the raw buffer holds its block (the newest 512 MiB
-  of blocks: at least the last 100, about 280 at 1.9 MB a block), and
+  of blocks: about 280 at 1.9 MB a block, fewer after a reorg), and
   every canonical block's coinbase. The coinbase is
   stored witness-stripped; one with a witness commitment output (from
   segwit activation, height 481 824, on) gets its witness, the 32-byte

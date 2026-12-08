@@ -56,11 +56,13 @@
 // are stored. A block whose body isn't indexed yet (above the body tip, or
 // mid-way through a chunked upload) has no txids: 404.
 //
-// Raw transactions: the blocks uploaded from the start height H0 on (step
-// 1b, RawBlocks.mo) are in a ring buffer of 512 MiB (RAW_KEPT): at least
-// the last 100 blocks, as 100 of the largest (4 MB) fit, and about 280 at
-// 2026's 1.9 MB a block; until the ring first wraps, every block from H0
-// on. `/tx/:txid/hex`, `/raw` and `/block/:hash/raw` serve what is
+// Raw transactions: the blocks uploaded from H0 + 1 on (step 1b,
+// RawBlocks.mo) are in a ring buffer of 512 MiB (RAW_KEPT): the newest
+// that fit, about 280 at 2026's 1.9 MB a block, and at least the last
+// 100, as 100 of the largest (4 MB) fit, while the blocks a reorg
+// displaced among them (their bytes stay until the ring wraps over them)
+// take under the 137 MB left; until the ring first wraps, every block
+// from H0 + 1 on. `/tx/:txid/hex`, `/raw` and `/block/:hash/raw` serve what is
 // still there, a block's transactions from the time they arrive. Besides,
 // each canonical block's coinbase is stored without its witness, once the
 // body upload has reached the block. Where that is its full serialization
@@ -297,9 +299,11 @@ module {
   public let MAX_BODY : Nat = 3_144_704; // 3,145,728 - 1,024
 
   // What the raw buffer keeps, in the texts of what it no longer holds:
-  // its 512 MiB (RawBlocks.RING_BYTES) hold 100 of the largest blocks
-  // (4 MB), and about 280 at 2026's average of 1.9 MB.
-  let RAW_KEPT = "the raw buffer keeps the newest 512 MiB of blocks: at least the last 100, about 280 at 1.9 MB a block";
+  // its 512 MiB (RawBlocks.RING_BYTES) hold about 280 blocks at 2026's
+  // average of 1.9 MB, and 100 of the largest (4 MB). Blocks a reorg
+  // displaced keep their bytes until the ring wraps over them, so the
+  // text names no floor.
+  let RAW_KEPT = "the raw buffer keeps the newest 512 MiB of blocks: about 280 at 1.9 MB a block, fewer after a reorg";
 
   func tooLarge(what : Text, size : Nat) : Response = notFound(what # " too large to serve: " # size.toText() # " bytes, over the 3 MiB limit of a canister's reply");
 
