@@ -359,7 +359,11 @@ header.top .search {
   display: flex;
   gap: 0.5rem;
   flex: 1;
-  min-width: 300px;
+  min-width: min(300px, 100%);
+}
+header.top .search input {
+  flex: 1;
+  min-width: 0;
 }
 
 .tip-line {
@@ -533,4 +537,16 @@ details.more .block-table {
 }
 .strip .done {
   color: var(--muted);
+}
+/* Narrow screens: each block's line goes under its bar, the age goes. */
+@media (max-width: 640px) {
+  .strip {
+    grid-template-columns: max-content minmax(0, 1fr);
+  }
+  .strip .what {
+    grid-column: 2;
+  }
+  .strip .age {
+    display: none;
+  }
 }

@@ -345,7 +345,18 @@ function natOpt(x) {
   return x === undefined || x === null ? [] : [BigInt(x)];
 }
 
+// Each query is numbered when it is sent (`askOrder`): a view's load and
+// the poll overlap, and the parts both render (the tip, the header chain,
+// the sync status, home's list) are rendered from the newest one sent.
+let askSeq = 0;
+const askOrder = new WeakMap();
 async function ask(parts) {
+  const seq = ++askSeq;
+  const r = await askGet(parts);
+  askOrder.set(r, seq);
+  return r;
+}
+function askGet(parts) {
   return actor.get({
     chain: parts.chain ? [null] : [],
     sync: parts.sync ? [null] : [],
@@ -699,7 +710,13 @@ let tipTimeSecs = null;
 let txidTipTimeSecs = null;
 let sync = null; // the last SyncInfo
 
+// Returns whether it rendered `r`: not when a reply to a later query
+// already did.
+let commonSeq = 0;
 function renderCommon(r) {
+  const seq = askOrder.get(r) ?? 0;
+  if (seq < commonSeq) return false;
+  commonSeq = seq;
   tipHeight = r.tip.height;
   const tipLink = $("tip-height");
   tipLink.textContent = fmtNat(r.tip.height);
@@ -719,6 +736,7 @@ function renderCommon(r) {
   }
   const u = opt(r.uploaders);
   if (u) renderLeaderboard(u);
+  return true;
 }
 
 // The tip line's difficulty, and the Canister page's header chain.
@@ -1836,10 +1854,16 @@ function cmpBig(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+// `forks`: a new list (the poll's, every POLL_MS), shown on the page the
+// pager is at, clamped below if the list shrank; without, the list again
+// (the filter, sort and pager controls set the page first).
+let forksSig = null;
 function renderForks(forks) {
   if (forks !== undefined) {
+    const sig = forks.map((f) => `${f.tip_hash_be_hex}:${f.length}`).join();
+    if (sig === forksSig) return;
+    forksSig = sig;
     allForks = forks;
-    forksPage = 0;
   }
   $("forks-count").textContent = fmtNat(BigInt(allForks.length));
   const tbody = $("forks-body");
@@ -2144,8 +2168,10 @@ function renderStrip(r, txidTip) {
   const newest = opt(st.newest);
   const [wk, wv] = variant(s.expected.wtxids);
   const inProgress = opt(st.in_progress);
+  // A halted raw upload's records no longer follow the header chain: no
+  // block counts as stored then (the note says why).
   const ctx = {
-    newest: newest ? newest.height : null,
+    newest: newest && !st.halted ? newest.height : null,
     txidHeight: opt(chain.txids.txid_height),
     txidTip,
     wtxids:
@@ -2154,7 +2180,7 @@ function renderStrip(r, txidTip) {
         : wk === "waiting"
           ? { kind: wk, reason: variant(wv.reason)[0] }
           : { kind: wk },
-    raw: inProgress ? { height: inProgress.height, pos: inProgress.pos, txCount: inProgress.tx_count } : null,
+    raw: inProgress && !st.halted ? { height: inProgress.height, pos: inProgress.pos, txCount: inProgress.tx_count } : null,
     undoing: set ? opt(set.log.undoing) !== null : false,
     heightOf: new Map(blocks.map((b) => [hashToHex(b.hash), b.height])),
   };
@@ -2186,7 +2212,10 @@ function renderStrip(r, txidTip) {
   const note = $("strip-note");
   const lowest = blocks.length ? blocks[blocks.length - 1].height : null;
   const undoing = set ? opt(set.log.undoing) : null;
-  if (set && opt(set.halted) !== null) {
+  if (st.halted) {
+    note.textContent = "the raw upload is halted (see Canister)";
+    note.className = "warn";
+  } else if (set && opt(set.halted) !== null) {
     note.textContent = "the UTXO set is halted (see Canister)";
     note.className = "warn";
   } else if (undoing) {
@@ -2217,10 +2246,13 @@ async function poll() {
   if (shownKind === "status") parts.uploaders = LEADERBOARD_TOP;
   try {
     const [r, tt] = await Promise.all([ask(parts), actor.txid_tip().catch(() => null)]);
-    renderCommon(r);
-    renderStrip(r, tt);
-    const blocks = opt(r.blocks) ?? [];
-    if (list && recentLive() && blocks.length && recentSigOf(blocks) !== recentSig) showRecent(blocks);
+    // A view's load sent after this poll and answered first (Refresh, a
+    // link) has rendered newer state: this reply is dropped.
+    if (renderCommon(r)) {
+      renderStrip(r, tt);
+      const blocks = opt(r.blocks) ?? [];
+      if (list && recentLive() && blocks.length && recentSigOf(blocks) !== recentSig) showRecent(blocks);
+    }
   } catch (e) {
     const note = $("strip-note");
     note.textContent = `update failed: ${e.message || e}`;
