@@ -6,20 +6,88 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `e66dd27` (`main`, squash of PR #52; the canister's code is that of `a69c9fd`, #51, on #47 to #50: steps 1e, 1f and 1g) |
-| date | 2026-12-08, 12:52 UTC |
-| canister upgraded | block_explorer only (stopped 12:51:44, upgraded 12:51:59–12:52:02, started 12:52:10); header_fetcher and frontend unchanged |
-| module hash | `0x253ade2483b8d93adabff9a78e746ed12dc29b68efbeffd851f361efae8f3e42` |
+| commit | `ba3fa43` (`claude/typed-query`, PR #54's head at the deploy: main at `fa4e2b9` plus the typed query `get` and the `Headers.lookup` fix). #54 was squash-merged as `ce9c7fb` with one commit more, **not deployed**: `b9686ec`, a page of `max` 0 is `#invalid` |
+| date | 2026-12-08, 15:55 UTC |
+| canister upgraded | block_explorer (stopped 15:55:05, upgraded 15:55:06–15:55:11, started 15:55:12); header_fetcher unchanged |
+| frontend | assets of `1d3f706` (`claude/frontend-typed-query`, PR #55's head, **not yet merged**) synced 17:40:50–17:40:56 UTC (`icp sync frontend -e ic`), asset state hash `de6e6276…0097`; before them, `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
+| module hash | `0x95dd62a77509ce98828436f1194238c2e9a303b972c0e702a9e98e5f6f94d449` |
 | moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@7ba0e46`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
-| snapshot before the upgrade | `00000000000000040000000000c0c6a50101`, 75.6 GiB, 12:51:50 UTC (the canister stopped, still on `c3a9230`, newest block 979,275). The back-out point; the previous deploy's snapshot (`…0030…0101`, 65.5 GiB) was deleted at 12:51:40, before it was taken |
+| snapshot before the upgrade | none taken: the stable layout is unchanged, so the back-out is an upgrade back to module `0x253ade24…3e42` (`e66dd27`). The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
 
-> Stable layout **extended** from the previous deploy (`c3a9230`, module
+> Stable layout **unchanged** from the previous deploy (`e66dd27`, module
+> hash `0x253ade24…3e42`): `block_explorer.most` is identical, and no
+> migration ran. #54 adds the typed query `get` (`Query.mo`; the Candid
+> interface gains it, nothing else changes) and fixes `Headers.lookup`,
+> which trapped on a 32-byte hash whose bytes 28 to 31 (internal order)
+> aren't zero, such as a txid: `/api/block/<txid>`, `get_by_hash`, and a
+> pushed header with such a parent now answer "not found". The code
+> deployed is `ba3fa43`, #54's head at the deploy (one commit before its
+> squash-merge); CI
+> passed on it, including `--stable-compatible` against this directory.
+>
+> - **Before and after the upgrade,** all 158 Esplora answers (the same
+>   set as earlier deploys) were byte for byte the same. `status().set`
+>   was unchanged across it: floor 979,275, a window of 22 blocks, no
+>   halt, nothing in progress, newest 979,297. Cycles: 233.9T; memory
+>   162.5 GB (with the `e66dd27` snapshot).
+> - **`get` on mainnet:**
+>   - For block 979,297, the fees (3,035,503 sat), reward and median
+>     fee rate match mempool.space's. The fee range follows Core's
+>     `getblockstats` (0 to 481 sat/vB), not mempool.space's
+>     CPFP-adjusted rates.
+>   - For a transaction of that block, the fee, vsize, prevout and
+>     addresses match Blockstream's. Its outputs are unspent in the set,
+>     and the one Blockstream calls spent is spent only in its mempool.
+>   - For `1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa`, the set gives 83,754
+>     UTXOs and 57.77256861 BTC: Blockstream's confirmed numbers at the
+>     same tip.
+>   - Pages through its UTXOs follow the cursor.
+>   - Searching a txid as a block hash answers "not found".
+> - **The uploaders** were left running. The raw uploader's calls were
+>   refused (IC0508) only while the canister was stopped. Block 979,298,
+>   the first after the upgrade, was applied with its fees.
+> - **The frontend** (#55) then went live: it reads each view with one
+>   `get` call instead of the JSON routes. Its files on the canister
+>   matched `cf7b2fa`'s byte for byte (`app.js`, `bitcoin.js`,
+>   `index.html`, `style.css`). It was checked at the canister's URL and
+>   at `bitcoin.ic0.info`, with no console errors:
+>   - recent blocks with fees;
+>   - a transaction's fee, sizes and addresses;
+>   - the genesis address's UTXOs.
+>
+>   The back-out was a sync of main's `frontend/` (`fa4e2b9`), the files
+>   that were live before.
+> - **At 17:40 UTC the frontend moved to `1d3f706`** (#55 rebased onto
+>   main, with CodeRabbit's fourteen findings fixed): the upload wait
+>   lines with their heights, links as anchors, the leaderboard on every
+>   view, a fork block's txids from `block_txids`, pages by hash with
+>   Previous to the start shown before, address cursors kept only for
+>   pages shown, Jump to tip asking for the tip. Its four files match
+>   `1d3f706`'s byte for byte, at the canister's URL and at
+>   `bitcoin.ic0.info`. Checked at `bitcoin.ic0.info`, with no console
+>   errors:
+>   - `#h=0` in a fresh tab, with the top 6 uploaders;
+>   - a txid link to its transaction;
+>   - Jump to tip to 979,310 (its fees, Next and Previous);
+>   - both uploads "caught up: waiting for block 979,311 to be mined";
+>   - the genesis address, where a double Older shows outputs 26–50;
+>   - the fork block at 962,722, whose 4,137 txids page;
+>   - Refresh at a height above the tip says "Not updated".
+>
+>   The back-out is a sync of `cf7b2fa`'s `frontend/`.
+>
+> Before that, `e66dd27`'s stable layout was **extended** from the deploy
+> before it (`c3a9230`, module
 > hash `0x6adb8148…0aab`): three new fields, each created on the first
-> start that has an engine, so no migration ran.
+> start that has an engine, so no migration ran. On 2026-12-08 the 1d
+> snapshot (`…0030…0101`, 65.5 GiB) was deleted at 12:51:40, the canister
+> stopped at 12:51:44, `00000000000000040000000000c0c6a50101` (75.6 GiB)
+> taken at 12:51:50 as the back-out point, the module upgraded at
+> 12:51:59–12:52:02, and the canister started at 12:52:10.
 >
 > - `undoLog : ?UndoLog.State` (step 1e): the undo log, opened at the
 >   newest applied block, 979,275 (its floor). A reorg can undo blocks
