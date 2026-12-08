@@ -113,6 +113,16 @@ test("bech32 and bech32m: BIP 350's invalid addresses", () => {
   }
 });
 
+test("addresses: a string longer than any Base58Check address isn't decoded", () => {
+  // 35 characters is the longest a 25-byte payload takes: one of them
+  // still gets the checksum's answer; one more, the length's, at once.
+  assert.match(addressToScript("1".repeat(35)).error, /valid checksum/);
+  assert.match(addressToScript("1".repeat(36)).error, /at most 35 characters/);
+  const t = performance.now();
+  assert.match(addressToScript("z".repeat(1_000_000)).error, /at most 35 characters/);
+  assert.ok(performance.now() - t < 100);
+});
+
 test("scripts: each type's name and address", () => {
   const cases = [
     // Genesis's output, P2PK: no address.

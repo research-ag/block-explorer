@@ -206,6 +206,12 @@ code {
 .linkish:hover {
   text-decoration: underline;
 }
+a.linkish {
+  text-decoration: none;
+}
+a.linkish:hover {
+  text-decoration: underline;
+}
 
 /* Collapsible <details> sections inside cards (forks, leaderboard). */
 .card > details > summary {

@@ -407,6 +407,9 @@ export function addressToScript(text) {
   if (lower.startsWith("tb1") || lower.startsWith("bcrt1")) {
     return { error: "a testnet or regtest address: this explorer follows Bitcoin mainnet" };
   }
+  // Base58 decodes in time quadratic in the length: past the longest
+  // Base58Check address (25 bytes, 35 characters) it isn't decoded.
+  if (a.length > 35) return { error: "not a mainnet address: neither Bech32 nor Base58Check (at most 35 characters)" };
   const payload = base58CheckDecode(a);
   if (!payload) return { error: "not a mainnet address: neither Bech32 nor Base58Check with a valid checksum" };
   if (payload.length !== 21) return { error: "a Base58Check string of " + payload.length + " bytes, not an address" };
