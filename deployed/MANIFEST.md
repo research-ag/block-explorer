@@ -75,7 +75,7 @@ every deploy (the git history of this directory is the deploy log).
 >   - Jump to tip to 979,310 (its fees, Next and Previous);
 >   - both uploads "caught up: waiting for block 979,311 to be mined";
 >   - the genesis address, where a double Older shows outputs 26–50;
->   - the fork block at 974,400, whose 4,137 txids page;
+>   - the fork block at 962,722, whose 4,137 txids page;
 >   - Refresh at a height above the tip says "Not updated".
 >
 >   The back-out is a sync of `cf7b2fa`'s `frontend/`.
