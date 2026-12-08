@@ -786,7 +786,7 @@ function renderSync(s) {
           "Snapshot pin",
           "height ",
           heightLink(set.pin.height),
-          `, ${plural(set.pin.count, "coin")}, block `,
+          `, ${plural(set.pin.count, "chunk")}, block `,
           blockLink(set.pin.hash),
         ],
         ["Snapshot root", el("span", { class: "hash" }, toHex(set.pin.root))],
