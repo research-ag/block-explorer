@@ -2437,7 +2437,10 @@ applied after this step's upgrade, so it is complete 100 blocks later.
     hex and the prevout's fixed text; per witness item its hex; per
     output its script's hex and 77) bounds the work by the inputs a reply
     holds, about 13,000. Checked on 251 transactions of blockstream.info:
-    the JSON is at least 1.43 times the bound.
+    the JSON is at least 1.43 times the bound. The spent scripts' hex
+    counts too, as `SpentOutputs` reads them (a budget, the reply less the
+    bound): long scripts of up to 10,000 bytes could otherwise take a JSON
+    of a few thousand inputs to hundreds of MB before the final check.
 - **Within one round, as queries** (measured with `mops bench`, not on a
   replica: Appendix A, "Calibration, step 1g"): `/tx/:txid` with 1,000
   inputs 252M (P2WPKH prevouts) to 271M (P2PKH); a page of 25 transactions
@@ -2482,11 +2485,15 @@ applied after this step's upgrade, so it is complete 100 blocks later.
     it 503); a reorg (503 in transition, then the new branch, the old
     transactions 404); where the answers stop (a window of 3, an index
     made after block 3, a halted set).
+  - `Esplora`: a transaction spending 160 outputs of 9,990-byte scripts
+    (about 38 KB by the bound, 3.2 MB of script hex) is refused, as
+    `/tx/:txid` and in its page, as the scripts are read.
   - `DeletionIndex`: the entry's form; the first deletion after a
     position, in its block, in later ones, per map, in the block in
     progress; coverage through undo and the window's move; against a
-    model with random keys, both maps and repeated keys, sealed and in
-    progress.
+    model with random keys, both maps and repeated keys, its answers from
+    sealed blocks and the block in progress, the query's own block, both
+    maps and offsets past 2^16.
   - The packages' tests: esplora's 9 transactions from blockstream.info,
     one per kind of output spent (p2pk, p2pkh, P2SH multisig,
     P2SH-P2WPKH, P2SH-P2WSH, v0_p2wpkh, v0_p2wsh, v1_p2tr by key and by

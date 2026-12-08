@@ -171,8 +171,12 @@ suite(
         // Keys from a small pool (repeats, and keys that share their first
         // bytes), offsets in random order: every lookup is the model's
         // smallest offset after the position, in the block or a later one.
+        // A 64-bit LCG's top 31 bits: its low bits have short periods.
         var x = 12345;
-        func rand(n : Nat) : Nat { x := (x * 1103515245 + 12345) % 2147483648; x % n };
+        func rand(n : Nat) : Nat {
+          x := (x * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) % 18_446_744_073_709_551_616;
+          (x / 8_589_934_592) % n;
+        };
         let pool = Array.tabulate<Blob>(300, func(i) = Array.tabulate<Nat8>(12, func(j) = if (j < 2) (i % 7).toNat8() else if (j == 11) (i / 7).toNat8() else if (j == 5) (i % 3).toNat8() else 0).toBlob());
         let log = newLog(10);
         let idx = DeletionIndex.forLog(log);
@@ -196,9 +200,16 @@ suite(
           if (block < 3) finish(log, idx, bk);
         };
         let r = idx.reader(log);
+        // What the queries' answers covered.
+        var sealed = 0;
+        var inProgress = 0;
+        var sameHeight = 0;
+        var high = 0;
+        let others = [var 0, 0];
+        var none = 0;
         for (q in Nat.range(0, 600)) {
           let height = 1 + rand(4);
-          let after = rand(80_000);
+          let after = rand(280_000);
           let k = rand(pool.size());
           let other = rand(2) == 1;
           var want : ?(Nat, Nat) = null;
@@ -212,7 +223,17 @@ suite(
             };
           };
           found(r.firstAfter(height, after, pool[k], other), want, "query " # q.toText());
+          switch want {
+            case (?(h, off)) {
+              if (h < 4) sealed += 1 else inProgress += 1;
+              if (h == height) sameHeight += 1;
+              if (off >= 0x1_0000) high += 1;
+              others[if other 1 else 0] += 1;
+            };
+            case null none += 1;
+          };
         };
+        assert sealed > 50 and inProgress > 50 and sameHeight > 50 and high > 50 and others[0] > 50 and others[1] > 50 and none > 10;
         assert idx.size(log) == { blocks = 4; entries = 8_000 };
       },
     );

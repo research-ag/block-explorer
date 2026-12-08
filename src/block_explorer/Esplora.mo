@@ -96,7 +96,9 @@
 //     before the spent outputs are read: a lower bound on its length
 //     (leastJson) bounds a query's work by the inputs a reply can hold,
 //     about 13,000, at about 310K instructions an input at most (a P2PKH
-//     prevout, its key searched through 100 blocks): under 5B.
+//     prevout, its key searched through 100 blocks): under 5B. The spent
+//     scripts' hex (a long one has up to 10,000 bytes) counts as they are
+//     read, so the JSON isn't built when they take it over.
 //   - Each input's outpoint is checked against the Removed record read
 //     for it, and the fee against the outputs: a mismatch is a bug, a
 //     500 that says so.
@@ -755,39 +757,53 @@ module {
 
   // JSON over a reply is refused before the spent outputs are read
   // (`least`, a lower bound on its length): so a query's work is bounded by
-  // the inputs a reply can hold, about 13,000.
+  // the inputs a reply can hold, about 13,000. Their scripts' hex counts
+  // too, as they are read (txRecord).
   func overLimit(what : Text, least : Nat) : ?Response = if (least > MAX_BODY) ?notFound(what # " too large to serve: over " # least.toText() # " bytes, over the 3 MiB limit of a canister's reply") else null;
 
   // Esplora's record of `tx`, the transaction at `pos` of canonical block
   // `b`, `txid`: its spent outputs and fee read with `sp`, or none for a
-  // coinbase (null), which spends none. Each input's outpoint is checked
-  // against what the log says it spent (SpentOutputs).
-  func txRecord(chain : Chain.State, b : Chain.StoredBlock, pos : Nat, txid : Blob, tx : BitcoinTx.Tx, status : Types.TxStatus, sp : ?Spending) : { #ok : Types.Tx; #err : Response } {
+  // coinbase (null), which spends none; and the length of the spent
+  // scripts' hex. Each input's outpoint is checked against what the log
+  // says it spent (SpentOutputs). `least` is a lower bound on the length
+  // of the answer's JSON so far (`what`'s), without those scripts: with
+  // them over a reply, the answer is refused as they are read, before the
+  // JSON is built.
+  func txRecord(chain : Chain.State, b : Chain.StoredBlock, pos : Nat, txid : Blob, tx : BitcoinTx.Tx, status : Types.TxStatus, sp : ?Spending, what : Text, least : Nat) : { #ok : (Types.Tx, Nat); #err : Response } {
     let s = switch sp {
       case (?s) s;
-      case null return #ok { txid; tx; prevouts = []; fee = 0; status };
+      case null return #ok({ txid; tx; prevouts = []; fee = 0; status }, 0);
     };
     let outpoints = List.empty<(Nat, Nat)>();
     for (input in tx.inputs.values()) {
       let ?(f, _) = chain.txIndexOf(input.prevTxid) else return #err(internalError("transaction " # pos.toText() # " of block " # b.height.toText() # " spends a transaction the txid index doesn't have"));
       outpoints.add((f, input.prevVout.toNat()));
     };
-    let spent = switch (SpentOutputs.of(s.en, s.reader, s.log, pos, outpoints.toArray())) {
+    let spent = switch (SpentOutputs.of(s.en, s.reader, s.log, pos, outpoints.toArray(), MAX_BODY - least : Nat)) {
       case (#ok x) x;
       case (#err e) return #err(internalError(e));
+      case (#over hex) switch (overLimit(what, least + hex)) {
+        case (?r) return #err r;
+        case null return #err(internalError("a budget passed under the limit"));
+      };
     };
+    var hex = 0;
+    for (o in spent.values()) hex += 2 * o.script.size();
     var inSum = 0;
     for (o in spent.values()) inSum += o.amount;
     var outSum = 0;
     for (o in tx.outputs.values()) outSum += o.value.toNat();
     if (inSum < outSum) return #err(internalError("transaction " # pos.toText() # " of block " # b.height.toText() # " pays out more than it spends"));
-    #ok {
-      txid;
-      tx;
-      prevouts = spent.map<SpentOutputs.Spent, ?Types.TxOut>(func(o) = ?{ value = o.amount; script = o.script });
-      fee = inSum - outSum : Nat;
-      status;
-    };
+    #ok(
+      {
+        txid;
+        tx;
+        prevouts = spent.map<SpentOutputs.Spent, ?Types.TxOut>(func(o) = ?{ value = o.amount; script = o.script });
+        fee = inSum - outSum : Nat;
+        status;
+      },
+      hex,
+    );
   };
 
   // A lower bound on the length of `tx`'s JSON (Json.tx), from the parts
@@ -845,10 +861,11 @@ module {
     let page = List.empty<Types.Tx>();
     for (i in txids.keys()) {
       let pos = start + i;
-      let t = switch (txRecord(chain, b, pos, txids[i], parsed.at(i), status, if (pos == 0) null else sp)) {
-        case (#ok t) t;
+      let (t, hex) = switch (txRecord(chain, b, pos, txids[i], parsed.at(i), status, if (pos == 0) null else sp, "Block transactions JSON", least)) {
+        case (#ok x) x;
         case (#err r) return r;
       };
+      least += hex;
       page.add(t);
     };
     let body = Json.txs(Address.MAINNET, page.values());
@@ -1016,8 +1033,8 @@ module {
         case (#err r) return r;
       };
       switch (overLimit("Transaction JSON", least)) { case (?r) return r; case null {} };
-      let t = switch (txRecord(chain, b, l.position, txid, tx, txStatusOf(chain, ?l), sp)) {
-        case (#ok t) t;
+      let (t, _) = switch (txRecord(chain, b, l.position, txid, tx, txStatusOf(chain, ?l), sp, "Transaction JSON", least)) {
+        case (#ok x) x;
         case (#err r) return r;
       };
       let body = Json.tx(Address.MAINNET, t);

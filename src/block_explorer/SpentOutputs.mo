@@ -26,7 +26,6 @@ import List "mo:core/List";
 import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
-import Result "mo:core/Result";
 
 import BlockEngine "BlockEngine";
 import DeletionIndex "DeletionIndex";
@@ -49,12 +48,18 @@ module {
     };
   };
 
+  // What `of` gives: the spent outputs; an error, which means the log
+  // doesn't hold what applying the transaction logged (a bug, not a
+  // state); or, once the spent scripts' hex passed the budget, its length
+  // so far (the scripts are read no further).
+  public type Outcome = { #ok : [Spent]; #err : Text; #over : Nat };
+
   // The outputs transaction `pos` (not the coinbase) of block log `l`
   // spent, one per input in input order; `outpoints` are the inputs'
-  // outpoints as (F, vout), which each Removed record's key must match. An
-  // error means the log doesn't hold what applying the transaction logged:
-  // a bug, not a state.
-  public func of(en : BlockEngine.Engine, reader : DeletionIndex.Reader, l : UndoLog.BlockLog, pos : Nat, outpoints : [(Nat, Nat)]) : Result.Result<[Spent], Text> {
+  // outpoints as (F, vout), which each Removed record's key must match.
+  // `budget` bounds the spent scripts' hex (twice their bytes), which a
+  // JSON writes: a long script has up to 10,000 bytes.
+  public func of(en : BlockEngine.Engine, reader : DeletionIndex.Reader, l : UndoLog.BlockLog, pos : Nat, outpoints : [(Nat, Nat)], budget : Nat) : Outcome {
     let log = en.log;
     let set = en.state.set;
     let where_ = "transaction " # pos.toText() # " of block " # l.height.toText();
@@ -62,6 +67,7 @@ module {
     let start = l.start + l.txStarts[pos].toNat64();
     let end = if (pos + 1 < l.begun) l.start + l.txStarts[pos + 1].toNat64() else l.end;
     let out = List.empty<Spent>();
+    var hex = 0;
     var at = start;
     while (out.size() < outpoints.size()) {
       if (at >= end) return #err(where_ # ": " # out.size().toText() # " Removed records for " # outpoints.size().toText() # " inputs");
@@ -89,6 +95,8 @@ module {
             };
           };
         };
+        hex += 2 * script.size();
+        if (hex > budget) return #over(hex);
         out.add({ amount = x.amount; script });
       } else if (kind != UndoLog.DELETED) {
         return #err(where_ # ": " # out.size().toText() # " Removed records before its outputs, for " # outpoints.size().toText() # " inputs");

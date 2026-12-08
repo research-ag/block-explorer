@@ -1539,6 +1539,44 @@ suite(
       },
     );
     test(
+      "spent scripts over a reply: refused as they are read, before the JSON is built",
+      func() {
+        // 160 outputs of 9,990-byte long scripts (two coinbases: a raw
+        // chunk holds about 1.4 MB), spent by one transaction: its bound
+        // without them is about 38 KB, their hex 3.2 MB.
+        let w = W.World(12, 0);
+        for (half in Nat.range(0, 2)) {
+          let payouts = Array.tabulate<B.Out>(80, func(i) = (1_000_000, B.join(["\51", seedHash(5_000 + 80 * half + i), B.fill(9_957, 80 * half + i)])));
+          let first = w.nextF;
+          let b = w.block(payouts, [], false);
+          w.received(b.txs[0].txid, first, payouts);
+          ignore w.upload(b, 10, 10_000_000);
+          w.notHalted();
+        };
+        let coins = w.takeWhere(func(_) = true, 160);
+        let t = w.pay(coins, [(160 * 1_000_000 - 10_000 : Nat, p2wpkh(9))], null, 0);
+        let b2 = w.blockOf([t], p2wpkh(10), false);
+        ignore w.upload(b2, 10, 10_000_000);
+        w.notHalted();
+        func refused(url : Text, what : Text) {
+          let r = getSet(w.chain, w.raw, ?w.eng(), url);
+          let body = bodyText(r);
+          let prefix = what # " too large to serve: over ";
+          if (r.status_code != 404 or not body.startsWith(#text prefix)) Runtime.trap("GET " # url # ": " # r.status_code.toText() # " " # body);
+          let n = switch (body.stripStart(#text prefix)) {
+            case (?rest) switch (Nat.fromText(Text.fromIter(rest.chars().takeWhile(func(c) = c != ' ')))) { case (?n) n; case null 0 };
+            case null 0;
+          };
+          assert n > Esplora.MAX_BODY and n < Esplora.MAX_BODY + 20_000 + 40_000;
+        };
+        refused("/api/tx/" # be(t.0.txid), "Transaction JSON");
+        refused("/api/block/" # be(b2.hash) # "/txs", "Block transactions JSON");
+        // The coinbase, which spends nothing, is still served.
+        assert wok(w, "/api/tx/" # be(b2.txs[0].txid)).contains(#text "\"is_coinbase\":true,");
+      },
+    );
+
+    test(
       "block 759,892: /block/:hash/txs and /tx/:txid are Blockstream's answers, but for the height",
       func() {
         let s = real759892();
