@@ -15,6 +15,17 @@
  * first, or that a reorg made stale, is rejected in inspect, and the next
  * step asks again.
  *
+ * Lagging replicas: a query is answered by one replica, and right after an
+ * update some replicas haven't executed it yet. So each loop also keeps the
+ * position its last accepted call answered, and sends from the higher of
+ * that and the query's: the query's is higher when another uploader moved
+ * the canister on, the answer's when the replica lags. A query that names
+ * the block the loop just completed lags too, and is asked again after
+ * RETRY_MS. An answer, or a completed block, outranks the query for
+ * LAG_MS; after that the query alone decides. A call refused in inspect (the replica that took it may lag as
+ * well) goes again after RETRY_MS, up to RETRIES times in a row, before the
+ * loop waits POLL_INTERVAL as after any other error.
+ *
  * With the UTXO set (step 1d of docs/utxo-set-spec.md), the canister
  * applies each block as its raw transactions come in: chunks are cut so
  * that applying them fits a call too (rawChunk's `withSet`), a block that
@@ -165,6 +176,35 @@ function errText(e) {
     const lines = (e instanceof Error ? e.message : String(e)).split("\n").map((l) => l.trim()).filter((l) => l !== "");
     return [lines[0], ...lines.filter((l) => /^(Reject text|Error code):/.test(l))].join(" ");
 }
+// ---------------------------------------------------------------------------
+// Lagging replicas (see the header): the position the last accepted call
+// answered, and the block each loop last completed.
+// ---------------------------------------------------------------------------
+const RETRY_MS = 300;
+const RETRIES = 5;
+// How long the last answer, or the block just completed, outranks a query
+// (after that, the query's answer stands: another uploader may have moved
+// the canister on, or a reorg may name the block again).
+const LAG_MS = 60_000;
+function refusedInInspect(e) {
+    return (e instanceof Error ? e.message : String(e)).includes("canister_inspect_message explicitly refused");
+}
+function justDone(d, hash) {
+    return d !== null && d.hash === displayHex(hash) && Date.now() - d.at < LAG_MS;
+}
+function recent(a) {
+    return a !== null && Date.now() - a.at < LAG_MS ? a : null;
+}
+function rawAfter(a, b) {
+    if (a.pos !== b.pos)
+        return a.pos > b.pos;
+    return (a.piece ?? -1) > (b.piece ?? -1);
+}
+let rawAnswered = null;
+let rawDone = null;
+let rawRefusals = 0;
+let wtxidsAnswered = null;
+let wtxidsDone = null;
 // Reported once per change, not on every poll.
 const lastWait = new Map();
 function waiting(loop, what) {
@@ -212,7 +252,12 @@ async function stepWtxids(actor) {
         return waiting("wtxids", `the UTXO snapshot loads (chunk ${next.loading.chunk} of ${next.loading.count})`);
     lastWait.delete("wtxids");
     const hash = Uint8Array.from(next.wtxids.hash);
-    const offset = Number(next.wtxids.offset);
+    if (justDone(wtxidsDone, hash))
+        return "retry"; // the replica lags
+    let offset = Number(next.wtxids.offset);
+    const answered = recent(wtxidsAnswered);
+    if (answered !== null && displayHex(answered.hash) === displayHex(hash) && answered.offset > offset)
+        offset = answered.offset; // the replica lags
     const block = await loadBlock(hash);
     const chunk = wtxidChunk(block, offset, WTXID_CHUNK_SIZE);
     const n = block.txs.length;
@@ -228,8 +273,16 @@ async function stepWtxids(actor) {
     const r = await actor.push_wtxids(hash, start, chunk.wtxids, chunk.proof);
     const ms = Date.now() - t0;
     if ("err" in r) {
+        wtxidsAnswered = null;
         logErr(`wtxids: ${what} (${ms} ms): ${r.err}`);
         return "error";
+    }
+    if (r.ok.complete) {
+        wtxidsAnswered = null;
+        wtxidsDone = { hash: displayHex(hash), at: Date.now() };
+    }
+    else {
+        wtxidsAnswered = { hash, offset: Number(r.ok.offset), at: Date.now() };
     }
     if (r.ok.complete)
         wtxidBlocks += 1;
@@ -238,6 +291,9 @@ async function stepWtxids(actor) {
 }
 async function stepRaw(actor) {
     const next = (await actor.expected_next()).raw;
+    if ("halted" in next || "invalidBlock" in next || "undo" in next)
+        rawAnswered = null;
+    const answered = recent(rawAnswered);
     if ("halted" in next) {
         logErr("raw: the canister halted the uploads (a reorg went below the start height)");
         return "error";
@@ -246,7 +302,7 @@ async function stepRaw(actor) {
         logErr(`raw: block ${displayHex(Uint8Array.from(next.invalidBlock.hash))} failed a check on the canister; waiting for a reorg`);
         return "error";
     }
-    if ("waiting" in next) {
+    if ("waiting" in next && answered === null) {
         const reason = Object.keys(next.waiting.reason)[0];
         return waiting("raw", reason === "depth" ? "depth (fewer than 6 headers above the next block)" : reason);
     }
@@ -272,6 +328,7 @@ async function stepRaw(actor) {
         }
         undos += 1;
         lastComplete = null;
+        rawDone = null;
         log(`raw: continue_raw undoing ${what}: newest applied height=${r.ok.height} (${ms} ms) | undo calls: ${undos}`);
         return "work";
     }
@@ -292,12 +349,27 @@ async function stepRaw(actor) {
         }
         continues += 1;
         countComplete(r.ok);
+        if (r.ok.complete && rawAnswered !== null) {
+            rawDone = { hash: displayHex(rawAnswered.hash), at: Date.now() };
+            rawAnswered = null;
+        }
         log(`raw: continue_raw height=${r.ok.height}${r.ok.complete ? " complete" : ""} (${ms} ms) | blocks since start: ${rawBlocks}, continue_raw calls: ${continues}`);
         return "work";
     }
-    const hash = Uint8Array.from(next.raw.hash);
-    const pos = Number(next.raw.pos);
-    const piece = next.raw.piece.length === 0 ? null : Number(next.raw.piece[0]);
+    // The higher of the query's position and the last answer's (a query that
+    // still waits, or names an earlier position in the same block, lags).
+    let at;
+    if ("raw" in next) {
+        at = { hash: Uint8Array.from(next.raw.hash), pos: Number(next.raw.pos), piece: next.raw.piece.length === 0 ? null : Number(next.raw.piece[0]) };
+        if (justDone(rawDone, at.hash))
+            return "retry";
+        if (answered !== null && displayHex(answered.hash) === displayHex(at.hash) && rawAfter(answered, at))
+            at = answered;
+    }
+    else {
+        at = answered; // "waiting" with a recent answer to go on from
+    }
+    const { hash, pos, piece } = at;
     if (STOP_AT !== null && pos === 0 && piece === null) {
         const newest = (await actor.status()).newest[0];
         if (newest !== undefined && Number(newest.height) >= STOP_AT)
@@ -305,8 +377,12 @@ async function stepRaw(actor) {
     }
     lastWait.delete("raw");
     const block = await loadBlock(hash);
-    const chunk = rawChunk(block, pos, piece, CHUNK_COST_TARGET, await hasSet(actor));
     const n = block.txs.length;
+    // Every transaction stored, the block not yet applied: the canister
+    // answers #continue, and a query that names a position lags.
+    if (pos >= n && piece === null)
+        return "retry";
+    const chunk = rawChunk(block, pos, piece, CHUNK_COST_TARGET, await hasSet(actor));
     const kinds = chunk.entries.map((e) => Object.keys(e)[0]);
     const shape = kinds.every((k) => k === "whole") ? `${kinds.length} whole` : kinds.join(",");
     const what = `block ${displayHex(hash)} txs from ${pos}${piece === null ? "" : ` piece ${piece}`} of ${n}: ` +
@@ -316,13 +392,34 @@ async function stepRaw(actor) {
         return "work";
     }
     const t0 = Date.now();
-    const r = await actor.push_raw(hash, BigInt(pos), chunk.entries);
+    let r;
+    try {
+        r = await actor.push_raw(hash, BigInt(pos), chunk.entries);
+    }
+    catch (e) {
+        // Refused again and again: the canister moved on (another uploader),
+        // so the query alone decides.
+        if (refusedInInspect(e) && ++rawRefusals > RETRIES) {
+            rawAnswered = null;
+            rawRefusals = 0;
+        }
+        throw e;
+    }
     const ms = Date.now() - t0;
+    rawRefusals = 0;
     if ("err" in r) {
+        rawAnswered = null;
         logErr(`raw: ${what} (${ms} ms): ${r.err}`);
         return "error";
     }
     countComplete(r.ok);
+    if (r.ok.complete) {
+        rawAnswered = null;
+        rawDone = { hash: displayHex(hash), at: Date.now() };
+    }
+    else {
+        rawAnswered = { hash, pos: Number(r.ok.pos), piece: r.ok.piece.length === 0 ? null : Number(r.ok.piece[0]), at: Date.now() };
+    }
     log(`raw: accepted ${what} height=${r.ok.height}${r.ok.complete ? " complete" : ""} (${ms} ms) | blocks since start: ${rawBlocks}`);
     return "work";
 }
@@ -351,17 +448,25 @@ async function guarded(name, step, actor) {
         return await step(actor);
     }
     catch (e) {
+        if (refusedInInspect(e)) {
+            log(`${name}: refused in inspect (the replica that took the call may lag)`);
+            return "retry";
+        }
         logErr(`${name}: ${errText(e)}`);
         return "error";
     }
 }
 async function run(name, step, actor) {
+    let retries = 0;
     while (!shuttingDown) {
         const outcome = await guarded(name, step, actor);
         // A dry run never moves the canister on, so it would repeat the chunk.
         if (ONCE || DRY_RUN || POLL_INTERVAL_S <= 0)
             return;
-        if (outcome !== "work")
+        retries = outcome === "retry" ? retries + 1 : 0;
+        if (outcome === "retry" && retries <= RETRIES)
+            await sleep(RETRY_MS);
+        else if (outcome !== "work")
             await sleep(POLL_INTERVAL_S * 1000);
     }
 }
@@ -371,12 +476,20 @@ async function untilIdle(steps, actor) {
     while (!shuttingDown) {
         let worked = false;
         for (const [name, step] of steps) {
+            let retries = 0;
             for (;;) {
                 const outcome = await guarded(name, step, actor);
                 if (outcome === "error")
                     return 1;
                 if (outcome === "idle")
                     break;
+                if (outcome === "retry") {
+                    if (++retries > RETRIES)
+                        return 1;
+                    await sleep(RETRY_MS);
+                    continue;
+                }
+                retries = 0;
                 worked = true;
                 if (DRY_RUN)
                     break;
