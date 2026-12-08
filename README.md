@@ -173,12 +173,12 @@ codes and error texts as its electrs backend):
   rule is in the header of
   [src/block_explorer/Esplora.mo](src/block_explorer/Esplora.mo)), and
   is 404 rather than other bytes than Esplora's where neither has it.
-- `GET /api/tx/:txid` — Esplora's transaction JSON (`vin`, `vout` with
-  disassembly, script types and addresses, `size`, `weight`, `fee`,
-  `status`), byte for byte, for a canonical block's coinbase whenever
-  `/hex` serves it and the JSON fits in a reply (3 MiB; a 404 that says
-  so otherwise). Other transactions are 404: their inputs' spent outputs
-  (`prevout`) and fee need the UTXO set.
+- `GET /api/tx/:txid` — Esplora's transaction JSON (`vin` with each
+  input's `prevout`, `vout` with disassembly, script types and addresses,
+  `size`, `weight`, `fee`, `status`), byte for byte, for a canonical
+  block's coinbase whenever `/hex` serves it, and for the other
+  transactions as below (step 1g); if the JSON fits in a reply (3 MiB; a
+  404 that says so otherwise).
 - From the UTXO set (step 1f), which keeps the unspent outputs, not the
   history; 503 with the reason while the set loads, is halted or is in
   transition after a reorg:
@@ -192,6 +192,14 @@ codes and error texts as its electrs backend):
     whether each output is spent, not by whom (`{"spent":true}`);
     `/outspends` for transactions whose bytes are stored (the raw
     buffer's, and every coinbase).
+- From the UTXO set's undo log and its deletion index (step 1g), for the
+  last 100 blocks the set applied that the index covers (it began at
+  1g's upgrade, so it covers them all 100 blocks later); 404 that says
+  why for older blocks, 503 as above:
+  - `GET /api/tx/:txid` — with each input's spent output and the fee.
+  - `GET /api/block/:hash/txs` and `/api/block/:hash/txs/:start_index` —
+    pages of 25 of those, electrs's start-index answers; a fork block's
+    is 404.
 
 A block whose body isn't completely indexed (above the body tip, or mid
 chunked upload) has no txids yet, and its txids count as unconfirmed.
