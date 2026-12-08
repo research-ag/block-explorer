@@ -1,15 +1,18 @@
 // Vanilla-JS Internet Computer client for the BlockExplorer canister.
 // Uses @dfinity/agent loaded from esm.sh — no build step required.
 //
-// All page state for one screen is fetched in a single combined query:
-//   actor.get_view([height])  ->  { tip, total_blocks, forks, block, siblings }
-//
-// That keeps round trips to the minimum: one query per navigation, one
-// query after a successful import, plus the targeted hash lookup for the
-// search box.
+// Every view is one call of the canister's typed query, `get(req)`: the
+// request's optional fields name the parts the view needs (the header
+// chain, the sync status, blocks, a block and a page of its transactions,
+// transactions by txid, a script's UTXOs), and the reply holds those parts,
+// read from one state. So a view costs one round trip, and its parts can't
+// come from replicas at different heights. The canister answers with raw
+// bytes; bitcoin.js derives addresses, script types and hashes as shown.
+// See docs/utxo-set-spec.md, "After Stage 1: the typed query".
 
 import { Actor, HttpAgent } from "https://esm.sh/@dfinity/agent@2.4.1";
 import { Principal } from "https://esm.sh/@dfinity/principal@2.4.1";
+import { addressToScript, classifyScript, hashToHex, hexToHash, printable, toHex } from "./bitcoin.js";
 
 // ---------------------------------------------------------------------------
 // Read canister IDs / root key from the `ic_env` cookie set by the asset
@@ -47,20 +50,19 @@ function deriveHost() {
 }
 
 // ---------------------------------------------------------------------------
-// Candid IDL for the BlockExplorer canister.
+// Candid IDL for the BlockExplorer canister: the typed query, and the two
+// other queries the page calls (a txid by its index, an uploader's blocks).
 // ---------------------------------------------------------------------------
 
 const idlFactory = ({ IDL }) => {
+  const Blob = IDL.Vec(IDL.Nat8);
   // W (internal byte order) and the witness reserved value, from the
   // block's raw-upload record. `none` when the block has no record (not
   // canonical, at or below the raw start height, or not stored yet).
   const BlockWitness = IDL.Variant({
     none: IDL.Null,
     uncommitted: IDL.Null,
-    committed: IDL.Record({
-      w: IDL.Vec(IDL.Nat8),
-      reserved: IDL.Vec(IDL.Nat8),
-    }),
+    committed: IDL.Record({ w: Blob, reserved: Blob }),
   });
   const BlockInfo = IDL.Record({
     height: IDL.Nat,
@@ -78,12 +80,8 @@ const idlFactory = ({ IDL }) => {
     uploader: IDL.Principal,
     // The coinbase scriptSig: 2-100 bytes of miner-controlled payload
     // (BIP34 height varint + often a readable pool tag + extra nonce).
-    // null when the canister hasn't yet stored this block's coinbase
-    // (backfill hasn't reached it, or it's a fork body with no coinbase
-    // upload).
-    coinbase_scriptsig: IDL.Opt(IDL.Vec(IDL.Nat8)),
-    // Declared opt so that a canister without the field still decodes
-    // (rendered as "—"); the canister sends it as a plain variant.
+    // null when the canister hasn't yet stored this block's coinbase.
+    coinbase_scriptsig: IDL.Opt(Blob),
     witness: IDL.Opt(BlockWitness),
   });
   const Fork = IDL.Record({
@@ -93,65 +91,203 @@ const idlFactory = ({ IDL }) => {
     branch_height: IDL.Nat,
     branch_hash_be_hex: IDL.Text,
   });
-  const ChainView = IDL.Record({
-    tip: BlockInfo,
-    total_blocks: IDL.Nat,
-    forks: IDL.Vec(Fork),
-    block: IDL.Opt(BlockInfo),
-    siblings: IDL.Vec(BlockInfo),
-  });
-  const PushOk = IDL.Record({
-    height: IDL.Nat,
-    hash_be_hex: IDL.Text,
-    is_canonical: IDL.Bool,
-    reorg_depth: IDL.Nat,
-  });
-  const UploaderEntry = IDL.Record({
-    uploader: IDL.Principal,
-    count: IDL.Nat,
-  });
-  const PushResult = IDL.Variant({ ok: PushOk, err: IDL.Text });
-  const TxOccurrence = IDL.Record({
-    block_hash_be_hex: IDL.Text,
-    height: IDL.Nat,
-    is_canonical: IDL.Bool,
-    block_time: IDL.Nat32,
-    position: IDL.Nat,
-  });
-  const TxView = IDL.Record({
-    txid_be_hex: IDL.Text,
-    canonical_index: IDL.Opt(IDL.Nat),
-    occurrences: IDL.Vec(TxOccurrence),
-  });
+  const UploaderEntry = IDL.Record({ uploader: IDL.Principal, count: IDL.Nat });
   const TxidStatus = IDL.Record({
     total_txids: IDL.Nat,
     txid_height: IDL.Opt(IDL.Nat),
     txid_tip_time: IDL.Opt(IDL.Nat32),
   });
+
+  // The typed query's parts (src/block_explorer/Query.mo).
+  const Error = IDL.Variant({
+    not_found: IDL.Text,
+    unavailable: IDL.Text,
+    too_large: IDL.Text,
+    invalid: IDL.Text,
+    internal: IDL.Text,
+  });
+  const BlockId = IDL.Variant({ tip: IDL.Null, height: IDL.Nat, hash: Blob });
+  const Outpoint = IDL.Record({ txid: Blob, vout: IDL.Nat32 });
+  const Fees = IDL.Record({ total: IDL.Nat, rates: IDL.Vec(IDL.Nat) });
+  const BlockSummary = IDL.Record({
+    height: IDL.Nat,
+    hash: Blob,
+    time: IDL.Nat32,
+    tx_count: IDL.Opt(IDL.Nat),
+    size: IDL.Opt(IDL.Nat),
+    weight: IDL.Opt(IDL.Nat),
+    fees: IDL.Opt(Fees),
+  });
+  const TxBlock = IDL.Record({ hash: Blob, height: IDL.Nat, time: IDL.Nat32, position: IDL.Nat });
+  const TxOut = IDL.Record({ value: IDL.Nat64, script: Blob });
+  const Input = IDL.Record({
+    prev_txid: Blob,
+    prev_vout: IDL.Nat32,
+    sequence: IDL.Nat32,
+    script_sig: Blob,
+    witness: IDL.Vec(Blob),
+    prevout: IDL.Opt(TxOut),
+  });
+  const Output = IDL.Record({ value: IDL.Nat64, script: Blob, spent: IDL.Opt(IDL.Bool) });
+  const TxBody = IDL.Record({
+    version: IDL.Nat32,
+    locktime: IDL.Nat32,
+    size: IDL.Nat,
+    weight: IDL.Nat,
+    inputs: IDL.Vec(Input),
+    outputs: IDL.Vec(Output),
+  });
+  const Tx = IDL.Record({
+    txid: Blob,
+    block: IDL.Opt(TxBlock),
+    index: IDL.Opt(IDL.Nat),
+    forks: IDL.Vec(TxBlock),
+    body: IDL.Variant({ ok: TxBody, err: Error }),
+    fee: IDL.Opt(IDL.Nat),
+    prevouts_missing: IDL.Opt(Error),
+    spent_missing: IDL.Opt(Error),
+  });
+  const TxPage = IDL.Record({ start: IDL.Nat, txs: IDL.Vec(Tx), next: IDL.Opt(IDL.Nat) });
+  const Utxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Nat });
+  const ScriptUtxos = IDL.Record({
+    count: IDL.Nat,
+    balance: IDL.Nat,
+    utxos: IDL.Vec(Utxo),
+    next: IDL.Opt(Outpoint),
+    height: IDL.Nat,
+    in_progress: IDL.Opt(IDL.Nat),
+  });
+
+  // `status` (RawBlocks.Status with the set's BlockEngine.Status).
+  const Pin = IDL.Record({ root: Blob, count: IDL.Nat, height: IDL.Nat, hash: Blob });
+  const LogStatus = IDL.Record({
+    floor: IDL.Nat,
+    window: IDL.Nat,
+    window_bytes: IDL.Nat,
+    undoing: IDL.Opt(Blob),
+    pending_frees: IDL.Nat,
+    blocks_undone: IDL.Nat,
+    blocks_dropped: IDL.Nat,
+  });
+  const SetStats = IDL.Record({
+    utxos: IDL.Nat,
+    high: IDL.Nat,
+    large: IDL.Nat,
+    addresses20: IDL.Nat,
+    addressesOther: IDL.Nat,
+    allocPages: IDL.Nat,
+  });
+  const SetStatus = IDL.Record({
+    pin: Pin,
+    lag: IDL.Nat,
+    log: LogStatus,
+    loading: IDL.Opt(IDL.Record({ next: IDL.Nat, count: IDL.Nat })),
+    loaded_coins: IDL.Nat,
+    halted: IDL.Opt(IDL.Text),
+    blocks_applied: IDL.Nat,
+    inputs_applied: IDL.Nat,
+    outputs_applied: IDL.Nat,
+    in_progress: IDL.Opt(
+      IDL.Record({
+        hash: Blob,
+        height: IDL.Nat,
+        applied: IDL.Nat,
+        tx_count: IDL.Nat,
+        input: IDL.Opt(IDL.Nat),
+        output: IDL.Opt(IDL.Nat),
+      }),
+    ),
+    set: SetStats,
+  });
+  const Status = IDL.Record({
+    start_height: IDL.Nat,
+    newest: IDL.Opt(IDL.Record({ hash: Blob, height: IDL.Nat })),
+    in_progress: IDL.Opt(
+      IDL.Record({ hash: Blob, height: IDL.Nat, pos: IDL.Nat, piece: IDL.Opt(IDL.Nat), tx_count: IDL.Nat }),
+    ),
+    invalid_block: IDL.Opt(Blob),
+    halted: IDL.Bool,
+    records: IDL.Nat,
+    ring_position: IDL.Nat64,
+    buffered_blocks: IDL.Nat,
+    wtxid_blocks: IDL.Nat,
+    set: IDL.Opt(SetStatus),
+  });
+  const Loading = IDL.Record({ chunk: IDL.Nat, count: IDL.Nat });
+  const WtxidsNext = IDL.Variant({
+    wtxids: IDL.Record({ hash: Blob, offset: IDL.Nat }),
+    waiting: IDL.Record({
+      reason: IDL.Variant({ start: IDL.Null, txids: IDL.Null, coinbase: IDL.Null, ahead: IDL.Null }),
+    }),
+    loading: Loading,
+    halted: IDL.Null,
+  });
+  const RawNext = IDL.Variant({
+    raw: IDL.Record({ hash: Blob, pos: IDL.Nat, piece: IDL.Opt(IDL.Nat) }),
+    continue: IDL.Null,
+    undo: IDL.Record({ hash: Blob }),
+    waiting: IDL.Record({
+      reason: IDL.Variant({
+        start: IDL.Null,
+        txids: IDL.Null,
+        coinbase: IDL.Null,
+        wtxids: IDL.Null,
+        depth: IDL.Null,
+      }),
+    }),
+    invalidBlock: IDL.Record({ hash: Blob }),
+    loading: Loading,
+    halted: IDL.Null,
+  });
+  const Expected = IDL.Record({ wtxids: WtxidsNext, raw: RawNext });
+
+  const ChainInfo = IDL.Record({
+    tip: BlockInfo,
+    total_blocks: IDL.Nat,
+    forks: IDL.Vec(Fork),
+    txids: TxidStatus,
+  });
+  const SyncInfo = IDL.Record({
+    status: Status,
+    expected: Expected,
+    cycles: IDL.Nat,
+    spent_index_from: IDL.Opt(IDL.Nat),
+    rates_from: IDL.Opt(IDL.Nat),
+  });
+  const BlockDetail = IDL.Record({
+    info: BlockInfo,
+    siblings: IDL.Vec(BlockInfo),
+    summary: BlockSummary,
+    mediantime: IDL.Nat32,
+    txs: IDL.Opt(IDL.Variant({ ok: TxPage, err: Error })),
+  });
+  const QueryRequest = IDL.Record({
+    chain: IDL.Opt(IDL.Null),
+    sync: IDL.Opt(IDL.Null),
+    uploaders: IDL.Opt(IDL.Nat),
+    blocks: IDL.Opt(IDL.Record({ from: IDL.Opt(IDL.Nat), count: IDL.Nat })),
+    block: IDL.Opt(
+      IDL.Record({ id: BlockId, txs: IDL.Opt(IDL.Record({ start: IDL.Nat, max: IDL.Nat })) }),
+    ),
+    txs: IDL.Opt(IDL.Vec(Blob)),
+    script: IDL.Opt(IDL.Record({ script: Blob, after: IDL.Opt(Outpoint), max: IDL.Opt(IDL.Nat) })),
+  });
+  const QueryResponse = IDL.Record({
+    tip: IDL.Record({ height: IDL.Nat, hash: Blob, time: IDL.Nat32 }),
+    chain: IDL.Opt(ChainInfo),
+    sync: IDL.Opt(SyncInfo),
+    uploaders: IDL.Opt(IDL.Vec(UploaderEntry)),
+    blocks: IDL.Opt(IDL.Vec(BlockSummary)),
+    block: IDL.Opt(IDL.Variant({ ok: BlockDetail, err: Error })),
+    txs: IDL.Opt(IDL.Variant({ ok: IDL.Vec(Tx), err: Error })),
+    script: IDL.Opt(IDL.Variant({ ok: ScriptUtxos, err: Error })),
+  });
+
   return IDL.Service({
-    txid_status: IDL.Func([], [TxidStatus], ["query"]),
-    get_view: IDL.Func([IDL.Opt(IDL.Nat)], [ChainView], ["query"]),
-    get_by_hash: IDL.Func([IDL.Text], [IDL.Opt(BlockInfo)], ["query"]),
-    tx_count_of_hash: IDL.Func([IDL.Text], [IDL.Opt(IDL.Nat)], ["query"]),
-    find_tx: IDL.Func([IDL.Text], [IDL.Opt(TxView)], ["query"]),
+    get: IDL.Func([QueryRequest], [QueryResponse], ["query"]),
     txid_at_index: IDL.Func([IDL.Nat], [IDL.Opt(IDL.Text)], ["query"]),
-    block_txids: IDL.Func(
-      [IDL.Text, IDL.Nat, IDL.Nat],
-      [IDL.Vec(IDL.Text)],
-      ["query"],
-    ),
-    push_header_hex: IDL.Func([IDL.Text], [PushResult], []),
-    cycles_balance: IDL.Func([], [IDL.Nat], ["query"]),
-    uploader_leaderboard: IDL.Func(
-      [IDL.Nat],
-      [IDL.Vec(UploaderEntry)],
-      ["query"],
-    ),
-    blocks_by_uploader: IDL.Func(
-      [IDL.Principal, IDL.Nat, IDL.Nat],
-      [IDL.Vec(BlockInfo)],
-      ["query"],
-    ),
+    block_txids: IDL.Func([IDL.Text, IDL.Nat, IDL.Nat], [IDL.Vec(IDL.Text)], ["query"]),
+    blocks_by_uploader: IDL.Func([IDL.Principal, IDL.Nat, IDL.Nat], [IDL.Vec(BlockInfo)], ["query"]),
   });
 };
 
@@ -181,13 +317,107 @@ const agent = await HttpAgent.create({
 const actor = Actor.createActor(idlFactory, { agent, canisterId });
 
 // ---------------------------------------------------------------------------
+// The typed query. `parts` names what a view needs:
+//   { chain, sync, uploaders: n, blocks: { from, count },
+//     block: { id, txs: { start, max } }, txs: [txid], script: { script, after, max } }
+// ---------------------------------------------------------------------------
+
+// The canister's limits (src/block_explorer/Query.mo), shown where they bite.
+const LIMITS = {
+  replyBytes: "2.5 MiB",
+  instructions: "4B",
+  pageTxs: 1000,
+  blocks: 100,
+  utxos: 1000,
+  txids: 100,
+};
+
+const RECENT_BLOCKS = 10;
+const TX_PAGE = 25;
+const ADDR_PAGE = 25;
+const LEADERBOARD_TOP = 10;
+
+function natOpt(x) {
+  return x === undefined || x === null ? [] : [BigInt(x)];
+}
+
+async function ask(parts) {
+  return actor.get({
+    chain: parts.chain ? [null] : [],
+    sync: parts.sync ? [null] : [],
+    uploaders: natOpt(parts.uploaders),
+    blocks: parts.blocks ? [{ from: natOpt(parts.blocks.from), count: BigInt(parts.blocks.count) }] : [],
+    block: parts.block
+      ? [
+          {
+            id: parts.block.id,
+            txs: parts.block.txs ? [{ start: BigInt(parts.block.txs.start), max: BigInt(parts.block.txs.max) }] : [],
+          },
+        ]
+      : [],
+    txs: parts.txs ? [parts.txs] : [],
+    script: parts.script
+      ? [{ script: parts.script.script, after: parts.script.after ? [parts.script.after] : [], max: natOpt(parts.script.max) }]
+      : [],
+  });
+}
+
+// Candid's shapes: an opt is [] or [x]; a variant an object of one key.
+const opt = (o) => (o && o.length ? o[0] : null);
+const variant = (v) => {
+  const k = Object.keys(v)[0];
+  return [k, v[k]];
+};
+
+const ERROR_LABELS = {
+  not_found: "not available",
+  unavailable: "not available now",
+  too_large: "too large for this query",
+  invalid: "invalid",
+  internal: "internal error",
+};
+
+function errorText(e) {
+  const [k, text] = variant(e);
+  return `${ERROR_LABELS[k] ?? k}: ${text}`;
+}
+
+// ---------------------------------------------------------------------------
 // UI helpers.
 // ---------------------------------------------------------------------------
 
 const $ = (id) => document.getElementById(id);
 
+function el(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null) continue;
+    if (k === "class") e.className = v;
+    else if (k === "onclick") {
+      e.addEventListener("click", v);
+      e.classList.add("linkish");
+    } else if (k === "colspan") e.colSpan = v;
+    else e.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    e.append(kid instanceof Node ? kid : String(kid));
+  }
+  return e;
+}
+
 function fmtNat(n) {
   return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, "_");
+}
+
+// "1 block", "2 blocks": n is a number or a BigInt.
+function plural(n, word, words = word + "s") {
+  return `${fmtNat(n)} ${BigInt(n) === 1n ? word : words}`;
+}
+
+// "transactions 3–9", or "transaction 3" when the range holds one.
+function range(word, first, last, words = word + "s") {
+  return BigInt(first) === BigInt(last) ? `${word} ${fmtNat(first)}` : `${words} ${fmtNat(first)}–${fmtNat(last)}`;
 }
 
 function fmtTime(unixSecs) {
@@ -199,10 +429,7 @@ function fmtTime(unixSecs) {
 // under an hour, "(1:05:03 ago)" otherwise. Clamped to zero for timestamps
 // that are (slightly) in the future, e.g. due to clock skew.
 function fmtAge(unixSecs) {
-  const totalSecs = Math.max(
-    0,
-    Math.floor(Date.now() / 1000 - Number(unixSecs)),
-  );
+  const totalSecs = Math.max(0, Math.floor(Date.now() / 1000 - Number(unixSecs)));
   const h = Math.floor(totalSecs / 3600);
   const m = Math.floor((totalSecs % 3600) / 60);
   const s = totalSecs % 60;
@@ -219,9 +446,9 @@ function fmtDifficulty(x1e8) {
   return `${fmtNat(whole)}.${fracStr}`;
 }
 
-// Abbreviated difficulty for the tip header bar: 3 significant
-// figures plus an SI-style suffix (K/M/G/T/P/E). Full precision is
-// still shown in the per-block details further down.
+// Abbreviated difficulty for the tip header bar: 5 significant figures
+// plus an SI-style suffix (K/M/G/T/P/E). Full precision is still shown in
+// the per-block details.
 function fmtDifficultyShort(x1e8) {
   const whole = x1e8 / 100000000n;
   const n = Number(whole);
@@ -233,7 +460,6 @@ function fmtDifficultyShort(x1e8) {
     v /= 1000;
     u += 1;
   }
-  // 5 sig figs: 132.24, 13.224, 1.3224
   const digits = v >= 100 ? 2 : v >= 10 ? 3 : 4;
   return `${v.toFixed(digits)} ${units[u]}`;
 }
@@ -242,9 +468,60 @@ function fmtBits(bits) {
   return "0x" + Number(bits).toString(16).padStart(8, "0");
 }
 
-function setStatus(el, text, kind) {
-  el.textContent = text;
-  el.className = "status" + (kind ? " " + kind : "");
+// Satoshis as BTC, all 8 decimals.
+function fmtBtc(sats) {
+  const s = BigInt(sats);
+  return `${fmtNat(s / 100_000_000n)}.${(s % 100_000_000n).toString().padStart(8, "0")}`;
+}
+
+function fmtSats(sats) {
+  return `${fmtNat(BigInt(sats))} sat`;
+}
+
+// A block's rate, in milli-sat/vB (Core's whole sat/vB times 1,000), as
+// sat/vB.
+function fmtRate(milli) {
+  const n = Number(milli) / 1000;
+  return Number.isInteger(n) ? `${n}` : n.toFixed(3).replace(/0+$/, "");
+}
+
+function vsizeOf(weight) {
+  return (BigInt(weight) + 3n) / 4n;
+}
+
+function feeRate(fee, weight) {
+  return (Number(fee) / Number(vsizeOf(weight))).toFixed(2);
+}
+
+function fmtBytes(n) {
+  const x = Number(n);
+  const unit = x >= 1e6 ? ` (${(x / 1e6).toFixed(2)} MB)` : x >= 1e3 ? ` (${(x / 1e3).toFixed(1)} kB)` : "";
+  return `${fmtNat(n)} B${unit}`;
+}
+
+function fmtCycles(n) {
+  return `${(Number(n) / 1e12).toFixed(3)} T cycles`;
+}
+
+function subsidyAt(height) {
+  const halvings = BigInt(height) / 210_000n;
+  return halvings >= 64n ? 0n : 5_000_000_000n >> halvings;
+}
+
+function setStatus(el_, text, kind) {
+  el_.textContent = text;
+  el_.className = "status" + (kind ? " " + kind : "");
+}
+
+// A cell's text with a muted note, e.g. "—" and why.
+function missing(note) {
+  return el("span", { class: "muted" }, "— ", note ? `(${note})` : "");
+}
+
+function setCell(id, ...content) {
+  $(id).replaceChildren(
+    ...content.filter((x) => x !== null && x !== undefined && x !== false).map((x) => (x instanceof Node ? x : document.createTextNode(String(x)))),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -258,7 +535,7 @@ function makeCopyBtn(text, title = "Copy") {
   btn.className = "copy-btn";
   btn.dataset.copyText = text;
   btn.title = title;
-  btn.textContent = "\u2398";
+  btn.textContent = "⎘";
   return btn;
 }
 
@@ -282,7 +559,7 @@ async function copyToClipboard(text, btn) {
   if (btn) {
     btn.classList.add("copied");
     const prev = btn.textContent;
-    btn.textContent = "\u2713";
+    btn.textContent = "✓";
     setTimeout(() => {
       btn.classList.remove("copied");
       btn.textContent = prev;
@@ -296,27 +573,123 @@ document.addEventListener("click", (e) => {
   e.stopPropagation();
   let text = btn.dataset.copyText;
   if (!text && btn.dataset.copyTarget) {
-    const el = document.getElementById(btn.dataset.copyTarget);
-    if (el) text = el.textContent.trim();
+    const target = document.getElementById(btn.dataset.copyTarget);
+    if (target) text = target.textContent.trim();
   }
   if (text) copyToClipboard(text, btn);
 });
 
 // ---------------------------------------------------------------------------
-// Page state — kept entirely client-side; refreshed via get_view().
+// Navigation. Each view has a URL hash: "" (home: recent blocks and the
+// tip), #h=<height>, #hash=<block hash>, #tx=<txid>, #address=<address>.
+// Links set the hash; the hashchange handler loads the view.
 // ---------------------------------------------------------------------------
 
-let currentHeight = 0n;
-let tipHeight = 0n;
+function go(hash) {
+  if (location.hash === hash || (hash === "" && (location.hash === "" || location.hash === "#"))) loadFromUrl().catch(queryFailed);
+  else location.hash = hash;
+}
 
-// Raw unix-seconds timestamps backing the live-updating age lines next to
-// the tip time tiles. Populated whenever the underlying tile is rendered;
-// read once per second by the age ticker below — never refetched for it.
+// The view on screen and the URL its loader gave it. A pager acts on that
+// view only while the URL still names it: not while a link's view loads,
+// nor after that load failed and left the old view up.
+let shownUrl = null;
+let shownKind = null;
+const urlNamesShown = () => location.hash === shownUrl;
+
+// The URL of the view shown, without loading it again: in place of the
+// one that asked for it, or (`push`) as a new history entry.
+function setUrl(hash, push = false) {
+  shownUrl = hash;
+  if (location.hash === hash) return;
+  if (push) history.pushState(null, "", hash || location.pathname);
+  else history.replaceState(null, "", hash || location.pathname);
+}
+
+// Links are anchors, so Tab and Enter reach them; the hashchange handler
+// loads their view.
+const link = (hash, title, text, cls) => el("a", { class: cls ? `${cls} linkish` : "linkish", href: hash, title }, text);
+const blockLink = (hashInternal, text) => {
+  const hex = hashToHex(hashInternal);
+  return link(`#hash=${hex}`, "View block", text ?? hex, "hash");
+};
+const heightLink = (height) => link(`#h=${height}`, "View block", fmtNat(height));
+const txLink = (txidInternal, text) => {
+  const hex = hashToHex(txidInternal);
+  return link(`#tx=${hex}`, "View transaction", text ?? hex, "hash");
+};
+const addressLink = (address) => link(`#address=${address}`, "View address", address, "hash");
+
+// Which cards a view shows.
+function show(kind) {
+  shownKind = kind;
+  $("recent-card").style.display = kind === "home" ? "" : "none";
+  $("block-card").style.display = kind === "home" || kind === "block" ? "" : "none";
+  $("tx-view-card").style.display = kind === "tx" ? "" : "none";
+  $("address-card").style.display = kind === "address" ? "" : "none";
+  if (kind !== "home" && kind !== "block") $("siblings-card").style.display = "none";
+}
+
+// A view's loads are numbered; a reply for an older one is dropped, and so
+// is one whose URL changed while it was on its way (a link or Back whose
+// hashchange hasn't run yet: the load that starts is the newer one).
+// `startNav()` numbers a load and returns whether it is still current.
+// `stillShown()` does the same for what a view asks after its URL is set
+// (a fork block's page), without starting a load.
+let navSeq = 0;
+function stillShown() {
+  const seq = navSeq;
+  const at = location.hash;
+  return () => seq === navSeq && location.hash === at;
+}
+function startNav() {
+  ++navSeq;
+  return stillShown();
+}
+
+// A view's query: its reply, or null once a newer load took over. A
+// failure then is dropped too, so it isn't shown on the newer view.
+async function askView(current, parts) {
+  try {
+    const r = await ask(parts);
+    return current() ? r : null;
+  } catch (e) {
+    if (!current()) return null;
+    throw e;
+  }
+}
+
+// The parts each view asks for besides its own: the tip and the header
+// chain, the sync status, the top uploaders (their card is on every view).
+const VIEW = { chain: true, sync: true, uploaders: LEADERBOARD_TOP };
+
+// ---------------------------------------------------------------------------
+// Parts every view gets: the tip and the header chain, the sync status.
+// ---------------------------------------------------------------------------
+
+let tipHeight = 0n;
 let tipTimeSecs = null;
 let txidTipTimeSecs = null;
+let sync = null; // the last SyncInfo
+
+function renderCommon(r) {
+  tipHeight = r.tip.height;
+  const chain = opt(r.chain);
+  if (chain) {
+    renderTip(chain.tip, chain.total_blocks);
+    renderTxidStatus(chain.txids);
+    renderForks(chain.forks);
+  }
+  const s = opt(r.sync);
+  if (s) {
+    sync = s;
+    renderSync(s, r.tip.height, chain ? opt(chain.txids.txid_height) : null);
+  }
+  const u = opt(r.uploaders);
+  if (u) renderLeaderboard(u);
+}
 
 function renderTip(tip, totalBlocks) {
-  tipHeight = tip.height;
   $("tip-height").textContent = fmtNat(tip.height);
   $("tip-hash").textContent = tip.hash_be_hex;
   $("tip-time").textContent = fmtTime(tip.time);
@@ -326,96 +699,463 @@ function renderTip(tip, totalBlocks) {
   $("tip-stored").textContent = fmtNat(totalBlocks);
 }
 
-// Equivalent of a useEffect(() => { const id = setInterval(...); return
-// () => clearInterval(id); }, []): ticks the two age lines once a second
-// from the timestamps already in tipTimeSecs/txidTipTimeSecs, and tears the
-// interval down on page unload (there being no component unmount here).
+function renderTxidStatus(s) {
+  $("tip-txids").textContent = fmtNat(s.total_txids);
+  $("tip-txid-height").textContent = s.txid_height.length ? fmtNat(s.txid_height[0]) : "—";
+  $("tip-txid-time").textContent = s.txid_tip_time.length ? fmtTime(s.txid_tip_time[0]) : "—";
+  txidTipTimeSecs = s.txid_tip_time.length ? Number(s.txid_tip_time[0]) : null;
+  $("tip-txid-time-age").textContent = txidTipTimeSecs !== null ? fmtAge(txidTipTimeSecs) : "";
+}
+
+// Ticks the two age lines once a second from the timestamps already
+// rendered; torn down on page unload.
 function setupAgeTicker() {
   const tick = () => {
-    if (tipTimeSecs !== null) {
-      $("tip-time-age").textContent = fmtAge(tipTimeSecs);
-    }
-    if (txidTipTimeSecs !== null) {
-      $("tip-txid-time-age").textContent = fmtAge(txidTipTimeSecs);
-    }
+    if (tipTimeSecs !== null) $("tip-time-age").textContent = fmtAge(tipTimeSecs);
+    if (txidTipTimeSecs !== null) $("tip-txid-time-age").textContent = fmtAge(txidTipTimeSecs);
   };
   const id = setInterval(tick, 1000);
   window.addEventListener("pagehide", () => clearInterval(id));
 }
 setupAgeTicker();
 
-// Refresh the indexed-transaction summary panels (independent of the
-// current block; fired fire-and-forget alongside tip refreshes).
-async function refreshTxidStatus() {
-  let s;
-  try {
-    s = await actor.txid_status();
-  } catch (e) {
-    console.warn("txid_status failed:", e);
-    return;
-  }
-  $("tip-txids").textContent = fmtNat(s.total_txids);
-  $("tip-txid-height").textContent = s.txid_height.length
-    ? fmtNat(s.txid_height[0])
-    : "—";
-  $("tip-txid-time").textContent = s.txid_tip_time.length
-    ? fmtTime(s.txid_tip_time[0])
-    : "—";
-  txidTipTimeSecs = s.txid_tip_time.length ? Number(s.txid_tip_time[0]) : null;
-  $("tip-txid-time-age").textContent =
-    txidTipTimeSecs !== null ? fmtAge(txidTipTimeSecs) : "";
+// ---------------------------------------------------------------------------
+// The UTXO set and sync panel (the `sync` part: `status`, what the uploads
+// wait for, cycles, and what the canister serves from where).
+// ---------------------------------------------------------------------------
+
+// What the uploads wait for, in words, with the heights they wait on.
+// `ctx`: the header tip (`tip`), the txid height (`txidHeight`, null if
+// unknown), the raw upload's newest block (`newest`, null before the
+// start), its start height, the set's `lag` and whether a block is being
+// undone. The canister's `#waiting #txids` covers the idle state too: the
+// next block not mined yet. So the tip says which it is.
+
+// The wtxid upload runs up to this many blocks ahead of the raw upload
+// (RawBlocks.AHEAD).
+const AHEAD = 6n;
+
+// The set's check against Bitcoin Core (deployed/MANIFEST.md, the e66dd27
+// deploy): built from the snapshot pinned at `pin`, its coins were Core's
+// `dumptxoutset` at `at`, bucket for bucket. Said only of a set with that pin.
+const SET_CHECKED = { pin: 979_170n, at: 979_264n };
+
+function caughtUp(height) {
+  return [el("span", { class: "ok" }, "caught up"), `: waiting for block ${fmtNat(height)} to be mined`];
 }
 
-function renderBlock(bi) {
+function waitTxids(height, ctx) {
+  if (ctx.tip < height) return caughtUp(height);
+  const txids = ctx.txidHeight !== null ? `, txids at ${fmtNat(ctx.txidHeight)}` : "";
+  return [`waiting for block ${fmtNat(height)}'s txids (headers are at ${fmtNat(ctx.tip)}${txids})`];
+}
+
+// The start wait ends when the header chain holds the start height H0
+// (RawBlocks.syncSet fixes the block there); the raw upload starts at H0 + 1.
+function waitStart(ctx) {
+  return [
+    `waiting for the header chain to reach the start height, block ${fmtNat(ctx.startHeight)}; the raw upload starts after it, ` +
+      `at ${fmtNat(ctx.startHeight + 1n)} (headers are at ${fmtNat(ctx.tip)})`,
+  ];
+}
+
+function describeWtxids(w, ctx) {
+  const [k, v] = variant(w);
+  // The wtxid upload's first block: above the raw upload's newest.
+  const next = ctx.newest !== null ? ctx.newest + 1n : ctx.startHeight + 1n;
+  switch (k) {
+    case "wtxids":
+      return ["block ", blockLink(v.hash), `, from wtxid ${fmtNat(v.offset)}`];
+    case "waiting":
+      switch (variant(v.reason)[0]) {
+        case "start":
+          return waitStart(ctx);
+        case "txids": {
+          // It waits at the first block whose txids aren't complete: the
+          // one above the txid height, at least `next`.
+          const h = ctx.txidHeight !== null && ctx.txidHeight + 1n > next ? ctx.txidHeight + 1n : next;
+          return waitTxids(h, ctx);
+        }
+        case "coinbase":
+          return [`waiting for the coinbase of a block from ${fmtNat(next)} on (it's stored with the block's body), to read its witness commitment`];
+        case "ahead":
+          return ctx.undoing
+            ? ["waiting while the raw upload undoes a block (a reorg)"]
+            : [`waiting: ${AHEAD} blocks ahead of the raw upload (blocks ${fmtNat(next)} to ${fmtNat(next + AHEAD - 1n)} are done), which applies block ${fmtNat(next)} next`];
+        default:
+          return ["waiting"];
+      }
+    case "loading":
+      return [`the snapshot load (chunk ${fmtNat(v.chunk)} of ${fmtNat(v.count)})`];
+    default:
+      return ["halted (a reorg went below the undo log's window)"];
+  }
+}
+
+function describeRaw(r, ctx) {
+  const [k, v] = variant(r);
+  const next = ctx.newest !== null ? ctx.newest + 1n : ctx.startHeight + 1n;
+  switch (k) {
+    case "raw": {
+      const piece = opt(v.piece);
+      return ["block ", blockLink(v.hash), `, transaction ${fmtNat(v.pos)}`, piece !== null ? `, piece ${fmtNat(piece)}` : ""];
+    }
+    case "continue":
+      return ["a continue_raw() call: frees, or the rest of a transaction over the apply limit"];
+    case "undo":
+      return ["a continue_raw() call: undoing block ", blockLink(v.hash)];
+    case "waiting":
+      switch (variant(v.reason)[0]) {
+        case "start":
+          return waitStart(ctx);
+        case "txids":
+          return waitTxids(next, ctx);
+        case "coinbase":
+          return [`waiting for block ${fmtNat(next)}'s coinbase (it's stored with the block's body)`];
+        case "wtxids":
+          return [`waiting for block ${fmtNat(next)}'s wtxids from the wtxid upload`];
+        case "depth":
+          return [
+            `waiting for block ${fmtNat(next)} to have ${plural(ctx.lag, "header")} above it, as the set requires ` +
+              `(headers are at ${fmtNat(ctx.tip)}, ${fmtNat(next + ctx.lag)} needed)`,
+          ];
+        default:
+          return ["waiting"];
+      }
+    case "invalidBlock":
+      return ["stopped before block ", blockLink(v.hash), ", which failed a check"];
+    case "loading":
+      return [`the snapshot load: chunk ${fmtNat(v.chunk)} of ${fmtNat(v.count)}`];
+    default:
+      return ["halted (a reorg went below the undo log's window)"];
+  }
+}
+
+function kvTable(rows) {
+  return el(
+    "table",
+    { class: "block-table" },
+    el(
+      "tbody",
+      {},
+      rows.filter(Boolean).map(([k, ...v]) => el("tr", {}, el("th", {}, k), el("td", {}, ...v))),
+    ),
+  );
+}
+
+function renderSync(s, tip, txidHeight) {
+  const st = s.status;
+  const set = opt(st.set);
+  const newest = opt(st.newest);
+  const waitCtx = {
+    tip,
+    txidHeight,
+    newest: newest ? newest.height : null,
+    startHeight: st.start_height,
+    lag: set ? set.lag : 0n,
+    undoing: set ? opt(set.log.undoing) !== null : false,
+  };
+  const rawProgress = opt(st.in_progress);
+  const spentFrom = opt(s.spent_index_from);
+  const ratesFrom = opt(s.rates_from);
+
+  // The one-line summary next to the heading.
+  let state;
+  if (!set) state = "no UTXO set";
+  else if (opt(set.halted) !== null) state = "the UTXO set is halted";
+  else state = `the UTXO set holds ${fmtNat(set.set.utxos)} unspent outputs`;
+  $("sync-summary").textContent = ` — ${state}` + (newest ? `, at block ${fmtNat(newest.height)}` : "");
+
+  const body = [];
+  if (set) {
+    const halted = opt(set.halted);
+    const applying = opt(set.in_progress);
+    const checked = set.pin.height === SET_CHECKED.pin;
+    body.push(
+      el("h3", {}, "The UTXO set"),
+      kvTable([
+        ["State", halted !== null ? el("span", { class: "warn" }, `halted: ${halted}`) : "following the tip"],
+        [
+          "Built from",
+          "Bitcoin Core's UTXO snapshot at block ",
+          heightLink(set.pin.height),
+          ", then applied block by block",
+          checked ? ["; matched Bitcoin Core's set at block ", heightLink(SET_CHECKED.at)] : "",
+        ],
+        ["Unspent outputs", fmtNat(set.set.utxos), el("span", { class: "muted" }, ` (of them with a vout of 65,536 or more: ${fmtNat(set.set.high)})`)],
+        [
+          "Address records",
+          fmtNat(set.set.addresses20 + set.set.addressesOther),
+          el("span", { class: "muted" }, ` (20-byte keys: ${fmtNat(set.set.addresses20)}; other: ${fmtNat(set.set.addressesOther)}, the long scripts' among them)`),
+        ],
+        [
+          "Long scripts",
+          `${plural(set.set.allocPages, "page")} of 64 KiB, ${fmtBytes(set.set.allocPages * 65536n)}`,
+          el("span", { class: "muted" }, " (scripts of 33 to 10,000 bytes with no short form, such as bare multisig and uncompressed-key P2PK, stored whole)"),
+        ],
+        applying && [
+          "Applying",
+          "block ",
+          heightLink(applying.height),
+          `: ${fmtNat(applying.applied)} of ${plural(applying.tx_count, "transaction")}`,
+          opt(applying.input) !== null || opt(applying.output) !== null
+            ? `, inside the next at input ${opt(applying.input) ?? "—"}, output ${opt(applying.output) ?? "—"}`
+            : "",
+        ],
+        set.lag > 0n && ["Lag", `a block is applied once ${fmtNat(set.lag)} headers are above it`],
+      ]),
+      el("h3", {}, "The undo log"),
+      kvTable([
+        ["Window", `${plural(set.log.window, "block")} (${fmtBytes(set.log.window_bytes)}), the block in progress included`],
+        ["Floor", heightLink(set.log.floor), el("span", { class: "muted" }, " (the set can undo down to this block: a reorg that replaces it halts the set)")],
+        ["Blocks undone", fmtNat(set.log.blocks_undone)],
+        ["Blocks dropped", fmtNat(set.log.blocks_dropped)],
+        ["Pending frees", fmtNat(set.log.pending_frees)],
+        opt(set.log.undoing) && ["Undoing", blockLink(opt(set.log.undoing))],
+      ]),
+    );
+  } else {
+    body.push(el("p", { class: "muted" }, "The canister has no UTXO set yet."));
+  }
+  body.push(
+    el("h3", {}, "Raw blocks"),
+    kvTable([
+      ["Start height", fmtNat(st.start_height), el("span", { class: "muted" }, " (raw blocks are uploaded from the next height on)")],
+      ["Newest stored", ...(newest ? [heightLink(newest.height), " ", blockLink(newest.hash)] : ["—"])],
+      rawProgress && [
+        "Uploading",
+        "block ",
+        heightLink(rawProgress.height),
+        `: transaction ${fmtNat(rawProgress.pos)} of ${fmtNat(rawProgress.tx_count)}`,
+        opt(rawProgress.piece) !== null ? `, piece ${fmtNat(opt(rawProgress.piece))}` : "",
+      ],
+      st.halted && ["Halted", el("span", { class: "warn" }, "yes")],
+      opt(st.invalid_block) && ["Invalid block", blockLink(opt(st.invalid_block))],
+    ]),
+    el("h3", {}, "What the uploads wait for"),
+    kvTable([
+      ["Wtxid upload", ...describeWtxids(s.expected.wtxids, waitCtx)],
+      ["Raw upload", ...describeRaw(s.expected.raw, waitCtx)],
+    ]),
+    el("h3", {}, "What the canister serves"),
+    kvTable([
+      [
+        "Prevouts and fees",
+        ...(spentFrom !== null
+          ? ["transactions of blocks ", heightLink(spentFrom), " and up (the deletion index's coverage, inside the undo log's window); coinbases at every height"]
+          : ["none yet (the deletion index covers no block yet); coinbases at every height"]),
+      ],
+      [
+        "Transaction bytes",
+        newest
+          ? `the raw buffer's last ${plural(st.buffered_blocks, "block")}, up to ${fmtNat(newest.height)}; every canonical coinbase`
+          : "every canonical coinbase",
+      ],
+      ["Spent or unspent", "while the set can be read; not which transaction spent an output"],
+      ["Address balances", "unspent outputs only: no history, no mempool"],
+      ["Block size and weight", `canonical blocks above height ${fmtNat(st.start_height)}`],
+      ["Block fees", ...(ratesFrom !== null ? ["blocks ", heightLink(ratesFrom), " and up, as the set applies them"] : ["none yet"])],
+      [
+        "One query",
+        `at most ${LIMITS.replyBytes} of transactions and UTXOs and ${LIMITS.instructions} instructions: a page ends early where they run out; ` +
+          `${LIMITS.txids} txids, ${fmtNat(LIMITS.pageTxs)} transactions a page, ${fmtNat(LIMITS.utxos)} UTXOs a page, ${LIMITS.blocks} blocks a list`,
+      ],
+      ["Cycles", fmtCycles(s.cycles)],
+    ]),
+  );
+  $("sync-body").replaceChildren(...body);
+}
+
+// ---------------------------------------------------------------------------
+// Home: the recent blocks, and the tip.
+// ---------------------------------------------------------------------------
+
+let recentLowest = null; // the lowest height listed
+let recentList = 0; // which list is shown: an Older reply for one replaced since is dropped
+
+// Each view's loader says whether it showed what was asked: true, false
+// (it shows the error instead), or null (a newer load took over).
+async function loadHome() {
+  const current = startNav();
+  setStatus($("search-status"), "Loading…");
+  const r = await askView(current, {
+    ...VIEW,
+    blocks: { count: RECENT_BLOCKS },
+    block: { id: { tip: null }, txs: { start: 0, max: TX_PAGE } },
+  });
+  if (!r) return null;
+  renderCommon(r);
+  recentList++;
+  $("recent-body").replaceChildren();
+  recentLowest = null;
+  appendRecent(opt(r.blocks) ?? []);
+  const [k, d] = variant(opt(r.block));
+  if (k === "ok") renderBlock(d);
+  show("home");
+  setUrl("");
+  setStatus($("search-status"), "");
+  return true;
+}
+
+function rateCell(fees) {
+  return fees ? fmtRate(fees.rates[3]) : "—";
+}
+
+function appendRecent(blocks) {
+  const body = $("recent-body");
+  for (const b of blocks) {
+    const fees = opt(b.fees);
+    const txCount = opt(b.tx_count);
+    const size = opt(b.size);
+    const weight = opt(b.weight);
+    body.append(
+      el(
+        "tr",
+        {},
+        el("td", {}, heightLink(b.height)),
+        el("td", {}, fmtTime(b.time)),
+        el("td", {}, txCount !== null ? fmtNat(txCount) : "—"),
+        el("td", {}, size !== null ? fmtNat(size) : "—"),
+        el("td", {}, weight !== null ? fmtNat(weight) : "—"),
+        el("td", {}, fees ? fmtBtc(fees.total) : "—"),
+        el("td", {}, rateCell(fees)),
+        el("td", {}, fees ? `${fmtRate(fees.rates[0])} – ${fmtRate(fees.rates[6])}` : "—"),
+        el("td", {}, blockLink(b.hash)),
+      ),
+    );
+    recentLowest = b.height;
+  }
+  const n = body.children.length;
+  $("recent-shown").textContent = n ? `${plural(n, "block")} shown` : "";
+  $("recent-older").disabled = recentLowest === null || recentLowest === 0n;
+}
+
+$("recent-older").addEventListener("click", async () => {
+  if (recentLowest === null || recentLowest === 0n || !urlNamesShown()) return;
+  const btn = $("recent-older");
+  btn.disabled = true;
+  const list = recentList;
+  const shown = stillShown();
+  try {
+    const r = await ask({ blocks: { from: recentLowest - 1n, count: RECENT_BLOCKS } });
+    if (list !== recentList) return;
+    appendRecent(opt(r.blocks) ?? []);
+  } catch (e) {
+    if (list !== recentList) return;
+    btn.disabled = false;
+    // The status line is the view's: a view opened since keeps its own.
+    if (shown()) setStatus($("search-status"), `Query failed: ${e.message || e}`, "error");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// A block: its header fields, size, weight and fees, and a page of its
+// transactions with their fees.
+// ---------------------------------------------------------------------------
+
+let currentHeight = null;
+let currentHash = null; // internal byte order
+
+// `push`: the URL the block's view gets is a new history entry (the view
+// that asked isn't a block's URL, e.g. Jump to tip). `home`: the block is
+// home's tip, paged there. Home stays, with its URL, while the block is
+// still in the best chain: its recent blocks are the block's ancestors, so
+// they are too. One a reorg made a fork block since gets its own view.
+async function loadBlock(id, txStart = 0, push = false, home = false) {
+  const current = startNav();
+  setStatus($("search-status"), "Loading…");
+  const r = await askView(current, { ...VIEW, block: { id, txs: { start: txStart, max: TX_PAGE } } });
+  if (!r) return null;
+  renderCommon(r);
+  const [k, d] = variant(opt(r.block));
+  if (k === "err") {
+    setStatus($("search-status"), `Block ${errorText(d)}`, "error");
+    return false;
+  }
+  renderBlock(d, txStart);
+  if (home && d.info.is_canonical) {
+    show("home");
+    setUrl("");
+  } else {
+    show("block");
+    setUrl(d.info.is_canonical ? `#h=${d.info.height}` : `#hash=${d.info.hash_be_hex}`, push || home);
+  }
+  setStatus($("search-status"), "");
+  loadForkPage();
+  return true;
+}
+
+function renderBlock(d, txStart = 0) {
+  const bi = d.info;
+  const sum = d.summary;
+  currentHeight = bi.height;
+  currentHash = sum.hash;
+  $("block-title").textContent = `#${fmtNat(bi.height)}`;
   $("bi-height").textContent = fmtNat(bi.height);
   $("bi-hash").textContent = bi.hash_be_hex;
   $("bi-prev").textContent = bi.prev_hash_be_hex;
   $("bi-merkle").textContent = bi.merkle_root_be_hex;
-  $("bi-time").textContent = fmtTime(bi.time);
-  $("bi-time-unix").textContent = fmtNat(bi.time);
+  $("bi-time").textContent = `${fmtTime(bi.time)}  (unix ${bi.time})`;
+  $("bi-mediantime").textContent = fmtTime(d.mediantime);
+  $("bi-confirmations").textContent = bi.is_canonical ? fmtNat(tipHeight - bi.height + 1n) : "— (not in the best chain)";
   $("bi-version").textContent = "0x" + Number(bi.version).toString(16);
   $("bi-bits").textContent = fmtBits(bi.bits);
   $("bi-difficulty").textContent = fmtDifficulty(bi.difficulty_x1e8);
-  $("bi-nonce").textContent =
-    "0x" + Number(bi.nonce).toString(16).padStart(8, "0");
+  $("bi-nonce").textContent = "0x" + Number(bi.nonce).toString(16).padStart(8, "0");
   $("bi-cum-work").textContent = fmtNat(bi.cum_work);
-  $("bi-first-seen").textContent =
-    Number(bi.first_seen) === 0 ? "—" : fmtTime(bi.first_seen);
+  $("bi-first-seen").textContent = Number(bi.first_seen) === 0 ? "—" : fmtTime(bi.first_seen);
   $("bi-uploader").textContent = bi.uploader.toText();
   const can = $("bi-canonical");
-  can.textContent = bi.is_canonical ? "yes" : "no (orphan)";
+  can.textContent = bi.is_canonical ? "yes" : "no (fork block)";
   can.className = bi.is_canonical ? "ok" : "warn";
 
-  // Placeholder; the actual value is wired up by attachTxCount() below,
-  // which is fired in parallel with get_view by loadBlock.
-  // Placeholder; the actual value is wired up by attachTxCount() below,
-  // fired in parallel with get_view by loadBlock. Bodies can be known for
-  // canonical and fork blocks alike.
-  const tcEl = $("bi-tx-count");
-  tcEl.textContent = "…";
-  tcEl.className = "muted";
+  const txCount = opt(sum.tx_count);
+  setCell("bi-tx-count", txCount !== null ? fmtNat(txCount) : missing("its txids aren't indexed"));
+  const startHeight = sync ? sync.status.start_height : null;
+  const rawNote = !bi.is_canonical
+    ? "kept for the best chain's blocks only"
+    : startHeight !== null && bi.height <= startHeight
+      ? `raw blocks are kept from height ${fmtNat(startHeight + 1n)} on`
+      : "not uploaded yet";
+  const size = opt(sum.size);
+  const weight = opt(sum.weight);
+  setCell("bi-size", size !== null ? fmtBytes(size) : missing(rawNote));
+  setCell("bi-weight", weight !== null ? `${fmtNat(weight)} WU (${fmtNat(vsizeOf(weight))} vB)` : missing(rawNote));
+
+  const subsidy = subsidyAt(bi.height);
+  setCell("bi-subsidy", `${fmtBtc(subsidy)} BTC`);
+  const fees = opt(sum.fees);
+  if (fees) {
+    setCell("bi-fees", `${fmtBtc(fees.total)} BTC`);
+    setCell("bi-reward", `${fmtBtc(subsidy + fees.total)} BTC`, el("span", { class: "muted" }, " (subsidy + fees)"));
+    setCell("bi-median-rate", `${fmtRate(fees.rates[3])} sat/vB`);
+    const [mn, p10, p25, p50, p75, p90, mx] = fees.rates.map(fmtRate);
+    setCell(
+      "bi-fee-range",
+      `${mn} – ${mx} sat/vB`,
+      el("span", { class: "muted" }, ` (percentiles by weight: 10th ${p10}, 25th ${p25}, 50th ${p50}, 75th ${p75}, 90th ${p90})`),
+    );
+  } else {
+    const note = feesNote(bi);
+    setCell("bi-fees", missing(note));
+    setCell("bi-reward", missing("subsidy + fees; the fees aren't known"));
+    setCell("bi-median-rate", missing(note));
+    setCell("bi-fee-range", missing(note));
+  }
 
   renderCoinbaseScriptSig(bi.coinbase_scriptsig, bi.height);
   renderWitness(bi.witness);
+  renderSiblings(d.siblings, bi.hash_be_hex);
+  renderTxPage(d, txCount, txStart);
 }
 
-// The W and reserved-value cells: hex in serialization order; "N/A" when
-// the block has no raw-upload record, "none" when it has one but no
-// witness commitment, "—" when the canister doesn't send the field.
-function renderWitness(opt) {
-  const cells = [$("bi-witness-root"), $("bi-witness-reserved")];
-  const show = (texts, cls) =>
-    cells.forEach((el, i) => {
-      el.textContent = texts[i];
-      el.className = cls;
-    });
-  const v = opt && opt.length ? opt[0] : null;
-  if (!v) show(["—", "—"], "muted");
-  else if ("committed" in v)
-    show([bytesToHex(v.committed.w), bytesToHex(v.committed.reserved)], "hash");
-  else if ("uncommitted" in v)
-    show(["none (no witness commitment)", "none (no witness commitment)"], "muted");
-  else show(["N/A", "N/A"], "muted");
+// Why a block has no fee fields.
+function feesNote(bi) {
+  if (!bi.is_canonical) return "fees are read for the best chain's blocks only";
+  const ratesFrom = sync ? opt(sync.rates_from) : null;
+  if (ratesFrom === null) return "the UTXO set serves no fee fields yet";
+  if (bi.height < ratesFrom) return `served for blocks ${fmtNat(ratesFrom)} and up, as the UTXO set applies them`;
+  return "the UTXO set hasn't applied this block yet";
 }
 
 // Mainnet activation height for BIP34 (height-in-coinbase soft fork).
@@ -425,104 +1165,604 @@ function renderWitness(opt) {
 const BIP34_ACTIVATION_HEIGHT = 227_836n;
 
 // Pretty-print the coinbase scriptSig: ASCII decoding on the first line
-// (non-printable bytes shown as `·`), full hex on the second. Collapsed
-// to "—" when the canister hasn't stored this block's coinbase yet
-// (backfill not caught up, or a fork body without a coinbase upload).
-function renderCoinbaseScriptSig(opt, height) {
-  const el = $("bi-coinbase-scriptsig");
-  el.innerHTML = "";
-  if (!opt || opt.length === 0) {
-    el.textContent = "—";
-    el.className = "muted";
+// (non-printable bytes shown as `·`), full hex on the second.
+function renderCoinbaseScriptSig(o, height) {
+  const cell = $("bi-coinbase-scriptsig");
+  cell.replaceChildren();
+  let bytes = opt(o);
+  if (!bytes) {
+    cell.textContent = "—";
+    cell.className = "muted";
     return;
   }
-  let bytes = opt[0];
   if (BigInt(height) >= BIP34_ACTIVATION_HEIGHT && bytes.length >= 1) {
     // BIP34 pushes the height via a direct push: first byte is the push
     // length N (0x01..0x4b), followed by N bytes of little-endian height.
-    // Skip N + 1 bytes. If the first byte is outside the direct-push
-    // range (OP_PUSHDATA* / OP_PUSHNUM), fall through unchanged — safer
-    // than mis-parsing a non-standard encoding.
     const n = bytes[0];
-    if (n >= 0x01 && n <= 0x4b && bytes.length >= 1 + n) {
-      bytes = bytes.slice(1 + n);
-    }
+    if (n >= 0x01 && n <= 0x4b && bytes.length >= 1 + n) bytes = bytes.slice(1 + n);
   }
-  const asciiLine = document.createElement("div");
-  asciiLine.className = "hash";
-  asciiLine.textContent = bytesToPrintableAscii(bytes);
-  const hexLine = document.createElement("div");
-  hexLine.className = "hash muted";
-  hexLine.textContent = bytesToHex(bytes);
-  el.appendChild(asciiLine);
-  el.appendChild(hexLine);
-  el.className = "";
-}
-
-function bytesToHex(bytes) {
-  let s = "";
-  for (const b of bytes) s += b.toString(16).padStart(2, "0");
-  return s;
+  cell.append(el("div", { class: "hash" }, bytesToPrintableAscii(bytes)), el("div", { class: "hash muted" }, toHex(bytes)));
+  cell.className = "";
 }
 
 function bytesToPrintableAscii(bytes) {
   let s = "";
-  for (const b of bytes) {
-    s += b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : "·";
-  }
+  for (const b of bytes) s += b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : "·";
   return s;
 }
 
-// Wire up the tx_count cell from a (possibly already in-flight) promise.
-// Stale responses are dropped via the currentHash guard.
-function attachTxCount(bi, promise) {
-  const tcEl = $("bi-tx-count");
-  if (!promise) return;
-  promise
-    .then((opt) => {
-      if (currentHash !== bi.hash_be_hex) return;
-      if (opt.length === 0) {
-        tcEl.textContent = "unknown";
-        tcEl.className = "muted";
-      } else {
-        tcEl.textContent = fmtNat(opt[0]);
-        tcEl.className = "";
-      }
-    })
-    .catch((e) => {
-      if (currentHash !== bi.hash_be_hex) return;
-      tcEl.textContent = "—";
-      tcEl.className = "muted";
-      console.warn("tx_count_of failed:", e);
+// The W and reserved-value cells: hex in serialization order; "N/A" when
+// the block has no raw-upload record, "none" when it has one but no
+// witness commitment, "—" when the canister doesn't send the field.
+function renderWitness(o) {
+  const cells = [$("bi-witness-root"), $("bi-witness-reserved")];
+  const fill = (texts, cls) =>
+    cells.forEach((c, i) => {
+      c.textContent = texts[i];
+      c.className = cls;
     });
+  const v = opt(o);
+  if (!v) fill(["—", "—"], "muted");
+  else if ("committed" in v) fill([toHex(v.committed.w), toHex(v.committed.reserved)], "hash");
+  else if ("uncommitted" in v) fill(["none (no witness commitment)", "none (no witness commitment)"], "muted");
+  else fill(["N/A", "N/A"], "muted");
 }
 
-function renderSiblings(siblings, currentHash) {
+function renderSiblings(siblings, currentHex) {
   const tbody = $("siblings-body");
-  tbody.innerHTML = "";
+  tbody.replaceChildren();
   if (siblings.length <= 1) {
     $("siblings-card").style.display = "none";
     return;
   }
   $("siblings-card").style.display = "";
   for (const s of siblings) {
-    const tr = document.createElement("tr");
-    tr.className = "clickable";
-    if (s.hash_be_hex === currentHash) tr.className += " selected";
-    const tdMark = document.createElement("td");
-    tdMark.textContent = s.is_canonical ? "★" : "";
-    const tdHash = document.createElement("td");
-    tdHash.className = "hash";
-    tdHash.textContent = s.hash_be_hex;
-    const tdTime = document.createElement("td");
-    tdTime.textContent = fmtTime(s.time);
-    tr.appendChild(tdMark);
-    tr.appendChild(tdHash);
-    tr.appendChild(tdTime);
-    tr.addEventListener("click", () => loadBlock({ hash: s.hash_be_hex }));
-    tbody.appendChild(tr);
+    const tr = el(
+      "tr",
+      { class: "clickable" + (s.hash_be_hex === currentHex ? " selected" : "") },
+      el("td", {}, s.is_canonical ? "★" : ""),
+      el("td", {}, link(`#hash=${s.hash_be_hex}`, "View block", s.hash_be_hex, "hash")),
+      el("td", {}, fmtTime(s.time)),
+    );
+    // The hash is the link (Tab and Enter); the rest of the row is a
+    // pointer's shortcut to it.
+    tr.addEventListener("click", (e) => e.target.closest("a") || go(`#hash=${s.hash_be_hex}`));
+    tbody.append(tr);
   }
 }
+
+// The block's page of transactions.
+let pageStart = 0;
+let pageNext = null;
+
+// The page starts shown for the current block, ascending, the shown one
+// last: Previous goes back to the one before it, as a page that ended
+// early (the budget) is shorter than TX_PAGE.
+let txStarts = { block: null, starts: [] };
+
+function acceptPage(blockHex, start) {
+  if (txStarts.block !== blockHex) txStarts = { block: blockHex, starts: [] };
+  const s = txStarts.starts;
+  if (!s.includes(start)) {
+    s.push(start);
+    s.sort((a, b) => a - b);
+  }
+  s.length = s.indexOf(start) + 1;
+}
+
+function prevStart() {
+  const s = txStarts.starts;
+  const i = s.indexOf(pageStart);
+  return i > 0 ? s[i - 1] : Math.max(0, pageStart - TX_PAGE);
+}
+
+// The pager for a page of `n` from `start`; `next` where the next starts.
+function showPager(blockHex, start, n, next, txCount) {
+  pageStart = start;
+  pageNext = next;
+  acceptPage(blockHex, start);
+  $("tx-list-table").style.display = "";
+  $("tx-list-pager").style.display = "";
+  const total = txCount !== null ? ` of ${fmtNat(txCount)}` : "";
+  $("tx-list-shown").textContent = n ? range("transaction", start, start + n - 1) + total : "";
+  $("tx-list-first").disabled = start === 0;
+  $("tx-list-prev").disabled = start === 0;
+  $("tx-list-next").disabled = next === null;
+}
+
+function renderTxPage(d, txCount, txStart) {
+  forkPage = null;
+  const wrap = $("tx-list-wrap");
+  const body = $("tx-list-body");
+  const limits = $("tx-list-limits");
+  body.replaceChildren();
+  limits.replaceChildren();
+  const t = opt(d.txs);
+  if (!t) {
+    wrap.style.display = "none";
+    return;
+  }
+  wrap.style.display = "";
+  const [k, page] = variant(t);
+  if (k !== "ok") {
+    $("tx-list-table").style.display = "none";
+    $("tx-list-pager").style.display = "none";
+    $("tx-list-note").textContent = `Transactions ${errorText(page)}`;
+    if (!d.info.is_canonical && txCount !== null) forkPage = { hashHex: d.info.hash_be_hex, start: txStart, txCount };
+    return;
+  }
+  const start = Number(page.start);
+  const n = page.txs.length;
+  $("tx-list-note").textContent =
+    "In block order, with each transaction's fee where the canister reads its prevouts. Click a txid to view the transaction.";
+  const notes = new Map(); // distinct reasons a piece is missing
+  const note = (what, e) => notes.set(`${what}: ${errorText(e)}`, true);
+  page.txs.forEach((tx, i) => {
+    const [bk, b] = variant(tx.body);
+    const fee = opt(tx.fee);
+    const pm = opt(tx.prevouts_missing);
+    const sm = opt(tx.spent_missing);
+    if (bk === "err") note("Transaction bytes", b);
+    if (pm) note("Prevouts and fees", pm);
+    if (sm) note("Spent flags", sm);
+    let outTotal = null;
+    if (bk === "ok") {
+      outTotal = 0n;
+      for (const o of b.outputs) outTotal += o.value;
+    }
+    const isCoinbase = start + i === 0;
+    body.append(
+      el(
+        "tr",
+        {},
+        el("td", {}, fmtNat(start + i)),
+        el("td", {}, txLink(tx.txid)),
+        el("td", {}, bk === "ok" ? `${b.inputs.length} → ${b.outputs.length}` : "—"),
+        el("td", {}, outTotal !== null ? fmtBtc(outTotal) : "—"),
+        el("td", {}, isCoinbase ? el("span", { class: "muted" }, "coinbase") : fee !== null ? fmtNat(fee) : "—"),
+        el("td", {}, fee !== null && bk === "ok" ? feeRate(fee, b.weight) : "—"),
+        el("td", {}, bk === "ok" ? fmtNat(vsizeOf(b.weight)) : "—"),
+      ),
+    );
+  });
+  const next = opt(page.next);
+  showPager(d.info.hash_be_hex, start, n, next, txCount);
+  const lines = [...notes.keys()];
+  if (n < TX_PAGE && next !== null) {
+    lines.unshift(
+      `This page ends after ${plural(n, "transaction")}: their bytes, prevouts and spent flags took what one query may read ` +
+        `(${LIMITS.replyBytes} of reply, ${LIMITS.instructions} instructions). "next" continues at ${fmtNat(next)}.`,
+    );
+  }
+  limits.replaceChildren(...lines.map((l) => el("div", {}, l)));
+}
+
+// A fork block's page. The typed query reads the best chain's blocks
+// only; a fork block's txids come from `block_txids`, out of the fork
+// body the canister stored, without their bytes, fees or spent flags.
+// renderTxPage notes the page (`forkPage`); the view asks for it once its
+// URL is set, and its reply or failure counts only while that view is
+// still shown.
+let forkPage = null;
+
+function loadForkPage() {
+  if (forkPage === null) return;
+  const p = forkPage;
+  forkPage = null;
+  loadForkTxids(p, stillShown());
+}
+
+async function loadForkTxids({ hashHex, start, txCount }, shown) {
+  let txids;
+  try {
+    txids = await actor.block_txids(hashHex, BigInt(start), BigInt(TX_PAGE));
+  } catch (e) {
+    if (shown()) queryFailed(e);
+    return;
+  }
+  if (!shown() || txids.length === 0) return;
+  const n = txids.length;
+  $("tx-list-note").textContent =
+    "A fork block: the canister reads transactions in the best chain only, so these are the txids of the block's stored body, " +
+    "without their bytes, fees or spent flags. Click a txid to view the transaction.";
+  $("tx-list-body").replaceChildren(
+    ...txids.map((hex, i) =>
+      el(
+        "tr",
+        {},
+        el("td", {}, fmtNat(start + i)),
+        el("td", {}, link(`#tx=${hex}`, "View transaction", hex, "hash")),
+        ...[1, 2, 3, 4, 5].map(() => el("td", {}, "—")),
+      ),
+    ),
+  );
+  showPager(hashHex, start, n, BigInt(start + n) < txCount ? BigInt(start + n) : null, txCount);
+}
+
+// Pages are asked for by hash: after a reorg, `next` still means this block.
+function loadTxPage(start) {
+  if (currentHash === null || !urlNamesShown()) return;
+  loadBlock({ hash: currentHash }, Math.max(0, start), false, shownKind === "home").catch(queryFailed);
+}
+
+$("tx-list-first").addEventListener("click", () => loadTxPage(0));
+$("tx-list-prev").addEventListener("click", () => loadTxPage(prevStart()));
+$("tx-list-next").addEventListener("click", () => pageNext !== null && loadTxPage(Number(pageNext)));
+
+$("bi-prev").addEventListener("click", () => {
+  const h = $("bi-prev").textContent.trim().toLowerCase();
+  if (/^[0-9a-f]{64}$/.test(h) && !/^0+$/.test(h)) go(`#hash=${h}`);
+});
+
+// ---------------------------------------------------------------------------
+// A transaction: its block, fee and fee rate, sizes, inputs with their
+// prevouts, outputs spent or not.
+// ---------------------------------------------------------------------------
+
+async function loadTx(txidHex) {
+  const id = hexToHash(txidHex);
+  if (!id) {
+    setStatus($("search-status"), "A transaction id is 64 hex characters.", "error");
+    return false;
+  }
+  const current = startNav();
+  setStatus($("search-status"), "Loading…");
+  const r = await askView(current, { ...VIEW, txs: [id] });
+  if (!r) return null;
+  renderCommon(r);
+  const [k, v] = variant(opt(r.txs));
+  if (k === "err") {
+    setStatus($("search-status"), `Transaction ${errorText(v)}`, "error");
+    return false;
+  }
+  renderTx(v[0]);
+  show("tx");
+  setUrl(`#tx=${txidHex}`);
+  setStatus($("search-status"), "");
+  // A txid in no indexed block shows as not found: the view's error.
+  return opt(v[0].block) !== null || v[0].forks.length > 0;
+}
+
+const COINBASE_VOUT = 0xffffffff;
+const isNullHash = (h) => h.every((b) => b === 0);
+
+function txBlockCell(b) {
+  return [heightLink(b.height), `, position ${fmtNat(b.position)}, `, fmtTime(b.time), " UTC — ", blockLink(b.hash)];
+}
+
+function renderTx(tx) {
+  const card = $("tx-view-card");
+  $("tx-view-id").textContent = hashToHex(tx.txid);
+  const block = opt(tx.block);
+  const [bk, body] = variant(tx.body);
+
+  if (block) {
+    setCell("tx-view-status-cell", el("span", { class: "ok" }, `confirmed, ${plural(tipHeight - block.height + 1n, "confirmation")}`));
+    setCell("tx-view-block", ...txBlockCell(block));
+  } else {
+    setCell("tx-view-status-cell", el("span", { class: "warn" }, bk === "err" ? errorText(body) : "not in the best chain"));
+    setCell("tx-view-block", missing(tx.forks.length ? "only in fork blocks" : "not in an indexed block"));
+  }
+  const index = opt(tx.index);
+  setCell("tx-view-index", index !== null ? fmtNat(index) : "—");
+  $("tx-view-forks-row").style.display = tx.forks.length ? "" : "none";
+  setCell("tx-view-forks", ...tx.forks.flatMap((f, i) => [i ? el("br") : null, ...txBlockCell(f)]));
+
+  const limits = [];
+  if (bk === "err") {
+    $("tx-view-body").style.display = "none";
+    if (block) setStatus($("tx-view-status"), `Transaction bytes ${errorText(body)}`, "error");
+    else setStatus($("tx-view-status"), "");
+    card.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  $("tx-view-body").style.display = "";
+  setStatus($("tx-view-status"), "");
+
+  const isCoinbase = body.inputs.length === 1 && isNullHash(body.inputs[0].prev_txid) && body.inputs[0].prev_vout === COINBASE_VOUT;
+  const pm = opt(tx.prevouts_missing);
+  const sm = opt(tx.spent_missing);
+  const fee = opt(tx.fee);
+  let outTotal = 0n;
+  for (const o of body.outputs) outTotal += o.value;
+  let inTotal = null;
+  if (!isCoinbase && body.inputs.every((i) => opt(i.prevout))) {
+    inTotal = 0n;
+    for (const i of body.inputs) inTotal += opt(i.prevout).value;
+  }
+  if (isCoinbase) {
+    setCell("tx-view-fee", missing("a coinbase pays no fee: it takes the block's subsidy and fees"));
+    setCell("tx-view-feerate", "—");
+    setCell("tx-view-in-total", missing("a coinbase spends nothing"));
+  } else if (fee !== null) {
+    setCell("tx-view-fee", `${fmtSats(fee)} (${fmtBtc(fee)} BTC)`);
+    setCell("tx-view-feerate", `${feeRate(fee, body.weight)} sat/vB`);
+    setCell("tx-view-in-total", inTotal !== null ? `${fmtBtc(inTotal)} BTC` : "—");
+  } else {
+    const why = pm ? errorText(pm) : "not read";
+    setCell("tx-view-fee", missing(why));
+    setCell("tx-view-feerate", missing("needs the fee"));
+    setCell("tx-view-in-total", missing("needs the prevouts"));
+  }
+  if (pm) limits.push(`Prevouts and fee ${errorText(pm)}`);
+  if (sm) limits.push(`Spent flags ${errorText(sm)}`);
+  setCell("tx-view-out-total", `${fmtBtc(outTotal)} BTC`);
+  setCell("tx-view-size", fmtBytes(body.size));
+  setCell("tx-view-vsize", `${fmtNat(vsizeOf(body.weight))} vB`);
+  setCell("tx-view-weight", `${fmtNat(body.weight)} WU`);
+  setCell("tx-view-version", String(body.version));
+  const lt = Number(body.locktime);
+  setCell(
+    "tx-view-locktime",
+    lt === 0 ? "0 (none)" : lt < 500_000_000 ? `${fmtNat(lt)} (a block height)` : `${lt} (${fmtTime(lt)} UTC)`,
+  );
+  $("tx-view-limits").replaceChildren(...limits.map((l) => el("div", {}, l)));
+
+  // Inputs.
+  $("tx-view-in-count").textContent = fmtNat(body.inputs.length);
+  $("tx-view-inputs").replaceChildren(
+    ...body.inputs.map((input, k) => {
+      const prevout = opt(input.prevout);
+      let source;
+      let who;
+      if (isCoinbase) {
+        source = el("span", { class: "muted" }, "coinbase (new coins)");
+        who = el("span", { class: "hash" }, bytesToPrintableAscii(input.script_sig));
+      } else {
+        source = txLink(input.prev_txid, `${hashToHex(input.prev_txid)}:${input.prev_vout}`);
+        who = prevout ? scriptCell(prevout.script) : el("span", { class: "muted" }, "—");
+      }
+      return el(
+        "tr",
+        {},
+        el("td", {}, String(k)),
+        el("td", {}, source),
+        el("td", {}, who),
+        el("td", {}, prevout ? fmtBtc(prevout.value) : "—"),
+        el("td", {}, inputDetails(input)),
+      );
+    }),
+  );
+
+  // Outputs.
+  $("tx-view-out-count").textContent = fmtNat(body.outputs.length);
+  $("tx-view-outputs").replaceChildren(
+    ...body.outputs.map((o, v) => {
+      const spent = opt(o.spent);
+      return el(
+        "tr",
+        {},
+        el("td", {}, String(v)),
+        el("td", {}, scriptCell(o.script)),
+        el("td", {}, fmtBtc(o.value)),
+        el(
+          "td",
+          {},
+          spent === null
+            ? el("span", { class: "muted" }, "—")
+            : spent
+              ? el("span", { class: "warn" }, "spent")
+              : el("span", { class: "ok" }, "unspent"),
+        ),
+        el("td", {}, collapsible("script", toHex(o.script))),
+      );
+    }),
+  );
+  card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+// A script's address (a link to its view) and type, or its type and what
+// it holds.
+function scriptCell(script) {
+  const c = classifyScript(script);
+  if (c.address) return el("span", {}, addressLink(c.address), el("span", { class: "muted" }, ` ${c.name}`));
+  return el("span", {}, c.name, c.detail ? el("div", { class: "muted hash" }, c.detail) : null);
+}
+
+function collapsible(label, text) {
+  if (!text) return el("span", { class: "muted" }, "empty");
+  return el("details", {}, el("summary", { class: "muted" }, `${label} (${text.length / 2} bytes)`), el("div", { class: "hash" }, text));
+}
+
+function inputDetails(input) {
+  const seq = input.sequence >>> 0;
+  const parts = [
+    el("div", { class: "muted" }, `sequence 0x${seq.toString(16).padStart(8, "0")}${seq < 0xfffffffe ? " (signals RBF)" : ""}`),
+  ];
+  if (input.script_sig.length) parts.push(collapsible("scriptSig", toHex(input.script_sig)));
+  if (input.witness.length) {
+    parts.push(
+      el(
+        "details",
+        {},
+        el("summary", { class: "muted" }, `witness (${plural(input.witness.length, "item")})`),
+        ...input.witness.map((w, i) => el("div", { class: "hash" }, `${i}: `, w.length ? toHex(w) : "(empty)")),
+      ),
+    );
+  }
+  return parts;
+}
+
+// ---------------------------------------------------------------------------
+// An address: its unspent outputs, their count and sum, in pages newest
+// first. No history, no mempool.
+// ---------------------------------------------------------------------------
+
+let addrText = null;
+let addrScript = null;
+let addrPage = 0; // the page shown
+let addrCursors = [null]; // the cursor each page shown was asked with: null, then the last UTXO of the page before
+let addrNext = null;
+
+// Page `page` of the address's UTXOs, after the UTXO `after`. The cursors
+// change only when a page is shown, so a failed or doubled request
+// leaves them as the page on screen has them.
+async function loadAddress(text, page = 0, after = null) {
+  const a = addressToScript(text);
+  if (a.error) {
+    setStatus($("search-status"), `"${text}" is ${a.error}.`, "error");
+    return false;
+  }
+  const current = startNav();
+  setStatus($("search-status"), "Loading…");
+  const r = await askView(current, { ...VIEW, script: { script: a.script, after, max: ADDR_PAGE } });
+  if (!r) return null;
+  renderCommon(r);
+  addrText = text.trim();
+  addrScript = a.script;
+  $("addr-text").textContent = addrText;
+  setCell("addr-type", a.name);
+  $("addr-script").textContent = toHex(a.script);
+  const [k, v] = variant(opt(r.script));
+  show("address");
+  setUrl(`#address=${addrText}`);
+  setStatus($("search-status"), "");
+  if (k === "err") {
+    // A cursor spent since says start over: only Newest is left.
+    for (const id of ["addr-count", "addr-balance", "addr-height"]) setCell(id, "—");
+    $("addr-utxos").replaceChildren();
+    $("addr-shown").textContent = "";
+    addrNext = null;
+    $("addr-newest").disabled = page === 0;
+    $("addr-newer").disabled = true;
+    $("addr-older").disabled = true;
+    setStatus($("addr-status"), `Unspent outputs ${errorText(v)}`, "error");
+    return false;
+  }
+  addrCursors = [...addrCursors.slice(0, page), after];
+  addrPage = page;
+  setStatus($("addr-status"), "");
+  setCell("addr-count", fmtNat(v.count));
+  setCell("addr-balance", `${fmtBtc(v.balance)} BTC`);
+  const inProgress = opt(v.in_progress);
+  setCell(
+    "addr-height",
+    "block ",
+    heightLink(v.height),
+    inProgress !== null
+      ? el("span", { class: "muted" }, `, and the transactions of block ${fmtNat(inProgress)} the set has applied so far`)
+      : "",
+  );
+  addrNext = opt(v.next);
+  $("addr-utxos").replaceChildren(
+    ...v.utxos.map((u) =>
+      el(
+        "tr",
+        {},
+        el("td", {}, txLink(u.txid, `${hashToHex(u.txid)}:${u.vout}`)),
+        el("td", {}, fmtBtc(u.value)),
+        el("td", {}, heightLink(u.height)),
+        el("td", {}, fmtNat(tipHeight - u.height + 1n)),
+      ),
+    ),
+  );
+  // A cursor names an output, not its rank now: outputs spent since the
+  // first page shift the ranks, so a later page says its count and the
+  // current total, not "outputs 26–50".
+  $("addr-shown").textContent = v.utxos.length
+    ? page === 0
+      ? `${range("output", 1, v.utxos.length)} of ${fmtNat(v.count)}, newest first`
+      : `page ${fmtNat(page + 1)}: ${plural(v.utxos.length, "output")} older than the page before, of ${fmtNat(v.count)} unspent now`
+    : v.count === 0n
+      ? "no unspent outputs: an address that spent everything it received shows nothing here"
+      : "";
+  $("addr-newest").disabled = page === 0;
+  $("addr-newer").disabled = page === 0;
+  $("addr-older").disabled = addrNext === null;
+  return true;
+}
+
+$("addr-newest").addEventListener("click", () => addrText && urlNamesShown() && loadAddress(addrText, 0).catch(queryFailed));
+$("addr-newer").addEventListener("click", () => {
+  if (addrText && addrPage > 0 && urlNamesShown()) loadAddress(addrText, addrPage - 1, addrCursors[addrPage - 1]).catch(queryFailed);
+});
+$("addr-older").addEventListener("click", () => {
+  if (addrText && addrNext !== null && urlNamesShown()) loadAddress(addrText, addrPage + 1, addrNext).catch(queryFailed);
+});
+
+// ---------------------------------------------------------------------------
+// Search: a height, a block hash or txid (one query asks for both), or an
+// address.
+// ---------------------------------------------------------------------------
+
+async function search(text) {
+  const q = text.trim();
+  if (q === "") return;
+  // 64 hex digits first: one of only decimal digits is a hash too (a
+  // height that long the Go to height box takes).
+  if (/^[0-9a-fA-F]{64}$/.test(q)) {
+    const hex = q.toLowerCase();
+    const id = hexToHash(hex);
+    const current = startNav();
+    setStatus($("search-status"), "Looking up…");
+    const r = await askView(current, { ...VIEW, block: { id: { hash: id }, txs: { start: 0, max: TX_PAGE } }, txs: [id] });
+    if (!r) return;
+    renderCommon(r);
+    const [bk, b] = variant(opt(r.block));
+    if (bk === "ok") {
+      renderBlock(b);
+      show("block");
+      setUrl(b.info.is_canonical ? `#h=${b.info.height}` : `#hash=${hex}`, true);
+      setStatus($("search-status"), "");
+      loadForkPage();
+      return;
+    }
+    const [tk, ts] = variant(opt(r.txs));
+    const tx = tk === "ok" ? ts[0] : null;
+    if (tx && (opt(tx.block) || tx.forks.length)) {
+      renderTx(tx);
+      show("tx");
+      setUrl(`#tx=${hex}`, true);
+      setStatus($("search-status"), "");
+      return;
+    }
+    setStatus(
+      $("search-status"),
+      "Neither a block nor a transaction the canister knows: blocks need their header uploaded, transactions their block's txids.",
+      "error",
+    );
+    return;
+  }
+  if (/^\d+$/.test(q)) return go(`#h=${BigInt(q)}`);
+  return go(`#address=${q}`);
+}
+
+$("btn-search").addEventListener("click", () => search($("search-input").value).catch(queryFailed));
+$("search-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("btn-search").click();
+});
+
+$("btn-find-txindex").addEventListener("click", async () => {
+  const v = $("txindex-input").value.trim();
+  if (v === "") return;
+  let idx;
+  try {
+    idx = BigInt(v);
+  } catch {
+    setStatus($("search-status"), "Enter a transaction index (a number).", "error");
+    return;
+  }
+  const current = startNav();
+  setStatus($("search-status"), "Looking up…");
+  try {
+    const o = await actor.txid_at_index(idx);
+    if (!current()) return;
+    if (o.length === 0) {
+      setStatus($("search-status"), "No transaction at that index.", "error");
+      return;
+    }
+    go(`#tx=${o[0]}`);
+  } catch (e) {
+    if (current()) queryFailed(e);
+  }
+});
+$("txindex-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("btn-find-txindex").click();
+});
+
+// ---------------------------------------------------------------------------
+// Forks.
+// ---------------------------------------------------------------------------
 
 // Cached full forks list; the table is re-rendered on filter/sort changes
 // without re-querying the canister.
@@ -540,7 +1780,7 @@ function renderForks(forks) {
   }
   $("forks-count").textContent = fmtNat(BigInt(allForks.length));
   const tbody = $("forks-body");
-  tbody.innerHTML = "";
+  tbody.replaceChildren();
   const pager = $("forks-pager");
   if (allForks.length === 0) {
     $("forks-empty").style.display = "";
@@ -551,9 +1791,7 @@ function renderForks(forks) {
   $("forks-empty").style.display = "none";
 
   const filter = $("forks-filter").value.trim().toLowerCase();
-  let rows = filter
-    ? allForks.filter((f) => f.tip_hash_be_hex.includes(filter))
-    : allForks.slice();
+  const rows = filter ? allForks.filter((f) => f.tip_hash_be_hex.includes(filter)) : allForks.slice();
 
   const sort = $("forks-sort").value;
   rows.sort((a, b) => {
@@ -576,40 +1814,27 @@ function renderForks(forks) {
   if (forksPage < 0) forksPage = 0;
   const start = forksPage * pageSize;
   const end = Math.min(start + pageSize, rows.length);
-  const pageRows = rows.slice(start, end);
 
   $("forks-shown").textContent =
-    rows.length === allForks.length
-      ? `${allForks.length} total`
-      : `${rows.length} of ${allForks.length}`;
-
+    rows.length === allForks.length ? `${allForks.length} total` : `${rows.length} of ${allForks.length}`;
   pager.style.display = rows.length > pageSize ? "" : "none";
-  $("forks-page-info").textContent =
-    `${start + 1}\u2013${end} of ${rows.length}` +
-    `  \u00b7  page ${forksPage + 1} / ${totalPages}`;
+  $("forks-page-info").textContent = `${start + 1}–${end} of ${rows.length}  ·  page ${forksPage + 1} / ${totalPages}`;
   $("forks-first").disabled = forksPage === 0;
   $("forks-prev").disabled = forksPage === 0;
   $("forks-next").disabled = forksPage >= totalPages - 1;
   $("forks-last").disabled = forksPage >= totalPages - 1;
 
-  for (const f of pageRows) {
-    const tr = document.createElement("tr");
-    tr.className = "clickable";
-    const tdH = document.createElement("td");
-    tdH.textContent = fmtNat(f.tip_height);
-    const tdLen = document.createElement("td");
-    tdLen.textContent = fmtNat(f.length);
-    const tdBranch = document.createElement("td");
-    tdBranch.textContent = fmtNat(f.branch_height);
-    const tdHash = document.createElement("td");
-    tdHash.className = "hash";
-    tdHash.textContent = f.tip_hash_be_hex;
-    tr.appendChild(tdH);
-    tr.appendChild(tdLen);
-    tr.appendChild(tdBranch);
-    tr.appendChild(tdHash);
-    tr.addEventListener("click", () => loadBlock({ hash: f.tip_hash_be_hex }));
-    tbody.appendChild(tr);
+  for (const f of rows.slice(start, end)) {
+    const tr = el(
+      "tr",
+      { class: "clickable" },
+      el("td", {}, fmtNat(f.tip_height)),
+      el("td", {}, fmtNat(f.length)),
+      el("td", {}, fmtNat(f.branch_height)),
+      el("td", {}, link(`#hash=${f.tip_hash_be_hex}`, "View block", f.tip_hash_be_hex, "hash")),
+    );
+    tr.addEventListener("click", (e) => e.target.closest("a") || go(`#hash=${f.tip_hash_be_hex}`));
+    tbody.append(tr);
   }
 }
 
@@ -643,27 +1868,23 @@ $("forks-last").addEventListener("click", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Uploader leaderboard.
+// Uploader leaderboard (the `uploaders` part, with home's query); a
+// principal's blocks are one more query, on click.
 // ---------------------------------------------------------------------------
 
-const LEADERBOARD_TOP = 10n;
 const ANONYMOUS_PRINCIPAL = "2vxsx-fae";
 const UPLOADER_PAGE_SIZE = 25n;
 
-// principal text -> { offset: BigInt, expanded: bool }
+// principal text -> { offset: BigInt, expanded: bool, seq: number }
 const uploaderPanelState = new Map();
+// principal text -> its panel row. A refresh of the leaderboard (each view
+// asks for it) puts the same row back, so an open panel keeps its page
+// and asks for nothing.
+const uploaderPanels = new Map();
 
-async function refreshLeaderboard() {
-  let entries;
-  try {
-    entries = await actor.uploader_leaderboard(LEADERBOARD_TOP);
-  } catch (e) {
-    // Non-fatal: don't block page load if the canister is older.
-    console.warn("uploader_leaderboard failed:", e);
-    return;
-  }
+function renderLeaderboard(entries) {
   const tbody = $("leaderboard-body");
-  tbody.innerHTML = "";
+  tbody.replaceChildren();
   $("leaderboard-shown").textContent = entries.length.toString();
   if (entries.length === 0) {
     $("leaderboard-empty").style.display = "";
@@ -674,53 +1895,28 @@ async function refreshLeaderboard() {
     const principalText = e.uploader.toText();
     const isAnon = principalText === ANONYMOUS_PRINCIPAL;
 
-    const tr = document.createElement("tr");
-    const tdRank = document.createElement("td");
-    tdRank.textContent = (i + 1).toString();
-    const tdPrincipal = document.createElement("td");
-    tdPrincipal.className = "hash";
+    // The expansion row beneath this leaderboard row, hidden until opened.
+    let panelTr = uploaderPanels.get(principalText);
+    if (!panelTr) {
+      panelTr = el("tr", { class: "uploader-panel-row" }, el("td", { colspan: 3, class: "uploader-panel" }));
+      panelTr.style.display = "none";
+      uploaderPanels.set(principalText, panelTr);
+    }
+
+    const tdPrincipal = el("td", { class: "hash" });
     if (isAnon) {
       tdPrincipal.textContent = principalText + "  (anonymous)";
-      tdPrincipal.title = "Anonymous uploader \u2014 individual blocks not tracked";
+      tdPrincipal.title = "Anonymous uploader — individual blocks not tracked";
     } else {
-      const span = document.createElement("span");
-      span.className = "linkish";
-      span.textContent = principalText;
-      span.addEventListener("click", () =>
-        toggleUploaderPanel(principalText, panelTr),
-      );
-      tdPrincipal.appendChild(span);
+      tdPrincipal.append(el("span", { onclick: () => toggleUploaderPanel(principalText, panelTr) }, principalText));
     }
-    tdPrincipal.appendChild(makeCopyBtn(principalText, "Copy principal"));
-    const tdCount = document.createElement("td");
-    tdCount.textContent = fmtNat(e.count);
-    tr.appendChild(tdRank);
-    tr.appendChild(tdPrincipal);
-    tr.appendChild(tdCount);
-    tbody.appendChild(tr);
-
-    // Hidden expansion row beneath this leaderboard row.
-    const panelTr = document.createElement("tr");
-    panelTr.className = "uploader-panel-row";
-    panelTr.style.display = "none";
-    const panelTd = document.createElement("td");
-    panelTd.colSpan = 3;
-    panelTd.className = "uploader-panel";
-    panelTr.appendChild(panelTd);
-    tbody.appendChild(panelTr);
-
-    // Restore prior expansion state across leaderboard refreshes.
-    if (!isAnon && uploaderPanelState.get(principalText)?.expanded) {
-      openUploaderPanel(principalText, panelTr);
-    }
+    tdPrincipal.append(makeCopyBtn(principalText, "Copy principal"));
+    tbody.append(el("tr", {}, el("td", {}, String(i + 1)), tdPrincipal, el("td", {}, fmtNat(e.count))), panelTr);
   });
 }
 
 async function toggleUploaderPanel(principalText, panelTr) {
-  const state = uploaderPanelState.get(principalText) ?? {
-    offset: 0n,
-    expanded: false,
-  };
+  const state = uploaderPanelState.get(principalText) ?? { offset: 0n, expanded: false };
   if (state.expanded) {
     panelTr.style.display = "none";
     state.expanded = false;
@@ -731,355 +1927,116 @@ async function toggleUploaderPanel(principalText, panelTr) {
 }
 
 async function openUploaderPanel(principalText, panelTr) {
-  const state = uploaderPanelState.get(principalText) ?? {
-    offset: 0n,
-    expanded: false,
-  };
+  const state = uploaderPanelState.get(principalText) ?? { offset: 0n, expanded: false };
   state.expanded = true;
   uploaderPanelState.set(principalText, state);
   panelTr.style.display = "";
   await loadUploaderPage(principalText, panelTr);
 }
 
+// Refresh asks the open panels again: a reorg since changes their
+// Canonical column. Other views put the panel's page back as it was.
+function refreshUploaderPanels() {
+  for (const [principalText, state] of uploaderPanelState) {
+    const panelTr = uploaderPanels.get(principalText);
+    if (state.expanded && panelTr && panelTr.isConnected) loadUploaderPage(principalText, panelTr);
+  }
+}
+
 async function loadUploaderPage(principalText, panelTr) {
   const state = uploaderPanelState.get(principalText);
   const panelTd = panelTr.firstChild;
-  panelTd.innerHTML = "";
-  const status = document.createElement("div");
-  status.className = "muted";
-  status.textContent = "Loading\u2026";
-  panelTd.appendChild(status);
+  const status = el("div", { class: "muted" }, "Loading…");
+  panelTd.replaceChildren(status);
+  // A reply for a page asked for before the panel's last ask is dropped.
+  const seq = (state.seq = (state.seq ?? 0) + 1);
 
   let blocks;
   try {
-    blocks = await actor.blocks_by_uploader(
-      Principal.fromText(principalText),
-      state.offset,
-      UPLOADER_PAGE_SIZE,
-    );
+    blocks = await actor.blocks_by_uploader(Principal.fromText(principalText), state.offset, UPLOADER_PAGE_SIZE);
   } catch (e) {
-    status.textContent = `Failed: ${e.message || e}`;
+    if (seq === state.seq) status.textContent = `Failed: ${e.message || e}`;
     return;
   }
-  panelTd.innerHTML = "";
+  if (seq !== state.seq) return;
+  panelTd.replaceChildren();
 
   if (blocks.length === 0 && state.offset === 0n) {
-    const p = document.createElement("div");
-    p.className = "muted";
-    p.textContent = "No blocks recorded for this uploader.";
-    panelTd.appendChild(p);
+    panelTd.append(el("div", { class: "muted" }, "No blocks recorded for this uploader."));
     return;
   }
 
-  const table = document.createElement("table");
-  table.className = "block-table";
-  const thead = document.createElement("thead");
-  thead.innerHTML =
-    "<tr><th>Height</th><th>Hash</th><th>Time (UTC)</th><th>Canonical</th></tr>";
-  table.appendChild(thead);
-  const tbody = document.createElement("tbody");
-  for (const b of blocks) {
-    const tr = document.createElement("tr");
-    const tdH = document.createElement("td");
-    tdH.textContent = fmtNat(b.height);
-    const tdHash = document.createElement("td");
-    tdHash.className = "hash linkish";
-    tdHash.textContent = b.hash_be_hex;
-    tdHash.addEventListener("click", () => loadBlock({ hash: b.hash_be_hex }));
-    const tdTime = document.createElement("td");
-    tdTime.textContent = fmtTime(b.time);
-    const tdCanon = document.createElement("td");
-    tdCanon.textContent = b.is_canonical ? "yes" : "no";
-    tdCanon.className = b.is_canonical ? "ok" : "warn";
-    tr.appendChild(tdH);
-    tr.appendChild(tdHash);
-    tr.appendChild(tdTime);
-    tr.appendChild(tdCanon);
-    tbody.appendChild(tr);
-  }
-  table.appendChild(tbody);
-  panelTd.appendChild(table);
+  const tbody = el(
+    "tbody",
+    {},
+    blocks.map((b) =>
+      el(
+        "tr",
+        {},
+        el("td", {}, fmtNat(b.height)),
+        el("td", {}, link(`#hash=${b.hash_be_hex}`, "View block", b.hash_be_hex, "hash")),
+        el("td", {}, fmtTime(b.time)),
+        el("td", { class: b.is_canonical ? "ok" : "warn" }, b.is_canonical ? "yes" : "no"),
+      ),
+    ),
+  );
+  panelTd.append(
+    el(
+      "table",
+      { class: "block-table" },
+      el("thead", {}, el("tr", {}, el("th", {}, "Height"), el("th", {}, "Hash"), el("th", {}, "Time (UTC)"), el("th", {}, "Canonical"))),
+      tbody,
+    ),
+  );
 
   // Pager: prev / next, page-relative (we don't know total).
-  const pager = document.createElement("div");
-  pager.className = "uploader-pager";
-  const info = document.createElement("span");
-  const start = state.offset + 1n;
-  const end = state.offset + BigInt(blocks.length);
-  info.className = "muted";
-  info.textContent = `${fmtNat(start)}\u2013${fmtNat(end)} (newest first)`;
-  const btnPrev = document.createElement("button");
-  btnPrev.textContent = "\u2190 Newer";
+  const btnPrev = el("button", {}, "← Newer");
   btnPrev.disabled = state.offset === 0n;
   btnPrev.addEventListener("click", () => {
-    state.offset =
-      state.offset > UPLOADER_PAGE_SIZE
-        ? state.offset - UPLOADER_PAGE_SIZE
-        : 0n;
+    state.offset = state.offset > UPLOADER_PAGE_SIZE ? state.offset - UPLOADER_PAGE_SIZE : 0n;
     loadUploaderPage(principalText, panelTr);
   });
-  const btnNext = document.createElement("button");
-  btnNext.textContent = "Older \u2192";
+  const btnNext = el("button", {}, "Older →");
   btnNext.disabled = BigInt(blocks.length) < UPLOADER_PAGE_SIZE;
   btnNext.addEventListener("click", () => {
     state.offset += UPLOADER_PAGE_SIZE;
     loadUploaderPage(principalText, panelTr);
   });
-  pager.appendChild(btnPrev);
-  pager.appendChild(btnNext);
-  pager.appendChild(info);
-  panelTd.appendChild(pager);
+  const start = state.offset + 1n;
+  const end = state.offset + BigInt(blocks.length);
+  panelTd.append(
+    el("div", { class: "uploader-pager" }, btnPrev, btnNext, el("span", { class: "muted" }, `${fmtNat(start)}–${fmtNat(end)} (newest first)`)),
+  );
 }
 
 // ---------------------------------------------------------------------------
-// Unified block loader. opts is either { height } (canonical lookup) or
-// { hash } (any block, canonical or not), or {} for the chain tip.
+// Wire up controls; load the view the URL names.
 // ---------------------------------------------------------------------------
 
-let currentHash = "";
-
-async function loadBlock(opts) {
-  setStatus($("browse-status"), "Loading…");
-  let block = null;
-  let height = opts.height ?? null;
-  let txCountPromise = null;
-  if (opts.hash) {
-    const opt = await actor.get_by_hash(opts.hash);
-    if (opt.length === 0) {
-      setStatus($("browse-status"), "Block not found.", "error");
-      return;
-    }
-    block = opt[0];
-    height = block.height;
-    // Fire tx_count in parallel with the get_view call below.
-    txCountPromise = actor.tx_count_of_hash(block.hash_be_hex);
-  }
-  const view = await actor.get_view(height === null ? [] : [height]);
-
-  renderTip(view.tip, view.total_blocks);
-  renderForks(view.forks);
-
-  if (!block) {
-    if (view.block.length === 0) {
-      setStatus(
-        $("browse-status"),
-        height === null ? "Chain empty" : `No block at height ${height}`,
-        "error",
-      );
-      return;
-    }
-    block = view.block[0];
-    txCountPromise = actor.tx_count_of_hash(block.hash_be_hex);
-  }
-
-  currentHeight = block.height;
-  currentHash = block.hash_be_hex;
-  renderBlock(block);
-  attachTxCount(block, txCountPromise);
-  renderSiblings(view.siblings, currentHash);
-  $("tx-view-card").style.display = "none"; // showing a block, not a tx
-  renderTxList(block.hash_be_hex);
-  writeUrlHash(block);
-  setStatus($("browse-status"), "");
-  // Fire-and-forget: leaderboard + txid status are independent of the block.
-  refreshLeaderboard();
-  refreshTxidStatus();
+function queryFailed(e) {
+  const msg = e && e.message ? e.message : String(e);
+  setStatus(
+    $("search-status"),
+    /has no query method 'get'/i.test(msg)
+      ? "The canister doesn't answer the typed query yet (an older module): the page needs it."
+      : `Query failed: ${msg}`,
+    "error",
+  );
 }
 
-// ---------------------------------------------------------------------------
-// URL hash <-> view sync. `#h=N` for canonical-by-height,
-// `#hash=<64hex>` for any block.
-// ---------------------------------------------------------------------------
-
-let suppressHashChange = false;
-
-function writeUrlHash(bi) {
-  const want = bi.is_canonical ? `#h=${bi.height}` : `#hash=${bi.hash_be_hex}`;
-  if (location.hash !== want) {
-    suppressHashChange = true;
-    history.replaceState(null, "", want);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Transactions: per-block tx list + transaction view.
-// ---------------------------------------------------------------------------
-
-const TX_PAGE = 100;
-let txListHash = null;
-let txListOffset = 0;
-let txListTotal = 0;
-
-// Show the current block's transaction list (paginated). Hidden if the
-// block has no indexed body.
-async function renderTxList(blockHashBeHex) {
-  txListHash = blockHashBeHex;
-  txListOffset = 0;
-  $("tx-list-body").innerHTML = "";
-  const wrap = $("tx-list-wrap");
-  let count = null;
-  try {
-    const opt = await actor.tx_count_of_hash(blockHashBeHex);
-    count = opt.length ? Number(opt[0]) : null;
-  } catch {
-    count = null;
-  }
-  if (txListHash !== blockHashBeHex) return; // navigated away while awaiting
-  if (count === null || count === 0) {
-    wrap.style.display = "none";
-    return;
-  }
-  txListTotal = count;
-  $("tx-list-count").textContent = fmtNat(BigInt(count));
-  wrap.style.display = "";
-  await loadMoreTxids();
-}
-
-async function loadMoreTxids() {
-  if (txListHash === null) return;
-  const want = txListHash;
-  let txs;
-  try {
-    txs = await actor.block_txids(want, BigInt(txListOffset), BigInt(TX_PAGE));
-  } catch (e) {
-    console.warn("block_txids failed:", e);
-    return;
-  }
-  if (txListHash !== want) return; // navigated away
-  const body = $("tx-list-body");
-  txs.forEach((txid, i) => {
-    const tr = document.createElement("tr");
-    const tdN = document.createElement("td");
-    tdN.textContent = fmtNat(BigInt(txListOffset + i));
-    const tdId = document.createElement("td");
-    tdId.className = "hash linkish";
-    tdId.textContent = txid;
-    tdId.title = "View transaction";
-    tdId.addEventListener("click", () => loadTx(txid));
-    tr.append(tdN, tdId);
-    body.appendChild(tr);
-  });
-  txListOffset += txs.length;
-  $("tx-list-shown").textContent = `showing ${txListOffset} of ${txListTotal}`;
-  $("tx-list-more").style.display = txListOffset < txListTotal ? "" : "none";
-}
-
-// Look up and display a transaction by big-endian txid.
-async function loadTx(txidBeHex) {
-  const txid = txidBeHex.trim().toLowerCase();
-  const search = $("tx-search-status");
-  if (!/^[0-9a-f]{64}$/.test(txid)) {
-    setStatus(search, "Enter a 64-hex-char transaction id.", "error");
-    return;
-  }
-  setStatus(search, "");
-  const card = $("tx-view-card");
-  card.style.display = "";
-  setStatus($("tx-view-status"), "Loading…");
-  let opt;
-  try {
-    opt = await actor.find_tx(txid);
-  } catch (e) {
-    setStatus($("tx-view-status"), "Lookup failed.", "error");
-    return;
-  }
-  if (opt.length === 0) {
-    $("tx-view-id").textContent = txid;
-    $("tx-view-index").textContent = "—";
-    $("tx-view-occ").innerHTML = "";
-    setStatus(
-      $("tx-view-status"),
-      "Not found in any known block (its block body may not be uploaded yet).",
-      "error",
-    );
-    writeTxUrl(txid);
-    card.scrollIntoView({ behavior: "smooth", block: "start" });
-    return;
-  }
-  renderTxView(opt[0]);
-  writeTxUrl(opt[0].txid_be_hex);
-  card.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-function renderTxView(tv) {
-  $("tx-view-id").textContent = tv.txid_be_hex;
-  $("tx-view-index").textContent = tv.canonical_index.length
-    ? fmtNat(tv.canonical_index[0])
-    : "— (not in a canonical block)";
-  const tbody = $("tx-view-occ");
-  tbody.innerHTML = "";
-  // Canonical occurrence first, then forks.
-  const occs = tv.occurrences
-    .slice()
-    .sort((a, b) =>
-      a.is_canonical === b.is_canonical ? 0 : a.is_canonical ? -1 : 1,
-    );
-  for (const o of occs) {
-    const tr = document.createElement("tr");
-    const tdH = document.createElement("td");
-    tdH.textContent = fmtNat(o.height);
-    const tdC = document.createElement("td");
-    tdC.textContent = o.is_canonical ? "canonical" : "fork";
-    tdC.className = o.is_canonical ? "ok" : "warn";
-    const tdP = document.createElement("td");
-    tdP.textContent = fmtNat(o.position);
-    const tdT = document.createElement("td");
-    tdT.textContent = fmtTime(o.block_time);
-    const tdHash = document.createElement("td");
-    tdHash.className = "hash linkish";
-    tdHash.textContent = o.block_hash_be_hex;
-    tdHash.title = "View block";
-    tdHash.addEventListener("click", () =>
-      loadBlock({ hash: o.block_hash_be_hex }),
-    );
-    tr.append(tdH, tdC, tdP, tdT, tdHash);
-    tbody.appendChild(tr);
-  }
-  setStatus($("tx-view-status"), "");
-}
-
-function writeTxUrl(txidBeHex) {
-  const want = `#tx=${txidBeHex}`;
-  if (location.hash !== want) {
-    suppressHashChange = true;
-    history.replaceState(null, "", want);
-  }
-}
-
-function loadFromUrl() {
-  const h = location.hash;
+// What the view's loader says: true, false or null (see loadHome).
+async function loadFromUrl() {
+  const h = decodeURIComponent(location.hash);
   let m;
   if ((m = h.match(/^#h=(\d+)$/))) return loadBlock({ height: BigInt(m[1]) });
-  if ((m = h.match(/^#hash=([0-9a-f]{64})$/i)))
-    return loadBlock({ hash: m[1].toLowerCase() });
-  if ((m = h.match(/^#tx=([0-9a-f]{64})$/i))) {
-    const txid = m[1].toLowerCase();
-    // Render the tip block for context, then show the tx view.
-    return loadBlock({}).then(() => loadTx(txid));
-  }
-  return loadBlock({});
+  if ((m = h.match(/^#hash=([0-9a-f]{64})$/i))) return loadBlock({ hash: hexToHash(m[1]) });
+  if ((m = h.match(/^#tx=([0-9a-f]{64})$/i))) return loadTx(m[1].toLowerCase());
+  if ((m = h.match(/^#address=(.+)$/))) return loadAddress(m[1]);
+  return loadHome();
 }
 
-window.addEventListener("hashchange", () => {
-  if (suppressHashChange) {
-    suppressHashChange = false;
-    return;
-  }
-  loadFromUrl();
-});
-
-// Make the prev-hash field clickable -> walk to parent (works for
-// fork branches too, since get_by_hash finds any stored block).
-$("bi-prev").addEventListener("click", () => {
-  const h = $("bi-prev").textContent.trim().toLowerCase();
-  if (/^[0-9a-f]{64}$/.test(h) && !/^0+$/.test(h)) {
-    loadBlock({ hash: h });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// Wire up controls.
-// ---------------------------------------------------------------------------
+// Back and forward between views change the hash too.
+window.addEventListener("hashchange", () => loadFromUrl().catch(queryFailed));
 
 function clampHeight(h) {
   if (h < 0n) return 0n;
@@ -1087,98 +2044,34 @@ function clampHeight(h) {
   return h;
 }
 
-$("btn-prev").addEventListener("click", () =>
-  loadBlock({ height: clampHeight(currentHeight - 1n) }),
-);
-$("btn-next").addEventListener("click", () =>
-  loadBlock({ height: clampHeight(currentHeight + 1n) }),
-);
-$("btn-tip").addEventListener("click", () => loadBlock({}));
-$("btn-genesis").addEventListener("click", () => loadBlock({ height: 0n }));
+$("btn-home").addEventListener("click", () => go(""));
+$("btn-prev").addEventListener("click", () => currentHeight !== null && go(`#h=${clampHeight(currentHeight - 1n)}`));
+$("btn-next").addEventListener("click", () => currentHeight !== null && go(`#h=${clampHeight(currentHeight + 1n)}`));
+// The tip when the query runs, not the one the page last saw.
+$("btn-tip").addEventListener("click", () => loadBlock({ tip: null }, 0, true).catch(queryFailed));
+$("btn-genesis").addEventListener("click", () => go("#h=0"));
 $("btn-goto").addEventListener("click", () => {
   const v = $("goto-input").value.trim();
-  if (v === "") return;
-  let h;
-  try {
-    h = BigInt(v);
-  } catch {
-    return;
-  }
-  loadBlock({ height: clampHeight(h) });
+  if (/^\d+$/.test(v)) go(`#h=${clampHeight(BigInt(v))}`);
 });
 $("goto-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter") $("btn-goto").click();
 });
-
-$("btn-find-hash").addEventListener("click", async () => {
-  const v = $("hash-input").value.trim().toLowerCase();
-  const status = $("hash-status");
-  if (!/^[0-9a-f]{64}$/.test(v)) {
-    setStatus(status, "Enter a 64-hex-char block hash.", "error");
-    return;
-  }
-  setStatus(status, "");
-  await loadBlock({ hash: v });
-});
-$("hash-input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") $("btn-find-hash").click();
-});
-
-$("btn-find-tx").addEventListener("click", () => loadTx($("txid-input").value));
-$("txid-input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") $("btn-find-tx").click();
-});
-
-$("btn-find-txindex").addEventListener("click", async () => {
-  const v = $("txindex-input").value.trim();
-  const status = $("tx-search-status");
-  if (v === "") return;
-  let idx;
-  try {
-    idx = BigInt(v);
-  } catch {
-    setStatus(status, "Enter a transaction index (number).", "error");
-    return;
-  }
-  setStatus(status, "Looking up…");
-  let opt;
-  try {
-    opt = await actor.txid_at_index(idx);
-  } catch {
-    setStatus(status, "Lookup failed.", "error");
-    return;
-  }
-  if (opt.length === 0) {
-    setStatus(status, "No transaction at that index.", "error");
-    return;
-  }
-  setStatus(status, "");
-  await loadTx(opt[0]);
-});
-$("txindex-input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") $("btn-find-txindex").click();
-});
-
-$("tx-list-more").addEventListener("click", () => loadMoreTxids());
 
 $("btn-refresh").addEventListener("click", async () => {
   const status = $("refresh-status");
   const btn = $("btn-refresh");
   btn.disabled = true;
   setStatus(status, "Refreshing…");
+  refreshUploaderPanels();
   try {
-    // If the user is on the canonical tip, follow the new tip;
-    // otherwise stay on the current block (by hash, so a fork
-    // tip view doesn't drift onto canonical).
-    const followTip = currentHeight === tipHeight;
-    if (followTip) {
-      await loadBlock({});
-    } else {
-      await loadBlock(
-        currentHash ? { hash: currentHash } : { height: currentHeight },
-      );
-    }
-    setStatus(status, "Up to date.", "ok");
+    // A block on screen is asked for again by hash, not by the height in
+    // its URL: one a reorg replaced then shows as the fork block it is.
+    const done =
+      shownKind === "block" && currentHash !== null && urlNamesShown() ? await loadBlock({ hash: currentHash }) : await loadFromUrl();
+    if (done === true) setStatus(status, "Up to date.", "ok");
+    else if (done === false) setStatus(status, "Not updated: the view's query answered with an error, shown below.", "error");
+    else setStatus(status, "");
   } catch (e) {
     setStatus(status, `Refresh failed: ${e.message || e}`, "error");
   } finally {
@@ -1186,8 +2079,4 @@ $("btn-refresh").addEventListener("click", async () => {
   }
 });
 
-// ---------------------------------------------------------------------------
-// Initial load — honour URL hash if present.
-// ---------------------------------------------------------------------------
-
-await loadFromUrl();
+await loadFromUrl().catch(queryFailed);
