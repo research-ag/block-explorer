@@ -718,8 +718,13 @@ function waitTxids(height, ctx) {
   return [`waiting for block ${fmtNat(height)}'s txids (headers are at ${fmtNat(ctx.tip)}${txids})`];
 }
 
+// The start wait ends when the header chain holds the start height H0
+// (RawBlocks.syncSet fixes the block there); the raw upload starts at H0 + 1.
 function waitStart(ctx) {
-  return [`waiting for the header chain to reach block ${fmtNat(ctx.startHeight + 1n)}, where the raw upload starts (headers are at ${fmtNat(ctx.tip)})`];
+  return [
+    `waiting for the header chain to reach the start height, block ${fmtNat(ctx.startHeight)}; the raw upload starts after it, ` +
+      `at ${fmtNat(ctx.startHeight + 1n)} (headers are at ${fmtNat(ctx.tip)})`,
+  ];
 }
 
 function describeWtxids(w, ctx) {
