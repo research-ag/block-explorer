@@ -28,6 +28,13 @@ wasmtime="$(mops toolchain bin wasmtime)"
 for b in "$work/gen"/Batch*.mo; do
   k="$(basename "$b" .mo)"
   sed "s/BATCH/$k/g" "$here/Runner.mo.in" > "$work/run/Run$k.mo"
-  "$moc" $(mops sources) -wasi-system-api -o "$work/run/$k.wasm" "$work/run/Run$k.mo" 2>&1 | grep -E 'error' || true
+  # A failed compile leaves an earlier run's wasm in place: remove it
+  # first, and stop on the compiler's own status.
+  rm -f "$work/run/$k.wasm"
+  if ! "$moc" $(mops sources) -wasi-system-api -o "$work/run/$k.wasm" "$work/run/Run$k.mo" > "$work/run/$k.log" 2>&1; then
+    grep -v 'warning' "$work/run/$k.log" >&2 || true
+    echo "$k: compilation failed (all of it in $work/run/$k.log)" >&2
+    exit 1
+  fi
   "$wasmtime" "$work/run/$k.wasm"
 done

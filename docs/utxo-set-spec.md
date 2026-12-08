@@ -1391,6 +1391,10 @@ fixed-size record in its own Region:
   - **Served from `ratesFrom`** (a stable variable of `main.mo`, set at
     the upgrade to the first block whose rates follow the rule): the
     records below it, written by the old rule, answer without `extras`.
+  - **A rollback** of this upgrade restores the canister snapshot taken
+    before it, state and code together. The old code alone on the new
+    state would serve the new records' rates as its own, and read the
+    block in progress's pairs as rates.
 - **Weight is kept (decided 2026-12-08):** BIP141 makes a block's weight
   3 × size without witnesses + total size, so the 4-byte field is
   redundant. Dropping it would change the size of the records already
