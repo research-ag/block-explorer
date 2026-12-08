@@ -22,9 +22,11 @@
  * the canister on, the answer's when the replica lags. A query that names
  * the block the loop just completed lags too, and is asked again after
  * RETRY_MS. An answer, or a completed block, outranks the query for
- * LAG_MS; after that the query alone decides. A call refused in inspect (the replica that took it may lag as
- * well) goes again after RETRY_MS, up to RETRIES times in a row, before the
- * loop waits POLL_INTERVAL as after any other error.
+ * LAG_MS; after that the query alone decides. A call refused in inspect
+ * (the replica that took it may lag as well) goes again after RETRY_MS, up
+ * to RETRIES times in a row, before the loop waits POLL_INTERVAL as after
+ * any other error; the last of those goes from the query alone (the
+ * canister isn't where the answer says: another uploader, or a reorg).
  *
  * With the UTXO set (step 1d of docs/utxo-set-spec.md), the canister
  * applies each block as its raw transactions come in: chunks are cut so
@@ -195,16 +197,23 @@ function justDone(d, hash) {
 function recent(a) {
     return a !== null && Date.now() - a.at < LAG_MS ? a : null;
 }
+// Refused in inspect this many times in a row, a loop drops its answer, so
+// the last retry goes from the query alone.
+function exhausted(refusals) {
+    return refusals >= RETRIES;
+}
 function rawAfter(a, b) {
     if (a.pos !== b.pos)
         return a.pos > b.pos;
-    return (a.piece ?? -1) > (b.piece ?? -1);
+    return (a.piece ?? Infinity) < (b.piece ?? Infinity);
 }
+// With the block's height, which continue_raw's answer names (not its hash).
 let rawAnswered = null;
 let rawDone = null;
 let rawRefusals = 0;
 let wtxidsAnswered = null;
 let wtxidsDone = null;
+let wtxidRefusals = 0;
 // Reported once per change, not on every poll.
 const lastWait = new Map();
 function waiting(loop, what) {
@@ -270,8 +279,19 @@ async function stepWtxids(actor) {
         return "work";
     }
     const t0 = Date.now();
-    const r = await actor.push_wtxids(hash, start, chunk.wtxids, chunk.proof);
+    let r;
+    try {
+        r = await actor.push_wtxids(hash, start, chunk.wtxids, chunk.proof);
+    }
+    catch (e) {
+        if (refusedInInspect(e) && exhausted(++wtxidRefusals)) {
+            wtxidsAnswered = null;
+            wtxidRefusals = 0;
+        }
+        throw e;
+    }
     const ms = Date.now() - t0;
+    wtxidRefusals = 0;
     if ("err" in r) {
         wtxidsAnswered = null;
         logErr(`wtxids: ${what} (${ms} ms): ${r.err}`);
@@ -349,8 +369,12 @@ async function stepRaw(actor) {
         }
         continues += 1;
         countComplete(r.ok);
-        if (r.ok.complete && rawAnswered !== null) {
-            rawDone = { hash: displayHex(rawAnswered.hash), at: Date.now() };
+        if (r.ok.complete) {
+            // The answered block is done only if the call names its height: the
+            // call may have done other work (an undo the query didn't show yet).
+            const a = recent(rawAnswered);
+            if (a !== null && a.height === r.ok.height)
+                rawDone = { hash: displayHex(a.hash), at: Date.now() };
             rawAnswered = null;
         }
         log(`raw: continue_raw height=${r.ok.height}${r.ok.complete ? " complete" : ""} (${ms} ms) | blocks since start: ${rawBlocks}, continue_raw calls: ${continues}`);
@@ -397,9 +421,7 @@ async function stepRaw(actor) {
         r = await actor.push_raw(hash, BigInt(pos), chunk.entries);
     }
     catch (e) {
-        // Refused again and again: the canister moved on (another uploader),
-        // so the query alone decides.
-        if (refusedInInspect(e) && ++rawRefusals > RETRIES) {
+        if (refusedInInspect(e) && exhausted(++rawRefusals)) {
             rawAnswered = null;
             rawRefusals = 0;
         }
@@ -418,7 +440,7 @@ async function stepRaw(actor) {
         rawDone = { hash: displayHex(hash), at: Date.now() };
     }
     else {
-        rawAnswered = { hash, pos: Number(r.ok.pos), piece: r.ok.piece.length === 0 ? null : Number(r.ok.piece[0]), at: Date.now() };
+        rawAnswered = { hash, pos: Number(r.ok.pos), piece: r.ok.piece.length === 0 ? null : Number(r.ok.piece[0]), height: r.ok.height, at: Date.now() };
     }
     log(`raw: accepted ${what} height=${r.ok.height}${r.ok.complete ? " complete" : ""} (${ms} ms) | blocks since start: ${rawBlocks}`);
     return "work";
