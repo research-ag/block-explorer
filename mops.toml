@@ -38,17 +38,20 @@ stable-trie = "https://github.com/research-ag/stable-trie#claude/map-leaf-index-
 buddy-alloc = "https://github.com/research-ag/buddy-alloc#initial-package-16@980917e5d3fa2f9c8bf36b40b4c8562a91b32713"
 enumeration = "0.3.1"
 # Bitcoin codecs and header rules (headers, transactions, scripts, addresses,
-# merkleblocks). Not on mops yet: pinned to a commit of its main branch.
-# mops does not install a GitHub dependency's own dependencies; its core
-# and sha2 are the ones above.
-bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@15869931b26146eab6c8464331e791b6921c218e"
+# merkleblocks). Not on mops yet: pinned to a commit. Step 1g's
+# Script.lastPush (a P2SH spend's redeem script, which esplora's
+# InnerScripts takes) is research-ag/bitcoin-primitives#4, not merged yet:
+# its branch, on main 7d6ed82. mops does not install a GitHub dependency's
+# own dependencies; its core and sha2 are the ones above.
+bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#script-last-push@7a6b85b72309b2451968d5edcea0b3085ce5ee2f"
 # Esplora's HTTP API formats (records, JSON writers, error answers, path
-# parsing, scriptpubkey_type names, transaction JSON, address stats, UTXO
-# lists, outspends, block fee fields). Not on mops yet: pinned to a
-# commit of its main (89a9f45: research-ag/esplora#4, step 1f's formats,
-# on #2, Json.tx, and #3, core 2.7.2). Its core, sha2 and
-# bitcoin-primitives are the ones above.
-esplora = "https://github.com/research-ag/esplora#main@89a9f45b4d6eee6ef5f21baca2b64b20f3030d0c"
+# parsing, scriptpubkey_type names, transaction JSON with each input's
+# prevout and inner scripts, address stats, UTXO lists, outspends, block
+# fee fields). Not on mops yet: pinned to a commit. Step 1g's formats
+# (Json.tx with prevouts, Json.txs, InnerScripts) are research-ag/esplora#5,
+# not merged yet: its branch, on main 89a9f45 (#4, step 1f's formats). Its
+# core, sha2 and bitcoin-primitives are the ones above.
+esplora = "https://github.com/research-ag/esplora#stage1g-tx-json@88320dacdd87d8998979a9427ad9ee205d7fe6b9"
 heaviest-chain = "./packages/heaviest-chain"
 
 [dev-dependencies]

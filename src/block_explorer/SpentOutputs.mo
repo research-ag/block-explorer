@@ -1,0 +1,83 @@
+// The outputs a transaction of the undo log's window spent (step 1g;
+// docs/utxo-set-spec.md, "Spent outputs of recent transactions" under
+// "Undo log"): each input's amount and script, for `/tx/:txid` and
+// `/block/:hash/txs` (Esplora's `prevout` and the fee).
+//
+// Finding an input's record: the transaction's start offset in its block's
+// log, then its inputs' Removed records in input order. Every input logs
+// exactly one Removed record, and an Address deleted record follows its
+// Removed record when the input emptied its address; a transaction's
+// outputs are logged after its inputs. The Removed record holds the amount
+// and the address record's key K; the script is the payload of the first
+// "Address deleted K" after it within the window (DeletionIndex), or else
+// the live record at K.
+//
+// Reads, per input: one or two log records, a binary search in each
+// indexed block from the transaction's up to the newest, and either a
+// log record or one lookup in an address map, plus a long script from the
+// allocator. The caller checks that the set can be read, that the
+// transaction is applied, and that its block and every later one are
+// indexed (DeletionIndex.coveredFrom).
+
+import List "mo:core/List";
+import Nat "mo:core/Nat";
+import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
+import Result "mo:core/Result";
+
+import BlockEngine "BlockEngine";
+import DeletionIndex "DeletionIndex";
+import UndoLog "UndoLog";
+import UtxoSet "UtxoSet";
+
+module {
+
+  public type Spent = { amount : Nat; script : Blob };
+
+  // The outputs transaction `pos` (not the coinbase) of block log `l`
+  // spent, one per input in input order; `outpoints` are the inputs'
+  // outpoints as (F, vout), which each Removed record's key must match. An
+  // error means the log doesn't hold what applying the transaction logged:
+  // a bug, not a state.
+  public func of(en : BlockEngine.Engine, reader : DeletionIndex.Reader, l : UndoLog.BlockLog, pos : Nat, outpoints : [(Nat, Nat)]) : Result.Result<[Spent], Text> {
+    let log = en.log;
+    let set = en.state.set;
+    let where_ = "transaction " # pos.toText() # " of block " # l.height.toText();
+    if (pos == 0 or pos >= l.begun) return #err(where_ # " has no records in the log");
+    let start = l.start + l.txStarts[pos].toNat64();
+    let end = if (pos + 1 < l.begun) l.start + l.txStarts[pos + 1].toNat64() else l.end;
+    let out = List.empty<Spent>();
+    var at = start;
+    while (out.size() < outpoints.size()) {
+      if (at >= end) return #err(where_ # ": " # out.size().toText() # " Removed records for " # outpoints.size().toText() # " inputs");
+      let (kind, n) = log.peek(at);
+      if (kind == UndoLog.REMOVED) {
+        let x = switch (log.read(at).0) {
+          case (#removed x) x;
+          case _ return #err(where_ # ": a record that peeks as Removed");
+        };
+        let i = out.size();
+        if (UtxoSet.outpointOf(x.key) != outpoints[i]) return #err(where_ # ", input " # i.toText() # ": the Removed record is another output's");
+        let script = switch (reader.firstAfter(l.height, (at - l.start).toNat(), x.address, x.other)) {
+          case (?(h, offset)) {
+            let ?dl = log.at(h) else return #err(where_ # ", input " # i.toText() # ": no log at " # h.toText());
+            switch (log.read(dl.start + offset.toNat64()).0) {
+              case (#deleted d) set.scriptOfPayload(d.typ, d.payload);
+              case _ return #err(where_ # ", input " # i.toText() # ": the index points at a record that isn't Address deleted");
+            };
+          };
+          case null switch (set.recordAt(x.other, x.address)) {
+            case (?r) set.scriptOf(r);
+            case null return #err(where_ # ", input " # i.toText() # ": its address record is gone and no deletion is logged");
+          };
+        };
+        out.add({ amount = x.amount; script });
+      } else if (kind != UndoLog.DELETED) {
+        return #err(where_ # ": " # out.size().toText() # " Removed records before its outputs, for " # outpoints.size().toText() # " inputs");
+      };
+      at += n.toNat64();
+    };
+    #ok(out.toArray());
+  };
+
+};

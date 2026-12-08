@@ -23,6 +23,15 @@
 // block, outspends of stored transactions, a block above the newest
 // applied one and a block in progress, and the set's states (loading,
 // halted, in transition).
+//
+// Transactions with their spent outputs (step 1g): mainnet block 759,892,
+// applied over a set of the outputs it spends, answers `/block/:hash/txs`
+// and `/tx/:txid` as Blockstream does, but for the height. Synthetic
+// worlds check the rest against what the world knows each input spent:
+// pages of 25, the script of a deleted address record whose key another
+// script took since (1-byte keys), in later blocks and in the block in
+// progress, a reorg, and the blocks the answers stop at (below the window,
+// before the index began).
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
@@ -33,6 +42,7 @@ import Nat "mo:core/Nat";
 import Nat8 "mo:core/Nat8";
 import Nat16 "mo:core/Nat16";
 import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
 import Principal "mo:core/Principal";
 import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
@@ -43,11 +53,14 @@ import Bitcoin "mo:merkle/Bitcoin";
 import MerkleTree "mo:merkle/MerkleTree";
 
 import Json "mo:esplora/Json";
+import Types "mo:esplora/Types";
 
 import Address "mo:bitcoin-primitives/Address";
 import Header "mo:bitcoin-primitives/Header";
 import MerkleBlock "mo:bitcoin-primitives/MerkleBlock";
+import BitcoinTx "mo:bitcoin-primitives/Tx";
 import BlockEngine "../src/block_explorer/BlockEngine";
+import DeletionIndex "../src/block_explorer/DeletionIndex";
 import Chain "../src/block_explorer/Chain";
 import Coinbases "../src/block_explorer/Coinbases";
 import Esplora "../src/block_explorer/Esplora";
@@ -58,6 +71,7 @@ import UndoLog "../src/block_explorer/UndoLog";
 import UtxoSet "../src/block_explorer/UtxoSet";
 import B "support/Blocks";
 import W "support/World";
+import F759892 "fixtures/Block759892";
 
 // --- Harness -------------------------------------------------------------
 
@@ -345,6 +359,8 @@ suite(
         let j = ok(c, "/api/block/" # B100002_HASH);
         assert j.contains(#text "\"timestamp\":1293625051,\"tx_count\":9,\"merkle_root\":\"2fda58e5959b0ee53c5253da9b9f3c0c739422ae04946966991cf55895287552\"");
         assert ok(c, "/api/blocks/0").contains(#text "\"tx_count\":9,");
+        // Its transactions but the coinbase need the set.
+        expect(c, "/api/block/" # B100002_HASH # "/txs", 503, "Unavailable: this canister has no UTXO set");
         // Not a coinbase: no raw bytes.
         expect(c, "/api/tx/" # be(txids[4]) # "/hex", 404, "Raw transaction not stored (the raw buffer holds about the last 100 blocks)");
         expect(c, "/api/tx/" # be(txids[4]) # "/raw", 404, "Raw transaction not stored (the raw buffer holds about the last 100 blocks)");
@@ -356,6 +372,8 @@ suite(
         let (c, txids) = realChain(B100005_HEADER, B100005_TXIDS_JSON, B100005_COINBASE);
         assert txids.size() == 1;
         checkRealBlock(c, txids, B100005_HASH, B100005_TXIDS_JSON, B100005_COINBASE, B100005_PROOFS, "100005");
+        // Its coinbase alone: no set needed.
+        expect(c, "/api/block/" # B100005_HASH # "/txs", 200, "[" # atHeight0(B100005_TX_JSON, "100005") # "]");
       },
     );
     test(
@@ -379,7 +397,7 @@ suite(
       },
     );
     test(
-      "/tx/:txid: coinbases are Blockstream's JSON; other transactions, unknown txids and bad hex are not",
+      "/tx/:txid: coinbases are Blockstream's JSON; other transactions need the set; unknown txids and bad hex",
       func() {
         for ((header, txidsJson, coinbaseHex, want, height) in [
           (B100002_HEADER, B100002_TXIDS_JSON, B100002_COINBASE, B100002_TX_JSON, "100002"),
@@ -393,7 +411,8 @@ suite(
           expect(c, "/api/tx/" # be(txids[0]), 200, atHeight0(want, height));
         };
         let (c, txids) = realChain(B100002_HEADER, B100002_TXIDS_JSON, B100002_COINBASE);
-        expect(c, "/api/tx/" # be(txids[4]), 404, "Transaction JSON is served for coinbases only (other transactions need the outputs they spend)");
+        // Other transactions need the outputs they spend, from the set.
+        expect(c, "/api/tx/" # be(txids[4]), 503, "Unavailable: this canister has no UTXO set");
         expect(c, "/api/tx/" # be(tx(424242)), 404, "Transaction not found");
         expect(c, "/api/tx/" # be(txids[0]).toUpper(), 200, atHeight0(B100002_TX_JSON, "100002"));
         expect(c, "/api/tx/zz", 400, "Invalid hex string");
@@ -782,10 +801,8 @@ func realSet() : RealSet {
     case (#err e) Runtime.trap("100003's body: " # e);
   };
   let state = BlockEngine.new(UtxoSet.testConfig(12), { root = ""; count = 0; height = 1; hash = hashOf(h) });
-  let en : BlockEngine.Engine = {
-    state;
-    log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 1, hashOf(h));
-  };
+  let log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 1, hashOf(h));
+  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log) };
   let script = switch (Address.toScript(Address.MAINNET, ADDR_14XB)) {
     case (?s) s;
     case null Runtime.trap("14xb's script");
@@ -1157,5 +1174,394 @@ suite(
         w.checkInvariants();
       },
     );
+  },
+);
+
+// --- Transactions with their spent outputs (step 1g) ----------------------
+
+// Block 759,892 on a chain rooted at block 759,891 (so at height 1), the
+// transactions it spends from seeded below the root, a set at the root of
+// the outputs it spends, and the block uploaded and applied.
+func real759892() : RealSet {
+  let c = Chain.emptyForTestAt(Headers.KEY_SIZE);
+  let seeded = List.empty<Blob>();
+  for ((txid, _, _, _) in F759892.PREVOUTS.values()) {
+    let t = internal(txid);
+    if (seeded.all(func(x : Blob) : Bool = x != t)) seeded.add(t);
+  };
+  ignore c.seedTxidsForTest(seeded.toArray().map<Blob, (Blob, Nat)>(func(t) = (t, 0)));
+  let root = Header.hexToBlob(F759892.PREV_HEADER);
+  c.initRootAtForTest(SHA, root, 0, 0, UPLOADER);
+  c.pushRootBodyForTest([B.fill(32, 759_891)]);
+  let header = Header.hexToBlob(F759892.HEADER);
+  pushHeader(c, header);
+  let hash = hashOf(header);
+  assert be(hash) == F759892.HASH;
+  let txs = F759892.TXS.map<(Text, Text), B.Tx>(
+    func((full, stripped)) {
+      let f = Header.hexToBlob(full);
+      let s = Header.hexToBlob(stripped);
+      { full = f; stripped = s; txid = dSha(s); wtxid = dSha(f) };
+    }
+  );
+  let txids = txs.map<B.Tx, Blob>(func(t) = t.txid);
+  let wtxids = Array.tabulate<Blob>(txs.size(), func(i) = if (i == 0) B.zero32() else txs[i].wtxid);
+  switch (c.pushBody(hash, txids, txs[0].stripped)) {
+    case (#ok _) {};
+    case (#err e) Runtime.trap("759,892's body: " # e);
+  };
+  let state = BlockEngine.new(UtxoSet.testConfig(12), { root = ""; count = 0; height = 0; hash = hashOf(root) });
+  let log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 0, hashOf(root));
+  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log) };
+  // The outputs it spends, in (F, vout) order as blocks add them.
+  let outs = F759892.PREVOUTS.map<(Text, Nat, Nat, Text), (Nat, Nat, Nat, Blob)>(func((txid, vout, value, script)) = (fOf(c, txid), vout, value, Header.hexToBlob(script)));
+  let sorted = outs.sort(func(a, b) = if (a.0 != b.0) Nat.compare(a.0, b.0) else Nat.compare(a.1, b.1));
+  for ((f, vout, value, script) in sorted.values()) ignore state.set.add(SHA, f, vout, value, script);
+  let raw = RawBlocks.newState(0);
+  let blk : B.Blk = {
+    header;
+    hash;
+    height = 1;
+    txs;
+    txids;
+    wtxids;
+    w = Bitcoin.merkleRoot(wtxids);
+    reserved = Header.hexToBlob(F759892.RESERVED);
+    committed = true;
+  };
+  ignore B.uploadRaw(SHA, raw, c, en, blk, 25, 1_000_000);
+  switch (state.halted) { case (?why) Runtime.trap("halted: " # why); case null {} };
+  { c; raw; en };
+};
+
+func p2pkh(seed : Nat) : Blob = B.join(["\76\a9\14", B.fill(20, seed), "\88\ac"]);
+
+func p2tr(seed : Nat) : Blob = B.join(["\51\20", B.fill(32, seed)]);
+
+// 32 bytes from `seed`: its SHA-256. The scripts of the collision tests
+// below come from it, being many and distinct (p2wpkh's seeds repeat).
+func seedHash(seed : Nat) : Blob {
+  let d = Sha256.new(#sha256);
+  d.writeBlob(B.le(seed, 8));
+  d.sum();
+};
+
+// A P2WPKH script of `seed`.
+func hashedP2wpkh(seed : Nat) : Blob = B.join(["\00\14", Array.tabulate<Nat8>(20, func(i) = seedHash(seed)[i]).toBlob()]);
+
+// A script that is none of the templates: a long one, in the allocator.
+func longScript(seed : Nat) : Blob = B.join(["\51", seedHash(seed), seedHash(seed + 1_000_000)]);
+
+// The address key of `script` with 1-byte keys: its SHA-256's first byte.
+func keyByte(script : Blob) : Nat8 = Header.hexToBlob(shaHex(script))[0];
+
+// The first script `make(s)`, s from `from` on, whose 1-byte key isn't
+// `k`.
+func keyOff(make : Nat -> Blob, from : Nat, k : Nat8) : Blob {
+  var s = from;
+  while (keyByte(make(s)) == k) s += 1;
+  make(s);
+};
+
+// The first script `make(s)` other than `script` with its 1-byte key.
+func collider(make : Nat -> Blob, script : Blob) : Blob {
+  let k = keyByte(script);
+  var s = 0;
+  while (make(s) == script or keyByte(make(s)) != k) s += 1;
+  make(s);
+};
+
+// The script of the record at `script`'s first key (probe 0) in its map.
+func scriptAtKeyOf(w : W.World, script : Blob, other : Bool) : ?Blob {
+  let key = w.engine.set.addressKey(SHA, Header.hexToBlob(shaHex(script)), 0);
+  do ? { w.engine.set.scriptOf(w.engine.set.recordAt(other, key)!) };
+};
+
+// The JSON `/tx/:txid` should answer for `t` of block `b`: the outputs it
+// spent, `spent`, as the world knows them (amount and script, in input
+// order; none for a coinbase), and the fee they leave.
+func spentJson(w : W.World, t : B.Tx, spent : [(Nat, Blob)], b : B.Blk) : Text {
+  let tx = switch (BitcoinTx.parse(t.full)) {
+    case (#ok x) x;
+    case (#err e) Runtime.trap(e);
+  };
+  var inSum = 0;
+  for ((a, _) in spent.values()) inSum += a;
+  var outSum = 0;
+  for (o in tx.outputs.values()) outSum += o.value.toNat();
+  let stored = switch (w.chain.byHashInternal(b.hash)) {
+    case (?x) x;
+    case null Runtime.trap("no block");
+  };
+  Json.tx(
+    Address.MAINNET,
+    {
+      txid = t.txid;
+      tx;
+      prevouts = spent.map<(Nat, Blob), ?Types.TxOut>(func((value, script)) = ?{ value; script });
+      fee = if (spent.size() == 0) 0 else inSum - outSum : Nat;
+      status = #confirmed { blockHeight = b.height; blockHash = b.hash; blockTime = HeaderValue.timeOf(stored.value) };
+    },
+  );
+};
+
+func coinsSpent(coins : [W.Coin]) : [(Nat, Blob)] = coins.map<W.Coin, (Nat, Blob)>(func(c) = (c.amount, c.script));
+
+func page(items : [Text], from : Nat, to : Nat) : Text = "[" # Array.tabulate<Text>(to - from : Nat, func(i) = items[from + i]).values().join(",") # "]";
+
+suite(
+  "Esplora: transactions with their spent outputs (step 1g)",
+  func() {
+    test(
+      "pages of 25; every transaction as /tx/:txid; inputs of each script type",
+      func() {
+        let w = W.World(12, 0);
+        func script(i : Nat) : Blob = switch (i % 4) {
+          case 0 p2wpkh(i);
+          case 1 p2wsh(i);
+          case 2 p2pkh(i);
+          case _ p2tr(i);
+        };
+        for (i in Nat.range(0, 31)) ignore w.fund(script(i));
+        let coins = w.takeWhere(func(_) = true, 31);
+        // Transaction 1 spends two coins, 2 to 30 one each; some with a
+        // witness.
+        let spent = List.empty<[W.Coin]>();
+        let paid = List.empty<W.Paid>();
+        spent.add([coins[0], coins[1]]);
+        paid.add(w.pay([coins[0], coins[1]], [(coins[0].amount + coins[1].amount - 2_000 : Nat, p2wpkh(500)), (0, "\6a\01\07")], ?3, 0));
+        for (i in Nat.range(2, 31)) {
+          let c = coins[i];
+          spent.add([c]);
+          paid.add(w.pay([c], [(c.amount - 1_000 - i : Nat, script(600 + i))], if (i % 3 == 0) ?(i % 5 + 1) else null, i));
+        };
+        let b = w.blockOf(paid.toArray(), p2wpkh(700), true);
+        ignore w.upload(b, 10, 1_000);
+        w.notHalted();
+        assert b.txs.size() == 31;
+        let want = Array.tabulate<Text>(31, func(i) = if (i == 0) spentJson(w, b.txs[0], [], b) else spentJson(w, b.txs[i], coinsSpent(spent.at(i - 1 : Nat)), b));
+        assert want[1].contains(#text "\"fee\":2000,");
+        let base = "/api/block/" # be(b.hash) # "/txs";
+        wexpect(w, base, 200, page(want, 0, 25));
+        wexpect(w, base # "/25", 200, page(want, 25, 31));
+        wexpect(w, base # "/50", 400, "start index out of range");
+        wexpect(w, base # "/26", 400, "start index must be a multiple of 25");
+        for (i in want.keys()) wexpect(w, "/api/tx/" # be(b.txs[i].txid), 200, want[i]);
+        // A block of its coinbase alone: no prevout.
+        let first = switch (w.chain.canonicalAt(1)) { case (?x) x; case null Runtime.trap("no block 1") };
+        assert wok(w, "/api/block/" # be(first.hash) # "/txs").contains(#text "\"is_coinbase\":true,");
+      },
+    );
+
+    test(
+      "a deleted address record's script, after its key took another script (1-byte keys), in either map",
+      func() {
+        let w = W.World(1, 0);
+        let a = hashedP2wpkh(1);
+        let long = longScript(1);
+        let ka = keyByte(a);
+        // Every other script of the first map keeps off a's key, so that
+        // nothing probes past a's record (a probed record isn't deleted).
+        func pay20(seed : Nat) : Blob = keyOff(hashedP2wpkh, seed, ka);
+        let aCol = collider(hashedP2wpkh, a);
+        let longCol = collider(longScript, long);
+        assert aCol != a and longCol != long;
+        ignore w.fund(a);
+        ignore w.fund(a);
+        ignore w.fund(long);
+        let xs = w.takeWhere(func(c) = c.script == a, 2);
+        let ls = w.takeWhere(func(c) = c.script == long, 1);
+        // Block 4: one of a's coins; its record stays.
+        let t1 = w.pay([xs[0]], [(xs[0].amount - 1_000 : Nat, pay20(50))], null, 0);
+        let b4 = w.blockOf([t1], pay20(60), false);
+        ignore w.upload(b4, 10, 1_000);
+        // Block 5: a's other coin and the long script's: both records go.
+        let t2 = w.pay([xs[1]], [(xs[1].amount - 1_000 : Nat, pay20(51))], null, 1);
+        let t3 = w.pay([ls[0]], [(ls[0].amount - 1_000 : Nat, pay20(52))], null, 2);
+        let b5 = w.blockOf([t2, t3], pay20(61), false);
+        ignore w.upload(b5, 10, 1_000);
+        w.notHalted();
+        let want1 = spentJson(w, t1.0, coinsSpent([xs[0]]), b4);
+        let want2 = spentJson(w, t2.0, coinsSpent([xs[1]]), b5);
+        let want3 = spentJson(w, t3.0, coinsSpent(ls), b5);
+        func check() {
+          wexpect(w, "/api/tx/" # be(t1.0.txid), 200, want1);
+          wexpect(w, "/api/tx/" # be(t2.0.txid), 200, want2);
+          wexpect(w, "/api/tx/" # be(t3.0.txid), 200, want3);
+          wexpect(w, "/api/block/" # be(b5.hash) # "/txs", 200, "[" # spentJson(w, b5.txs[0], [], b5) # "," # want2 # "," # want3 # "]");
+        };
+        check();
+        assert scriptAtKeyOf(w, a, false) == null and scriptAtKeyOf(w, long, true) == null;
+        // The colliding scripts take the keys: the live records are theirs.
+        ignore w.fund(aCol);
+        ignore w.fund(longCol);
+        assert scriptAtKeyOf(w, a, false) == ?aCol;
+        assert scriptAtKeyOf(w, long, true) == ?longCol;
+        check();
+        w.checkInvariants();
+      },
+    );
+
+    test(
+      "the block in progress: its deletions are read, before the cursor answered, from it on 503",
+      func() {
+        let w = W.World(1, 0);
+        let a = hashedP2wpkh(1);
+        let ka = keyByte(a);
+        func pay20(seed : Nat) : Blob = keyOff(hashedP2wpkh, seed, ka);
+        let aCol = collider(hashedP2wpkh, a);
+        assert aCol != a;
+        ignore w.fund(a);
+        ignore w.fund(a);
+        ignore w.fund(pay20(100));
+        let xs = w.takeWhere(func(c) = c.script == a, 2);
+        let y = w.takeWhere(func(_) = true, 1)[0];
+        // Block 4: t0 and t1 spend a's coins (t1 deletes its record and
+        // pays aCol, which takes its key), t2 spends t1's output (deleting
+        // aCol's record), t3 another coin.
+        let t0 = w.pay([xs[0]], [(xs[0].amount - 1_000 : Nat, pay20(200))], null, 0);
+        let t1 = w.pay([xs[1]], [(xs[1].amount - 1_000 : Nat, aCol)], null, 1);
+        let c1 : W.Coin = { txid = t1.0.txid; f = w.nextF + 2; vout = 0; amount = xs[1].amount - 1_000 : Nat; script = aCol };
+        let t2 = w.pay([c1], [(c1.amount - 1_000 : Nat, pay20(201))], null, 2);
+        let t3 = w.pay([y], [(y.amount - 1_000 : Nat, pay20(202))], null, 3);
+        let b4 = w.blockOf([t0, t1, t2, t3], pay20(203), false);
+        // In one chunk, the call paused in t3: 8 steps are the coinbase's
+        // output, t0's to t2's input and output, and t3's input.
+        let entries = b4.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
+        ignore B.get(B.pushBoth(SHA, w.raw, w.chain, w.eng(), b4.hash, 0, entries, B.steps(8)));
+        switch (BlockEngine.status(w.eng()).in_progress) {
+          case (?p) if (p.applied != 4) Runtime.trap("applied " # p.applied.toText() # ", expected 4");
+          case null Runtime.trap("nothing in progress");
+        };
+        // The key holds nothing now: a's script comes from the deletion.
+        assert scriptAtKeyOf(w, a, false) == null;
+        let want = [
+          spentJson(w, b4.txs[0], [], b4),
+          spentJson(w, t0.0, coinsSpent([xs[0]]), b4),
+          spentJson(w, t1.0, coinsSpent([xs[1]]), b4),
+          spentJson(w, t2.0, coinsSpent([c1]), b4),
+          spentJson(w, t3.0, coinsSpent([y]), b4),
+        ];
+        for (i in Nat.range(0, 4)) wexpect(w, "/api/tx/" # be(b4.txs[i].txid), 200, want[i]);
+        let later = "Unavailable: the UTXO set hasn't applied this transaction yet (block 4; the newest applied block is 3)";
+        wexpect(w, "/api/tx/" # be(t3.0.txid), 503, later);
+        wexpect(w, "/api/block/" # be(b4.hash) # "/txs", 503, later);
+        ignore B.drain(SHA, w.raw, w.chain, w.eng(), 1_000);
+        w.notHalted();
+        wexpect(w, "/api/tx/" # be(t3.0.txid), 200, want[4]);
+        wexpect(w, "/api/block/" # be(b4.hash) # "/txs", 200, page(want, 0, 5));
+      },
+    );
+
+    test(
+      "across a reorg: 503 while in transition, then the new branch's transactions; the old ones are gone",
+      func() {
+        let w = W.World(12, 0);
+        for (i in Nat.range(0, 3)) ignore w.fund(p2wpkh(1 + i));
+        let fork = w.mark();
+        let coins = w.takeWhere(func(_) = true, 1);
+        let ta = w.pay(coins, [(coins[0].amount - 1_000 : Nat, p2wpkh(10))], null, 0);
+        let a4 = w.blockOf([ta], p2wpkh(11), false);
+        ignore w.upload(a4, 10, 1_000);
+        w.notHalted();
+        wexpect(w, "/api/tx/" # be(ta.0.txid), 200, spentJson(w, ta.0, coinsSpent(coins), a4));
+        // Branch B from the same coin: another transaction, two blocks.
+        w.back(fork);
+        let again = w.takeWhere(func(_) = true, 1);
+        assert again[0].txid == coins[0].txid;
+        let tb = w.pay(again, [(again[0].amount - 3_000 : Nat, p2wpkh(20))], null, 7);
+        let b4 = w.blockOf([tb], p2wpkh(21), false);
+        let b5 = w.blockOf([], p2wpkh(22), false);
+        let undoing = "Unavailable: the UTXO set is in transition after a reorg (block " # be(a4.hash) # " is being undone)";
+        wexpect(w, "/api/tx/" # be(tb.0.txid), 503, undoing);
+        wexpect(w, "/api/block/" # be(b4.hash) # "/txs", 503, undoing);
+        wexpect(w, "/api/tx/" # be(ta.0.txid), 404, "Transaction not found");
+        wexpect(w, "/api/block/" # be(a4.hash) # "/txs", 404, "Block transactions are served for the best chain's blocks only");
+        // One step of the undo: still in transition.
+        ignore B.get(w.raw.continueRaw(w.chain, SHA, w.eng(), B.steps(1)));
+        assert w.log.undoing == ?a4.hash;
+        wexpect(w, "/api/tx/" # be(tb.0.txid), 503, undoing);
+        ignore B.drain(SHA, w.raw, w.chain, w.eng(), 1_000);
+        assert w.log.undoing == null;
+        wexpect(w, "/api/tx/" # be(tb.0.txid), 503, "Unavailable: the UTXO set hasn't applied this transaction yet (block 4; the newest applied block is 3)");
+        ignore w.upload(b4, 10, 1_000);
+        ignore w.upload(b5, 10, 1_000);
+        w.notHalted();
+        let want = spentJson(w, tb.0, coinsSpent(again), b4);
+        wexpect(w, "/api/tx/" # be(tb.0.txid), 200, want);
+        wexpect(w, "/api/block/" # be(b4.hash) # "/txs", 200, "[" # spentJson(w, b4.txs[0], [], b4) # "," # want # "]");
+        wexpect(w, "/api/tx/" # be(ta.0.txid), 404, "Transaction not found");
+        assert w.index.coveredFrom(w.log) == ?1;
+      },
+    );
+
+    test(
+      "where the answers stop: a block below the window, a block before the index began; coinbases at any height",
+      func() {
+        // A window of 3 blocks.
+        let w = W.World(12, 0);
+        w.window(3, UndoLog.RING_BYTES);
+        for (i in Nat.range(0, 2)) ignore w.fund(p2wpkh(1 + i));
+        let coins = w.takeWhere(func(_) = true, 1);
+        let t = w.pay(coins, [(coins[0].amount - 1_000 : Nat, p2wpkh(10))], null, 0);
+        let b3 = w.blockOf([t], p2wpkh(11), false);
+        ignore w.upload(b3, 10, 1_000);
+        wexpect(w, "/api/tx/" # be(t.0.txid), 200, spentJson(w, t.0, coinsSpent(coins), b3));
+        for (i in Nat.range(0, 3)) ignore w.fund(p2wpkh(20 + i));
+        assert w.log.floor == 3;
+        wexpect(w, "/api/tx/" # be(t.0.txid), 404, "Transaction JSON not available: block 3 is older than the last blocks the UTXO set applied (its undo log's window, blocks 4 and up), whose spent outputs are kept; coinbases are served at any height");
+        wexpect(w, "/api/block/" # be(b3.hash) # "/txs", 404, "Block transactions not available: block 3 is older than the last blocks the UTXO set applied (its undo log's window, blocks 4 and up), whose spent outputs are kept; coinbases are served at any height");
+        wexpect(w, "/api/tx/" # be(b3.txs[0].txid), 200, spentJson(w, b3.txs[0], [], b3));
+
+        // The index made after block 3 (step 1g's upgrade).
+        let u = W.World(12, 0);
+        for (i in Nat.range(0, 2)) ignore u.fund(p2wpkh(1 + i));
+        let us = u.takeWhere(func(_) = true, 2);
+        let t3 = u.pay([us[0]], [(us[0].amount - 1_000 : Nat, p2wpkh(10))], null, 0);
+        let u3 = u.blockOf([t3], p2wpkh(11), false);
+        ignore u.upload(u3, 10, 1_000);
+        u.index := DeletionIndex.forLog(u.log);
+        wexpect(u, "/api/tx/" # be(t3.0.txid), 404, "Transaction JSON not available: the deletion index covers no block yet (it began at step 1g's upgrade, with the next block the UTXO set applies)");
+        ignore u.fund(p2wpkh(30));
+        let older = "not available: block 3 is older than the deletion index, which covers blocks 4 and up (it began at step 1g's upgrade, and covers the whole window 100 blocks later)";
+        wexpect(u, "/api/tx/" # be(t3.0.txid), 404, "Transaction JSON " # older);
+        wexpect(u, "/api/block/" # be(u3.hash) # "/txs", 404, "Block transactions " # older);
+        let t5 = u.pay([us[1]], [(us[1].amount - 1_000 : Nat, p2wpkh(12))], null, 1);
+        let u5 = u.blockOf([t5], p2wpkh(13), false);
+        ignore u.upload(u5, 10, 1_000);
+        u.notHalted();
+        wexpect(u, "/api/tx/" # be(t5.0.txid), 200, spentJson(u, t5.0, coinsSpent([us[1]]), u5));
+        wexpect(u, "/api/tx/" # be(u3.txs[0].txid), 200, spentJson(u, u3.txs[0], [], u3));
+        // A halted set.
+        u.engine.halt("a test's halt");
+        wexpect(u, "/api/tx/" # be(t5.0.txid), 503, "Unavailable: the UTXO set halted: a test's halt");
+        wexpect(u, "/api/block/" # be(u5.hash) # "/txs", 503, "Unavailable: the UTXO set halted: a test's halt");
+      },
+    );
+    test(
+      "block 759,892: /block/:hash/txs and /tx/:txid are Blockstream's answers, but for the height",
+      func() {
+        let s = real759892();
+        func e(url : Text, status : Nat16, body : Text) = expectSet(s.c, s.raw, ?s.en, url, status, body);
+        let want = F759892.TX_JSON.map<Text, Text>(func(t) = t.replace(#text ("\"block_height\":" # F759892.HEIGHT.toText()), "\"block_height\":1"));
+        let all = page(want, 0, want.size());
+        let base = "/api/block/" # F759892.HASH # "/txs";
+        e(base, 200, all);
+        for (start in ["/0", "/+0", "/x", "/-25", "/4294967296"].values()) e(base # start, 200, all); // not a u32: 0, as electrs
+        e("/api/block/" # F759892.HASH.toUpper() # "/txs", 200, all);
+        e(base # "/25", 400, "start index out of range");
+        e(base # "/5", 400, "start index must be a multiple of 25");
+        e(base # "/0/x", 404, "not found");
+        e("/api/block/zz/txs", 400, "Invalid hex string");
+        let unknown = "00000000000000000000000000000000000000000000000000000000000000aa";
+        e("/api/block/" # unknown # "/txs/5", 404, "Block not found");
+        for (i in F759892.TXS.keys()) {
+          let txid = be(dSha(Header.hexToBlob(F759892.TXS[i].1)));
+          e("/api/tx/" # txid, 200, want[i]);
+        };
+        assert s.en.index.coveredFrom(s.en.log) == ?1;
+      },
+    );
+
   },
 );

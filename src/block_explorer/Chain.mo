@@ -2280,6 +2280,17 @@ module {
     self.txTrie.size();
   };
 
+  // The root's body indexed as `txids`, which need not be its own (no
+  // merkle check, no coinbase): for a real block on a real root whose
+  // transactions a test neither has nor reads (step 1g's Esplora test).
+  public func pushRootBodyForTest(self : State, txids : [Blob]) {
+    let ?b = canonicalAt(self, self.bodiesNextHeight) else Runtime.trap("pushRootBodyForTest: no block at the next body height");
+    if (self.bodiesNextHeight != self.coinbaseBackfillCursor) Runtime.trap("pushRootBodyForTest: not the root");
+    appendCanonicalBody(self, b.height, b.value, txids);
+    self.bodiesNextHeight += 1;
+    self.coinbaseBackfillCursor += 1;
+  };
+
   // The root header at its real height, after the placeholders.
   public func initRootAtForTest(self : State, sha : Sha256.Digest, raw : Blob, height : Nat, firstSeenSecs : Nat32, uploader : Principal) {
     if (self.initialized) Runtime.trap("initRootAtForTest: initialized already");

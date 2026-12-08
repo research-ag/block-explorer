@@ -40,6 +40,12 @@
 // output at a time (`undoStep`), so the set is exactly as it was right
 // after each change when that change is undone.
 //
+// The deletion index (step 1g, DeletionIndex): each Address deleted record
+// is also entered there, by the record's key, so that a query finds the
+// script an input of the window spent. A stable value of its own beside the
+// log, paired in `Engine` too; a block's entries open with its log, are
+// sorted when it completes, and go when it is undone.
+//
 // One cost estimator, `cost`, serves `inspect` and the update alike: a raw
 // chunk over APPLY_LIMIT is rejected by both (RawBlocks).
 //
@@ -67,6 +73,7 @@ import Script "mo:bitcoin-primitives/Script";
 import Tx "mo:bitcoin-primitives/Tx";
 
 import Chain "Chain";
+import DeletionIndex "DeletionIndex";
 import Snapshot "Snapshot";
 import UndoLog "UndoLog";
 import UtxoSet "UtxoSet";
@@ -132,9 +139,9 @@ module {
     var lag : Nat;
   };
 
-  // The engine with its undo log (step 1e): two stable values, paired for
-  // each call.
-  public type Engine = { state : State; log : UndoLog.State };
+  // The engine with its undo log (step 1e) and the log's deletion index
+  // (step 1g): three stable values, paired for each call.
+  public type Engine = { state : State; log : UndoLog.State; index : DeletionIndex.State };
 
   public func new(config : UtxoSet.Config, pin : Snapshot.Pin) : State = {
     set = UtxoSet.new(config);
@@ -258,8 +265,8 @@ module {
   // ---------------------------------------------------------------------
 
   // The block at `height` starts; its transactions come from F `firstTx`.
-  // Its log opens with it. A block in progress is only ever left by
-  // completing it or undoing it.
+  // Its log opens with it, and its deletion index. A block in progress is
+  // only ever left by completing it or undoing it.
   public func beginBlock(self : Engine, hash : Blob, height : Nat, firstTx : Nat, txCount : Nat) : Block {
     switch (self.state.block) {
       case (?b) {
@@ -280,6 +287,7 @@ module {
       rates = List.empty<Nat32>();
     };
     ignore self.log.open(hash, height, txCount);
+    self.index.open(hash, height);
     self.state.block := ?b;
     b;
   };
@@ -337,7 +345,10 @@ module {
         };
         log.append(l, #removed { key = spent.key; amount = spent.amount; address = spent.addressKey; other = spent.other; prev = spent.prev; next = spent.next; oldest = spent.oldest });
         if (spent.deleted) {
+          // Where the record goes in the log, for the deletion index.
+          let at = (l.end - l.start).toNat();
           log.append(l, #deleted { key = spent.addressKey; other = spent.other; typ = spent.typ; payload = spent.payload });
+          self.index.add(l.hash, l.height, spent.addressKey, spent.other, at);
           switch (UtxoSet.longScript(spent.typ, spent.payload)) {
             case (?(p, n)) l.frees.add(UndoLog.packFree(p, n));
             case null {};
@@ -386,13 +397,15 @@ module {
   public type Fees = { fees : Nat; rates : [Nat] };
 
   // The block is applied whole: the coinbase check, then the block is
-  // complete, and logs beyond the window leave it (their frees are queued
-  // for `freeStep`). On #err nothing changes: the caller undoes the block.
+  // complete, its deletion index sorted, and logs beyond the window leave
+  // it (their frees are queued for `freeStep`). On #err nothing changes:
+  // the caller undoes the block.
   public func finishBlock(self : Engine, b : Block) : Result.Result<Fees, Text> {
     let max = subsidy(b.height) + b.fees;
     if (b.coinbaseOut > max) return #err("the coinbase pays " # b.coinbaseOut.toText() # ", more than the subsidy and fees, " # max.toText());
     self.state.block := null;
     self.state.blocks += 1;
+    self.index.seal(b.hash, b.height);
     self.log.trim();
     #ok { fees = b.fees; rates = percentiles(b.rates.toArray()) };
   };
@@ -421,7 +434,8 @@ module {
   // Undo the marked block, the newest log, from its end, while `budget()`
   // allows: one input or output (a group of records) at a time, so a step
   // ends only between two of them. #done once its log is empty: the log is
-  // popped, and a block in progress is dropped. The caller clears the mark.
+  // popped with its deletion index, and a block in progress is dropped. The
+  // caller clears the mark.
   public func undoStep(self : Engine, budget : () -> Bool) : UndoStep {
     let log = self.log;
     let l = switch (log.newest()) {
@@ -465,6 +479,7 @@ module {
       };
     };
     let popped = log.pop();
+    self.index.drop(popped.hash, popped.height);
     switch (self.state.block) {
       case (?b) if (b.hash == popped.hash) self.state.block := null;
       case null {};

@@ -40,6 +40,7 @@ import Time "mo:core/Time";
 import Sha256 "mo:sha2/Sha256";
 
 import BlockEngine "../../src/block_explorer/BlockEngine";
+import DeletionIndex "../../src/block_explorer/DeletionIndex";
 import Chain "../../src/block_explorer/Chain";
 import Headers "../../src/block_explorer/Headers";
 import RawBlocks "../../src/block_explorer/RawBlocks";
@@ -64,6 +65,7 @@ actor SetHarness {
   transient var raw : RawBlocks.State = RawBlocks.newState(0);
   transient var engine : ?BlockEngine.State = null;
   transient var log : ?UndoLog.State = null; // step 1e: the engine's undo log
+  transient var index : ?DeletionIndex.State = null; // step 1g: the deletion index
   transient let costs = List.empty<Cost>();
 
   func now() : Nat = Prim.performanceCounter(0).toNat();
@@ -75,9 +77,9 @@ actor SetHarness {
     case null Prim.trap("not pinned");
   };
 
-  // The engine with its log, as block_explorer's live().
-  func live() : ?BlockEngine.Engine = switch (engine, log) {
-    case (?state, ?log) ?{ state; log };
+  // The engine with its log and index, as block_explorer's live().
+  func live() : ?BlockEngine.Engine = switch (engine, log, index) {
+    case (?state, ?log, ?index) ?{ state; log; index };
     case _ null;
   };
 
@@ -99,6 +101,7 @@ actor SetHarness {
     raw := RawBlocks.newState(0);
     engine := null;
     log := null;
+    index := null;
     costs.clear();
   };
 
@@ -123,7 +126,9 @@ actor SetHarness {
   // the undo log's floor at the pin, with block_explorer's window and ring.
   public func pin(root : Blob, count : Nat, height : Nat, hash : Blob) : async () {
     engine := ?BlockEngine.new(UtxoSet.MAINNET, { root; count; height; hash });
-    log := ?UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, height, hash);
+    let l = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, height, hash);
+    log := ?l;
+    index := ?DeletionIndex.forLog(l);
   };
 
   // A header, then a sync, as block_explorer's push_header: a reorg it
