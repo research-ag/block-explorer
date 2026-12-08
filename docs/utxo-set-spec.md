@@ -1770,7 +1770,8 @@ statistics from blocks alone.
       bailing on every tick: push the gap first with
       `scripts/push-headers.py` and a `blockchain_headers` file that
       covers it. The uploads then catch up from the restored state on
-      their own.
+      their own, the raw uploader restarted without the `STOP_AT` the
+      upgrade set (step 1e's rule), or it holds at that height.
     - **Not covered (open):** such an old snapshot whose tip a reorg has
       replaced since. The push would have to start at the fork point,
       below the restored tip, and `push-headers.py` starts above it.
