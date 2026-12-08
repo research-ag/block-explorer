@@ -1,0 +1,50 @@
+// One batch of the codec check (run.sh fills in BATCH): each transaction
+// parsed and written as /tx/:txid, against Blockstream's JSON.
+import Array "mo:core/Array";
+import Debug "mo:core/Debug";
+import Nat64 "mo:core/Nat64";
+import Nat "mo:core/Nat";
+import Text "mo:core/Text";
+import Sha256 "mo:sha2/Sha256";
+import Address "mo:bitcoin-primitives/Address";
+import Header "mo:bitcoin-primitives/Header";
+import BitcoinTx "mo:bitcoin-primitives/Tx";
+import Json "mo:esplora/Json";
+import Types "mo:esplora/Types";
+import B "../gen/BATCH";
+
+let sha = Sha256.new(#sha256);
+var bad = 0;
+
+func firstDiff(a : Text, b : Text) : Text {
+  let x = a.toArray();
+  let y = b.toArray();
+  var i = 0;
+  while (i < x.size() and i < y.size() and x[i] == y[i]) i += 1;
+  let from = if (i > 120) i - 120 : Nat else 0;
+  func cut(z : [Char]) : Text = Text.fromIter(z.sliceToArray(from, Nat.min(z.size(), i + 200)).values());
+  "at " # i.toText() # "\n    got:  …" # cut(x) # "\n    want: …" # cut(y);
+};
+
+for ((name, height, blockHash, blockTime, hex, prevouts, coinbase, want) in B.TXS.values()) {
+  let raw = Header.hexToBlob(hex);
+  switch (BitcoinTx.parse(raw)) {
+    case (#err e) { bad += 1; Debug.print("PARSE " # name # ": " # e) };
+    case (#ok tx) {
+      var paid = 0;
+      for ((v, _) in prevouts.values()) paid += v;
+      var out = 0;
+      for (o in tx.outputs.values()) out += o.value.toNat();
+      let t : Types.Tx = {
+        txid = BitcoinTx.txid(sha, raw, tx);
+        tx;
+        prevouts = prevouts.map<(Nat, Text), ?Types.TxOut>(func((value, script)) = ?{ value; script = Header.hexToBlob(script) });
+        fee = if (coinbase) 0 else paid - out : Nat;
+        status = #confirmed { blockHeight = height; blockHash = Header.reverse32(Header.hexToBlob(blockHash)); blockTime };
+      };
+      let got = Json.tx(Address.MAINNET, t);
+      if (got != want) { bad += 1; Debug.print("DIFF " # name # " " # firstDiff(got, want)) };
+    };
+  };
+};
+Debug.print("BATCH: " # B.TXS.size().toText() # " transactions, " # bad.toText() # " differ");

@@ -1425,6 +1425,36 @@ module {
     ?ringRead(self, e.start, e.offsets[n].toNat());
   };
 
+  // For a body streamed in pieces (Esplora): where the bytes of block
+  // `hash` (pos null) or of its transaction `pos` begin in the ring, and
+  // their size, if all of them are in it.
+  func span(self : State, hash : Blob, pos : ?Nat) : ?(Nat64, Nat) {
+    let e = switch (self.entries.get(Blob.compare, hash)) { case (?e) e; case null return null };
+    if (not inRing(self, e.start)) return null;
+    switch pos {
+      case (?i) {
+        if (i >= e.complete) return null;
+        ?(e.start + e.offsets[i].toNat64(), (e.offsets[i + 1] - e.offsets[i]).toNat());
+      };
+      case null {
+        let n = e.offsets.size() - 1 : Nat;
+        if (e.complete < n) return null;
+        ?(e.start, e.offsets[n].toNat());
+      };
+    };
+  };
+
+  // The size of block `hash` (pos null) or of its transaction `pos`, if
+  // stored whole in the ring.
+  public func sizeOf(self : State, hash : Blob, pos : ?Nat) : ?Nat = do ? { span(self, hash, pos)!.1 };
+
+  // `len` of those bytes from byte `from`, if stored and in range.
+  public func rangeOf(self : State, hash : Blob, pos : ?Nat, from : Nat, len : Nat) : ?Blob {
+    let (start, size) = switch (span(self, hash, pos)) { case (?s) s; case null return null };
+    if (from + len > size) return null;
+    ?ringRead(self, start + from.toNat64(), len);
+  };
+
   // The full serialization of the stored, witness-stripped coinbase `cb` of
   // a block with a witness commitment and the reserved value `reserved`:
   // the marker and flag after the version, the witness before the locktime.

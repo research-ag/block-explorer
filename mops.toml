@@ -54,3 +54,5 @@ heaviest-chain = "./packages/heaviest-chain"
 
 [dev-dependencies]
 test = "2.1.2"
+# For `mops bench` (bench/).
+bench = "2.0.1"

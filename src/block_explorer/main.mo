@@ -251,10 +251,33 @@ actor BlockExplorer {
     case _ {};
   };
 
+  // The lowest height whose record's fee rates follow Core's rule
+  // (`BlockEngine.feeRate`, as mempool.space's block API; Stage 1's
+  // leftovers), so are served in `extras`. The blocks the engine began
+  // before that rule hold rates by vsize and by count; their `extras` is
+  // left out. Set by the statement below on the first start with an
+  // engine: with a new engine, its first block (S + 1); on the upgrade that
+  // introduces it, the next block to begin, or the block in progress if
+  // it has no rate yet (each transaction then adds a rate and a weight).
+  var ratesFrom : ?Nat = null;
+
+  switch (engine, ratesFrom) {
+    case (?e, null) {
+      ratesFrom := ?(
+        switch (e.block, raw.newest) {
+          case (?b, _) if (b.rates.size() == 0) b.height else b.height + 1;
+          case (null, ?(_, h)) h + 1;
+          case (null, null) e.pin.height + 1;
+        }
+      );
+    };
+    case _ {};
+  };
+
   // The engine with its undo log and its deletion index, for the raw
   // upload (step 1e) and the routes (1f, 1g).
-  func live() : ?BlockEngine.Engine = switch (engine, undoLog, spentIndex) {
-    case (?state, ?log, ?index) ?{ state; log; index };
+  func live() : ?BlockEngine.Engine = switch (engine, undoLog, spentIndex, ratesFrom) {
+    case (?state, ?log, ?index, ?from) ?{ state; log; index; ratesFrom = from };
     case _ null;
   };
 
@@ -991,6 +1014,7 @@ actor BlockExplorer {
       #have_hashes : () -> (hashes_be_hex : [Text]);
       #header_db_memory_stats : () -> ();
       #http_request : () -> (req : Esplora.Request);
+      #http_request_streaming_callback : () -> (token : Esplora.Token);
       #load_chunk : () -> (index : Nat, chunk : Blob, proof : [Blob]);
       #lookup_txid : () -> (txid : Blob);
       #push_bodies : () -> (batch : [(Blob, [Blob], Blob)]);
@@ -1242,11 +1266,24 @@ actor BlockExplorer {
   // the PromHttp mixin) so the same handler can dispatch all routes.
   // ---------------------------------------------------------------------
 
-  public query func http_request(req : Esplora.Request) : async Esplora.Response {
+  public query func http_request(req : Esplora.Request) : async Esplora.HttpResponse {
     // Esplora.handle syncs as syncForRecords() does, the set-aware sync
     // first, as in status(): it sets the mark (or a halt) that the next
     // update would store, so the routes that read the set (step 1f) and the
     // metrics see it. In a query: kept for this response only.
-    Esplora.handle(chain, raw, live(), sha, renderer.renderExposition, req);
+    let r = Esplora.handle(chain, raw, live(), sha, renderer.renderExposition, req);
+    // With the instructions so far (`x-instructions`), and for a body over
+    // a reply the callback below.
+    Esplora.toHttp(r, BlockExplorer.http_request_streaming_callback, Prim.performanceCounter(0));
+  };
+
+  // The next piece of a body over a reply (Esplora's "Bodies over a
+  // reply"), for the HTTP gateway. Traps if the bytes have left the raw
+  // buffer since the first piece: the gateway then ends the body short.
+  public query func http_request_streaming_callback(token : Esplora.Token) : async Esplora.StreamingCallbackResponse {
+    switch (Esplora.piece(raw, token)) {
+      case (#ok p) p;
+      case (#err why) Runtime.trap(why);
+    };
   };
 };

@@ -37,8 +37,10 @@
  *   CANISTER_ID=<id> IC_URL=http://localhost:8001 BTC_RPC_HOST=... \
  *     node dist/raw-e2e.js 774628 955609 976949-976951
  *
- * A body over Esplora.MAX_BODY (a canister's reply is at most 3 MiB) must
- * be a 404 that says so: /block/:hash/raw of block 774,628, and /tx/:txid/hex
+ * A body over Esplora.MAX_BODY (a canister's reply is at most 3 MiB) comes
+ * in pieces: the reply's first, then http_request_streaming_callback's, as
+ * the HTTP gateway streams them. It must be served whole and in more than
+ * one piece: /block/:hash/raw of block 774,628, and /tx/:txid/hex and /raw
  * of its 3.9 MB transaction.
  */
 import { spawn } from "node:child_process";
@@ -70,11 +72,20 @@ const harnessIdl = ({ IDL }) => {
     const Bytes = IDL.Vec(IDL.Nat8);
     const Res = IDL.Variant({ ok: IDL.Nat, err: IDL.Text });
     const Headers = IDL.Vec(IDL.Tuple(IDL.Text, IDL.Text));
+    const Token = IDL.Record({ route: IDL.Text, hash: Bytes, pos: IDL.Nat, size: IDL.Nat, offset: IDL.Nat });
+    const Piece = IDL.Record({ body: Bytes, token: IDL.Opt(Token) });
+    const Callback = IDL.Func([Token], [Piece], ["query"]);
     return IDL.Service({
         reset: IDL.Func([Bytes], [], []),
         push_header: IDL.Func([Bytes], [Res], []),
         push_body: IDL.Func([Bytes, IDL.Vec(Bytes), Bytes], [Res], []),
-        http_request: IDL.Func([IDL.Record({ method: IDL.Text, url: IDL.Text, headers: Headers, body: Bytes })], [IDL.Record({ status_code: IDL.Nat16, headers: Headers, body: Bytes })], ["query"]),
+        http_request: IDL.Func([IDL.Record({ method: IDL.Text, url: IDL.Text, headers: Headers, body: Bytes })], [IDL.Record({
+                status_code: IDL.Nat16,
+                headers: Headers,
+                body: Bytes,
+                streaming_strategy: IDL.Opt(IDL.Variant({ Callback: IDL.Record({ callback: Callback, token: Token }) })),
+            })], ["query"]),
+        http_request_streaming_callback: IDL.Func([Token], [Piece], ["query"]),
     });
 };
 // ---------------------------------------------------------------------------
@@ -82,18 +93,16 @@ const harnessIdl = ({ IDL }) => {
 // ---------------------------------------------------------------------------
 // Esplora.MAX_BODY: a reply is at most 3 MiB, with 1 KiB for the rest.
 const MAX_BODY = 3_145_728 - 1_024;
-// The route serves `want`, or, when it's over MAX_BODY, a 404 that says so.
+// The route serves `want`: whole, and over MAX_BODY in more than one piece.
 function served(got, want) {
     if ("error" in got)
         return false;
-    if (want.length > MAX_BODY)
-        return got.status === 404 && Buffer.from(got.body).toString().includes("over the 3 MiB limit");
-    return got.status === 200 && equal(got.body, want);
+    return got.status === 200 && equal(got.body, want) && (want.length > MAX_BODY) === (got.pieces > 1);
 }
 function shown(got) {
     if ("error" in got)
         return `: ${got.error}`;
-    const text = got.status === 200 ? `${got.body.length} bytes` : Buffer.from(got.body).toString().slice(0, 120);
+    const text = got.status === 200 ? `${got.body.length} bytes in ${got.pieces} piece${got.pieces === 1 ? "" : "s"}` : Buffer.from(got.body).toString().slice(0, 120);
     return ` [${got.status}: ${text}]`;
 }
 let checks = 0;
@@ -118,10 +127,19 @@ async function rejected(f) {
         return (e instanceof Error ? e.message : String(e)).split("\n").find((l) => /reject|inspect|error/i.test(l)) ?? "rejected";
     }
 }
+// The route's answer, its body put together from the pieces as the HTTP
+// gateway would (http_request_streaming_callback until the token is null).
 async function get(h, url) {
     try {
         const r = await h.http_request({ method: "GET", url, headers: [], body: new Uint8Array(0) });
-        return { status: r.status_code, body: Uint8Array.from(r.body) };
+        const parts = [Uint8Array.from(r.body)];
+        let token = r.streaming_strategy[0]?.Callback.token;
+        while (token !== undefined) {
+            const p = await h.http_request_streaming_callback(token);
+            parts.push(Uint8Array.from(p.body));
+            token = p.token[0];
+        }
+        return { status: r.status_code, body: new Uint8Array(Buffer.concat(parts)), pieces: parts.length };
     }
     catch (e) {
         const lines = (e instanceof Error ? e.message : String(e)).split("\n").map((l) => l.trim());

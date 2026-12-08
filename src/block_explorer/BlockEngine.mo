@@ -120,7 +120,9 @@ module {
     var cursor : ?Cursor; // transaction `applied`, applied in part
     var fees : Nat;
     var coinbaseOut : Nat; // every output of the coinbase, stored or not
-    rates : List.List<Nat32>; // each non-coinbase transaction's fee rate, milli-sat/vB
+    // Each non-coinbase transaction's fee rate (milli-sat/vB) and weight,
+    // two entries a transaction (see `finishBlock`).
+    rates : List.List<Nat32>;
   };
 
   public type State = {
@@ -140,8 +142,11 @@ module {
   };
 
   // The engine with its undo log (step 1e) and the log's deletion index
-  // (step 1g): three stable values, paired for each call.
-  public type Engine = { state : State; log : UndoLog.State; index : DeletionIndex.State };
+  // (step 1g): three stable values, paired for each call. `ratesFrom`:
+  // the lowest height whose record's fee rates follow Core's rule (see
+  // `feeRate`), so are served; the blocks begun before the rule have
+  // others (main.mo).
+  public type Engine = { state : State; log : UndoLog.State; index : DeletionIndex.State; ratesFrom : Nat };
 
   public func new(config : UtxoSet.Config, pin : Snapshot.Pin) : State = {
     set = UtxoSet.new(config);
@@ -179,21 +184,49 @@ module {
 
   let MAX_RATE : Nat = 0xffff_ffff;
 
-  // milli-sat/vB, saturating at 2^32 - 1.
-  public func feeRate(fee : Nat, vsize : Nat) : Nat32 = Nat.min(fee * 1000 / Nat.max(vsize, 1), MAX_RATE).toNat32();
+  // The record's fee rates follow Core's `getblockstats`, which is what
+  // mempool.space's block API serves (`extras.feeRange` and `medianFee`;
+  // checked on 2026-12-08 against blocks 759,892 and 978,500 to 979,201).
+  // A transaction's rate is its fee times 4 over its weight, in whole
+  // sat/vB, rounded down (Core's `(txfee * WITNESS_SCALE_FACTOR) /
+  // weight`). The record stores it in milli-sat/vB, so times 1,000,
+  // saturating at 2^32 - 1 (above about 4.29M sat/vB).
+  public func feeRate(fee : Nat, weight : Nat) : Nat32 = if (weight == 0) 0 else Nat.min(fee * 4 / weight * 1000, MAX_RATE).toNat32();
 
-  // The record's seven fee-rate statistics: min, 10th, 25th, 50th, 75th
-  // and 90th percentile, max, by transaction (nearest rank), coinbase
-  // excluded. Zeros for a block of its coinbase alone.
-  public func percentiles(rates : [Nat32]) : [Nat] {
-    let n = rates.size();
+  // A transaction's rate and weight, as `percentiles` takes them: sorted as
+  // Nat64, by rate, then by weight (Core sorts the same pairs).
+  public func pack(rate : Nat32, weight : Nat32) : Nat64 = (rate.toNat64() << 32) | weight.toNat64();
+
+  // The record's seven fee-rate statistics, Core's `minfeerate`,
+  // `feerate_percentiles` and `maxfeerate`: the smallest rate; the 10th,
+  // 25th, 50th, 75th and 90th percentile by weight, each the rate of the
+  // first transaction, sorted by rate, at which the cumulative weight
+  // reaches that share of the total (Core's CalculatePercentilesByWeight);
+  // and the largest rate. Coinbase excluded; zeros for a block of its
+  // coinbase alone. `txs` holds each transaction's rate and weight (`pack`).
+  public func percentiles(txs : [Nat64]) : [Nat] {
+    let n = txs.size();
     if (n == 0) return [0, 0, 0, 0, 0, 0, 0];
-    let sorted = rates.sort(Nat32.compare);
-    func at(q : Nat) : Nat {
-      let rank = (q * n + 99) / 100; // ceil(q * n / 100)
-      sorted[Nat.max(rank, 1) - 1 : Nat].toNat();
+    let sorted = txs.sort(Nat64.compare);
+    func rate(x : Nat64) : Nat = (x >> 32).toNat();
+    var total = 0;
+    for (x in sorted.values()) total += (x & 0xffff_ffff).toNat();
+    // The shares as fractions: cumulative >= total * num / den, in integers
+    // (Core compares with the double total / 10 etc., which is the same).
+    let num = [1, 1, 1, 3, 9];
+    let den = [10, 4, 2, 4, 10];
+    let at = VarArray.repeat<Nat>(rate(sorted[n - 1 : Nat]), 5);
+    var k = 0;
+    var cumulative = 0;
+    label walk for (x in sorted.values()) {
+      cumulative += (x & 0xffff_ffff).toNat();
+      while (k < 5 and cumulative * den[k] >= total * num[k]) {
+        at[k] := rate(x);
+        k += 1;
+      };
+      if (k == 5) break walk;
     };
-    [sorted[0].toNat(), at(10), at(25), at(50), at(75), at(90), sorted[n - 1 : Nat].toNat()];
+    [rate(sorted[0]), at[0], at[1], at[2], at[3], at[4], rate(sorted[n - 1 : Nat])];
   };
 
   // ---------------------------------------------------------------------
@@ -384,9 +417,10 @@ module {
       if (c.inSum < c.outSum) return #failed("transaction " # b.applied.toText() # " pays out more than its inputs");
       let fee = c.inSum - c.outSum : Nat;
       let stripped = if (io.segwit) io.outputsEnd + 2 else size; // less marker and flag, plus the locktime
-      let vsize = (3 * stripped + size + 3) / 4;
+      let weight = 3 * stripped + size;
       b.fees += fee;
-      b.rates.add(feeRate(fee, vsize));
+      b.rates.add(feeRate(fee, weight));
+      b.rates.add(Nat.min(weight, MAX_RATE).toNat32());
     };
     b.applied += 1;
     b.cursor := null;
@@ -407,7 +441,17 @@ module {
     self.state.blocks += 1;
     self.index.seal(b.hash, b.height);
     self.log.trim();
-    #ok { fees = b.fees; rates = percentiles(b.rates.toArray()) };
+    #ok { fees = b.fees; rates = ratesOf(b) };
+  };
+
+  // The record's fee rates of block `b`, applied whole. A block begun
+  // before the rates followed Core's rule holds one entry a transaction (a
+  // rate by vsize), not a rate and a weight: it gets zeros, and its rates
+  // aren't served (main.mo's `ratesFrom`).
+  func ratesOf(b : Block) : [Nat] {
+    let n = b.txCount - 1 : Nat;
+    if (b.rates.size() != 2 * n) return [0, 0, 0, 0, 0, 0, 0];
+    percentiles(Array.tabulate<Nat64>(n, func i = pack(b.rates.at(2 * i), b.rates.at(2 * i + 1))));
   };
 
   // ---------------------------------------------------------------------

@@ -75,6 +75,27 @@ type TxLocation =
    canonical_height: opt nat;
    fork_block_hashes_be: vec text;
  };
+type Token = 
+ record {
+   hash: blob;
+   offset: nat;
+   pos: nat;
+   route: text;
+   size: nat;
+ };
+type StreamingStrategy = variant {
+                           Callback:
+                            record {
+                              callback:
+                               func (Token) ->
+                                (StreamingCallbackResponse) query;
+                              token: Token;
+                            };};
+type StreamingCallbackResponse = 
+ record {
+   body: blob;
+   token: opt Token;
+ };
 type Status__2 = 
  record {
    blocks_dropped: nat;
@@ -205,15 +226,6 @@ type Result =
    err: text;
    ok: WtxidOk;
  };
-type Response = 
- record {
-   body: blob;
-   headers: vec record {
-                  text;
-                  text;
-                };
-   status_code: nat16;
- };
 type Request = 
  record {
    body: blob;
@@ -300,6 +312,16 @@ type LoadOk =
    complete: bool;
    count: nat;
    next: nat;
+ };
+type HttpResponse = 
+ record {
+   body: blob;
+   headers: vec record {
+                  text;
+                  text;
+                };
+   status_code: nat16;
+   streaming_strategy: opt StreamingStrategy;
  };
 type Fork = 
  record {
@@ -444,7 +466,9 @@ service : {
   get_view: (height: opt nat) -> (ChainView) query;
   have_hashes: (hashes_be_hex: vec text) -> (vec bool) query;
   header_db_memory_stats: () -> (StableTrieStats) query;
-  http_request: (req: Request) -> (Response) query;
+  http_request: (req: Request) -> (HttpResponse) query;
+  http_request_streaming_callback: (token: Token) ->
+   (StreamingCallbackResponse) query;
   load_chunk: (index: nat, chunk: blob, proof: vec blob) -> (Result_10);
   lookup_txid: (txid: blob) -> (TxLocation) query;
   push_bodies: (batch: vec record {

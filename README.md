@@ -153,7 +153,10 @@ codes and error texts as its electrs backend):
   and `weight` once the raw upload has stored the block (above the start
   height H₀), omitted before; mempool.space's fee fields (`extras`:
   `totalFees`, `medianFee`, `feeRange`) once the UTXO set has applied it
-  (above the snapshot's height S).
+  (above the snapshot's height S). The rates are Core's `getblockstats`,
+  as mempool.space's `/api/v1/block/:hash`: each transaction's fee × 4
+  over its weight in whole sat/vB, the percentiles weighted by weight;
+  served from the first block applied under that rule (`ratesFrom`).
 - `GET /api/block/:hash/txids` (JSON array, block order) and
   `/api/block/:hash/txid/:index` (text) — canonical and fork blocks
   whose body is stored; 404 otherwise.
@@ -173,12 +176,16 @@ codes and error texts as its electrs backend):
   rule is in the header of
   [src/block_explorer/Esplora.mo](src/block_explorer/Esplora.mo)), and
   is 404 rather than other bytes than Esplora's where neither has it.
+- `GET /api/block/:hash/raw` — the block's bytes while the raw buffer
+  holds it. A body over a reply (3 MiB) here or in `/hex` and `/raw`
+  goes out in pieces, as the HTTP gateway streams them: the reply's
+  first, then `http_request_streaming_callback`'s.
 - `GET /api/tx/:txid` — Esplora's transaction JSON (`vin` with each
   input's `prevout`, `vout` with disassembly, script types and addresses,
   `size`, `weight`, `fee`, `status`), byte for byte, for a canonical
   block's coinbase whenever `/hex` serves it, and for the other
   transactions as below (step 1g); if the JSON fits in a reply (3 MiB; a
-  404 that says so otherwise).
+  404 that says so otherwise: the JSON routes don't stream).
 - From the UTXO set (step 1f), which keeps the unspent outputs, not the
   history; 503 with the reason while the set loads, is halted or is in
   transition after a reorg:
@@ -207,7 +214,8 @@ Instructions per request on a block of 10 000 txids (16 600, about the
 most a block can hold, in parentheses): `merkle-proof` and
 `merkleblock-proof` 0.28 B (0.47 B), almost all the tree's hashing;
 `txids` 0.17 B (0.28 B); the other routes under 1 M. The query limit is
-5 B. Full route list and "not implemented" routes are in
+5 B. Every response carries `x-instructions`, the instructions its query
+used (a streamed body's later pieces carry no headers). Full route list and "not implemented" routes are in
 [src/block_explorer/Esplora.mo](src/block_explorer/Esplora.mo).
 
 ---

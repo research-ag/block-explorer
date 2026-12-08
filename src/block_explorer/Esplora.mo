@@ -39,7 +39,8 @@
 //   GET /api/tx/:txid/outspends           -> json [{spent}, ...]
 //   and in /api/block/:hash and /api/blocks, mempool.space's fee fields
 //   (`extras`: totalFees, medianFee, feeRange) for blocks above the
-//   snapshot's height S.
+//   snapshot's height S (and from `ratesFrom`, see blockOf); the rates as
+//   Core's getblockstats computes them, whole sat/vB weighted by weight.
 //
 // From the UTXO set's undo log and its deletion index (step 1g; see
 // "Transactions" below), and for a coinbase from the stored coinbases:
@@ -72,7 +73,7 @@
 // than Esplora's.
 // `size` and `weight` come from the per-block record too, and so do the
 // fee fields: for blocks above S only, the blocks the set applied
-// (`extras`; the records at or below S hold no fees).
+// (`extras`; the records at or below S hold no fees), from `ratesFrom`.
 //
 // Transactions (step 1g): `/tx/:txid` and `/block/:hash/txs` are
 // Esplora's transaction JSON (esplora's Json.tx), each input with the
@@ -105,10 +106,13 @@
 //     for it, and the fee against the outputs: a mismatch is a bug, a
 //     500 that says so.
 //
-// A canister's reply is at most 3 MiB, and one over it traps. So a block
-// over about 3 MiB (`/block/:hash/raw`), a transaction over 3 MiB (`/raw`)
-// or over 1.5 MiB (`/hex`, twice the bytes) is a 404 that says so, like
-// bytes the buffer no longer holds.
+// A canister's reply is at most 3 MiB, and one over it traps. So the
+// bytes of a block over about 3 MiB (`/block/:hash/raw`), of a transaction
+// over 3 MiB (`/raw`) or over 1.5 MiB (`/hex`, twice the bytes) go out in
+// pieces that the HTTP gateway streams (see "Bodies over a reply" at
+// `Token`); 1.1% of the blocks 978,262 to 979,261 were over 3 MiB. A
+// coinbase rebuilt from the stored coinbases (outside the raw buffer) over
+// it, and a JSON over it, is a 404 that says so.
 //
 // The UTXO set (docs/utxo-set-spec.md, "Address record" and Stage 1's
 // "Routes it unlocks"): the address and scripthash routes and the
@@ -195,10 +199,68 @@ module {
     body : Blob;
   };
 
+  // A route's answer. `next`: the body goes on in pieces (see "Bodies over
+  // a reply" below), the token for the next one.
   public type Response = {
     status_code : Nat16;
     headers : [(Text, Text)];
     body : Blob;
+    next : ?Token;
+  };
+
+  // Bodies over a reply. A canister's reply is at most 3 MiB, so the
+  // bytes of `/block/:hash/raw`, `/tx/:txid/raw` and `/tx/:txid/hex` over
+  // MAX_BODY go out in pieces, as the IC's HTTP gateway streams them: the
+  // reply carries the first piece and a token, and the gateway calls the
+  // callback (main.mo's `http_request_streaming_callback`, `piece` here)
+  // with it for each next piece, until the token is null. A piece is
+  // MAX_BODY bytes (`/hex`: MAX_BODY of hex, half as many bytes). Only
+  // bytes the raw buffer holds stream; a piece is read from the buffer
+  // again, and if the block has left it since (the ring overwrote it), the
+  // callback traps and the gateway ends the body short.
+  //   `route`: "block" (`/block/:hash/raw`), "raw" or "hex" (`/tx/:txid/...`);
+  //   `hash`: the block (internal byte order); `pos`: the transaction's
+  //   position in it (0 for "block"); `size`: the bytes' size, checked on
+  //   each piece; `offset`: the next piece's first byte.
+  public type Token = {
+    route : Text;
+    hash : Blob;
+    pos : Nat;
+    size : Nat;
+    offset : Nat;
+  };
+
+  public type StreamingCallbackResponse = {
+    body : Blob;
+    token : ?Token;
+  };
+
+  public type StreamingStrategy = {
+    #Callback : {
+      callback : shared query Token -> async StreamingCallbackResponse;
+      token : Token;
+    };
+  };
+
+  // `http_request`'s reply, as the HTTP gateway reads it.
+  public type HttpResponse = {
+    status_code : Nat16;
+    headers : [(Text, Text)];
+    body : Blob;
+    streaming_strategy : ?StreamingStrategy;
+  };
+
+  // A route's answer as `http_request`'s reply: with the callback for a
+  // body in pieces, and the instructions the query took up to here
+  // (`x-instructions`), so that a route's cost can be read on mainnet.
+  public func toHttp(r : Response, callback : shared query Token -> async StreamingCallbackResponse, instructions : Nat64) : HttpResponse = {
+    status_code = r.status_code;
+    headers = r.headers.concat([("x-instructions", instructions.toText())]);
+    body = r.body;
+    streaming_strategy = switch (r.next) {
+      case (?token) ?#Callback { callback; token };
+      case null null;
+    };
   };
 
   // Esplora-style CORS headers; allow plain GET from any origin.
@@ -217,6 +279,7 @@ module {
       CORS[2],
     ];
     body;
+    next = null;
   };
 
   func plain(status : Nat16, body : Text) : Response = bytes(status, "text/plain; charset=utf-8", body.encodeUtf8());
@@ -232,6 +295,35 @@ module {
   public let MAX_BODY : Nat = 3_144_704; // 3,145,728 - 1,024
 
   func tooLarge(what : Text, size : Nat) : Response = notFound(what # " too large to serve: " # size.toText() # " bytes, over the 3 MiB limit of a canister's reply");
+
+  // The pieces of a body over a reply (see `Token`). `piece` answers the
+  // callback: #err for a token that names no stored bytes of that size,
+  // or a piece past their end.
+  func step(route : Text) : Nat = if (route == "hex") MAX_BODY / 2 else MAX_BODY;
+
+  public func piece(raw : RawBlocks.State, t : Token) : { #ok : StreamingCallbackResponse; #err : Text } {
+    if (t.route != "block" and t.route != "raw" and t.route != "hex") return #err("no such route: " # t.route);
+    let pos = if (t.route == "block") null else ?t.pos;
+    if (raw.sizeOf(t.hash, pos) != ?t.size) return #err("the bytes have left the raw buffer");
+    if (t.offset >= t.size) return #err("past the end");
+    let n = Nat.min(step(t.route), t.size - t.offset : Nat);
+    let bytes_ = switch (raw.rangeOf(t.hash, pos, t.offset, n)) {
+      case (?b) b;
+      case null return #err("the bytes have left the raw buffer");
+    };
+    #ok {
+      body = if (t.route == "hex") Header.bytesToHex(bytes_).encodeUtf8() else bytes_;
+      token = if (t.offset + n < t.size) ?{ t with offset = t.offset + n } else null;
+    };
+  };
+
+  // The first piece of bytes over a reply, as a 200, the rest to follow.
+  func streamed(raw : RawBlocks.State, contentType : Text, t : Token) : Response {
+    switch (piece(raw, t)) {
+      case (#ok p) ({ bytes(200, contentType, p.body) with next = p.token });
+      case (#err why) notFound(why);
+    };
+  };
   func badRequest(msg : Text) : Response = plain(400, msg);
 
   // Esplora's (electrs's) error answers: a malformed hash or number, or a
@@ -273,7 +365,9 @@ module {
   // The fee fields (step 1f) also come from the record, for blocks above
   // the snapshot's height S: those the set applied. The records from H0 + 1
   // to S hold no fees (written before the set, or with none since 1d's
-  // restart). A fork block has no record (it would be another block's),
+  // restart). And from `ratesFrom` (main.mo): the blocks applied before the
+  // rates followed Core's getblockstats, as mempool.space's block API, hold
+  // other rates (by vsize and by count), so they have no `extras`. A fork block has no record (it would be another block's),
   // and the records follow the canonical chain through reorgs: those above
   // the fork point are dropped, and the block being undone hides its own
   // (RawBlocks.hideMarked).
@@ -281,7 +375,7 @@ module {
     let v = b.value;
     let record = recordOf(raw, b);
     let fees : ?Types.BlockFees = switch (record, set) {
-      case (?r, ?en) if (b.height > en.state.pin.height) ?{ totalFees = r.fees; feeRange = r.feeRates } else null;
+      case (?r, ?en) if (b.height > en.state.pin.height and b.height >= en.ratesFrom) ?{ totalFees = r.fees; feeRange = r.feeRates } else null;
       case _ null;
     };
     {
@@ -979,8 +1073,11 @@ module {
       };
       if (route == "txs") return blockTxs(chain, raw, set, b, if (p.size() == 4) startIndex(p[3]) else 0);
       if (route == "") return json(200, Json.block(blockOf(chain, raw, set, b)));
-      if (route == "raw") return switch (raw.blockBytes(b.hash)) {
-        case (?bytes_) if (bytes_.size() > MAX_BODY) tooLarge("Raw block", bytes_.size()) else bytes(200, "application/octet-stream", bytes_);
+      if (route == "raw") return switch (raw.sizeOf(b.hash, null)) {
+        case (?size) if (size > MAX_BODY) streamed(raw, "application/octet-stream", { route = "block"; hash = b.hash; pos = 0; size; offset = 0 }) else switch (raw.blockBytes(b.hash)) {
+          case (?bytes_) bytes(200, "application/octet-stream", bytes_);
+          case null notFound("Raw block not stored (the raw buffer holds about the last 100 blocks)");
+        };
         case null notFound("Raw block not stored (the raw buffer holds about the last 100 blocks)");
       };
       if (route == "header") {
@@ -1067,6 +1164,14 @@ module {
       };
 
       if (route == "hex" or route == "raw") {
+        // Over a reply, from the raw buffer: in pieces.
+        switch (raw.sizeOf(b.hash, ?l.position)) {
+          case (?size) if (size > step(route)) {
+            let token = { route; hash = b.hash; pos = l.position; size; offset = 0 };
+            return streamed(raw, if (route == "hex") "text/plain; charset=utf-8" else "application/octet-stream", token);
+          };
+          case _ {};
+        };
         let tx = switch (rawTx(chain, raw, b, l.position)) {
           case (#ok tx) tx;
           case (#err why) return notFound(why);

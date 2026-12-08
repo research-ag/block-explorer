@@ -158,15 +158,64 @@ suite(
         assert BlockEngine.subsidy(840_000) == 312_500_000;
         assert BlockEngine.subsidy(63 * 210_000) == 0; // 5e9 >> 63
         assert BlockEngine.subsidy(64 * 210_000) == 0;
-        assert BlockEngine.feeRate(1_000, 250) == 4_000;
-        assert BlockEngine.feeRate(1, 3) == 333;
+        // Core's rate: fee * 4 / weight in whole sat/vB, rounded down; stored
+        // in milli-sat/vB.
+        assert BlockEngine.feeRate(1_000, 1_000) == 4_000;
+        assert BlockEngine.feeRate(1_000, 999) == 4_000; // 4.004
+        assert BlockEngine.feeRate(19_300, 767) == 100_000; // 100.65
+        assert BlockEngine.feeRate(1, 12) == 0; // 0.33
         assert BlockEngine.feeRate(0, 100) == 0;
-        assert BlockEngine.feeRate(2_100_000_000_000_000, 1) == 0xffff_ffff;
-        assert BlockEngine.percentiles([]) == [0, 0, 0, 0, 0, 0, 0];
-        assert BlockEngine.percentiles([7]) == [7, 7, 7, 7, 7, 7, 7];
-        // Nearest rank: ceil(q n / 100).
-        assert BlockEngine.percentiles([10, 9, 8, 7, 6, 5, 4, 3, 2, 1]) == [1, 1, 3, 5, 8, 9, 10];
-        assert BlockEngine.percentiles([5, 1, 3]) == [1, 1, 1, 3, 5, 5, 5];
+        assert BlockEngine.feeRate(5, 0) == 0;
+        assert BlockEngine.feeRate(2_100_000_000_000_000, 4) == 0xffff_ffff;
+        func p(txs : [(Nat32, Nat32)]) : [Nat] = BlockEngine.percentiles(txs.map(func(t : (Nat32, Nat32)) : Nat64 = BlockEngine.pack(t.0, t.1)));
+        assert p([]) == [0, 0, 0, 0, 0, 0, 0];
+        assert p([(7, 400)]) == [7, 7, 7, 7, 7, 7, 7];
+        // Equal weights: the first at which the cumulative weight reaches
+        // q of the total (10, 25, 50, 75, 90 of 10 transactions).
+        assert p([(10, 1), (9, 1), (8, 1), (7, 1), (6, 1), (5, 1), (4, 1), (3, 1), (2, 1), (1, 1)]) == [1, 1, 3, 5, 8, 9, 10];
+        assert p([(5, 1), (1, 1), (3, 1)]) == [1, 1, 1, 3, 5, 5, 5];
+        // By weight, not by count: one heavy transaction takes the middle.
+        assert p([(1, 100), (2, 100), (50, 4_000), (3, 100), (90, 100)]) == [1, 50, 50, 50, 50, 50, 90];
+        // A share reached exactly: 1 of 4 at 25%, 2 of 4 at 50%.
+        assert p([(4, 1), (3, 1), (2, 1), (1, 1)]) == [1, 1, 1, 2, 3, 4, 4];
+        // Block 759,892's 13 transactions (fee, weight from test/fixtures/Block759892.mo):
+        // mempool.space's feeRange is [1, 2, 2, 9, 33, 45, 100], and Core's
+        // getblockstats the same. The old rule (by count, fee over vsize)
+        // gave 1.014, 2.006, 2.31, 6.347, 10.741, 45.522, 100.52.
+        let b759892 : [(Nat, Nat)] = [(19_300, 767), (5_144, 449), (18_418, 2_175), (1_912, 712), (2_223, 984), (852, 437), (895, 564), (643, 442), (355, 609), (409, 708), (380, 755), (289, 573), (205, 806)];
+        assert BlockEngine.percentiles(b759892.map(func(t : (Nat, Nat)) : Nat64 = BlockEngine.pack(BlockEngine.feeRate(t.0, t.1), t.1.toNat32()))) == [1_000, 2_000, 2_000, 9_000, 33_000, 45_000, 100_000];
+      },
+    );
+
+    test(
+      "a block begun before Core's rule gets zero rates, its fees as before",
+      func() {
+        let w = W.World(12, 0);
+        ignore w.fund(p2wpkh(1));
+        ignore w.fund(p2wpkh(2));
+        let c1 = w.take(0);
+        let c2 = w.take(0);
+        let t1 = w.pay([c1], [(c1.amount - 1_000 : Nat, p2wpkh(3))], null, 0);
+        let t2 = w.pay([c2], [(c2.amount - 5_000 : Nat, p2wpkh(4))], null, 1);
+        let b3 = w.blockOf([t1, t2], p2wpkh(5), true);
+        uploadBlockWtxids(w, b3);
+        let entries = b3.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
+        // The coinbase and t1 applied by the code before, one entry each.
+        let ok = B.get(B.pushBoth(D, w.raw, w.chain, w.eng(), b3.hash, 0, [entries[0], entries[1]], func() = true));
+        assert ok.pos == 2 and not ok.complete;
+        switch (w.engine.block) {
+          case (?b) {
+            assert b.rates.size() == 2;
+            b.rates.clear();
+            b.rates.add(4_000 : Nat32); // t1's rate by vsize, as before
+          };
+          case null Runtime.trap("nothing in progress");
+        };
+        ignore B.get(B.pushBoth(D, w.raw, w.chain, w.eng(), b3.hash, 2, [entries[2]], func() = true));
+        w.notHalted();
+        let r = w.record(3);
+        assert r.fees == 6_000;
+        assert r.feeRates == [0, 0, 0, 0, 0, 0, 0];
       },
     );
 
