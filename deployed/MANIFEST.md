@@ -8,7 +8,8 @@ every deploy (the git history of this directory is the deploy log).
 |---|---|
 | commit | `ba3fa43` (`claude/typed-query`, the head of PR #54, **not yet merged**: main at `fa4e2b9` plus the typed query `get` and the `Headers.lookup` fix) |
 | date | 2026-12-08, 15:55 UTC |
-| canister upgraded | block_explorer only (stopped 15:55:05, upgraded 15:55:06–15:55:11, started 15:55:12); header_fetcher and frontend unchanged |
+| canister upgraded | block_explorer (stopped 15:55:05, upgraded 15:55:06–15:55:11, started 15:55:12); header_fetcher unchanged |
+| frontend | assets of `cf7b2fa` (`claude/frontend-typed-query`, the head of PR #55, **not yet merged**) synced 16:03:53–16:04:03 UTC (`icp sync frontend -e ic`), asset state hash `47e6d522…d4e9`; its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
 | module hash | `0x95dd62a77509ce98828436f1194238c2e9a303b972c0e702a9e98e5f6f94d449` |
 | moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@7ba0e46`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
@@ -46,7 +47,19 @@ every deploy (the git history of this directory is the deploy log).
 >   - Pages through its UTXOs follow the cursor.
 >   - Searching a txid as a block hash answers "not found".
 > - **The uploaders** were left running. The raw uploader's calls were
->   refused (IC0508) only while the canister was stopped.
+>   refused (IC0508) only while the canister was stopped. Block 979,298,
+>   the first after the upgrade, was applied with its fees.
+> - **The frontend** (#55) then went live: it reads each view with one
+>   `get` call instead of the JSON routes. Its files on the canister
+>   match `cf7b2fa`'s byte for byte (`app.js`, `bitcoin.js`,
+>   `index.html`, `style.css`). It was checked at the canister's URL and
+>   at `bitcoin.ic0.info`, with no console errors:
+>   - recent blocks with fees;
+>   - a transaction's fee, sizes and addresses;
+>   - the genesis address's UTXOs.
+>
+>   The back-out is a sync of main's `frontend/` (`fa4e2b9`), the files
+>   that were live before.
 >
 > Before that, `e66dd27`'s stable layout was **extended** from the deploy
 > before it (`c3a9230`, module
