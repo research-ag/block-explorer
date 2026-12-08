@@ -638,7 +638,7 @@ function renderCommon(r) {
   const s = opt(r.sync);
   if (s) {
     sync = s;
-    renderSync(s);
+    renderSync(s, r.tip.height, chain ? opt(chain.txids.txid_height) : null);
   }
   const u = opt(r.uploaders);
   if (u) renderLeaderboard(u);
@@ -679,27 +679,57 @@ setupAgeTicker();
 // wait for, cycles, and what the canister serves from where).
 // ---------------------------------------------------------------------------
 
-const WTXID_WAITS = {
-  start: "the header chain hasn't reached the raw upload's start height",
-  txids: "the next block's txids aren't complete",
-  coinbase: "the next block's coinbase isn't stored yet",
-  ahead: "6 blocks ahead of the raw upload, or the raw upload is undoing a block",
-};
-const RAW_WAITS = {
-  start: "the header chain hasn't reached the raw upload's start height",
-  txids: "the next block's txids aren't complete",
-  coinbase: "the next block's coinbase isn't stored yet",
-  wtxids: "the next block's wtxids aren't complete",
-  depth: "a block deep enough: the set applies a block once enough headers are above it",
-};
+// What the uploads wait for, in words, with the heights they wait on.
+// `ctx`: the header tip (`tip`), the txid height (`txidHeight`, null if
+// unknown), the raw upload's newest block (`newest`, null before the
+// start), its start height, the set's `lag` and whether a block is being
+// undone. The canister's `#waiting #txids` covers the idle state too: the
+// next block not mined yet. So the tip says which it is.
 
-function describeWtxids(w) {
+// The wtxid upload runs up to this many blocks ahead of the raw upload
+// (RawBlocks.AHEAD).
+const AHEAD = 6n;
+
+function caughtUp(height) {
+  return [el("span", { class: "ok" }, "caught up"), `: waiting for block ${fmtNat(height)} to be mined`];
+}
+
+function waitTxids(height, ctx) {
+  if (ctx.tip < height) return caughtUp(height);
+  const txids = ctx.txidHeight !== null ? `, txids at ${fmtNat(ctx.txidHeight)}` : "";
+  return [`waiting for block ${fmtNat(height)}'s txids (headers are at ${fmtNat(ctx.tip)}${txids})`];
+}
+
+function waitStart(ctx) {
+  return [`waiting for the header chain to reach block ${fmtNat(ctx.startHeight + 1n)}, where the raw upload starts (headers are at ${fmtNat(ctx.tip)})`];
+}
+
+function describeWtxids(w, ctx) {
   const [k, v] = variant(w);
+  // The wtxid upload's first block: above the raw upload's newest.
+  const next = ctx.newest !== null ? ctx.newest + 1n : ctx.startHeight + 1n;
   switch (k) {
     case "wtxids":
       return ["block ", blockLink(v.hash), `, from wtxid ${fmtNat(v.offset)}`];
     case "waiting":
-      return ["waiting: ", WTXID_WAITS[variant(v.reason)[0]]];
+      switch (variant(v.reason)[0]) {
+        case "start":
+          return waitStart(ctx);
+        case "txids": {
+          // It waits at the first block whose txids aren't complete: the
+          // one above the txid height, at least `next`.
+          const h = ctx.txidHeight !== null && ctx.txidHeight + 1n > next ? ctx.txidHeight + 1n : next;
+          return waitTxids(h, ctx);
+        }
+        case "coinbase":
+          return [`waiting for the coinbase of a block from ${fmtNat(next)} on (it's stored with the block's body), to read its witness commitment`];
+        case "ahead":
+          return ctx.undoing
+            ? ["waiting while the raw upload undoes a block (a reorg)"]
+            : [`waiting: ${AHEAD} blocks ahead of the raw upload (blocks ${fmtNat(next)} to ${fmtNat(next + AHEAD - 1n)} are done), which applies block ${fmtNat(next)} next`];
+        default:
+          return ["waiting"];
+      }
     case "loading":
       return [`the snapshot load (chunk ${fmtNat(v.chunk)} of ${fmtNat(v.count)})`];
     default:
@@ -707,8 +737,9 @@ function describeWtxids(w) {
   }
 }
 
-function describeRaw(r) {
+function describeRaw(r, ctx) {
   const [k, v] = variant(r);
+  const next = ctx.newest !== null ? ctx.newest + 1n : ctx.startHeight + 1n;
   switch (k) {
     case "raw": {
       const piece = opt(v.piece);
@@ -719,7 +750,23 @@ function describeRaw(r) {
     case "undo":
       return ["a continue_raw() call: undoing block ", blockLink(v.hash)];
     case "waiting":
-      return ["waiting: ", RAW_WAITS[variant(v.reason)[0]]];
+      switch (variant(v.reason)[0]) {
+        case "start":
+          return waitStart(ctx);
+        case "txids":
+          return waitTxids(next, ctx);
+        case "coinbase":
+          return [`waiting for block ${fmtNat(next)}'s coinbase (it's stored with the block's body)`];
+        case "wtxids":
+          return [`waiting for block ${fmtNat(next)}'s wtxids from the wtxid upload`];
+        case "depth":
+          return [
+            `waiting for block ${fmtNat(next)} to have ${plural(ctx.lag, "header")} above it, as the set requires ` +
+              `(headers are at ${fmtNat(ctx.tip)}, ${fmtNat(next + ctx.lag)} needed)`,
+          ];
+        default:
+          return ["waiting"];
+      }
     case "invalidBlock":
       return ["stopped before block ", blockLink(v.hash), ", which failed a check"];
     case "loading":
@@ -741,10 +788,18 @@ function kvTable(rows) {
   );
 }
 
-function renderSync(s) {
+function renderSync(s, tip, txidHeight) {
   const st = s.status;
   const set = opt(st.set);
   const newest = opt(st.newest);
+  const waitCtx = {
+    tip,
+    txidHeight,
+    newest: newest ? newest.height : null,
+    startHeight: st.start_height,
+    lag: set ? set.lag : 0n,
+    undoing: set ? opt(set.log.undoing) !== null : false,
+  };
   const rawProgress = opt(st.in_progress);
   const spentFrom = opt(s.spent_index_from);
   const ratesFrom = opt(s.rates_from);
@@ -839,8 +894,8 @@ function renderSync(s) {
     ]),
     el("h3", {}, "What the uploads wait for"),
     kvTable([
-      ["Wtxid upload", ...describeWtxids(s.expected.wtxids)],
-      ["Raw upload", ...describeRaw(s.expected.raw)],
+      ["Wtxid upload", ...describeWtxids(s.expected.wtxids, waitCtx)],
+      ["Raw upload", ...describeRaw(s.expected.raw, waitCtx)],
     ]),
     el("h3", {}, "What the canister serves"),
     kvTable([
