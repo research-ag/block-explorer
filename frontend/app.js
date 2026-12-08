@@ -590,9 +590,17 @@ function go(hash) {
   else location.hash = hash;
 }
 
+// The view on screen and the URL its loader gave it. A pager acts on that
+// view only while the URL still names it: not while a link's view loads,
+// nor after that load failed and left the old view up.
+let shownUrl = null;
+let shownKind = null;
+const urlNamesShown = () => location.hash === shownUrl;
+
 // The URL of the view shown, without loading it again: in place of the
 // one that asked for it, or (`push`) as a new history entry.
 function setUrl(hash, push = false) {
+  shownUrl = hash;
   if (location.hash === hash) return;
   if (push) history.pushState(null, "", hash || location.pathname);
   else history.replaceState(null, "", hash || location.pathname);
@@ -614,6 +622,7 @@ const addressLink = (address) => link(`#address=${address}`, "View address", add
 
 // Which cards a view shows.
 function show(kind) {
+  shownKind = kind;
   $("recent-card").style.display = kind === "home" ? "" : "none";
   $("block-card").style.display = kind === "home" || kind === "block" ? "" : "none";
   $("tx-view-card").style.display = kind === "tx" ? "" : "none";
@@ -1022,18 +1031,20 @@ function appendRecent(blocks) {
 }
 
 $("recent-older").addEventListener("click", async () => {
-  if (recentLowest === null || recentLowest === 0n) return;
+  if (recentLowest === null || recentLowest === 0n || !urlNamesShown()) return;
   const btn = $("recent-older");
   btn.disabled = true;
   const list = recentList;
+  const shown = stillShown();
   try {
     const r = await ask({ blocks: { from: recentLowest - 1n, count: RECENT_BLOCKS } });
     if (list !== recentList) return;
     appendRecent(opt(r.blocks) ?? []);
   } catch (e) {
     if (list !== recentList) return;
-    setStatus($("search-status"), `Query failed: ${e.message || e}`, "error");
     btn.disabled = false;
+    // The status line is the view's: a view opened since keeps its own.
+    if (shown()) setStatus($("search-status"), `Query failed: ${e.message || e}`, "error");
   }
 });
 
@@ -1046,8 +1057,9 @@ let currentHeight = null;
 let currentHash = null; // internal byte order
 
 // `push`: the URL the block's view gets is a new history entry (the view
-// that asked isn't a block's URL, e.g. Jump to tip).
-async function loadBlock(id, txStart = 0, push = false) {
+// that asked isn't a block's URL, e.g. Jump to tip). `home`: the block is
+// home's tip, paged there; home stays, with its URL.
+async function loadBlock(id, txStart = 0, push = false, home = false) {
   const current = startNav();
   setStatus($("search-status"), "Loading…");
   const r = await askView(current, { ...VIEW, block: { id, txs: { start: txStart, max: TX_PAGE } } });
@@ -1059,8 +1071,13 @@ async function loadBlock(id, txStart = 0, push = false) {
     return false;
   }
   renderBlock(d, txStart);
-  show("block");
-  setUrl(d.info.is_canonical ? `#h=${d.info.height}` : `#hash=${d.info.hash_be_hex}`, push);
+  if (home) {
+    show("home");
+    setUrl("");
+  } else {
+    show("block");
+    setUrl(d.info.is_canonical ? `#h=${d.info.height}` : `#hash=${d.info.hash_be_hex}`, push);
+  }
   setStatus($("search-status"), "");
   loadForkPage();
   return true;
@@ -1202,10 +1219,12 @@ function renderSiblings(siblings, currentHex) {
       "tr",
       { class: "clickable" + (s.hash_be_hex === currentHex ? " selected" : "") },
       el("td", {}, s.is_canonical ? "★" : ""),
-      el("td", { class: "hash" }, s.hash_be_hex),
+      el("td", {}, link(`#hash=${s.hash_be_hex}`, "View block", s.hash_be_hex, "hash")),
       el("td", {}, fmtTime(s.time)),
     );
-    tr.addEventListener("click", () => go(`#hash=${s.hash_be_hex}`));
+    // The hash is the link (Tab and Enter); the rest of the row is a
+    // pointer's shortcut to it.
+    tr.addEventListener("click", (e) => e.target.closest("a") || go(`#hash=${s.hash_be_hex}`));
     tbody.append(tr);
   }
 }
@@ -1360,8 +1379,8 @@ async function loadForkTxids({ hashHex, start, txCount }, shown) {
 
 // Pages are asked for by hash: after a reorg, `next` still means this block.
 function loadTxPage(start) {
-  if (currentHash === null) return;
-  loadBlock({ hash: currentHash }, Math.max(0, start)).catch(queryFailed);
+  if (currentHash === null || !urlNamesShown()) return;
+  loadBlock({ hash: currentHash }, Math.max(0, start), false, shownKind === "home").catch(queryFailed);
 }
 
 $("tx-list-first").addEventListener("click", () => loadTxPage(0));
@@ -1398,7 +1417,8 @@ async function loadTx(txidHex) {
   show("tx");
   setUrl(`#tx=${txidHex}`);
   setStatus($("search-status"), "");
-  return true;
+  // A txid in no indexed block shows as not found: the view's error.
+  return opt(v[0].block) !== null || v[0].forks.length > 0;
 }
 
 const COINBASE_VOUT = 0xffffffff;
@@ -1650,12 +1670,12 @@ async function loadAddress(text, page = 0, after = null) {
   return true;
 }
 
-$("addr-newest").addEventListener("click", () => addrText && loadAddress(addrText, 0).catch(queryFailed));
+$("addr-newest").addEventListener("click", () => addrText && urlNamesShown() && loadAddress(addrText, 0).catch(queryFailed));
 $("addr-newer").addEventListener("click", () => {
-  if (addrText && addrPage > 0) loadAddress(addrText, addrPage - 1, addrCursors[addrPage - 1]).catch(queryFailed);
+  if (addrText && addrPage > 0 && urlNamesShown()) loadAddress(addrText, addrPage - 1, addrCursors[addrPage - 1]).catch(queryFailed);
 });
 $("addr-older").addEventListener("click", () => {
-  if (addrText && addrNext !== null) loadAddress(addrText, addrPage + 1, addrNext).catch(queryFailed);
+  if (addrText && addrNext !== null && urlNamesShown()) loadAddress(addrText, addrPage + 1, addrNext).catch(queryFailed);
 });
 
 // ---------------------------------------------------------------------------
@@ -1680,7 +1700,7 @@ async function search(text) {
     if (bk === "ok") {
       renderBlock(b);
       show("block");
-      history.pushState(null, "", b.info.is_canonical ? `#h=${b.info.height}` : `#hash=${hex}`);
+      setUrl(b.info.is_canonical ? `#h=${b.info.height}` : `#hash=${hex}`, true);
       setStatus($("search-status"), "");
       loadForkPage();
       return;
@@ -1690,7 +1710,7 @@ async function search(text) {
     if (tx && (opt(tx.block) || tx.forks.length)) {
       renderTx(tx);
       show("tx");
-      history.pushState(null, "", `#tx=${hex}`);
+      setUrl(`#tx=${hex}`, true);
       setStatus($("search-status"), "");
       return;
     }
@@ -1809,9 +1829,9 @@ function renderForks(forks) {
       el("td", {}, fmtNat(f.tip_height)),
       el("td", {}, fmtNat(f.length)),
       el("td", {}, fmtNat(f.branch_height)),
-      el("td", { class: "hash" }, f.tip_hash_be_hex),
+      el("td", {}, link(`#hash=${f.tip_hash_be_hex}`, "View block", f.tip_hash_be_hex, "hash")),
     );
-    tr.addEventListener("click", () => go(`#hash=${f.tip_hash_be_hex}`));
+    tr.addEventListener("click", (e) => e.target.closest("a") || go(`#hash=${f.tip_hash_be_hex}`));
     tbody.append(tr);
   }
 }
@@ -1853,7 +1873,7 @@ $("forks-last").addEventListener("click", () => {
 const ANONYMOUS_PRINCIPAL = "2vxsx-fae";
 const UPLOADER_PAGE_SIZE = 25n;
 
-// principal text -> { offset: BigInt, expanded: bool }
+// principal text -> { offset: BigInt, expanded: bool, seq: number }
 const uploaderPanelState = new Map();
 // principal text -> its panel row. A refresh of the leaderboard (each view
 // asks for it) puts the same row back, so an open panel keeps its page
@@ -1912,19 +1932,31 @@ async function openUploaderPanel(principalText, panelTr) {
   await loadUploaderPage(principalText, panelTr);
 }
 
+// Refresh asks the open panels again: a reorg since changes their
+// Canonical column. Other views put the panel's page back as it was.
+function refreshUploaderPanels() {
+  for (const [principalText, state] of uploaderPanelState) {
+    const panelTr = uploaderPanels.get(principalText);
+    if (state.expanded && panelTr && panelTr.isConnected) loadUploaderPage(principalText, panelTr);
+  }
+}
+
 async function loadUploaderPage(principalText, panelTr) {
   const state = uploaderPanelState.get(principalText);
   const panelTd = panelTr.firstChild;
   const status = el("div", { class: "muted" }, "Loading…");
   panelTd.replaceChildren(status);
+  // A reply for a page asked for before the panel's last ask is dropped.
+  const seq = (state.seq = (state.seq ?? 0) + 1);
 
   let blocks;
   try {
     blocks = await actor.blocks_by_uploader(Principal.fromText(principalText), state.offset, UPLOADER_PAGE_SIZE);
   } catch (e) {
-    status.textContent = `Failed: ${e.message || e}`;
+    if (seq === state.seq) status.textContent = `Failed: ${e.message || e}`;
     return;
   }
+  if (seq !== state.seq) return;
   panelTd.replaceChildren();
 
   if (blocks.length === 0 && state.offset === 0n) {
@@ -1940,7 +1972,7 @@ async function loadUploaderPage(principalText, panelTr) {
         "tr",
         {},
         el("td", {}, fmtNat(b.height)),
-        el("td", { class: "hash", onclick: () => go(`#hash=${b.hash_be_hex}`) }, b.hash_be_hex),
+        el("td", {}, link(`#hash=${b.hash_be_hex}`, "View block", b.hash_be_hex, "hash")),
         el("td", {}, fmtTime(b.time)),
         el("td", { class: b.is_canonical ? "ok" : "warn" }, b.is_canonical ? "yes" : "no"),
       ),
@@ -2029,8 +2061,12 @@ $("btn-refresh").addEventListener("click", async () => {
   const btn = $("btn-refresh");
   btn.disabled = true;
   setStatus(status, "Refreshing…");
+  refreshUploaderPanels();
   try {
-    const done = await loadFromUrl();
+    // A block on screen is asked for again by hash, not by the height in
+    // its URL: one a reorg replaced then shows as the fork block it is.
+    const done =
+      shownKind === "block" && currentHash !== null && urlNamesShown() ? await loadBlock({ hash: currentHash }) : await loadFromUrl();
     if (done === true) setStatus(status, "Up to date.", "ok");
     else if (done === false) setStatus(status, "Not updated: the view's query answered with an error, shown below.", "error");
     else setStatus(status, "");
