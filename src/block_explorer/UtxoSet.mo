@@ -42,7 +42,8 @@
 //
 // Step 1f adds the routes' reads: `has` (outspends), `recordOfScripthash`
 // (`/scripthash/:hash`) and `listNewest`, an address's UTXOs newest first
-// in pages (`.../utxo`).
+// in pages (`.../utxo`). Step 1g: `recordAt` and `scriptOfPayload`, for the
+// scripts of spent outputs (`/tx/:txid`).
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -380,9 +381,15 @@ module {
   };
 
   // The script of a record.
-  public func scriptOf(self : State, r : Record) : Blob {
-    if (r.typ < AddressType.LONG) return AddressType.script(r.typ, r.payload);
-    let (p, size) = AddressType.longRef(r.payload);
+  public func scriptOf(self : State, r : Record) : Blob = scriptOfPayload(self, r.typ, r.payload);
+
+  // The script of a record of type `typ` with `payload`: a template's, or a
+  // long script from the allocator. Step 1g reads a deleted record's from
+  // its Address deleted record: its long script stays allocated while its
+  // block is in the window.
+  public func scriptOfPayload(self : State, typ : Nat8, payload : Blob) : Blob {
+    if (typ < AddressType.LONG) return AddressType.script(typ, payload);
+    let (p, size) = AddressType.longRef(payload);
     self.alloc.region().loadBlob(BuddyAlloc.offset(p), size);
   };
 
@@ -743,6 +750,15 @@ module {
       };
     };
     null;
+  };
+
+  // The record at `key` in map `other` (addrOther, else addr20), if there
+  // is one (step 1g: the live record an input's Removed record names).
+  public func recordAt(self : State, other : Bool, key : Blob) : ?Record {
+    switch (recordMap(self, other).lookupLeaf(key)) {
+      case (?(v, index)) ?decodeRecord(other, index, key, v);
+      case null null;
+    };
   };
 
   // A UTXO of a listing: its outpoint and amount.

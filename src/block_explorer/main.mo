@@ -36,6 +36,7 @@ import Header "mo:bitcoin-primitives/Header";
 import HeaderValue "HeaderValue";
 import Headers "Headers";
 import BlockEngine "BlockEngine";
+import DeletionIndex "DeletionIndex";
 import Chain "Chain";
 import Coinbases "Coinbases";
 import Esplora "Esplora";
@@ -236,9 +237,24 @@ actor BlockExplorer {
   };
   switch engine { case (?e) e.lag := RAW_LAG; case null {} };
 
-  // The engine with its undo log, for the raw upload (step 1e).
-  func live() : ?BlockEngine.Engine = switch (engine, undoLog) {
-    case (?state, ?log) ?{ state; log };
+  // Step 1g: the deletion index (DeletionIndex.mo), a stable value of its
+  // own beside the log, as the log is beside the engine. Created by the
+  // statement below with the log, on the upgrade that introduces it or
+  // with a new engine. It indexes the blocks whose logs open after it, so
+  // at that upgrade the window's blocks aren't indexed, and it covers the
+  // whole window 100 blocks later (spec 1g; `/tx/:txid` answers for the
+  // blocks it covers).
+  var spentIndex : ?DeletionIndex.State = null;
+
+  switch (undoLog, spentIndex) {
+    case (?log, null) spentIndex := ?DeletionIndex.forLog(log);
+    case _ {};
+  };
+
+  // The engine with its undo log and its deletion index, for the raw
+  // upload (step 1e) and the routes (1f, 1g).
+  func live() : ?BlockEngine.Engine = switch (engine, undoLog, spentIndex) {
+    case (?state, ?log, ?index) ?{ state; log; index };
     case _ null;
   };
 
@@ -283,6 +299,16 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("set_pending_frees", [], logValue(UndoLog.pendingFrees)));
   renderer.addValue(PT.newValue("set_blocks_undone", [], logValue(func(l) = l.undone)));
   renderer.addValue(PT.newValue("set_blocks_dropped", [], logValue(func(l) = l.dropped)));
+  // The deletion index (step 1g): the window's blocks it has and their
+  // entries, and the lowest height from which it covers the window (0:
+  // none yet).
+  func indexValue(f : (DeletionIndex.State, UndoLog.State) -> Nat) : () -> Nat = func() = switch (spentIndex, undoLog) {
+    case (?i, ?l) f(i, l);
+    case _ 0;
+  };
+  renderer.addValue(PT.newValue("set_spent_index_blocks", [], indexValue(func(i, l) = i.size(l).blocks)));
+  renderer.addValue(PT.newValue("set_spent_index_entries", [], indexValue(func(i, l) = i.size(l).entries)));
+  renderer.addValue(PT.newValue("set_spent_index_from", [], indexValue(func(i, l) = switch (i.coveredFrom(l)) { case (?h) h; case null 0 })));
 
   // ---------------------------------------------------------------------
   // Candid-facing types & projections.

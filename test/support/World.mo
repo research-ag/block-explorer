@@ -13,6 +13,7 @@ import Sha256 "mo:sha2/Sha256";
 import Script "mo:bitcoin-primitives/Script";
 
 import BlockEngine "../../src/block_explorer/BlockEngine";
+import DeletionIndex "../../src/block_explorer/DeletionIndex";
 import Chain "../../src/block_explorer/Chain";
 import RawBlocks "../../src/block_explorer/RawBlocks";
 import UndoLog "../../src/block_explorer/UndoLog";
@@ -47,17 +48,20 @@ module {
     // The undo log (step 1e), its floor at the snapshot's block. Re-seated
     // with the engine (`seat`), or for a smaller window or ring.
     public var log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 0, cg.1);
+    // The deletion index (step 1g), re-seated with the log.
+    public var index = DeletionIndex.forLog(log);
     public let model = M.Model();
     public let wallet = List.empty<Coin>();
 
-    // The engine with its log, as the raw upload takes it.
-    public func eng() : BlockEngine.Engine = { state = engine; log };
+    // The engine with its log and index, as the raw upload takes it.
+    public func eng() : BlockEngine.Engine = { state = engine; log; index };
 
     // A new engine, its log's floor at `height` and `hash` (the snapshot's
     // block), with the window and ring of the log before.
     public func seat(e : BlockEngine.State, height : Nat, hash : Blob) {
       engine := e;
       log := UndoLog.new(log.window, log.ringBytes, height, hash);
+      index := DeletionIndex.forLog(log);
     };
 
     // Where the world stands (Mark).
@@ -89,6 +93,7 @@ module {
     public func window(n : Nat, ringBytes : Nat64) {
       if (log.count != 0) Runtime.trap("World.window: blocks are logged already");
       log := UndoLog.new(n, ringBytes, log.floor, log.floorHash);
+      index := DeletionIndex.forLog(log);
     };
 
     // Take the coin at `i` of the wallet (swapped with the last).
