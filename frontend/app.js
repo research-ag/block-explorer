@@ -13,7 +13,7 @@
 import { Actor, HttpAgent } from "https://esm.sh/@dfinity/agent@2.4.1";
 import { Principal } from "https://esm.sh/@dfinity/principal@2.4.1";
 import { addressToScript, classifyScript, hashToHex, hexToHash, printable, toHex } from "./bitcoin.js";
-import { blockStages } from "./stages.js";
+import { POLL_IDLE_MS, blockStages, pollDelay } from "./stages.js";
 
 // ---------------------------------------------------------------------------
 // Read canister IDs / root key from the `ic_env` cookie set by the asset
@@ -1859,7 +1859,7 @@ function cmpBig(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-// `forks`: a new list (the poll's, every POLL_MS), shown on the page the
+// `forks`: a new list (the poll's, every second or two), shown on the page the
 // pager is at, clamped below if the list shrank; without, the list again
 // (the filter, sort and pager controls set the page first).
 let forksSig = null;
@@ -2108,7 +2108,6 @@ async function loadUploaderPage(principalText, panelTr) {
 // ---------------------------------------------------------------------------
 
 const STRIP_BLOCKS = 6;
-const POLL_MS = 2000;
 
 const pct = (f) => `${Math.floor(f * 100)}%`;
 
@@ -2141,6 +2140,12 @@ function stageLine(st, undoing) {
 
 // Rows by block hash, kept across polls so that a fill grows smoothly.
 const stripRows = new Map();
+
+// For the poll's pace (stages.js pollDelay): whether a bar isn't full,
+// and when the fills last moved (`stripSig`, the rows and their fills).
+let stripIncomplete = false;
+let stripSig = null;
+let stripMovedAt = 0;
 
 function stripRow(b) {
   const hex = hashToHex(b.hash);
@@ -2191,10 +2196,14 @@ function renderStrip(r, txidTip) {
   };
   const shown = new Set();
   const cells = [];
+  const sig = [];
+  let incomplete = false;
   for (const b of blocks) {
     const row = stripRow(b);
     shown.add(hashToHex(b.hash));
     const stg = stagesOf(b, ctx);
+    sig.push(hashToHex(b.hash), stg.txids.f, stg.wtxids.f, stg.raw.f);
+    if (stg.raw.f < 1) incomplete = true;
     [stg.txids, stg.wtxids, stg.raw].forEach((x, i) => {
       row.fills[i].style.width = `${(x.f * 100).toFixed(1)}%`;
       row.fills[i].classList.toggle("partial", (x.f > 0 && x.f < 1) || Boolean(x.low));
@@ -2208,6 +2217,12 @@ function renderStrip(r, txidTip) {
   }
   for (const k of [...stripRows.keys()]) if (!shown.has(k)) stripRows.delete(k);
   $("strip").replaceChildren(...cells);
+  stripIncomplete = incomplete;
+  const sigText = sig.join();
+  if (sigText !== stripSig) {
+    stripSig = sigText;
+    stripMovedAt = Date.now();
+  }
 
   // What holds the uploads up, when it isn't the next block. During a
   // reorg's undo, `get` already rolls `newest` back to the fork point (the
@@ -2235,10 +2250,11 @@ function renderStrip(r, txidTip) {
   }
 }
 
-// The poll: the header chain, the uploads and the newest blocks every
-// POLL_MS while the page is visible, with the txid upload's position (a
-// query of its own). The Canister page's panels are rendered from it too,
-// and home's list of the newest blocks.
+// The poll: the header chain, the uploads and the newest blocks while the
+// page is visible, with the txid upload's position (a query of its own):
+// every 2 s between blocks, every second while one near the tip uploads
+// (pollDelay). The Canister page's panels are rendered from it too, and
+// home's list of the newest blocks.
 let pollTimer = null;
 let polling = false;
 async function poll() {
@@ -2249,6 +2265,7 @@ async function poll() {
   const list = recentLive();
   const parts = { ...VIEW, blocks: { count: list ? RECENT_BLOCKS : STRIP_BLOCKS } };
   if (shownKind === "status") parts.uploaders = LEADERBOARD_TOP;
+  let failed = false;
   try {
     const [r, tt] = await Promise.all([ask(parts), actor.txid_tip().catch(() => null)]);
     // A view's load sent after this poll and answered first (Refresh, a
@@ -2263,12 +2280,14 @@ async function poll() {
       }
     }
   } catch (e) {
+    failed = true;
     const note = $("strip-note");
     note.textContent = `update failed: ${e.message || e}`;
     note.className = "warn";
   } finally {
     polling = false;
-    if (document.visibilityState === "visible") pollTimer = setTimeout(poll, POLL_MS);
+    const delay = failed ? POLL_IDLE_MS : pollDelay(stripIncomplete, Date.now() - stripMovedAt);
+    if (document.visibilityState === "visible") pollTimer = setTimeout(poll, delay);
   }
 }
 document.addEventListener("visibilitychange", () => {

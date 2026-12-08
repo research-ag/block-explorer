@@ -5,7 +5,7 @@
 //   node test/frontend/stages.test.mjs
 
 import assert from "node:assert/strict";
-import { AHEAD, MAX_BLOCK_TXS, blockStages } from "../../frontend/stages.js";
+import { AHEAD, BUSY_GRACE_MS, MAX_BLOCK_TXS, POLL_BUSY_MS, POLL_IDLE_MS, blockStages, pollDelay } from "../../frontend/stages.js";
 
 let passed = 0;
 function test(name, f) {
@@ -102,6 +102,15 @@ test("the raw upload under way: exact", () => {
 test("the wtxid upload loading or halted: nothing past the stored blocks", () => {
   assert.equal(blockStages(block(101n), ctx({ wtxids: { kind: "halted" } })).wtxids.f, 0);
   assert.equal(blockStages(block(101n), ctx({ newest: null })).raw.f, 0);
+});
+
+test("the poll's pace: fast while a block moves, 2 s between blocks and once it stalls", () => {
+  assert.equal(pollDelay(true, 0), POLL_BUSY_MS);
+  assert.equal(pollDelay(true, BUSY_GRACE_MS - 1), POLL_BUSY_MS);
+  assert.equal(pollDelay(true, BUSY_GRACE_MS), POLL_IDLE_MS);
+  assert.equal(pollDelay(false, 0), POLL_IDLE_MS);
+  assert.equal(POLL_IDLE_MS, 2000);
+  assert.ok(POLL_BUSY_MS < POLL_IDLE_MS);
 });
 
 console.log(`${passed} tests passed`);

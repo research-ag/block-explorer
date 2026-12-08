@@ -70,3 +70,16 @@ export function blockStages(b, ctx) {
   }
   return { txids, wtxids, raw };
 }
+
+// The poll's pace (frontend/app.js): POLL_IDLE_MS between blocks, the
+// pace at which a new header shows up; POLL_BUSY_MS while a block near
+// the tip is on its way: a bar not yet full (`incomplete`) whose fills
+// moved less than BUSY_GRACE_MS ago (`sinceMovedMs`), so an upload that
+// stalled doesn't keep it fast.
+export const POLL_IDLE_MS = 2000;
+export const POLL_BUSY_MS = 1000;
+export const BUSY_GRACE_MS = 30_000;
+
+export function pollDelay(incomplete, sinceMovedMs) {
+  return incomplete && sinceMovedMs < BUSY_GRACE_MS ? POLL_BUSY_MS : POLL_IDLE_MS;
+}
