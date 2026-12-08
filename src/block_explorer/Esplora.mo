@@ -56,9 +56,13 @@
 // are stored. A block whose body isn't indexed yet (above the body tip, or
 // mid-way through a chunked upload) has no txids: 404.
 //
-// Raw transactions: the blocks uploaded from the start height H0 on (step
-// 1b, RawBlocks.mo) are in a ring buffer of 512 MiB, about the last 100 to
-// 300 blocks; `/tx/:txid/hex`, `/raw` and `/block/:hash/raw` serve what is
+// Raw transactions: the blocks uploaded from H0 + 1 on (step 1b,
+// RawBlocks.mo) are in a ring buffer of 512 MiB (RAW_KEPT): the newest
+// that fit, about 280 at 2026's 1.9 MB a block, and at least the last
+// 100, as 100 of the largest (4 MB) fit, while the blocks a reorg
+// displaced among them (their bytes stay until the ring wraps over them)
+// take under the 137 MB left; until the ring first wraps, every block
+// from H0 + 1 on. `/tx/:txid/hex`, `/raw` and `/block/:hash/raw` serve what is
 // still there, a block's transactions from the time they arrive. Besides,
 // each canonical block's coinbase is stored without its witness, once the
 // body upload has reached the block. Where that is its full serialization
@@ -294,6 +298,13 @@ module {
   // (about 190 bytes).
   public let MAX_BODY : Nat = 3_144_704; // 3,145,728 - 1,024
 
+  // What the raw buffer keeps, in the texts of what it no longer holds:
+  // its 512 MiB (RawBlocks.RING_BYTES) hold about 280 blocks at 2026's
+  // average of 1.9 MB, and 100 of the largest (4 MB). Blocks a reorg
+  // displaced keep their bytes until the ring wraps over them, so the
+  // text names no floor.
+  let RAW_KEPT = "the raw buffer keeps the newest 512 MiB of blocks: about 280 at 1.9 MB a block, fewer after a reorg";
+
   func tooLarge(what : Text, size : Nat) : Response = notFound(what # " too large to serve: " # size.toText() # " bytes, over the 3 MiB limit of a canister's reply");
 
   // The pieces of a body over a reply (see `Token`). `piece` answers the
@@ -466,7 +477,7 @@ module {
       case (?tx) return #ok(tx);
       case null {};
     };
-    if (pos != 0) return #err("Raw transaction not stored (the raw buffer holds about the last 100 blocks)");
+    if (pos != 0) return #err("Raw transaction not stored (" # RAW_KEPT # ")");
     let cb = switch (chain.getCanonicalCoinbase(b.height)) {
       case (?cb) cb;
       case null return #err("Raw transaction not stored (the coinbase isn't stored yet)");
@@ -805,7 +816,7 @@ module {
     };
     let s = switch scripts {
       case (?s) s;
-      case null return notFound("Outspends not available: the transaction's bytes aren't stored (the raw buffer holds about the last 100 blocks), so its output count isn't known; /tx/:txid/outspend/:vout answers per output");
+      case null return notFound("Outspends not available: the transaction's bytes aren't stored (" # RAW_KEPT # "), so its output count isn't known; /tx/:txid/outspend/:vout answers per output");
     };
     if (s.size() > MAX_OUTSPENDS) return notFound("Outspends not available for over " # MAX_OUTSPENDS.toText() # " outputs (this transaction has " # s.size().toText() # "); /tx/:txid/outspend/:vout answers per output");
     var v = 0;
@@ -1116,9 +1127,9 @@ module {
       if (route == "raw") return switch (raw.sizeOf(b.hash, null)) {
         case (?size) if (size > MAX_BODY) streamed(raw, "application/octet-stream", { route = "block"; hash = b.hash; pos = 0; size; offset = 0 }) else switch (raw.blockBytes(b.hash)) {
           case (?bytes_) bytes(200, "application/octet-stream", bytes_);
-          case null notFound("Raw block not stored (the raw buffer holds about the last 100 blocks)");
+          case null notFound("Raw block not stored (" # RAW_KEPT # ")");
         };
-        case null notFound("Raw block not stored (the raw buffer holds about the last 100 blocks)");
+        case null notFound("Raw block not stored (" # RAW_KEPT # ")");
       };
       if (route == "header") {
         return plain(200, Header.bytesToHex(Chain.rawHeaderOf(b)));

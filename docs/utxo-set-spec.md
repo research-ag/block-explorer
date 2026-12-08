@@ -1048,7 +1048,13 @@ transactions back to the mempool after a reorg.
 - **Storage:** a Region used as a ring of bytes, about 512 MiB, holding
   each transaction's full serialization with its witness as uploaded,
   the coinbase included. Average blocks take about 1.6 MB, and 100
-  maximum-size blocks 400 MB.
+  maximum-size blocks 400 MB. So the ring holds at least the last 100
+  blocks, and as many more as fit: about 280 at December 2026's
+  1.9 MB a block, and, until it first wraps, every block from H₀+1 on
+  (158 at 979,297). Blocks a reorg displaced keep their bytes until the
+  ring wraps over them, so they take room from the canonical ones: the
+  floor of 100 holds while they total under 137 MB (512 MiB less
+  400 MB). The routes' texts therefore name no floor.
 - **Per-block entries,** on the heap and keyed by block hash: the height,
   the start offset in the ring, the transaction count, each
   transaction's offset (4 B each, about 16 KB a block), and how many of
@@ -2620,9 +2626,9 @@ stay the public API; `get_view` and the other queries stay as they are.
   (version, locktime, size, weight, inputs, outputs); each input's
   prevout and the fee; each output's spent flag. A piece that can't be
   read says why:
-  - **The body** while the raw buffer holds the block (about the last
-    100 to 300 blocks), and every canonical coinbase; else `body` is the
-    error.
+  - **The body** while the raw buffer holds the block (at least the last
+    100 blocks, about 280 at today's sizes), and every canonical
+    coinbase; else `body` is the error.
   - **The prevouts and the fee** as `/tx/:txid`: the window's
     transactions that the deletion index covers; else `prevouts_missing`.
     A coinbase has neither.
