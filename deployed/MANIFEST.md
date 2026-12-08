@@ -9,7 +9,7 @@ every deploy (the git history of this directory is the deploy log).
 | commit | `e08a1dc` (`main`, squash of PR #57, on `ce9c7fb`, the squash of #54): the typed query `get`, the `Headers.lookup` fix, a page of `max` 0 `#invalid`, and the raw buffer's 404 texts |
 | date | 2026-12-08, 17:46 UTC |
 | canister upgraded | block_explorer (stopped 17:45:49, upgraded 17:45:50–17:45:55, started 17:45:56); header_fetcher unchanged |
-| frontend | assets of `b231247` (`claude/frontend-typed-query`, PR #55's head, **not yet merged**) synced 17:58:35–17:58:41 UTC (`icp sync frontend -e ic`), asset state hash `5683e4b8…4aed`; before them, `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
+| frontend | assets of `5fc5131` (`claude/frontend-typed-query`, PR #55's head, **not yet merged**) synced 19:18:49–19:18:55 UTC (`icp sync frontend -e ic`), asset state hash `c7a45a74…1967`; before them, `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
 | module hash | `0xa2a480b88a1bd3169ca3297aaa2cfa8997bcc9e8e835ec99ebb3f0c49a6bd258` |
 | moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@7ba0e46`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
@@ -64,6 +64,17 @@ every deploy (the git history of this directory is the deploy log).
 >   - the fork block at 962,722, whose txids list.
 >
 >   The back-out is a sync of `1d3f706`'s `frontend/`.
+> - **At 19:18 UTC the frontend moved to `5fc5131`** (#55 with
+>   CodeRabbit's findings on `b231247` fixed; only `app.js` changed).
+>   Its four files match `5fc5131`'s byte for byte, at the canister's URL
+>   and at `bitcoin.ic0.info`; the module is unchanged. Checked at
+>   `bitcoin.ic0.info`, with no console errors:
+>   - the home page at the tip, 979,319: paging its transactions stays
+>     on Home;
+>   - the fork block at 962,722: its txids list, its sibling hashes are
+>     links, and Refresh asks for it by hash ("Up to date").
+>
+>   The back-out is a sync of `b231247`'s `frontend/`.
 >
 > Before that, `ba3fa43` (15:55 UTC, module `0x95dd62a7…d449`, no
 > snapshot) left the stable layout **unchanged** from `e66dd27` (module
