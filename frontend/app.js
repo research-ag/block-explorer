@@ -350,6 +350,7 @@ function natOpt(x) {
 // the sync status, home's list) are rendered from the newest one sent.
 let askSeq = 0;
 const askOrder = new WeakMap();
+const seqOf = (r) => askOrder.get(r) ?? 0;
 async function ask(parts) {
   const seq = ++askSeq;
   const r = await askGet(parts);
@@ -714,7 +715,7 @@ let sync = null; // the last SyncInfo
 // already did.
 let commonSeq = 0;
 function renderCommon(r) {
-  const seq = askOrder.get(r) ?? 0;
+  const seq = seqOf(r);
   if (seq < commonSeq) return false;
   commonSeq = seq;
   tipHeight = r.tip.height;
@@ -1033,7 +1034,7 @@ async function loadHome() {
   });
   if (!r) return null;
   renderCommon(r);
-  showRecent(opt(r.blocks) ?? []);
+  showRecent(opt(r.blocks) ?? [], seqOf(r));
   const [k, d] = variant(opt(r.block));
   if (k === "ok") renderBlock(d);
   show("home");
@@ -1042,14 +1043,18 @@ async function loadHome() {
   return true;
 }
 
-// Home's list from its newest page, as loadHome and the poll get it.
-// `recentSig` is what the rows show, so the poll rebuilds them only when
-// that changed: a new block, a block's txids, raw transactions or fees
-// arriving, an age's text.
+// Home's list from its newest page, as loadHome and the poll get it, from
+// reply `seq` (askOrder): one older than the list's (Refresh answered
+// after a poll sent later) leaves it. `recentSig` is what the rows show,
+// so the poll rebuilds them only when that changed: a new block, a
+// block's txids, raw transactions or fees arriving, an age's text.
+let recentSeq = 0;
 let recentSig = null;
 const recentSigOf = (blocks) =>
   blocks.map((b) => [hashToHex(b.hash), opt(b.tx_count), opt(b.size), opt(b.fees)?.total, fmtAgo(b.time)].join()).join("|");
-function showRecent(blocks) {
+function showRecent(blocks, seq) {
+  if (seq < recentSeq) return;
+  recentSeq = seq;
   recentList++;
   $("recent-body").replaceChildren();
   recentLowest = null;
@@ -2251,7 +2256,11 @@ async function poll() {
     if (renderCommon(r)) {
       renderStrip(r, tt);
       const blocks = opt(r.blocks) ?? [];
-      if (list && recentLive() && blocks.length && recentSigOf(blocks) !== recentSig) showRecent(blocks);
+      if (list && recentLive() && blocks.length) {
+        // The rows are this reply's either way: unchanged, they stay.
+        if (recentSigOf(blocks) !== recentSig) showRecent(blocks, seqOf(r));
+        else recentSeq = Math.max(recentSeq, seqOf(r));
+      }
     }
   } catch (e) {
     const note = $("strip-note");
