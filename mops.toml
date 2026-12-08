@@ -52,7 +52,7 @@ bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#script-l
 # (Json.tx with prevouts, Json.txs, InnerScripts) are research-ag/esplora#5,
 # not merged yet: its branch, on main 89a9f45 (#4, step 1f's formats). Its
 # core, sha2 and bitcoin-primitives are the ones above.
-esplora = "https://github.com/research-ag/esplora#stage1g-tx-json@66d79b3b23e24ffe63352b42cd8706f575f04211"
+esplora = "https://github.com/research-ag/esplora#stage1g-tx-json@caf46135f898c63378f4f6eafe642da8ee2d2549"
 heaviest-chain = "./packages/heaviest-chain"
 
 [dev-dependencies]
