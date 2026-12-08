@@ -2733,8 +2733,14 @@ the frontend follow each step.
   wrong for good. The per-input cost, still an estimate under "Cost", is
   measured there.
 - **The mempool's state can be thrown away until 2f.** An upgrade can
-  drop it, and the uploader refills it from the node, losing only
-  first-seen times. So 2c to 2e can each change the store's format
+  drop it. The uploader, restarted after the upgrade, sends the node's
+  whole mempool again (see 2c). What's lost:
+  - first-seen times;
+  - from 2d on, the replaced versions of each conflict, which the node
+    doesn't keep.
+
+  Before 2f none of that goes into a permanent record, so 2c to 2e accept
+  the loss at their upgrades. Each of them can change the store's format
   without a migration, unlike the set's.
 - **The one permanent piece comes late** (2f). The per-transaction
   record is kept forever, so it waits until 2d has settled the history it
@@ -2790,8 +2796,10 @@ the frontend follow each step.
 - **The explorer gains a query** that returns a transaction's checks and
   its instruction count, for a transaction whose prevouts it serves (the
   rule in "Spent outputs of recent transactions").
-- **The check:** a script runs every transaction of the last 100 applied
-  blocks through both queries, and every check must pass. A failure is a
+- **The check:** a script runs every transaction whose prevouts the
+  explorer serves through both queries, and every check must pass. That
+  is the last 100 applied blocks once the deletion index covers them,
+  which it does from 100 blocks after the 1g upgrade (979,375). A failure is a
   bug, or a transaction that is valid only because a non-empty signature
   fails. Outside tapscript that's allowed by consensus but not
   standard, so the mempool can reject it; 2b counts such transactions.
@@ -2823,7 +2831,8 @@ upload to admission, with a simpler store.
     buffer waits for 2f.
 - **The mempool uploader** on the DAppNode reads the node's mempool,
   sends new transactions in batches, parents first, and retries what
-  stale state rejected. At its start it sends the whole mempool.
+  stale state rejected. At its start it sends the whole mempool, so it
+  is restarted after every upgrade that drops the mempool.
 - **Routes:**
   - `/tx/:txid`, `/tx/:txid/status`, `/hex` and `/raw` for mempool
     transactions;
@@ -2884,6 +2893,13 @@ record".
     entries before the Region is truncated;
   - the displaced transactions re-enter from the raw buffer, through the
     admission checks, with their first-seen times.
+- **A reorg below the Region's first block:** blocks applied before this
+  step's upgrade have no records.
+  - Their displaced transactions re-enter with the reorg's time as first
+    seen and no history.
+  - The Region is emptied, after its records are copied back. F₀ becomes
+    the F of the next block applied, since the new branch's blocks need
+    not start at the old F₀.
 - **Routes:** a confirmed transaction's time pending and history, in the
   typed query. Esplora has no such field.
 
