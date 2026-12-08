@@ -136,3 +136,8 @@ jobs:
       # against published test vectors; no dependencies.
       - name: Test frontend/bitcoin.js
         run: node test/frontend/bitcoin.test.mjs
+
+      # The "Near the tip" bars: each upload's share of a block, from what
+      # the canister reports.
+      - name: Test frontend/stages.js
+        run: node test/frontend/stages.test.mjs

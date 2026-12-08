@@ -1,0 +1,85 @@
+// The three uploads' progress for a block near the tip, for the bars of
+// frontend/app.js's "Near the tip": the block's txids, then its wtxids,
+// then its raw transactions, each as the share done (0 to 1). No DOM and
+// no agent, so that it runs under node (test/frontend/stages.test.mjs).
+
+// The most transactions a block can hold: 4,000,000 WU over 240 WU, the
+// smallest transaction (60 bytes: one input and one output, both scripts
+// empty). Of a block whose txids are partly in, the share uploaded is at
+// least the txids so far over this, or over 2^d for a tree of depth d.
+export const MAX_BLOCK_TXS = 16_666n;
+
+// How far the wtxid upload may run ahead of the newest stored block
+// (RawBlocks.AHEAD).
+export const AHEAD = 6n;
+
+// `b`: { height, txCount } (BigInts; txCount null until the txids are in).
+// `ctx`, the uploads as the canister reports them:
+//   newest      the raw upload's newest stored block's height, or null;
+//   txidHeight  the newest block whose txids are all in, or null;
+//   txidTip     { height, offset, depth? }: where the txid upload goes
+//               next (offset > 0: part of that block is in), or null;
+//   wtxids      the wtxid upload's next: { kind: "wtxids", hashHex,
+//               offset }, { kind: "waiting", reason }, or { kind } of
+//               anything else (loading, halted);
+//   raw         { height, pos, txCount }: the block in progress, or null;
+//   undoing     whether the set is undoing a block (a reorg);
+//   heightOf    a Map from block hash (hex) to height, for the blocks shown.
+// Returns { txids, wtxids, raw }, each { f }: txids with `low` (f is a
+// lower bound) and `offset` while part of it is in; wtxids with `offset`;
+// raw with `pos` and `txCount`.
+export function blockStages(b, ctx) {
+  const h = b.height;
+  const n = b.txCount;
+  const stored = ctx.newest !== null && h <= ctx.newest;
+
+  let txids = { f: 0 };
+  if (stored || (ctx.txidHeight !== null && h <= ctx.txidHeight)) txids = { f: 1 };
+  else if (ctx.txidTip && ctx.txidTip.height === h && ctx.txidTip.offset > 0n) {
+    const off = ctx.txidTip.offset;
+    let bound = MAX_BLOCK_TXS;
+    if (ctx.txidTip.depth !== undefined && ctx.txidTip.depth !== null) {
+      const leaves = 1n << BigInt(ctx.txidTip.depth);
+      if (leaves < bound) bound = leaves;
+    }
+    txids = { f: Math.min(1, Number(off) / Number(bound)), low: true, offset: off };
+  }
+
+  let wtxids = { f: 0 };
+  if (stored) wtxids = { f: 1 };
+  else if (txids.f === 1 && !txids.low) {
+    const w = ctx.wtxids;
+    if (w.kind === "wtxids") {
+      // The upload is at block `hw`: those between the newest stored block
+      // and it are done (or have no witness commitment, so need none).
+      const hw = ctx.heightOf.get(w.hashHex) ?? null;
+      if (hw !== null && h < hw) wtxids = { f: 1 };
+      else if (hw === h && n !== null && n > 0n) wtxids = { f: Number(w.offset) / Number(n), offset: w.offset };
+    } else if (w.kind === "waiting" && ctx.newest !== null) {
+      // Waiting for the next block's txids, or AHEAD blocks ahead of the
+      // raw upload: every block it could take is done.
+      const free = w.reason === "txids" || (w.reason === "ahead" && !ctx.undoing);
+      if (free && h <= ctx.newest + AHEAD) wtxids = { f: 1 };
+    }
+  }
+
+  let raw = { f: 0 };
+  if (stored) raw = { f: 1 };
+  else if (ctx.raw && ctx.raw.height === h && ctx.raw.txCount > 0n) {
+    raw = { f: Number(ctx.raw.pos) / Number(ctx.raw.txCount), pos: ctx.raw.pos, txCount: ctx.raw.txCount };
+  }
+  return { txids, wtxids, raw };
+}
+
+// The poll's pace (frontend/app.js): POLL_IDLE_MS between blocks, the
+// pace at which a new header shows up; POLL_BUSY_MS while a block near
+// the tip is on its way: a bar not yet full (`incomplete`) whose fills
+// moved less than BUSY_GRACE_MS ago (`sinceMovedMs`), so an upload that
+// stalled doesn't keep it fast.
+export const POLL_IDLE_MS = 2000;
+export const POLL_BUSY_MS = 1000;
+export const BUSY_GRACE_MS = 30_000;
+
+export function pollDelay(incomplete, sinceMovedMs) {
+  return incomplete && sinceMovedMs < BUSY_GRACE_MS ? POLL_BUSY_MS : POLL_IDLE_MS;
+}
