@@ -40,6 +40,7 @@ import DeletionIndex "DeletionIndex";
 import Chain "Chain";
 import Coinbases "Coinbases";
 import Esplora "Esplora";
+import Query "Query";
 import RawBlocks "RawBlocks";
 import SnapshotPin "SnapshotPin";
 import UndoLog "UndoLog";
@@ -680,7 +681,9 @@ actor BlockExplorer {
     txid_tip_time : ?Nat32; // timestamp of the block at txid_height
   };
 
-  public query func txid_status() : async TxidStatus {
+  public query func txid_status() : async TxidStatus = txidStatus();
+
+  func txidStatus() : TxidStatus {
     let total = chain.totalIndexedTxids();
     let bh = chain.bodiesHeight(); // # canonical blocks with bodies; heights [0, bh)
     if (bh == 0) {
@@ -866,7 +869,9 @@ actor BlockExplorer {
   // newest applied one, in transition or not.
   public type Status = RawBlocks.Status and { set : ?BlockEngine.Status };
 
-  public query func status() : async Status {
+  public query func status() : async Status = statusNow();
+
+  func statusNow() : Status {
     let en = live();
     {
       raw.statusSet(chain, en) with set = switch en {
@@ -1027,6 +1032,7 @@ actor BlockExplorer {
       #push_headers : () -> (headers : [Blob]);
       #push_raw : () -> (block_hash_internal : Blob, pos : Nat, entries : [RawBlocks.Entry]);
       #push_wtxids : () -> (block_hash_internal : Blob, start : RawBlocks.WtxidStart, wtxids : [Blob], proof : [Blob]);
+      #get : () -> (req : QueryRequest);
       #rehash : () -> (start : Nat, n : Nat);
       #reorg_log : () -> (offset : Nat, limit : Nat);
       #status : () -> ();
@@ -1202,7 +1208,9 @@ actor BlockExplorer {
   // Top `top` uploaders by number of distinct headers stored,
   // descending. Ties broken by registration order (older first).
   // Pass 0 to get the full list.
-  public query func uploader_leaderboard(top : Nat) : async [UploaderEntry] {
+  public query func uploader_leaderboard(top : Nat) : async [UploaderEntry] = leaderboard(top);
+
+  func leaderboard(top : Nat) : [UploaderEntry] {
     let stats = chain.uploaderStats();
     let sorted = stats.sort<(Principal, Nat)>(func(a, b) = Nat.compare(b.1, a.1));
     let limit = if (top == 0 or top > sorted.size()) sorted.size() else top;
@@ -1251,6 +1259,157 @@ actor BlockExplorer {
       take,
       func(k) = all[n - 1 - offset - k],
     );
+  };
+
+  // ---------------------------------------------------------------------
+  // The typed query (Query.mo): one call for everything a view needs, read
+  // from one state. The request names the parts the caller wants, each a
+  // field (null: not wanted); the reply holds those parts, the others null.
+  // Named `get`, not `query`: `query` is a Motoko keyword, and moc 2.2.5
+  // exports a method `query_` as `query_` while its Candid says `query`,
+  // so a client following the .did would find no such method.
+  //
+  //   chain     the tip and the header chain: get_view's tip, block count
+  //             and forks, and txid_status;
+  //   sync      the uploads and the UTXO set: status, expected_next,
+  //             cycles_balance, the deletion index's coverage (the
+  //             lowest height whose transactions have prevouts) and
+  //             `rates_from` (the lowest whose fee fields are served);
+  //   uploaders uploader_leaderboard(top);
+  //   blocks    canonical blocks from a height (null: the tip) down, with
+  //             their size, weight and fee fields (at most 100);
+  //   block     one block: its BlockInfo, its siblings at its height, its
+  //             summary (size, weight, fees) and median time, and with
+  //             `txs` a page of its transactions (Query.page) from `start`,
+  //             up to `max` (at most 1,000) as the budget allows;
+  //   txs       transactions by txid (internal byte order), each with
+  //             what Query.tx can read (at most 100 txids);
+  //   script    a script's unspent count and sum and a page of its UTXOs
+  //             (Query.utxos), `max` of them (default and most 1,000).
+  //
+  // The reply always holds the tip's height, hash and time. The parts are
+  // read in this order: the fixed ones, then the script's UTXOs, the
+  // transactions, and the block's page last, which ends early where the
+  // budget (Query.Budget: reply bytes and instructions) runs out.
+  // ---------------------------------------------------------------------
+
+  public type QueryRequest = {
+    chain : ?();
+    sync : ?();
+    uploaders : ?Nat;
+    blocks : ?{ from : ?Nat; count : Nat };
+    block : ?{ id : Query.BlockId; txs : ?{ start : Nat; max : Nat } };
+    txs : ?[Blob];
+    script : ?{ script : Blob; after : ?Query.Outpoint; max : ?Nat };
+  };
+
+  public type ChainInfo = {
+    tip : BlockInfo;
+    total_blocks : Nat;
+    forks : [Chain.Fork];
+    txids : TxidStatus;
+  };
+
+  public type SyncInfo = {
+    status : Status;
+    expected : RawBlocks.Expected;
+    cycles : Nat;
+    spent_index_from : ?Nat;
+    rates_from : ?Nat;
+  };
+
+  public type BlockDetail = {
+    info : BlockInfo;
+    siblings : [BlockInfo];
+    summary : Query.BlockSummary;
+    mediantime : Nat32;
+    txs : ?{ #ok : Query.TxPage; #err : Query.Error };
+  };
+
+  public type QueryResponse = {
+    tip : { height : Nat; hash : Blob; time : Nat32 };
+    chain : ?ChainInfo;
+    sync : ?SyncInfo;
+    uploaders : ?[UploaderEntry];
+    blocks : ?[Query.BlockSummary];
+    block : ?{ #ok : BlockDetail; #err : Query.Error };
+    txs : ?{ #ok : [Query.Tx]; #err : Query.Error };
+    script : ?{ #ok : Query.ScriptUtxos; #err : Query.Error };
+  };
+
+  public query func get(req : QueryRequest) : async QueryResponse {
+    syncForRecords();
+    let en = live();
+    let budget = Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = Prim.performanceCounter(0));
+    let reads = Query.Reads(chain, raw, en, budget);
+    let tipBlock = chain.tipBlock();
+    let chainInfo = do ? {
+      req.chain!;
+      {
+        tip = toBlockInfo(tipBlock, true);
+        total_blocks = chain.size();
+        forks = chain.forks();
+        txids = txidStatus();
+      };
+    };
+    let syncInfo = do ? {
+      req.sync!;
+      {
+        status = statusNow();
+        expected = raw.expectedSet(chain, en);
+        cycles = Cycles.balance();
+        spent_index_from = do ? { spentIndex!.coveredFrom(undoLog!)! };
+        rates_from = ratesFrom;
+      };
+    };
+    let uploaders = do ? { leaderboard(req.uploaders!) };
+    let blocks = do ? {
+      let q = req.blocks!;
+      Query.blocks(chain, raw, en, q.from, q.count);
+    };
+    // The block, its page left for last.
+    let found : ?{ #ok : (Chain.StoredBlock, BlockDetail); #err : Query.Error } = do ? {
+      let q = req.block!;
+      switch (Query.blockAt(chain, q.id)) {
+        case null #err(#not_found("Block not found"));
+        case (?b) #ok(
+          b,
+          {
+            info = toBlockInfo(b, Chain.isOnCanonical(b));
+            siblings = chain.allAt(b.height).map(func(s) = toBlockInfo(s, Chain.isOnCanonical(s)));
+            summary = Query.summaryOf(chain, raw, en, b);
+            mediantime = chain.mediantimeOf(b);
+            txs = null;
+          },
+        );
+      };
+    };
+    let script = do ? {
+      let q = req.script!;
+      Query.utxos(reads, sha, q.script, q.after, switch (q.max) { case (?m) m; case null Query.UTXO_LIMIT });
+    };
+    let txs = do ? { Query.txs(reads, req.txs!) };
+    let block = do ? {
+      switch (found!) {
+        case (#err e) #err e;
+        case (#ok(b, d)) #ok(
+          switch (do ? { req.block!.txs! }) {
+            case (?p) ({ d with txs = ?Query.page(reads, b, p.start, p.max) });
+            case null d;
+          }
+        );
+      };
+    };
+    {
+      tip = { height = tipBlock.height; hash = tipBlock.hash; time = HeaderValue.timeOf(tipBlock.value) };
+      chain = chainInfo;
+      sync = syncInfo;
+      uploaders;
+      blocks;
+      block;
+      txs;
+      script;
+    };
   };
 
   // ---------------------------------------------------------------------

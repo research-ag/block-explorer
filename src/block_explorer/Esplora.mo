@@ -371,7 +371,7 @@ module {
   // and the records follow the canonical chain through reorgs: those above
   // the fork point are dropped, and the block being undone hides its own
   // (RawBlocks.hideMarked).
-  func blockOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock) : Types.Block {
+  public func blockOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock) : Types.Block {
     let v = b.value;
     let record = recordOf(raw, b);
     let fees : ?Types.BlockFees = switch (record, set) {
@@ -461,7 +461,7 @@ module {
   // coinbase with a witness commitment gets the witness reserved value from
   // the block's record, or, for a block without one, from the scan in
   // Coinbases.knownReserved while the scanned chain is canonical.
-  func rawTx(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock, pos : Nat) : { #ok : Blob; #err : Text } {
+  public func rawTx(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock, pos : Nat) : { #ok : Blob; #err : Text } {
     switch (raw.txBytes(b.hash, pos)) {
       case (?tx) return #ok(tx);
       case null {};
@@ -502,26 +502,47 @@ module {
   // A route that reads the set, while the set can't be read.
   func unavailable(why : Text) : Response = plain(503, "Unavailable: " # why);
 
+  // Why a read of the set, the undo log or the raw buffer failed, as the
+  // helpers below say it: for the routes, which answer it (`answer`), and
+  // for main.mo's typed query (Query.mo), which returns it. `#not_found`:
+  // not kept, or no such thing (a 404); `#unavailable`: not now, the set
+  // can't be read or hasn't got there yet (a 503); `#too_large`: over a
+  // reply (a 404 here); `#internal`: what the canister holds contradicts
+  // itself, a bug (a 500).
+  public type Failure = {
+    #not_found : Text;
+    #unavailable : Text;
+    #too_large : Text;
+    #internal : Text;
+  };
+
+  func answer(f : Failure) : Response = switch f {
+    case (#not_found t) notFound(t);
+    case (#unavailable why) unavailable(why);
+    case (#too_large t) notFound(t);
+    case (#internal why) internalError(why);
+  };
+
   func isCanonical(chain : Chain.State, hash : Blob) : Bool = switch (chain.byHashInternal(hash)) {
     case (?b) b.isCanonical;
     case null false;
   };
 
   // The set, if it can be read (spec "Reorgs", "In transition"; "Initial
-  // fill": loading; "Reorgs deeper than the window": halted), or the 503
-  // that says why not. In transition: the mark is set, or the newest log
+  // fill": loading; "Reorgs deeper than the window": halted), or why
+  // not (a 503). In transition: the mark is set, or the newest log
   // (the newest applied block, or the block in progress) isn't canonical;
   // both checked after the set-aware sync, which sets the mark in the
   // query's copy.
-  func readySet(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine) : { #ok : BlockEngine.Engine; #err : Response } {
-    let ?en = set else return #err(unavailable("this canister has no UTXO set"));
+  public func readySet(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine) : { #ok : BlockEngine.Engine; #err : Failure } {
+    let ?en = set else return #err(#unavailable("this canister has no UTXO set"));
     let e = en.state;
     switch (e.halted) {
-      case (?why) return #err(unavailable("the UTXO set halted: " # why));
+      case (?why) return #err(#unavailable("the UTXO set halted: " # why));
       case null {};
     };
-    if (raw.halted) return #err(unavailable("the UTXO set halted: a reorg went below the raw upload's start height"));
-    if (e.loading()) return #err(unavailable("the UTXO set is loading its snapshot (" # e.loaded.toText() # " of " # e.pin.count.toText() # " chunks loaded)"));
+    if (raw.halted) return #err(#unavailable("the UTXO set halted: a reorg went below the raw upload's start height"));
+    if (e.loading()) return #err(#unavailable("the UTXO set is loading its snapshot (" # e.loaded.toText() # " of " # e.pin.count.toText() # " chunks loaded)"));
     let transition = switch (en.log.undoing) {
       case (?h) ?h;
       case null switch (en.log.newest()) {
@@ -530,7 +551,7 @@ module {
       };
     };
     switch transition {
-      case (?h) #err(unavailable("the UTXO set is in transition after a reorg (block " # hashHex(h) # " is being undone)"));
+      case (?h) #err(#unavailable("the UTXO set is in transition after a reorg (block " # hashHex(h) # " is being undone)"));
       case null #ok en;
     };
   };
@@ -542,7 +563,7 @@ module {
   // cursor is in is applied in part, so not yet.
   func isApplied(raw : RawBlocks.State, en : BlockEngine.Engine, l : Chain.TxCanonLoc) : Bool = appliedAt(raw, en, l.height, l.position);
 
-  func appliedAt(raw : RawBlocks.State, en : BlockEngine.Engine, height : Nat, position : Nat) : Bool {
+  public func appliedAt(raw : RawBlocks.State, en : BlockEngine.Engine, height : Nat, position : Nat) : Bool {
     switch (raw.newest) {
       case (?(_, c)) if (height <= c) return true;
       case null return false;
@@ -553,11 +574,11 @@ module {
     };
   };
 
-  func notApplied(raw : RawBlocks.State, l : Chain.TxCanonLoc) : Response = notAppliedAt(raw, l.height);
+  func notApplied(raw : RawBlocks.State, l : Chain.TxCanonLoc) : Failure = notAppliedAt(raw, l.height);
 
-  func notAppliedAt(raw : RawBlocks.State, height : Nat) : Response {
+  public func notAppliedAt(raw : RawBlocks.State, height : Nat) : Failure {
     let c = switch (raw.newest) { case (?(_, c)) c.toText(); case null "none" };
-    unavailable("the UTXO set hasn't applied this transaction yet (block " # height.toText() # "; the newest applied block is " # c # ")");
+    #unavailable("the UTXO set hasn't applied this transaction yet (block " # height.toText() # "; the newest applied block is " # c # ")");
   };
 
   // The output scripts of the transaction at `pos` in canonical block `b`,
@@ -582,7 +603,7 @@ module {
 
   // An output whose script is known: an unspendable one never enters the
   // set and is unspent, as Esplora has it.
-  func outspendOf(en : BlockEngine.Engine, f : Nat, vout : Nat, script : Blob) : Types.Outspend {
+  public func outspendOf(en : BlockEngine.Engine, f : Nat, vout : Nat, script : Blob) : Types.Outspend {
     if (AddressType.classify(script) == #unspendable) #unspent else outspendInSet(en, f, vout);
   };
 
@@ -730,7 +751,7 @@ module {
     };
     let en = switch (readySet(chain, raw, set)) {
       case (#ok en) en;
-      case (#err r) return r;
+      case (#err f) return answer(f);
     };
     let r = switch lookup {
       case (#script s) en.state.set.addressOf(sha, s);
@@ -757,7 +778,7 @@ module {
     } else 0;
     let en = switch (readySet(chain, raw, set)) {
       case (#ok en) en;
-      case (#err r) return r;
+      case (#err f) return answer(f);
     };
     // An unknown txid: electrs answers that its outputs are unspent, and
     // has no outspends for it.
@@ -765,7 +786,7 @@ module {
       case (?l) l;
       case null return if (one) json(200, Json.outspend(#unspent)) else error(#txNotFound);
     };
-    if (not isApplied(raw, en, l)) return notApplied(raw, l);
+    if (not isApplied(raw, en, l)) return answer(notApplied(raw, l));
     let b = switch (chain.canonicalAt(l.height)) {
       case (?b) b;
       case null return error(#txNotFound);
@@ -813,41 +834,42 @@ module {
 
   // What the spent outputs of a block's transactions are read with: the
   // set, the block's log, and a reader of the deletion index.
-  type Spending = { en : BlockEngine.Engine; log : UndoLog.BlockLog; reader : DeletionIndex.Reader };
+  public type Spending = { en : BlockEngine.Engine; log : UndoLog.BlockLog; reader : DeletionIndex.Reader };
 
   // The spent outputs of canonical block `b`'s transactions up to `last`
   // (not the coinbase), if they can be read (see "Transactions" above), or
-  // the answer for why not: 404 for a block below the window or one the
-  // deletion index doesn't cover, 503 while the set can't be read or
-  // hasn't applied them. `what` names the route's answer in the 404s.
-  func spendingOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock, last : Nat, what : Text) : { #ok : Spending; #err : Response } {
-    let ?en0 = set else return #err(unavailable("this canister has no UTXO set"));
+  // why not: #not_found (a 404) for a block below the window or one the
+  // deletion index doesn't cover, #unavailable (a 503) while the set can't
+  // be read or hasn't applied them. `what` names the answer in the
+  // #not_found texts.
+  public func spendingOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock, last : Nat, what : Text) : { #ok : Spending; #err : Failure } {
+    let ?en0 = set else return #err(#unavailable("this canister has no UTXO set"));
     let floor = en0.log.floor;
-    if (b.height <= floor) return #err(notFound(what # " not available: block " # b.height.toText() # " is older than the last blocks the UTXO set applied (its undo log's window, blocks " # (floor + 1).toText() # " and up), whose spent outputs are kept; coinbases are served at any height"));
+    if (b.height <= floor) return #err(#not_found(what # " not available: block " # b.height.toText() # " is older than the last blocks the UTXO set applied (its undo log's window, blocks " # (floor + 1).toText() # " and up), whose spent outputs are kept; coinbases are served at any height"));
     let en = switch (readySet(chain, raw, set)) {
       case (#ok en) en;
-      case (#err r) return #err r;
+      case (#err f) return #err f;
     };
     if (not appliedAt(raw, en, b.height, last)) return #err(notAppliedAt(raw, b.height));
     switch (en.index.coveredFrom(en.log)) {
-      case (?from) if (b.height < from) return #err(notFound(what # " not available: block " # b.height.toText() # " is older than the deletion index, which covers blocks " # from.toText() # " and up (it began at step 1g's upgrade, and covers the whole window 100 blocks later)"));
-      case null return #err(notFound(what # " not available: the deletion index covers no block yet (it began at step 1g's upgrade, with the next block the UTXO set applies)"));
+      case (?from) if (b.height < from) return #err(#not_found(what # " not available: block " # b.height.toText() # " is older than the deletion index, which covers blocks " # from.toText() # " and up (it began at step 1g's upgrade, and covers the whole window 100 blocks later)"));
+      case null return #err(#not_found(what # " not available: the deletion index covers no block yet (it began at step 1g's upgrade, with the next block the UTXO set applies)"));
     };
-    let ?log = en.log.at(b.height) else return #err(internalError("no log at height " # b.height.toText() # ", within the window"));
-    if (log.hash != b.hash) return #err(internalError("the log at height " # b.height.toText() # " is another block's"));
+    let ?log = en.log.at(b.height) else return #err(#internal("no log at height " # b.height.toText() # ", within the window"));
+    if (log.hash != b.hash) return #err(#internal("the log at height " # b.height.toText() # " is another block's"));
     #ok { en; log; reader = en.index.reader(en.log) };
   };
 
   // The transaction at `pos` of canonical block `b`, parsed, and a lower
   // bound on its JSON's length (leastJson): a coinbase's spends nothing.
-  func parsedTx(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock, pos : Nat) : { #ok : (BitcoinTx.Tx, Nat); #err : Response } {
+  func parsedTx(chain : Chain.State, raw : RawBlocks.State, b : Chain.StoredBlock, pos : Nat) : { #ok : (BitcoinTx.Tx, Nat); #err : Failure } {
     let bytes_ = switch (rawTx(chain, raw, b, pos)) {
       case (#ok t) t;
-      case (#err why) return #err(notFound(why));
+      case (#err why) return #err(#not_found(why));
     };
     switch (BitcoinTx.parse(bytes_)) {
       case (#ok t) #ok(t, leastJson(t, pos > 0));
-      case (#err e) #err(notFound("Transaction not parsed: " # e));
+      case (#err e) #err(#not_found("Transaction not parsed: " # e));
     };
   };
 
@@ -855,47 +877,65 @@ module {
   // (`least`, a lower bound on its length): so a query's work is bounded by
   // the inputs a reply can hold, about 13,000. Their scripts' hex counts
   // too, as they are read (txRecord).
-  func overLimit(what : Text, least : Nat) : ?Response = if (least > MAX_BODY) ?notFound(what # " too large to serve: over " # least.toText() # " bytes, over the 3 MiB limit of a canister's reply") else null;
+  func overLimit(what : Text, least : Nat) : ?Failure = if (least > MAX_BODY) ?#too_large(what # " too large to serve: over " # least.toText() # " bytes, over the 3 MiB limit of a canister's reply") else null;
 
-  // Esplora's record of `tx`, the transaction at `pos` of canonical block
-  // `b`, `txid`: its spent outputs and fee read with `sp`, or none for a
-  // coinbase (null), which spends none; and the length of the spent
-  // scripts' hex. Each input's outpoint is checked against what the log
-  // says it spent (SpentOutputs). `least` is a lower bound on the length
-  // of the answer's JSON so far (`what`'s), without those scripts: with
-  // them over a reply, the answer is refused as they are read, before the
-  // JSON is built.
-  func txRecord(chain : Chain.State, b : Chain.StoredBlock, pos : Nat, txid : Blob, tx : BitcoinTx.Tx, status : Types.TxStatus, sp : ?Spending, what : Text, least : Nat) : { #ok : (Types.Tx, Nat); #err : Response } {
-    let s = switch sp {
-      case (?s) s;
-      case null return #ok({ txid; tx; prevouts = []; fee = 0; status }, 0);
-    };
+  // The outputs `tx`, the transaction at `pos` (not the coinbase) of
+  // canonical block `b`, spent, read with `sp`, one per input in input
+  // order, and its fee. Each input's outpoint is checked against what the
+  // log says it spent (SpentOutputs), and the fee against the outputs.
+  // `budget` bounds the spent scripts' hex (twice their bytes): past it,
+  // `#over` with the hex's length so far, the scripts read no further.
+  public func spentOf(chain : Chain.State, b : Chain.StoredBlock, pos : Nat, tx : BitcoinTx.Tx, sp : Spending, budget : Nat) : {
+    #ok : ([SpentOutputs.Spent], Nat);
+    #over : Nat;
+    #err : Failure;
+  } {
     let outpoints = List.empty<(Nat, Nat)>();
     for (input in tx.inputs.values()) {
-      let ?(f, _) = chain.txIndexOf(input.prevTxid) else return #err(internalError("transaction " # pos.toText() # " of block " # b.height.toText() # " spends a transaction the txid index doesn't have"));
+      let ?(f, _) = chain.txIndexOf(input.prevTxid) else return #err(#internal("transaction " # pos.toText() # " of block " # b.height.toText() # " spends a transaction the txid index doesn't have"));
       outpoints.add((f, input.prevVout.toNat()));
     };
-    let spent = switch (SpentOutputs.of(s.en, s.reader, s.log, pos, outpoints.toArray(), MAX_BODY - least : Nat)) {
+    let spent = switch (SpentOutputs.of(sp.en, sp.reader, sp.log, pos, outpoints.toArray(), budget)) {
       case (#ok x) x;
-      case (#err e) return #err(internalError(e));
-      case (#over hex) switch (overLimit(what, least + hex)) {
-        case (?r) return #err r;
-        case null return #err(internalError("a budget passed under the limit"));
-      };
+      case (#err e) return #err(#internal(e));
+      case (#over hex) return #over hex;
     };
-    var hex = 0;
-    for (o in spent.values()) hex += 2 * o.script.size();
     var inSum = 0;
     for (o in spent.values()) inSum += o.amount;
     var outSum = 0;
     for (o in tx.outputs.values()) outSum += o.value.toNat();
-    if (inSum < outSum) return #err(internalError("transaction " # pos.toText() # " of block " # b.height.toText() # " pays out more than it spends"));
+    if (inSum < outSum) return #err(#internal("transaction " # pos.toText() # " of block " # b.height.toText() # " pays out more than it spends"));
+    #ok(spent, inSum - outSum : Nat);
+  };
+
+  // Esplora's record of `tx`, the transaction at `pos` of canonical block
+  // `b`, `txid`: its spent outputs and fee read with `sp` (spentOf), or
+  // none for a coinbase (null), which spends none; and the length of the
+  // spent scripts' hex. `least` is a lower bound on the length of the
+  // answer's JSON so far (`what`'s), without those scripts: with them over
+  // a reply, the answer is refused as they are read, before the JSON is
+  // built.
+  func txRecord(chain : Chain.State, b : Chain.StoredBlock, pos : Nat, txid : Blob, tx : BitcoinTx.Tx, status : Types.TxStatus, sp : ?Spending, what : Text, least : Nat) : { #ok : (Types.Tx, Nat); #err : Failure } {
+    let s = switch sp {
+      case (?s) s;
+      case null return #ok({ txid; tx; prevouts = []; fee = 0; status }, 0);
+    };
+    let (spent, fee) = switch (spentOf(chain, b, pos, tx, s, MAX_BODY - least : Nat)) {
+      case (#ok x) x;
+      case (#err f) return #err f;
+      case (#over hex) switch (overLimit(what, least + hex)) {
+        case (?f) return #err f;
+        case null return #err(#internal("a budget passed under the limit"));
+      };
+    };
+    var hex = 0;
+    for (o in spent.values()) hex += 2 * o.script.size();
     #ok(
       {
         txid;
         tx;
         prevouts = spent.map<SpentOutputs.Spent, ?Types.TxOut>(func(o) = ?{ value = o.amount; script = o.script });
-        fee = inSum - outSum : Nat;
+        fee;
         status;
       },
       hex,
@@ -934,7 +974,7 @@ module {
     let last = start + count - 1 : Nat;
     let sp = if (last == 0) null else switch (spendingOf(chain, raw, set, b, last, "Block transactions")) {
       case (#ok s) ?s;
-      case (#err r) return r;
+      case (#err f) return answer(f);
     };
     let txids = chain.blockTxidsOf(b, start, count);
     let status : Types.TxStatus = #confirmed {
@@ -948,10 +988,10 @@ module {
     for (i in txids.keys()) {
       let (tx, n) = switch (parsedTx(chain, raw, b, start + i)) {
         case (#ok x) x;
-        case (#err r) return r;
+        case (#err f) return answer(f);
       };
       least += n;
-      switch (overLimit("Block transactions JSON", least)) { case (?r) return r; case null {} };
+      switch (overLimit("Block transactions JSON", least)) { case (?f) return answer(f); case null {} };
       parsed.add(tx);
     };
     let page = List.empty<Types.Tx>();
@@ -959,7 +999,7 @@ module {
       let pos = start + i;
       let (t, hex) = switch (txRecord(chain, b, pos, txids[i], parsed.at(i), status, if (pos == 0) null else sp, "Block transactions JSON", least)) {
         case (#ok x) x;
-        case (#err r) return r;
+        case (#err f) return answer(f);
       };
       least += hex;
       page.add(t);
@@ -1125,16 +1165,16 @@ module {
       };
       let sp = if (l.position == 0) null else switch (spendingOf(chain, raw, set, b, l.position, "Transaction JSON")) {
         case (#ok s) ?s;
-        case (#err r) return r;
+        case (#err f) return answer(f);
       };
       let (tx, least) = switch (parsedTx(chain, raw, b, l.position)) {
         case (#ok x) x;
-        case (#err r) return r;
+        case (#err f) return answer(f);
       };
-      switch (overLimit("Transaction JSON", least)) { case (?r) return r; case null {} };
+      switch (overLimit("Transaction JSON", least)) { case (?f) return answer(f); case null {} };
       let (t, _) = switch (txRecord(chain, b, l.position, txid, tx, txStatusOf(chain, ?l), sp, "Transaction JSON", least)) {
         case (#ok x) x;
-        case (#err r) return r;
+        case (#err f) return answer(f);
       };
       let body = Json.tx(Address.MAINNET, t);
       if (body.size() > MAX_BODY) return tooLarge("Transaction JSON", body.size());

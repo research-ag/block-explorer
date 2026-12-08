@@ -2591,6 +2591,107 @@ applied after this step's upgrade, so it is complete 100 blocks later.
   - A test hook, `Chain.pushRootBodyForTest`, gives the test chain's root
     a body (its txids), so a real block can be applied on it.
 
+**After Stage 1: the typed query (2026-12-08).** One Candid query
+method, `get`, gives the frontend Stage 1's data without the JSON. Its
+argument is a record of optional fields, one per part, and the reply
+holds the parts asked for, the others null. So a view is one call: one
+round trip, and its parts come from one state, where separate queries
+can be answered by replicas at different heights. The Esplora routes
+stay the public API; `get_view` and the other queries stay as they are.
+- **The parts** (`main.mo`'s `QueryRequest` and `QueryResponse`, read by
+  `Query.mo`):
+
+  | Field | Asks for | Answers |
+  |---|---|---|
+  | `chain : ?()` | the header chain | the tip's `BlockInfo`, the block count, the forks, `txid_status` |
+  | `sync : ?()` | the uploads and the set | `status`, what the uploads wait for (`expected_next`'s answer), the cycle balance, `spent_index_from` (the deletion index's coverage: the lowest height whose transactions have prevouts), `rates_from` (the lowest whose fee fields are served) |
+  | `uploaders : ?Nat` | the top uploaders | `uploader_leaderboard(top)` |
+  | `blocks : ?{ from; count }` | canonical blocks from a height (null: the tip) down | each one's height, hash, time, tx count, size, weight and fees (the total and Core's seven rates, in milli-sat/vB); at most 100 |
+  | `block : ?{ id; txs }` | one block: `#tip`, `#height` or `#hash` | its `BlockInfo`, its siblings, its summary and median time; with `txs`, a page of its transactions from `start`, `max` of them (1 to 1,000; 0 is `#invalid`) |
+  | `txs : ?[Blob]` | transactions by txid | each with where it is and what can be read of it; at most 100 txids, each of 32 bytes (else the part is `#invalid`) |
+  | `script : ?{ script; after; max }` | a script's UTXOs | its unspent count and balance, and a page of its UTXOs newest first (at most 1,000), with the cursor for the next |
+
+  The reply always holds the tip's height, hash and time.
+- **Raw data:** scripts, amounts, scriptSigs and witnesses as bytes,
+  hashes in internal byte order. No hex, addresses, script names or
+  disassembly: the browser derives them.
+- **A transaction** (`Query.Tx`): its canonical block and position, its
+  serial number (F), the fork blocks whose bodies hold it; its body
+  (version, locktime, size, weight, inputs, outputs); each input's
+  prevout and the fee; each output's spent flag. A piece that can't be
+  read says why:
+  - **The body** while the raw buffer holds the block (about the last
+    100 to 300 blocks), and every canonical coinbase; else `body` is the
+    error.
+  - **The prevouts and the fee** as `/tx/:txid`: the window's
+    transactions that the deletion index covers; else `prevouts_missing`.
+    A coinbase has neither.
+  - **The spent flags** as `/tx/:txid/outspends`, while the set can be
+    read and has applied the block; else `spent_missing`. Not the
+    spending transaction: the set doesn't keep it.
+- **A script's UTXOs** as `/scripthash/:hash/utxo` pages them: the set's
+  unspent outputs; no history, no mempool. `height` is the newest block
+  the set applied, `in_progress` the block it is applying. The cursor is
+  the last UTXO of the page before; if it was spent since, the answer is
+  `#invalid` (start over).
+- **Errors** (`Query.Error`): `#not_found`; `#unavailable` (the set is
+  loading, halted or in transition, or hasn't applied the block: ask
+  again); `#too_large` (over what the query had left; the text says
+  whether a query of its own would do); `#invalid` (a malformed
+  argument); `#internal` (what the canister holds contradicts itself, a
+  bug). The texts are the routes'.
+- **The budget.** A query may reply 3 MiB and take 5B instructions; past
+  either it traps, and the caller gets nothing. The transactions and the
+  UTXOs take from one budget: 2.5 MiB of reply (upper bounds on their
+  Candid bytes) and 4B instructions by the call's performance counter.
+  The rest is for the fixed parts and the reply's encoding. A read
+  starts only if its estimate fits what is left: per transaction 0.5M,
+  per byte 400, per input's prevout 400K, per output's spent flag 50K
+  (the bench's numbers, with room for the mainnet set's page reads:
+  Appendix A, "Calibration, the typed query"). A transaction's prevouts
+  take 16 bytes each and their scripts, counted as they are read. The counter is real, so
+  the estimates' errors don't add up: a read traps the query only if it
+  takes about 1B more than its estimate. The parts are read in this
+  order: the fixed ones, the script's UTXOs, the transactions, and the
+  block's page last.
+  - **A page** holds at least its first transaction, with what fits of it
+    (its prevouts or spent flags otherwise left out with `#too_large`).
+    A later transaction comes whole, or the page ends before it, with
+    `next` there: also where its estimate fit (its prevout scripts
+    counted as P2TR's) and the reads didn't.
+  - **A transaction asked for by txid** always comes, with what fits.
+  - **What no query holds:** a body over the reply's 2.5 MiB (a
+    transaction of about 2 MB); prevouts for more than about 9,500
+    inputs; prevout scripts over the reply's bytes. Each is `#too_large`
+    with "over what one query can take".
+- **Costs** (`mops bench`, the work only; Appendix A, "Calibration, the
+  typed query"): a transaction of 1,000 inputs 104M, against 347M for
+  its `/tx/:txid`; a page of 25 transactions of 40 inputs 85M, against
+  275M for `/block/:hash/txs`; a page of 1,000 small transactions 166M;
+  14,000 outputs' spent flags 262M; a script's page of 1,000 UTXOs 11M;
+  100 blocks 10M.
+- **The upgrade:** no stable variable added or changed; `moc
+  --stable-compatible` passes against `deployed/`. The Candid interface
+  gains `get`.
+- **Why not `query`:** it's a Motoko keyword, and moc 2.2.5 exports a
+  method `query_` under that name while the Candid it writes says
+  `query`, so a client following the `.did` finds no such method.
+- **Tests** (`test/Query.test.mo`, 11):
+  - every transaction of a block of 31, spending P2WPKH, P2WSH, P2PKH and
+    P2TR outputs, against the world's coins and the set (fields,
+    prevouts, fee, spent flags), and through `Json.tx` against
+    `/tx/:txid`'s body;
+  - pages of 7 with `next`; a coinbase, an unknown and a malformed txid;
+    the list's limit and a malformed txid in it;
+  - where prevouts stop (a window of 3, an index made after block 3, a
+    halted set); the block in progress, a later transaction of it asked
+    for first; the raw buffer evicted;
+  - the budget: reply bytes, instructions, spent scripts over the bytes
+    (to the byte), and a page's later transaction whose scripts don't
+    fit;
+  - a script's UTXOs in pages, against the route; a spent cursor; a
+    halted set; the block list and its fees.
+
 **Stage 2: the mempool.** Everything that needs a script interpreter:
 - the upload endpoint, batches of about 300 transactions per call or a
   single one, with the spam filter in `inspect`;
@@ -3028,6 +3129,55 @@ read from `/metrics`, nothing else touched):
   2,000 cycles a byte, 182G), about 1,004G remain for 463.4B
   instructions: 2.17. An upper bound: the cost of the memory the load
   grew isn't separated.
+
+### Calibration, the typed query (2026-12-08)
+
+`mops bench query --query` (`bench/query.bench.mo`; moc 2.2.5, wasm-opt
+-O3, PocketIC 15.0.0; each cell a query, the part with its Candid
+encoding, `to_candid`). A synthetic world (`test/support/World`):
+- a transaction of 14,000 outputs to 7,000 scripts, two each (P2WPKH,
+  P2TR and P2PKH in turn);
+- a block X of transactions spending one output of each script;
+- 90 blocks after X, each emptying an address and paying one script 11
+  or 12 times (1,000 UTXOs in all).
+
+No input of X empties its address, so each prevout's script is found by
+searching the deletion index through the 90 blocks after X, the dearest
+path. The work only: the world's stable memory is a few pages, where the
+mainnet set's reads each touch pages of their own.
+
+| Quantity | The typed query | The JSON route |
+|---|---|---|
+| A transaction, 1 input with a 107-byte witness | 0.58M | — |
+| A transaction, 100 such inputs | 10.8M | — |
+| A transaction, 1,000 such inputs | 104M | 347M (`/tx/:txid`) |
+| A page of 25 transactions of 40 inputs without witness | 85M | 275M (`/block/:hash/txs/25`) |
+| A page of 1,000 transactions of 1 input and 2 outputs | 166M | — |
+| A transaction's 14,000 outputs with their spent flags | 262M | 207M for 10,000 (`/tx/:txid/outspends`, "after step 1g") |
+| A script's count, balance and a page of 1,000 UTXOs | 10.6M | 48M for 500 (`/scripthash/:hash/utxo`, "after step 1g") |
+| 100 blocks with their fee fields | 10.3M | 3.1M for 10 (`/blocks`, "after step 1g") |
+
+- **An input** costs 85K (without witness, in the page) to 103K (with
+  its witness): the prevout's lookups (its txid's F, its Removed record,
+  the index's search through 90 blocks, the script), the parsing and the
+  encoding. `/tx/:txid`'s other 240K an input is the JSON: the prevout's
+  address, disassembly and hex. A witness byte costs about 170.
+- **A small transaction in a page,** about 166K: its input's 85K, its
+  two outputs' flags, and about 60K for its own lookups (its txid's F,
+  its record in the raw buffer).
+- **A spent flag,** about 10K a lookup; the rest of the 18.7K an output
+  is parsing (as `/outspends`, 84M at 10,000 outputs) and encoding.
+- **The estimates** (`Query.mo`): `COST_TX` 0.5M, `COST_BYTE` 400,
+  `COST_INPUT` 400K, `COST_OUTPUT` 50K, against a budget of 4B. Each is
+  2.3 to 5 times the work measured, for the mainnet page reads: at about
+  80K a page first read in a message, an input's prevout reads two or
+  three pages at random (the txid map, the address map), while a
+  transaction's outputs are neighbors in the UTXO map and share theirs.
+  So a page of 1,000 small transactions stays under about 0.5B with its
+  page reads, and the estimates cut a transaction's prevouts at about
+  9,500 inputs.
+- **To run it:** add PocketIC for the run (`mops toolchain use pocket-ic
+  15.0.0`) and leave it out of the commit, as for the routes' bench.
 
 ## Appendix B: access paths and page counts
 

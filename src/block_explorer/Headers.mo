@@ -58,9 +58,17 @@ module {
   public func add(trie : Enumeration.Enumeration, hash : Blob, value : Blob) : Nat =
     trie.add(truncateKey(trie, hash), value);
 
-  // Look up by hash. Returns (value, index) or null.
-  public func lookup(trie : Enumeration.Enumeration, hash : Blob) : ?(Blob, Nat) =
+  // Look up by hash. Returns (value, index) or null: null too for a hash
+  // whose bytes past the key aren't zero, as no stored header's are (a
+  // txid or another 32 bytes asked for as a block hash).
+  public func lookup(trie : Enumeration.Enumeration, hash : Blob) : ?(Blob, Nat) {
+    var i = trie.key_size;
+    while (i < hash.size()) {
+      if (hash[i] != (0 : Nat8)) return null;
+      i += 1;
+    };
     trie.lookup(truncateKey(trie, hash));
+  };
 
   // Read the (hash, value) at an index (hash re-expanded to 32 bytes).
   public func get(trie : Enumeration.Enumeration, index : Nat) : ?(Blob, Blob) {

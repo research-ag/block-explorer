@@ -1,0 +1,610 @@
+// The typed query (main.mo's `get`): Stage 1's data as Candid records,
+// for the frontend, beside the Esplora JSON routes (Esplora.mo), which
+// stay the public API. One query call answers everything a view needs:
+// its request names the parts the caller wants, each a field (null: not
+// wanted), and the reply holds those parts only, read from one state in
+// one message. So a view costs one round trip, and its parts can't come
+// from replicas at different heights, as separate queries can.
+//
+// This module builds the parts that read the UTXO set, its undo log and
+// the raw blocks; main.mo adds the header chain's (BlockInfo, forks,
+// status). They read what the routes read, through Esplora's helpers
+// (readySet, spendingOf, spentOf, rawTx, blockOf), and answer with raw
+// bytes, scripts and amounts: no hex, no addresses, no script names, no
+// JSON. The browser derives those. Every hash (txid, block hash) is in
+// internal byte order; reversed, it is the hash as displayed.
+//
+// What a part can't answer, it says, as an `Error` with the reason:
+//   - Prevouts (each input's spent amount and script, and so the fee) for
+//     the transactions of the undo log's window that the deletion index
+//     covers, as `/tx/:txid`; else `prevouts_missing` says why (an older
+//     block, the index not covering it yet, the set not readable or not
+//     there yet). A coinbase spends nothing: no prevouts, no fee.
+//   - A transaction's bytes while the raw buffer holds them (about the
+//     last 100 to 300 blocks), and every canonical coinbase's; else
+//     `body` is the error. A block's page then lists its txids only.
+//   - Whether each output is spent, while the set can be read and holds
+//     what the transaction did; else `spent_missing` says why. Not who
+//     spent it: the set doesn't keep that.
+//   - A script's UTXOs: its unspent outputs as the set holds them, not its
+//     history; no mempool.
+//
+// The budget. A query's reply is at most 3 MiB, and it may take 5B
+// instructions; past either it traps, and the caller gets nothing. So
+// the parts that vary (transactions, UTXOs) take from one Budget: reply
+// bytes (REPLY_BYTES) and instructions (INSTRUCTIONS, by the call's
+// performance counter), and a read is started only when its estimate fits
+// what is left (the COST_ estimates, from bench/query.bench.mo with room
+// for the mainnet set's page reads). What doesn't fit is left out and
+// said: a block's page stops early (`next`), a transaction's prevouts or
+// spent flags are left out with #too_large. Without the JSON and the
+// addresses a transaction costs about a third of what `/tx/:txid` costs
+// (Appendix A of docs/utxo-set-spec.md, "Calibration, the typed query").
+
+import Array "mo:core/Array";
+import List "mo:core/List";
+import Nat "mo:core/Nat";
+import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
+
+import Sha256 "mo:sha2/Sha256";
+
+import BitcoinTx "mo:bitcoin-primitives/Tx";
+
+import BlockEngine "BlockEngine";
+import Chain "Chain";
+import Esplora "Esplora";
+import HeaderValue "HeaderValue";
+import RawBlocks "RawBlocks";
+import UtxoKey "UtxoKey";
+import UtxoSet "UtxoSet";
+
+module {
+
+  // ------------------------------------------------------------------
+  // Candid types.
+  // ------------------------------------------------------------------
+
+  // Why a part, or a piece of one, isn't answered. #not_found: no such
+  // thing, or not kept; #unavailable: not now (the set is loading, halted
+  // or in transition, or hasn't applied the block yet), ask again later;
+  // #too_large: over what this query's reply or instructions had left
+  // (the text says whether a query of its own would do); #invalid: a
+  // malformed argument; #internal: what the canister holds contradicts
+  // itself, a bug.
+  public type Error = {
+    #not_found : Text;
+    #unavailable : Text;
+    #too_large : Text;
+    #invalid : Text;
+    #internal : Text;
+  };
+
+  // A block: the tip, a canonical height, or any stored block's hash.
+  public type BlockId = { #tip; #height : Nat; #hash : Blob };
+
+  public type Outpoint = { txid : Blob; vout : Nat32 };
+
+  // A block's fees (mempool.space's `extras`): the total in satoshis, and
+  // the fee rates of its transactions but the coinbase by Core's
+  // getblockstats rule, in milli-sat/vB: the minimum, the 10th, 25th,
+  // 50th (the median), 75th and 90th percentile by weight, the maximum.
+  public type Fees = { total : Nat; rates : [Nat] };
+
+  // A block as a list shows it. `tx_count` once its txids are indexed;
+  // `size` and `weight` once its raw transactions are stored (canonical
+  // blocks above the raw upload's start height); `fees` for the blocks
+  // the set applied from `rates_from` on (sync).
+  public type BlockSummary = {
+    height : Nat;
+    hash : Blob;
+    time : Nat32;
+    tx_count : ?Nat;
+    size : ?Nat;
+    weight : ?Nat;
+    fees : ?Fees;
+  };
+
+  // Where a transaction is: a block and its position in it.
+  public type TxBlock = { hash : Blob; height : Nat; time : Nat32; position : Nat };
+
+  public type TxOut = { value : Nat64; script : Blob };
+
+  // An input: its outpoint, sequence, scriptSig and witness, and the
+  // output it spent (`prevout`; null for a coinbase, and where
+  // `prevouts_missing` says why).
+  public type Input = {
+    prev_txid : Blob;
+    prev_vout : Nat32;
+    sequence : Nat32;
+    script_sig : Blob;
+    witness : [Blob];
+    prevout : ?TxOut;
+  };
+
+  // An output, and whether it is spent (null where `spent_missing` says
+  // why). An unspendable output is unspent, as Esplora has it.
+  public type Output = { value : Nat64; script : Blob; spent : ?Bool };
+
+  // A transaction's fields, from its bytes. `size` is the full
+  // serialization's; vsize is `weight` / 4, rounded up.
+  public type TxBody = {
+    version : Nat32;
+    locktime : Nat32;
+    size : Nat;
+    weight : Nat;
+    inputs : [Input];
+    outputs : [Output];
+  };
+
+  // A transaction: where it is (`block`, its canonical block, and `index`,
+  // its serial number over the canonical chain's transactions; `forks`,
+  // the fork blocks whose bodies hold it), its body, and its fee (null for
+  // a coinbase, and where `prevouts_missing` says why).
+  public type Tx = {
+    txid : Blob;
+    block : ?TxBlock;
+    index : ?Nat;
+    forks : [TxBlock];
+    body : { #ok : TxBody; #err : Error };
+    fee : ?Nat;
+    prevouts_missing : ?Error;
+    spent_missing : ?Error;
+  };
+
+  // A page of a block's transactions from `start`, in block order: as
+  // many as were asked for and fit the budget, at least one; `next`, where
+  // the next page starts (null: the block's last is in this one).
+  public type TxPage = { start : Nat; txs : [Tx]; next : ?Nat };
+
+  public type Utxo = { txid : Blob; vout : Nat32; value : Nat64; height : Nat };
+
+  // A script's unspent outputs: their count and sum, and a page of them,
+  // newest first, `next` the cursor for the page after (null: the last).
+  // `height`: the newest block the set applied; `in_progress`: the block
+  // it is applying, of which it holds the transactions before its cursor.
+  public type ScriptUtxos = {
+    count : Nat;
+    balance : Nat;
+    utxos : [Utxo];
+    next : ?Outpoint;
+    height : Nat;
+    in_progress : ?Nat;
+  };
+
+  // ------------------------------------------------------------------
+  // Limits and estimates.
+  // ------------------------------------------------------------------
+
+  // Reply bytes the transactions and UTXOs may take, of the 3 MiB: the
+  // rest is for the other parts (the chain's fork list, the status) and
+  // Candid's framing. Counted by upper bounds (`bodyBytes`).
+  public let REPLY_BYTES : Nat = 2_621_440; // 2.5 MiB
+
+  // Instructions: a query may take 5B. No read starts whose estimate would
+  // take the call past this.
+  public let INSTRUCTIONS : Nat64 = 4_000_000_000;
+
+  // The estimates: bench/query.bench.mo's numbers (Appendix A of
+  // docs/utxo-set-spec.md, "Calibration, the typed query"), with room for
+  // the mainnet set's page reads, about 80K a page a message reads first:
+  //   - a transaction's lookups (its txid, its block, its record in the raw
+  //     buffer): measured about 60K in a page, 0.5M alone with the query's
+  //     own (the set's readiness, the block's spending);
+  //   - a byte of it, parsed and encoded: about 170 (a witness's);
+  //   - an input's prevout (its txid's F, its Removed record, a search of
+  //     the deletion index, a script): 85K to 103K on the dearest path,
+  //     and on mainnet two or three pages of its own (the txid map and
+  //     the address map are read at random);
+  //   - an output's spent flag (a lookup in a UTXO map): about 10K, and a
+  //     transaction's outputs are neighbors in the map, so they share
+  //     pages.
+  public let COST_TX : Nat = 500_000;
+  public let COST_BYTE : Nat = 400;
+  public let COST_INPUT : Nat = 400_000;
+  public let COST_OUTPUT : Nat = 50_000;
+
+  // A prevout's bytes in the reply, besides its script.
+  public let PREVOUT_BYTES : Nat = 16;
+
+  // The most transactions a page holds; the most blocks a list holds; the
+  // most UTXOs a page of a script's holds (and the default); the most
+  // txids a query may ask for.
+  public let PAGE_LIMIT : Nat = 1_000;
+  public let BLOCKS_LIMIT : Nat = 100;
+  public let UTXO_LIMIT : Nat = 1_000;
+  public let TXS_LIMIT : Nat = 100;
+
+  // What a query may still spend: reply bytes, and instructions up to
+  // `limit` by `counter` (main.mo: the call's performance counter; tests:
+  // their own).
+  public class Budget(bytes : Nat, limit : Nat64, counter : () -> Nat64) {
+    var left = bytes;
+    public func bytesLeft() : Nat = left;
+    public func instructionsLeft() : Nat {
+      let c = counter();
+      if (c >= limit) 0 else (limit - c).toNat();
+    };
+    public func take(n : Nat) { left := if (n > left) 0 else left - n : Nat };
+    public func fits(n : Nat, instructions : Nat) : Bool = n <= left and instructions <= instructionsLeft();
+  };
+
+  // A reply's bytes for a transaction of `size` bytes, an upper bound: its
+  // bytes, Candid's framing of each input (at least 41 bytes, so a
+  // quarter covers its 4 to 10) and output (at least 9 bytes), and the
+  // record around it.
+  public func bodyBytes(size : Nat) : Nat = size + size / 4 + 256;
+
+  // ------------------------------------------------------------------
+  // The reads of one query.
+  // ------------------------------------------------------------------
+
+  // What the parts of one query read with, and found once: whether the set
+  // can be read, and the spending (Esplora.Spending) of the last block
+  // whose prevouts were read.
+  public class Reads(chain_ : Chain.State, raw_ : RawBlocks.State, set_ : ?BlockEngine.Engine, budget_ : Budget) {
+    public let chain = chain_;
+    public let raw = raw_;
+    public let set = set_;
+    public let budget = budget_;
+
+    var readyCache : ?{ #ok : BlockEngine.Engine; #err : Esplora.Failure } = null;
+    public func ready() : { #ok : BlockEngine.Engine; #err : Esplora.Failure } {
+      switch readyCache {
+        case (?r) r;
+        case null {
+          let r = Esplora.readySet(chain, raw, set);
+          readyCache := ?r;
+          r;
+        };
+      };
+    };
+
+    var spendingCache : ?(Blob, Esplora.Spending) = null;
+    // The spending of canonical block `b`, found with transaction `pos`'s
+    // check (applied); a later transaction is checked by its own. Only a
+    // spending found is kept: a failure may be `pos`'s alone (in the block
+    // in progress, not applied yet at `pos` but before it), and finding one
+    // again is cheap.
+    public func spending(b : Chain.StoredBlock, pos : Nat) : { #ok : Esplora.Spending; #err : Esplora.Failure } {
+      switch spendingCache {
+        case (?(h, sp)) if (h == b.hash) return #ok sp;
+        case null {};
+      };
+      let s = Esplora.spendingOf(chain, raw, set, b, pos, "Prevouts");
+      switch s {
+        case (#ok sp) spendingCache := ?(b.hash, sp);
+        case (#err _) {};
+      };
+      s;
+    };
+  };
+
+  // ------------------------------------------------------------------
+  // Blocks.
+  // ------------------------------------------------------------------
+
+  // The stored block `id` names, if there is one.
+  public func blockAt(chain : Chain.State, id : BlockId) : ?Chain.StoredBlock = switch id {
+    case (#tip) ?chain.tipBlock();
+    case (#height h) chain.canonicalAt(h);
+    case (#hash h) if (h.size() == 32) chain.byHashInternal(h) else null;
+  };
+
+  // Block `b` as a list shows it: what `/block/:hash` shows (Esplora.blockOf).
+  public func summaryOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock) : BlockSummary {
+    let x = Esplora.blockOf(chain, raw, set, b);
+    {
+      height = x.height;
+      hash = x.id;
+      time = x.timestamp;
+      tx_count = x.txCount;
+      size = x.size;
+      weight = x.weight;
+      fees = do ? { let f = x.fees!; { total = f.totalFees; rates = f.feeRange } };
+    };
+  };
+
+  // The canonical blocks from `from` (the tip if null or above it) down,
+  // `count` of them (at most BLOCKS_LIMIT; fewer near genesis), newest
+  // first.
+  public func blocks(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, from : ?Nat, count : Nat) : [BlockSummary] {
+    let tip = chain.tipHeight();
+    let top = switch from { case (?h) Nat.min(h, tip); case null tip };
+    let n = Nat.min(Nat.min(count, BLOCKS_LIMIT), top + 1);
+    let out = List.empty<BlockSummary>();
+    var i = 0;
+    while (i < n) {
+      switch (chain.canonicalAt(top - i : Nat)) {
+        case (?b) out.add(summaryOf(chain, raw, set, b));
+        case null {};
+      };
+      i += 1;
+    };
+    out.toArray();
+  };
+
+  // ------------------------------------------------------------------
+  // Transactions.
+  // ------------------------------------------------------------------
+
+  func txBlockOf(b : Chain.StoredBlock, position : Nat) : TxBlock = {
+    hash = b.hash;
+    height = b.height;
+    time = HeaderValue.timeOf(b.value);
+    position;
+  };
+
+  // Why a read over the budget isn't made: `need` of what has `left`, and
+  // whether a query of its own would do (`alone`).
+  func over(what : Text, need : Nat, unit : Text, left : Nat, alone : Bool) : Error = #too_large(
+    what # " not read: " # need.toText() # " " # unit # ", over the " # left.toText() # " this query had left" # (if alone "; ask for it in a query of its own" else ", and over what one query can take")
+  );
+
+  // Transaction `pos` of canonical block `b`, `txid`, at F `f` (its index),
+  // with what the budget allows. With `must`, it is answered whatever the
+  // budget, with what fits; without it, it is answered only if all of it
+  // fits (a page's later transactions), else null.
+  func detail(r : Reads, b : Chain.StoredBlock, pos : Nat, txid : Blob, f : ?Nat, forks : [TxBlock], must : Bool) : ?Tx {
+    let budget = r.budget;
+    let block = ?txBlockOf(b, pos);
+    func fail(e : Error) : ?Tx = ?{
+      txid;
+      block;
+      index = f;
+      forks;
+      body = #err e;
+      fee = null;
+      prevouts_missing = null;
+      spent_missing = null;
+    };
+
+    // The bytes: their size first, where the raw buffer says it (a
+    // coinbase from the stored coinbases is checked once read).
+    func bodyFits(size : Nat) : ?Error {
+      let bytes_ = bodyBytes(size);
+      let cost = COST_TX + COST_BYTE * size;
+      if (budget.fits(bytes_, cost)) return null;
+      let alone = bytes_ <= REPLY_BYTES and cost <= INSTRUCTIONS.toNat();
+      ?(if (bytes_ > budget.bytesLeft()) over("Transaction", bytes_, "bytes", budget.bytesLeft(), alone) else over("Transaction", cost, "instructions", budget.instructionsLeft(), alone));
+    };
+    switch (r.raw.sizeOf(b.hash, ?pos)) {
+      case (?size) switch (bodyFits(size)) {
+        case (?e) return if must fail(e) else null;
+        case null {};
+      };
+      case null {};
+    };
+    let bytes_ = switch (Esplora.rawTx(r.chain, r.raw, b, pos)) {
+      case (#ok t) t;
+      case (#err why) return fail(#not_found why);
+    };
+    switch (bodyFits(bytes_.size())) {
+      case (?e) return if must fail(e) else null;
+      case null {};
+    };
+    let tx = switch (BitcoinTx.parse(bytes_)) {
+      case (#ok t) t;
+      case (#err e) return fail(#internal("transaction " # pos.toText() # " of block " # b.height.toText() # " not parsed: " # e));
+    };
+    let nIn = tx.inputs.size();
+    let nOut = tx.outputs.size();
+    let prevoutCost = if (pos == 0) 0 else nIn * COST_INPUT;
+    let flagCost = nOut * COST_OUTPUT;
+    // A page's later transaction comes whole or not at all, its prevouts'
+    // scripts counted as P2TR's (34 bytes) here; where the budget runs out
+    // after all (longer scripts, instructions the reads took), it is null
+    // below. Its body's bytes, taken, stay taken: the page is the query's
+    // last part, and it ends there.
+    if (not must and not budget.fits(bodyBytes(tx.size) + (if (pos == 0) 0 else nIn * (PREVOUT_BYTES + 34)), prevoutCost + flagCost)) return null;
+    budget.take(bodyBytes(tx.size));
+
+    // The prevouts and the fee.
+    var prevouts : ?[TxOut] = null;
+    var fee : ?Nat = null;
+    let prevoutsMissing : ?Error = if (pos == 0) null else switch (r.spending(b, pos)) {
+      case (#err e) ?e;
+      case (#ok sp) {
+        // Each prevout's fixed bytes first, then its script's.
+        let fixed = nIn * PREVOUT_BYTES;
+        if (not Esplora.appliedAt(r.raw, sp.en, b.height, pos)) ?Esplora.notAppliedAt(r.raw, b.height) else if (prevoutCost > budget.instructionsLeft()) {
+          if (not must) return null;
+          ?over("Prevouts", nIn, "inputs", budget.instructionsLeft() / COST_INPUT, prevoutCost + COST_TX <= INSTRUCTIONS.toNat());
+        } else if (fixed > budget.bytesLeft()) {
+          if (not must) return null;
+          ?over("Prevouts", fixed, "bytes", budget.bytesLeft(), bodyBytes(tx.size) + fixed <= REPLY_BYTES);
+        } else switch (Esplora.spentOf(r.chain, b, pos, tx, sp, 2 * (budget.bytesLeft() - fixed : Nat))) {
+          case (#ok(spent, x)) {
+            var n = 0;
+            for (o in spent.values()) n += PREVOUT_BYTES + o.script.size();
+            budget.take(n);
+            prevouts := ?spent.map<{ amount : Nat; script : Blob }, TxOut>(func(o) = { value = o.amount.toNat64(); script = o.script });
+            fee := ?x;
+            null;
+          };
+          case (#over _) {
+            if (not must) return null;
+            ?#too_large("Prevouts not read: their scripts are over the bytes this query had left; ask for the transaction in a query of its own");
+          };
+          case (#err e) ?e;
+        };
+      };
+    };
+
+    // Each output's spent flag.
+    var flags : ?[Bool] = null;
+    let spentMissing : ?Error = switch (r.ready()) {
+      case (#err e) ?e;
+      case (#ok en) {
+        if (not Esplora.appliedAt(r.raw, en, b.height, pos)) ?Esplora.notAppliedAt(r.raw, b.height) else if (flagCost > budget.instructionsLeft()) {
+          if (not must) return null;
+          ?over("Spent flags", nOut, "outputs", budget.instructionsLeft() / COST_OUTPUT, flagCost + COST_TX <= INSTRUCTIONS.toNat());
+        } else switch f {
+          case null ?#internal("transaction " # pos.toText() # " of block " # b.height.toText() # " isn't in the txid index");
+          case (?f) {
+            flags := ?tx.outputs.mapEntries<BitcoinTx.Output, Bool>(
+              func(o, v) = switch (Esplora.outspendOf(en, f, v, o.script)) {
+                case (#unspent) false;
+                case (#spent _) true;
+              }
+            );
+            null;
+          };
+        };
+      };
+    };
+
+    let inputs = tx.inputs.mapEntries<BitcoinTx.Input, Input>(
+      func(i, k) = {
+        prev_txid = i.prevTxid;
+        prev_vout = i.prevVout;
+        sequence = i.sequence;
+        script_sig = i.scriptSig;
+        witness = tx.witnesses[k];
+        prevout = do ? { prevouts![k] };
+      }
+    );
+    let outputs = tx.outputs.mapEntries<BitcoinTx.Output, Output>(
+      func(o, v) = { value = o.value; script = o.script; spent = do ? { flags![v] } }
+    );
+    ?{
+      txid;
+      block;
+      index = f;
+      forks;
+      body = #ok {
+        version = tx.version;
+        locktime = tx.locktime;
+        size = tx.size;
+        weight = tx.weight;
+        inputs;
+        outputs;
+      };
+      fee;
+      prevouts_missing = prevoutsMissing;
+      spent_missing = spentMissing;
+    };
+  };
+
+  // The transaction `txid` (internal byte order): where it is, and, in
+  // the best chain's indexed blocks, its detail with what the budget
+  // allows.
+  public func tx(r : Reads, txid : Blob) : Tx {
+    func none(e : Error, forks : [TxBlock]) : Tx = {
+      txid;
+      block = null;
+      index = null;
+      forks;
+      body = #err e;
+      fee = null;
+      prevouts_missing = null;
+      spent_missing = null;
+    };
+    if (txid.size() != 32) return none(#invalid("a txid is 32 bytes, " # txid.size().toText() # " given"), []);
+    let forks = r.chain.txLocations(txid).forks.map<Chain.TxForkLoc, TxBlock>(
+      func(x) = {
+        hash = x.hash;
+        height = x.height;
+        time = switch (r.chain.byHashInternal(x.hash)) { case (?b) HeaderValue.timeOf(b.value); case null 0 };
+        position = x.position;
+      }
+    );
+    let ?l = r.chain.indexedTxLocation(txid) else return none(#not_found("Transaction not in the best chain's indexed blocks" # (if (forks.size() > 0) " (fork blocks hold it; their transactions' bytes aren't kept)" else "")), forks);
+    let ?b = r.chain.canonicalAt(l.height) else return none(#not_found("Transaction not found"), forks);
+    switch (detail(r, b, l.position, txid, ?l.index, forks, true)) {
+      case (?t) t;
+      case null none(#internal("a transaction that must be answered wasn't"), forks);
+    };
+  };
+
+  // The transactions `txids`, each as `tx` answers it, in the order asked;
+  // more than TXS_LIMIT, or one that isn't 32 bytes, is #invalid (so no
+  // answer echoes a txid the budget didn't count).
+  public func txs(r : Reads, txids : [Blob]) : { #ok : [Tx]; #err : Error } {
+    if (txids.size() > TXS_LIMIT) return #err(#invalid("at most " # TXS_LIMIT.toText() # " txids a query, " # txids.size().toText() # " given"));
+    for (k in txids.keys()) if (txids[k].size() != 32) return #err(#invalid("txid " # k.toText() # ": a txid is 32 bytes, " # txids[k].size().toText() # " given"));
+    #ok(txids.map<Blob, Tx>(func(t) = tx(r, t)));
+  };
+
+  // A page of canonical block `b`'s transactions from `start`: `max` of
+  // them (at most PAGE_LIMIT), fewer where the budget ends (`next`), at
+  // least one. Errors as `/block/:hash/txs`: a block whose txids aren't
+  // indexed, a fork block; a start past the last. A `max` of 0 is
+  // #invalid: its page would hold nothing, and its `next` be its start.
+  public func page(r : Reads, b : Chain.StoredBlock, start : Nat, max : Nat) : { #ok : TxPage; #err : Error } {
+    if (max == 0) return #err(#invalid("max is 0: a page holds at least one transaction"));
+    let ?n = r.chain.txCountOf(b) else return #err(#not_found("Block transactions not indexed"));
+    if (not Chain.isOnCanonical(b)) return #err(#not_found("Block transactions are served for the best chain's blocks only"));
+    if (start >= n) return #err(#invalid("start index out of range: the block has " # n.toText() # (if (n == 1) " transaction" else " transactions")));
+    let count = Nat.min(Nat.min(max, PAGE_LIMIT), n - start : Nat);
+    let txids = r.chain.blockTxidsOf(b, start, count);
+    let out = List.empty<Tx>();
+    label items for (i in txids.keys()) {
+      let f = do ? { r.chain.txIndexOf(txids[i])!.0 };
+      switch (detail(r, b, start + i, txids[i], f, [], i == 0)) {
+        case (?t) out.add(t);
+        case null break items;
+      };
+    };
+    let end = start + out.size();
+    #ok { start; txs = out.toArray(); next = if (end < n) ?end else null };
+  };
+
+  // ------------------------------------------------------------------
+  // A script's UTXOs.
+  // ------------------------------------------------------------------
+
+  // `script`'s unspent outputs: their count and sum, and a page of `max`
+  // (at most UTXO_LIMIT), newest first, after the UTXO `after` (the last
+  // of the page before), as `/address/:address/utxo` pages them.
+  public func utxos(r : Reads, sha : Sha256.Digest, script : Blob, after : ?Outpoint, max : Nat) : { #ok : ScriptUtxos; #err : Error } {
+    let en = switch (r.ready()) {
+      case (#ok en) en;
+      case (#err e) return #err e;
+    };
+    let limit = Nat.min(max, UTXO_LIMIT);
+    let rec = en.state.set.addressOf(sha, script);
+    let gone = #invalid("the cursor is not an unspent output of this script (spent since the page before?): start over");
+    let key : ?Blob = switch after {
+      case null null;
+      case (?o) {
+        let ?(f, _) = r.chain.txIndexOf(o.txid) else return #err gone;
+        if (o.vout > UtxoKey.MAX_VOUT7) return #err gone;
+        ?UtxoSet.keyOf(f, o.vout.toNat());
+      };
+    };
+    // One more than the page, to know whether another follows.
+    let listed : [UtxoSet.Listed] = switch (rec, key) {
+      case (null, null) [];
+      case (null, ?_) return #err gone;
+      case (?x, _) switch (en.state.set.listNewest(x, key, limit + 1)) {
+        case (?l) l;
+        case null return #err gone;
+      };
+    };
+    let shown = Nat.min(limit, listed.size());
+    let out = List.empty<Utxo>();
+    var i = 0;
+    while (i < shown) {
+      let u = listed[i];
+      let (txid, height) = switch (r.chain.txidAtIndex(u.f)) {
+        case (?x) x;
+        case null return #err(#internal("no txid at index " # u.f.toText()));
+      };
+      out.add({ txid; vout = u.vout.toNat32(); value = u.amount.toNat64(); height });
+      i += 1;
+    };
+    r.budget.take(64 * shown);
+    let page = out.toArray();
+    let (count, balance) = switch rec { case (?x) (x.count, x.balance); case null (0, 0) };
+    #ok {
+      count;
+      balance;
+      utxos = page;
+      next = if (listed.size() > limit and shown > 0) ?{ txid = page[shown - 1].txid; vout = page[shown - 1].vout } else null;
+      height = switch (r.raw.newest) { case (?(_, h)) h; case null 0 };
+      in_progress = do ? { en.state.block!.height };
+    };
+  };
+
+};
