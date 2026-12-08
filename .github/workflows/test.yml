@@ -118,3 +118,21 @@ jobs:
             node "$f"
             echo "::endgroup::"
           done
+
+  frontend:
+    name: Frontend (bitcoin.js)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      # Hashing, Base58Check, Bech32/Bech32m and script classification
+      # against published test vectors; no dependencies.
+      - name: Test frontend/bitcoin.js
+        run: node test/frontend/bitcoin.test.mjs

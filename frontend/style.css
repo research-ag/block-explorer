@@ -290,3 +290,72 @@ code {
   color: var(--ok, #3fb950);
   border-color: var(--ok, #3fb950);
 }
+
+/* The typed query's views. */
+.ok {
+  color: #3fb950;
+}
+.warn {
+  color: #d29922;
+}
+
+.card h3 {
+  margin: 1.25rem 0 0.25rem;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+button.secondary {
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  font-weight: 500;
+  padding: 0.35rem 0.75rem;
+}
+
+/* Wide tables scroll inside their card; their headers size to the content. */
+.table-wrap {
+  overflow-x: auto;
+}
+.block-table.wide th {
+  width: auto;
+  white-space: nowrap;
+}
+.block-table.wide td {
+  white-space: nowrap;
+}
+.block-table.wide td .hash,
+.block-table.wide td details {
+  white-space: normal;
+}
+.block-table.wide td:has(details),
+.block-table.wide td:has(.hash) {
+  white-space: normal;
+}
+
+/* What the canister doesn't hold, said where it bites. */
+.limits {
+  margin-top: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid #d29922;
+  background: rgba(210, 153, 34, 0.08);
+  color: var(--fg);
+  font-size: 0.9rem;
+}
+.limits:empty {
+  display: none;
+}
+.limits > div + div {
+  margin-top: 0.35rem;
+}
+
+.block-table details > summary {
+  cursor: pointer;
+}
+.block-table details .hash {
+  max-width: 60ch;
+}
+
+#sync-details > summary #sync-summary {
+  margin-left: 0.5rem;
+}

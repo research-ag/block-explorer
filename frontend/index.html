@@ -8,7 +8,7 @@
   </head>
   <body>
     <header>
-      <h1>Bitcoin Block-Header Explorer</h1>
+      <h1>Bitcoin Block Explorer</h1>
       <div class="tip-row">
         <div>
           <span class="label">Tip height</span>
@@ -46,7 +46,7 @@
           <span id="tip-txid-time-age" class="age"></span>
         </div>
         <div class="tip-refresh">
-          <button id="btn-refresh" title="Refresh tip + current view">
+          <button id="btn-refresh" title="Refresh the tip and the current view">
             ↻ Refresh
           </button>
           <span id="refresh-status" class="status"></span>
@@ -57,6 +57,7 @@
     <section class="card">
       <h2>Browse chain</h2>
       <div class="button-row">
+        <button id="btn-home" title="Recent blocks and the tip">home</button>
         <button id="btn-prev">◀ prev</button>
         <button id="btn-next">next ▶</button>
         <button id="btn-tip">jump to tip</button>
@@ -66,25 +67,52 @@
       </div>
       <div class="button-row">
         <input
-          id="hash-input"
+          id="search-input"
           type="text"
-          placeholder="block hash (64 hex chars, big-endian)"
+          placeholder="block height or hash, transaction id, or mainnet address"
         />
-        <button id="btn-find-hash">find by hash</button>
-        <span id="hash-status" class="status"></span>
-      </div>
-      <div class="button-row">
-        <input
-          id="txid-input"
-          type="text"
-          placeholder="transaction id (64 hex chars, big-endian)"
-        />
-        <button id="btn-find-tx">find tx</button>
+        <button id="btn-search">search</button>
         <input id="txindex-input" type="number" min="0" placeholder="tx index" />
         <button id="btn-find-txindex">tx by index</button>
-        <span id="tx-search-status" class="status"></span>
       </div>
+      <div id="search-status" class="status"></div>
+    </section>
 
+    <section class="card" id="recent-card" style="display: none">
+      <h2>Recent blocks</h2>
+      <p class="muted">
+        The canonical chain's newest blocks. Size and weight come from the
+        raw upload, fees from the UTXO set: a "—" says the canister doesn't
+        hold it for that block (see "UTXO set and sync" for what it holds).
+        Fee rates in sat/vB, as Bitcoin Core's <code>getblockstats</code>
+        counts them.
+      </p>
+      <div class="table-wrap">
+        <table class="block-table wide">
+          <thead>
+            <tr>
+              <th>Height</th>
+              <th>Time (UTC)</th>
+              <th>Txs</th>
+              <th>Size</th>
+              <th>Weight</th>
+              <th>Fees (BTC)</th>
+              <th>Median fee rate</th>
+              <th>Fee range</th>
+              <th>Hash</th>
+            </tr>
+          </thead>
+          <tbody id="recent-body"></tbody>
+        </table>
+      </div>
+      <div class="button-row">
+        <button id="recent-older" class="secondary" type="button">older ›</button>
+        <span id="recent-shown" class="muted"></span>
+      </div>
+    </section>
+
+    <section class="card" id="block-card" style="display: none">
+      <h2>Block <span id="block-title" class="muted"></span></h2>
       <table class="block-table">
         <tbody>
           <tr>
@@ -97,11 +125,7 @@
           </tr>
           <tr>
             <th>Prev hash</th>
-            <td
-              id="bi-prev"
-              class="hash linkish"
-              title="Click to view parent block"
-            ></td>
+            <td id="bi-prev" class="hash linkish" title="Click to view parent block"></td>
           </tr>
           <tr>
             <th>Merkle root</th>
@@ -112,8 +136,12 @@
             <td id="bi-time"></td>
           </tr>
           <tr>
-            <th>Time (unix)</th>
-            <td id="bi-time-unix"></td>
+            <th>Median time (UTC)</th>
+            <td id="bi-mediantime"></td>
+          </tr>
+          <tr>
+            <th>Confirmations</th>
+            <td id="bi-confirmations"></td>
           </tr>
           <tr>
             <th>Version</th>
@@ -136,20 +164,48 @@
             <td id="bi-cum-work"></td>
           </tr>
           <tr>
+            <th>Canonical?</th>
+            <td id="bi-canonical"></td>
+          </tr>
+          <tr>
+            <th>Tx count</th>
+            <td id="bi-tx-count"></td>
+          </tr>
+          <tr>
+            <th>Size</th>
+            <td id="bi-size"></td>
+          </tr>
+          <tr>
+            <th>Weight</th>
+            <td id="bi-weight"></td>
+          </tr>
+          <tr>
+            <th>Subsidy</th>
+            <td id="bi-subsidy"></td>
+          </tr>
+          <tr>
+            <th>Fees</th>
+            <td id="bi-fees"></td>
+          </tr>
+          <tr>
+            <th>Reward</th>
+            <td id="bi-reward"></td>
+          </tr>
+          <tr>
+            <th>Median fee rate</th>
+            <td id="bi-median-rate"></td>
+          </tr>
+          <tr>
+            <th>Fee rates</th>
+            <td id="bi-fee-range"></td>
+          </tr>
+          <tr>
             <th>First seen (UTC)</th>
             <td id="bi-first-seen"></td>
           </tr>
           <tr>
             <th>Uploader</th>
             <td><span id="bi-uploader" class="hash"></span><button class="copy-btn" data-copy-target="bi-uploader" title="Copy">⎘</button></td>
-          </tr>
-          <tr>
-            <th>Canonical?</th>
-            <td id="bi-canonical"></td>
-          </tr>
-          <tr>
-            <th>Tx count</th>
-            <td id="bi-tx-count" class="muted"></td>
           </tr>
           <tr>
             <th>Coinbase scriptSig</th>
@@ -165,32 +221,35 @@
           </tr>
         </tbody>
       </table>
-      <div id="browse-status" class="status"></div>
 
       <div id="tx-list-wrap" style="display: none">
-        <h3 style="margin-top: 1rem">
-          Transactions (<span id="tx-list-count">0</span>)
-        </h3>
-        <p class="muted">
-          Transaction ids in block order. Click a row to view that
-          transaction.
-        </p>
-        <table class="block-table">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Transaction id</th>
-            </tr>
-          </thead>
-          <tbody id="tx-list-body"></tbody>
-        </table>
-        <div class="button-row">
-          <button id="tx-list-more" type="button" style="display: none">
-            load more
-          </button>
+        <h3>Transactions</h3>
+        <p id="tx-list-note" class="muted"></p>
+        <div id="tx-list-table" class="table-wrap">
+          <table class="block-table wide">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Transaction id</th>
+                <th>In → out</th>
+                <th>Output total (BTC)</th>
+                <th>Fee (sat)</th>
+                <th>Fee rate (sat/vB)</th>
+                <th>vsize</th>
+              </tr>
+            </thead>
+            <tbody id="tx-list-body"></tbody>
+          </table>
+        </div>
+        <div id="tx-list-pager" class="button-row">
+          <button id="tx-list-first" class="secondary" type="button">« first</button>
+          <button id="tx-list-prev" class="secondary" type="button">‹ prev</button>
+          <button id="tx-list-next" class="secondary" type="button">next ›</button>
           <span id="tx-list-shown" class="muted"></span>
         </div>
+        <div id="tx-list-limits" class="limits"></div>
       </div>
+      <div id="block-status" class="status"></div>
     </section>
 
     <section class="card" id="tx-view-card" style="display: none">
@@ -205,29 +264,157 @@
             </td>
           </tr>
           <tr>
+            <th>Status</th>
+            <td id="tx-view-status-cell"></td>
+          </tr>
+          <tr>
+            <th>Block</th>
+            <td id="tx-view-block"></td>
+          </tr>
+          <tr>
             <th>Canonical index</th>
-            <td id="tx-view-index" class="muted"></td>
+            <td id="tx-view-index"></td>
+          </tr>
+          <tr id="tx-view-forks-row">
+            <th>Fork blocks</th>
+            <td id="tx-view-forks"></td>
           </tr>
         </tbody>
       </table>
-      <h3>Included in</h3>
-      <p class="muted">
-        Every known block — canonical and forks — containing this
-        transaction. Click a block hash to view that block.
-      </p>
-      <table class="block-table">
-        <thead>
-          <tr>
-            <th>Height</th>
-            <th>Canonical?</th>
-            <th>Position</th>
-            <th>Block time (UTC)</th>
-            <th>Block hash</th>
-          </tr>
-        </thead>
-        <tbody id="tx-view-occ"></tbody>
-      </table>
+      <div id="tx-view-body">
+        <table class="block-table">
+          <tbody>
+            <tr>
+              <th>Fee</th>
+              <td id="tx-view-fee"></td>
+            </tr>
+            <tr>
+              <th>Fee rate</th>
+              <td id="tx-view-feerate"></td>
+            </tr>
+            <tr>
+              <th>Input total</th>
+              <td id="tx-view-in-total"></td>
+            </tr>
+            <tr>
+              <th>Output total</th>
+              <td id="tx-view-out-total"></td>
+            </tr>
+            <tr>
+              <th>Size</th>
+              <td id="tx-view-size"></td>
+            </tr>
+            <tr>
+              <th>Virtual size</th>
+              <td id="tx-view-vsize"></td>
+            </tr>
+            <tr>
+              <th>Weight</th>
+              <td id="tx-view-weight"></td>
+            </tr>
+            <tr>
+              <th>Version</th>
+              <td id="tx-view-version"></td>
+            </tr>
+            <tr>
+              <th>Locktime</th>
+              <td id="tx-view-locktime"></td>
+            </tr>
+          </tbody>
+        </table>
+        <div id="tx-view-limits" class="limits"></div>
+        <h3>Inputs (<span id="tx-view-in-count">0</span>)</h3>
+        <div class="table-wrap">
+          <table class="block-table wide">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Previous output</th>
+                <th>Address / type</th>
+                <th>Value (BTC)</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="tx-view-inputs"></tbody>
+          </table>
+        </div>
+        <h3>Outputs (<span id="tx-view-out-count">0</span>)</h3>
+        <div class="table-wrap">
+          <table class="block-table wide">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Address / type</th>
+                <th>Value (BTC)</th>
+                <th>Spent?</th>
+                <th>Script</th>
+              </tr>
+            </thead>
+            <tbody id="tx-view-outputs"></tbody>
+          </table>
+        </div>
+      </div>
       <div id="tx-view-status" class="status"></div>
+    </section>
+
+    <section class="card" id="address-card" style="display: none">
+      <h2>Address</h2>
+      <table class="block-table">
+        <tbody>
+          <tr>
+            <th>Address</th>
+            <td>
+              <span id="addr-text" class="hash"></span
+              ><button class="copy-btn" data-copy-target="addr-text" title="Copy">⎘</button>
+            </td>
+          </tr>
+          <tr>
+            <th>Type</th>
+            <td id="addr-type"></td>
+          </tr>
+          <tr>
+            <th>Script</th>
+            <td id="addr-script" class="hash"></td>
+          </tr>
+          <tr>
+            <th>Unspent outputs</th>
+            <td id="addr-count"></td>
+          </tr>
+          <tr>
+            <th>Balance</th>
+            <td id="addr-balance"></td>
+          </tr>
+          <tr>
+            <th>As of</th>
+            <td id="addr-height"></td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="limits">
+        Unspent outputs only, as the UTXO set holds them: no transaction
+        history (spent outputs, past payments) and no mempool (unconfirmed
+        payments don't show).
+      </p>
+      <div class="table-wrap">
+        <table class="block-table wide">
+          <thead>
+            <tr>
+              <th>Output</th>
+              <th>Value (BTC)</th>
+              <th>Height</th>
+              <th>Confirmations</th>
+            </tr>
+          </thead>
+          <tbody id="addr-utxos"></tbody>
+        </table>
+      </div>
+      <div class="button-row">
+        <button id="addr-newest" class="secondary" type="button">« newest</button>
+        <button id="addr-newer" class="secondary" type="button">‹ newer</button>
+        <button id="addr-older" class="secondary" type="button">older ›</button>
+        <span id="addr-shown" class="muted"></span>
+      </div>
+      <div id="addr-status" class="status"></div>
     </section>
 
     <section class="card" id="siblings-card" style="display: none">
@@ -246,6 +433,16 @@
         </thead>
         <tbody id="siblings-body"></tbody>
       </table>
+    </section>
+
+    <section class="card">
+      <details id="sync-details">
+        <summary>
+          <h2 style="display: inline">UTXO set and sync</h2>
+          <span id="sync-summary" class="muted"></span>
+        </summary>
+        <div id="sync-body"></div>
+      </details>
     </section>
 
     <section class="card">
