@@ -118,9 +118,24 @@ test("addresses: a string longer than any Base58Check address isn't decoded", ()
   // still gets the checksum's answer; one more, the length's, at once.
   assert.match(addressToScript("1".repeat(35)).error, /valid checksum/);
   assert.match(addressToScript("1".repeat(36)).error, /at most 35 characters/);
-  const t = performance.now();
+  // The length's answer, not the decoder's: a million characters aren't
+  // decoded at all.
   assert.match(addressToScript("z".repeat(1_000_000)).error, /at most 35 characters/);
-  assert.ok(performance.now() - t < 100);
+});
+
+test("bech32: a non-ASCII character isn't read as the ASCII one it lowercases to", () => {
+  const upper = "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4";
+  assert.ok(segwitDecode("bc", upper));
+  const kelvin = upper.replace("K", "\u212a"); // KELVIN SIGN; its toLowerCase() is "k"
+  assert.equal(kelvin.toLowerCase(), upper.toLowerCase());
+  assert.equal(segwitDecode("bc", kelvin), null);
+  assert.ok(addressToScript(kelvin).error);
+});
+
+test("OP_RETURN: data that isn't pushes only says why", () => {
+  assert.equal(classifyScript(fromHex("6a76")).detail, "data not decoded: an opcode that isn't a push (0x76)");
+  assert.equal(classifyScript(fromHex("6a02ff")).detail, "data not decoded: a push past the script's end");
+  assert.equal(classifyScript(fromHex("6a0b68656c6c6f20776f726c64")).detail, "hello world");
 });
 
 test("scripts: each type's name and address", () => {

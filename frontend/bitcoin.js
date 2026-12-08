@@ -236,10 +236,13 @@ export function segwitEncode(hrp, version, program) {
 }
 
 // { version, program } of a segwit address of `hrp`, or null: the checks of
-// BIP 173 and BIP 350 (one case, the checksum the version calls for, a
-// program of 2 to 40 bytes, and of 20 or 32 for version 0).
+// BIP 173 and BIP 350 (printable ASCII, one case, the checksum the version
+// calls for, a program of 2 to 40 bytes, and of 20 or 32 for version 0).
+// The ASCII check comes before the case is changed: toLowerCase() maps
+// some other characters to ASCII ones (U+212A KELVIN SIGN to "k").
 export function segwitDecode(hrp, address) {
   if (address.length > 90) return null;
+  if (/[^\x21-\x7e]/.test(address)) return null;
   if (address !== address.toLowerCase() && address !== address.toUpperCase()) return null;
   const s = address.toLowerCase();
   const sep = s.lastIndexOf("1");
@@ -274,9 +277,11 @@ const OP_HASH160 = 0xa9;
 const OP_CHECKSIG = 0xac;
 const OP_CHECKMULTISIG = 0xae;
 
-// The pushes of a script, or null if a push runs past its end or an opcode
-// isn't a push. Each is the pushed bytes, or a small number for OP_0 and
-// OP_1 to OP_16 (and -1 for OP_1NEGATE).
+// The pushes of a script, or a text saying why it isn't pushes only (a
+// push runs past its end, or an opcode isn't a push). Each push is the
+// pushed bytes, or a small number for OP_0 and OP_1 to OP_16 (and -1 for
+// OP_1NEGATE).
+const PAST_END = "a push past the script's end";
 function pushes(script, from) {
   const out = [];
   let i = from;
@@ -288,15 +293,15 @@ function pushes(script, from) {
       continue;
     } else if (op <= 0x4b) n = op;
     else if (op === 0x4c) {
-      if (i + 1 > script.length) return null;
+      if (i + 1 > script.length) return PAST_END;
       n = script[i];
       i += 1;
     } else if (op === 0x4d) {
-      if (i + 2 > script.length) return null;
+      if (i + 2 > script.length) return PAST_END;
       n = script[i] | (script[i + 1] << 8);
       i += 2;
     } else if (op === 0x4e) {
-      if (i + 4 > script.length) return null;
+      if (i + 4 > script.length) return PAST_END;
       n = (script[i] | (script[i + 1] << 8) | (script[i + 2] << 16) | (script[i + 3] << 24)) >>> 0;
       i += 4;
     } else if (op === 0x4f) {
@@ -305,8 +310,8 @@ function pushes(script, from) {
     } else if (op >= OP_1 && op <= OP_16) {
       out.push(op - 0x50);
       continue;
-    } else return null;
-    if (i + n > script.length) return null;
+    } else return `an opcode that isn't a push (0x${op.toString(16).padStart(2, "0")})`;
+    if (i + n > script.length) return PAST_END;
     out.push(script.subarray(i, i + n));
     i += n;
   }
@@ -360,12 +365,12 @@ export function classifyScript(bytes) {
   }
   if (s[0] === OP_RETURN) {
     const data = pushes(s, 1);
-    return make("op_return", null, data ? opReturnText(data) : "data past the script's end");
+    return make("op_return", null, Array.isArray(data) ? opReturnText(data) : `data not decoded: ${data}`);
   }
   // Bare multisig: OP_m <keys> OP_n OP_CHECKMULTISIG.
   if (n >= 37 && s[n - 1] === OP_CHECKMULTISIG) {
     const p = pushes(s.subarray(0, n - 1), 0);
-    if (p && p.length >= 3) {
+    if (Array.isArray(p) && p.length >= 3) {
       const m = p[0];
       const k = p[p.length - 1];
       const keys = p.slice(1, -1);

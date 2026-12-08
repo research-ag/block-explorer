@@ -586,7 +586,7 @@ document.addEventListener("click", (e) => {
 // ---------------------------------------------------------------------------
 
 function go(hash) {
-  if (location.hash === hash || (hash === "" && (location.hash === "" || location.hash === "#"))) loadFromUrl();
+  if (location.hash === hash || (hash === "" && (location.hash === "" || location.hash === "#"))) loadFromUrl().catch(queryFailed);
   else location.hash = hash;
 }
 
@@ -625,11 +625,29 @@ function show(kind) {
 // is one whose URL changed while it was on its way (a link or Back whose
 // hashchange hasn't run yet: the load that starts is the newer one).
 // `startNav()` numbers a load and returns whether it is still current.
+// `stillShown()` does the same for what a view asks after its URL is set
+// (a fork block's page), without starting a load.
 let navSeq = 0;
-function startNav() {
-  const seq = ++navSeq;
+function stillShown() {
+  const seq = navSeq;
   const at = location.hash;
   return () => seq === navSeq && location.hash === at;
+}
+function startNav() {
+  ++navSeq;
+  return stillShown();
+}
+
+// A view's query: its reply, or null once a newer load took over. A
+// failure then is dropped too, so it isn't shown on the newer view.
+async function askView(current, parts) {
+  try {
+    const r = await ask(parts);
+    return current() ? r : null;
+  } catch (e) {
+    if (!current()) return null;
+    throw e;
+  }
 }
 
 // The parts each view asks for besides its own: the tip and the header
@@ -887,7 +905,7 @@ function renderSync(s, tip, txidHeight) {
       el("h3", {}, "The undo log"),
       kvTable([
         ["Window", `${plural(set.log.window, "block")} (${fmtBytes(set.log.window_bytes)}), the block in progress included`],
-        ["Floor", heightLink(set.log.floor), el("span", { class: "muted" }, " (a reorg back to this height or below halts the set)")],
+        ["Floor", heightLink(set.log.floor), el("span", { class: "muted" }, " (the set can undo down to this block: a reorg that replaces it halts the set)")],
         ["Blocks undone", fmtNat(set.log.blocks_undone)],
         ["Blocks dropped", fmtNat(set.log.blocks_dropped)],
         ["Pending frees", fmtNat(set.log.pending_frees)],
@@ -961,12 +979,12 @@ let recentList = 0; // which list is shown: an Older reply for one replaced sinc
 async function loadHome() {
   const current = startNav();
   setStatus($("search-status"), "Loading…");
-  const r = await ask({
+  const r = await askView(current, {
     ...VIEW,
     blocks: { count: RECENT_BLOCKS },
     block: { id: { tip: null }, txs: { start: 0, max: TX_PAGE } },
   });
-  if (!current()) return null;
+  if (!r) return null;
   renderCommon(r);
   recentList++;
   $("recent-body").replaceChildren();
@@ -1042,8 +1060,8 @@ let currentHash = null; // internal byte order
 async function loadBlock(id, txStart = 0, push = false) {
   const current = startNav();
   setStatus($("search-status"), "Loading…");
-  const r = await ask({ ...VIEW, block: { id, txs: { start: txStart, max: TX_PAGE } } });
-  if (!current()) return null;
+  const r = await askView(current, { ...VIEW, block: { id, txs: { start: txStart, max: TX_PAGE } } });
+  if (!r) return null;
   renderCommon(r);
   const [k, d] = variant(opt(r.block));
   if (k === "err") {
@@ -1054,6 +1072,7 @@ async function loadBlock(id, txStart = 0, push = false) {
   show("block");
   setUrl(d.info.is_canonical ? `#h=${d.info.height}` : `#hash=${d.info.hash_be_hex}`, push);
   setStatus($("search-status"), "");
+  loadForkPage();
   return true;
 }
 
@@ -1241,6 +1260,7 @@ function showPager(blockHex, start, n, next, txCount) {
 }
 
 function renderTxPage(d, txCount, txStart) {
+  forkPage = null;
   const wrap = $("tx-list-wrap");
   const body = $("tx-list-body");
   const limits = $("tx-list-limits");
@@ -1257,7 +1277,7 @@ function renderTxPage(d, txCount, txStart) {
     $("tx-list-table").style.display = "none";
     $("tx-list-pager").style.display = "none";
     $("tx-list-note").textContent = `Transactions ${errorText(page)}`;
-    if (!d.info.is_canonical && txCount !== null) loadForkTxids(d.info.hash_be_hex, txStart, txCount).catch(queryFailed);
+    if (!d.info.is_canonical && txCount !== null) forkPage = { hashHex: d.info.hash_be_hex, start: txStart, txCount };
     return;
   }
   const start = Number(page.start);
@@ -1309,10 +1329,27 @@ function renderTxPage(d, txCount, txStart) {
 // A fork block's page. The typed query reads the best chain's blocks
 // only; a fork block's txids come from `block_txids`, out of the fork
 // body the canister stored, without their bytes, fees or spent flags.
-async function loadForkTxids(hashHex, start, txCount) {
-  const seq = navSeq;
-  const txids = await actor.block_txids(hashHex, BigInt(start), BigInt(TX_PAGE));
-  if (seq !== navSeq || txids.length === 0) return;
+// renderTxPage notes the page (`forkPage`); the view asks for it once its
+// URL is set, and its reply or failure counts only while that view is
+// still shown.
+let forkPage = null;
+
+function loadForkPage() {
+  if (forkPage === null) return;
+  const p = forkPage;
+  forkPage = null;
+  loadForkTxids(p, stillShown());
+}
+
+async function loadForkTxids({ hashHex, start, txCount }, shown) {
+  let txids;
+  try {
+    txids = await actor.block_txids(hashHex, BigInt(start), BigInt(TX_PAGE));
+  } catch (e) {
+    if (shown()) queryFailed(e);
+    return;
+  }
+  if (!shown() || txids.length === 0) return;
   const n = txids.length;
   $("tx-list-note").textContent =
     "A fork block: the canister reads transactions in the best chain only, so these are the txids of the block's stored body, " +
@@ -1359,8 +1396,8 @@ async function loadTx(txidHex) {
   }
   const current = startNav();
   setStatus($("search-status"), "Loading…");
-  const r = await ask({ ...VIEW, txs: [id] });
-  if (!current()) return null;
+  const r = await askView(current, { ...VIEW, txs: [id] });
+  if (!r) return null;
   renderCommon(r);
   const [k, v] = variant(opt(r.txs));
   if (k === "err") {
@@ -1556,8 +1593,8 @@ async function loadAddress(text, page = 0, after = null) {
   }
   const current = startNav();
   setStatus($("search-status"), "Loading…");
-  const r = await ask({ ...VIEW, script: { script: a.script, after, max: ADDR_PAGE } });
-  if (!current()) return null;
+  const r = await askView(current, { ...VIEW, script: { script: a.script, after, max: ADDR_PAGE } });
+  if (!r) return null;
   renderCommon(r);
   addrText = text.trim();
   addrScript = a.script;
@@ -1595,7 +1632,6 @@ async function loadAddress(text, page = 0, after = null) {
       : "",
   );
   addrNext = opt(v.next);
-  const first = page * ADDR_PAGE;
   $("addr-utxos").replaceChildren(
     ...v.utxos.map((u) =>
       el(
@@ -1608,8 +1644,13 @@ async function loadAddress(text, page = 0, after = null) {
       ),
     ),
   );
+  // A cursor names an output, not its rank now: outputs spent since the
+  // first page shift the ranks, so a later page says its count and the
+  // current total, not "outputs 26–50".
   $("addr-shown").textContent = v.utxos.length
-    ? `${range("output", first + 1, first + v.utxos.length)} of ${fmtNat(v.count)}, newest first`
+    ? page === 0
+      ? `${range("output", 1, v.utxos.length)} of ${fmtNat(v.count)}, newest first`
+      : `page ${fmtNat(page + 1)}: ${plural(v.utxos.length, "output")} older than the page before, of ${fmtNat(v.count)} unspent now`
     : v.count === 0n
       ? "no unspent outputs: an address that spent everything it received shows nothing here"
       : "";
@@ -1642,8 +1683,8 @@ async function search(text) {
     const id = hexToHash(hex);
     const current = startNav();
     setStatus($("search-status"), "Looking up…");
-    const r = await ask({ ...VIEW, block: { id: { hash: id }, txs: { start: 0, max: TX_PAGE } }, txs: [id] });
-    if (!current()) return;
+    const r = await askView(current, { ...VIEW, block: { id: { hash: id }, txs: { start: 0, max: TX_PAGE } }, txs: [id] });
+    if (!r) return;
     renderCommon(r);
     const [bk, b] = variant(opt(r.block));
     if (bk === "ok") {
@@ -1651,6 +1692,7 @@ async function search(text) {
       show("block");
       history.pushState(null, "", b.info.is_canonical ? `#h=${b.info.height}` : `#hash=${hex}`);
       setStatus($("search-status"), "");
+      loadForkPage();
       return;
     }
     const [tk, ts] = variant(opt(r.txs));
@@ -1688,16 +1730,18 @@ $("btn-find-txindex").addEventListener("click", async () => {
     setStatus($("search-status"), "Enter a transaction index (a number).", "error");
     return;
   }
+  const current = startNav();
   setStatus($("search-status"), "Looking up…");
   try {
     const o = await actor.txid_at_index(idx);
+    if (!current()) return;
     if (o.length === 0) {
       setStatus($("search-status"), "No transaction at that index.", "error");
       return;
     }
     go(`#tx=${o[0]}`);
   } catch (e) {
-    queryFailed(e);
+    if (current()) queryFailed(e);
   }
 });
 $("txindex-input").addEventListener("keydown", (e) => {
@@ -1821,6 +1865,10 @@ const UPLOADER_PAGE_SIZE = 25n;
 
 // principal text -> { offset: BigInt, expanded: bool }
 const uploaderPanelState = new Map();
+// principal text -> its panel row. A refresh of the leaderboard (each view
+// asks for it) puts the same row back, so an open panel keeps its page
+// and asks for nothing.
+const uploaderPanels = new Map();
 
 function renderLeaderboard(entries) {
   const tbody = $("leaderboard-body");
@@ -1835,10 +1883,13 @@ function renderLeaderboard(entries) {
     const principalText = e.uploader.toText();
     const isAnon = principalText === ANONYMOUS_PRINCIPAL;
 
-    // Hidden expansion row beneath this leaderboard row.
-    const panelTd = el("td", { colspan: 3, class: "uploader-panel" });
-    const panelTr = el("tr", { class: "uploader-panel-row" }, panelTd);
-    panelTr.style.display = "none";
+    // The expansion row beneath this leaderboard row, hidden until opened.
+    let panelTr = uploaderPanels.get(principalText);
+    if (!panelTr) {
+      panelTr = el("tr", { class: "uploader-panel-row" }, el("td", { colspan: 3, class: "uploader-panel" }));
+      panelTr.style.display = "none";
+      uploaderPanels.set(principalText, panelTr);
+    }
 
     const tdPrincipal = el("td", { class: "hash" });
     if (isAnon) {
@@ -1849,11 +1900,6 @@ function renderLeaderboard(entries) {
     }
     tdPrincipal.append(makeCopyBtn(principalText, "Copy principal"));
     tbody.append(el("tr", {}, el("td", {}, String(i + 1)), tdPrincipal, el("td", {}, fmtNat(e.count))), panelTr);
-
-    // Restore prior expansion state across leaderboard refreshes.
-    if (!isAnon && uploaderPanelState.get(principalText)?.expanded) {
-      openUploaderPanel(principalText, panelTr);
-    }
   });
 }
 
