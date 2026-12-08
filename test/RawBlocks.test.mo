@@ -299,7 +299,7 @@ func checkRecord(raw : RawBlocks.State, height : Nat, b : Blk, outputsBefore : N
   r;
 };
 
-func http(c : Chain.State, raw : RawBlocks.State, url : Text) : Esplora.Response = Esplora.handle(c, raw, func() = "", { method = "GET"; url; headers = []; body = "" });
+func http(c : Chain.State, raw : RawBlocks.State, url : Text) : Esplora.Response = Esplora.handle(c, raw, null, SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
 
 func httpText(c : Chain.State, raw : RawBlocks.State, url : Text) : Text {
   let r = http(c, raw, url);
