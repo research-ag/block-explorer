@@ -2465,7 +2465,7 @@ applied after this step's upgrade, so it is complete 100 blocks later.
   deployed canister and made for the log at the upgrade; `moc
   --stable-compatible` passes against `deployed/`. The Candid interface
   is unchanged.
-- **Packages** (pinned by commit, unmerged): research-ag/esplora#5,
+- **Packages** (merged, pinned to their mains' commits): research-ag/esplora#5,
   `Json.tx` with each input's prevout and inner scripts (electrs's
   `get_innerscripts`), and `Json.txs`; research-ag/bitcoin-primitives#4,
   `Script.lastPush` (a P2SH spend's redeem script) and Base58 on limbs

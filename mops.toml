@@ -38,21 +38,18 @@ stable-trie = "https://github.com/research-ag/stable-trie#claude/map-leaf-index-
 buddy-alloc = "https://github.com/research-ag/buddy-alloc#initial-package-16@980917e5d3fa2f9c8bf36b40b4c8562a91b32713"
 enumeration = "0.3.1"
 # Bitcoin codecs and header rules (headers, transactions, scripts, addresses,
-# merkleblocks). Not on mops yet: pinned to a commit. Step 1g's
-# Script.lastPush (a P2SH spend's redeem script, which esplora's
-# InnerScripts takes) and a Base58 6x faster (an address per P2PKH and
-# P2SH prevout) are research-ag/bitcoin-primitives#4, not merged yet:
-# its branch, on main 7d6ed82. mops does not install a GitHub dependency's
-# own dependencies; its core and sha2 are the ones above.
-bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#script-last-push@aec71fc493a5969be88a26afc9e1850aa2890651"
+# merkleblocks). Not on mops yet: pinned to a commit of its main branch
+# (7ba0e46: research-ag/bitcoin-primitives#4, step 1g's Script.lastPush and
+# Base58 on limbs). mops does not install a GitHub dependency's own
+# dependencies; its core and sha2 are the ones above.
+bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@7ba0e46bd0c8bbabdbadef468530f114be3650e4"
 # Esplora's HTTP API formats (records, JSON writers, error answers, path
 # parsing, scriptpubkey_type names, transaction JSON with each input's
 # prevout and inner scripts, address stats, UTXO lists, outspends, block
-# fee fields). Not on mops yet: pinned to a commit. Step 1g's formats
-# (Json.tx with prevouts, Json.txs, InnerScripts) are research-ag/esplora#5,
-# not merged yet: its branch, on main 89a9f45 (#4, step 1f's formats). Its
-# core, sha2 and bitcoin-primitives are the ones above.
-esplora = "https://github.com/research-ag/esplora#stage1g-tx-json@df53dce7e1d6e0279c4b0221370e445265d8bcf1"
+# fee fields). Not on mops yet: pinned to a commit of its main (d1d6b5c:
+# research-ag/esplora#5, step 1g's formats, on #4, step 1f's). Its core,
+# sha2 and bitcoin-primitives are the ones above.
+esplora = "https://github.com/research-ag/esplora#main@d1d6b5cd4e0a8b7c9db836154978d8bcc79978c7"
 heaviest-chain = "./packages/heaviest-chain"
 
 [dev-dependencies]
