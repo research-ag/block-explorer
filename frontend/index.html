@@ -49,7 +49,7 @@
       <div class="card-head">
         <h2>Latest blocks</h2>
         <span class="spacer"></span>
-        <span class="muted" title="Size and weight come from the raw upload, fees from the UTXO set: a — says the canister doesn't hold it for that block. Fee rates in sat/vB, as Bitcoin Core's getblockstats counts them.">ⓘ</span>
+        <span class="muted" title="Size, stripped size and weight come from the raw upload, fees from the UTXO set: a — says the canister doesn't hold it for that block. Fee rates in sat/vB, as Bitcoin Core's getblockstats counts them.">ⓘ</span>
       </div>
       <div class="table-wrap">
         <table class="block-table wide">
@@ -59,6 +59,7 @@
               <th>Age</th>
               <th>Txs</th>
               <th>Size</th>
+              <th title="The block without its witnesses (Core's strippedsize): (weight − size) / 3">Stripped</th>
               <th>Fees (BTC)</th>
               <th title="Hover a rate for the block's range">Median fee rate</th>
               <th>Hash</th>

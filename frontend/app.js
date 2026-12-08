@@ -1079,6 +1079,8 @@ function appendRecent(blocks) {
     const txCount = opt(b.tx_count);
     const size = opt(b.size);
     const weight = opt(b.weight);
+    // Core's strippedsize: weight = 3 × stripped + size.
+    const stripped = size !== null && weight !== null ? (weight - size) / 3n : null;
     body.append(
       el(
         "tr",
@@ -1091,6 +1093,7 @@ function appendRecent(blocks) {
           { title: size !== null ? `${fmtBytes(size)}${weight !== null ? `, ${fmtNat(weight)} WU` : ""}` : null },
           size !== null ? fmtBytesShort(size) : "—",
         ),
+        el("td", { title: stripped !== null ? `${fmtBytes(stripped)} without witnesses` : null }, stripped !== null ? fmtBytesShort(stripped) : "—"),
         el("td", {}, fees ? fmtBtc(fees.total) : "—"),
         el(
           "td",
