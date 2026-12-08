@@ -4,10 +4,24 @@ type Big__597455761 =
 type BlobEnum__494823798 = BlobEnumeration__57647759;
 type BlobEnumeration__57647759 =
   {var array : [var Blob]; var size_ : Nat; var tree : Tree__772734212};
+type Block__313063440 =
+  {
+    var applied : Nat;
+    var coinbaseOut : Nat;
+    var cursor : ?Cursor__676792028;
+    var fees : Nat;
+    firstTx : Nat;
+    hash : Blob;
+    height : Nat;
+    rates : List__971900258<Nat32>;
+    txCount : Nat
+  };
 type BodyChunks__525190424 =
   {coinbase : Blob; firstTxIndex : Nat; hash : Blob; height : Nat};
 type BufEntry__315061345 =
   {var complete : Nat; offsets : [var Nat32]; start : Nat64};
+type Cursor__676792028 =
+  {inSum : Nat; input : Nat; outSum : Nat; output : Nat};
 type Data__788600287<K, V> =
   {var count : Nat__402453670; kvs : [var ?(K, V)]};
 type Enumeration__1026939120 = StableTrie__784178577;
@@ -50,6 +64,7 @@ type List__150337535<T> =
     var elementIndex : Nat__402453670
   };
 type List__971900258<T> = List__150337535<T>;
+type Map__390128411 = StableTrie__784178577;
 type Map__708614415<K, V> = Map__971250969<K, V>;
 type Map__89396485<K, V> =
   {var root : Node__431649168<K, V>; var size : Nat__402453670};
@@ -58,6 +73,7 @@ type Nat__402453670 = Nat__920180692;
 type Nat__920180692 = Nat;
 type Node__431649168<K, V> =
   {#internal : Internal__490304972<K, V>; #leaf : Leaf__980843946<K, V>};
+type Pin__899640091 = {count : Nat; hash : Blob; height : Nat; root : Blob};
 type Progress__583268544 =
   {
     var big : ?Big__597455761;
@@ -75,6 +91,7 @@ type Progress__583268544 =
     txCount : Nat;
     w : Blob
   };
+type Ptr__340853396 = Nat32;
 type Region__387902757 = Region;
 type Region__649326705 = Region__387902757;
 type Reject__205435406 =
@@ -133,8 +150,40 @@ type StableTrie__101096711 =
     zero_leaf : Blob
   };
 type StableTrie__784178577 = StableTrie__101096711;
+type State__517055984 =
+  {
+    var block : ?Block__313063440;
+    var blocks : Nat;
+    var halted : ?Text;
+    var inputs : Nat;
+    var lag : Nat;
+    var lastKey : ?(Nat, Nat);
+    var loaded : Nat;
+    var loadedCoins : Nat;
+    var outputs : Nat;
+    pin : Pin__899640091;
+    set : State__850245689
+  };
 type State__524092873 = {#done; #failed : Reject__205435406; #idle; #running};
 type State__615330200 = [var Nat32];
+type State__83723398 =
+  {
+    freeBlocks : [var Nat];
+    heads : [var Ptr__340853396];
+    liveBlocks : [var Nat];
+    var liveRunPages : Nat;
+    region : Region__649326705
+  };
+type State__850245689 =
+  {
+    addr20 : Map__390128411;
+    addrOther : Map__390128411;
+    alloc : State__83723398;
+    keyBytes : Nat;
+    large : Map__390128411;
+    utxos : Map__390128411;
+    utxosHigh : Map__390128411
+  };
 type Store__98599885 = Region__649326705;
 type Tree__733901686 =
   {
@@ -186,6 +235,7 @@ actor {
       uploaders : Uploaders__952700464;
       var workMemo : WorkMemo__1019139925
     };
+  stable var engine : ?State__517055984;
   stable raw :
     {
       entries : Map__708614415<Blob, BufEntry__315061345>;
