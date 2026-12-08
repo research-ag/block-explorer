@@ -44,11 +44,11 @@ enumeration = "0.3.1"
 bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@15869931b26146eab6c8464331e791b6921c218e"
 # Esplora's HTTP API formats (records, JSON writers, error answers, path
 # parsing, scriptpubkey_type names, transaction JSON, address stats, UTXO
-# lists, outspends, block fee fields). Not on mops yet: pinned to the
-# commit of research-ag/esplora#4 (ee6a56a, step 1f's formats, on main's
-# a62c7eb: #2, Json.tx, and #3, core 2.7.2). Its core, sha2 and
+# lists, outspends, block fee fields). Not on mops yet: pinned to a
+# commit of its main (89a9f45: research-ag/esplora#4, step 1f's formats,
+# on #2, Json.tx, and #3, core 2.7.2). Its core, sha2 and
 # bitcoin-primitives are the ones above.
-esplora = "https://github.com/research-ag/esplora#address-utxo-outspend-json@ee6a56af1152d4d10b2e9e8cc9eacfce984dc8c7"
+esplora = "https://github.com/research-ag/esplora#main@89a9f45b4d6eee6ef5f21baca2b64b20f3030d0c"
 heaviest-chain = "./packages/heaviest-chain"
 
 [dev-dependencies]
