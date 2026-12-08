@@ -9,8 +9,10 @@ allocator, which [buddy-alloc-spec.md](buddy-alloc-spec.md) specifies.
 Status: design decided 2026-12-05. Stage 1 was reviewed twice, on
 2026-12-05 and 2026-12-06, and both reviews are folded in. It is built
 in seven steps, 1a to 1g (see "Stage 1 in steps"). Step 1a was done on
-2026-12-06; its packages stay on their branches. Measurements are in
-Appendix A, and the model of access paths and page counts in Appendix B.
+2026-12-06; its packages stay on their branches. Stage 2, the mempool,
+is split into seven steps, 2a to 2g (see "Stage 2 in steps"), none
+started. Measurements are in Appendix A, and the model of access paths
+and page counts in Appendix B.
 
 ## Overview
 
@@ -2708,6 +2710,208 @@ stay the public API; `get_view` and the other queries stay as they are.
 - conflict groups, ranking, fee advice and the mempool sync;
 - the per-transaction record;
 - `POST /api/tx` through the HTTP upgrade (open).
+
+**Stage 2 in steps (2026-12-08).** Like Stage 1, Stage 2 is built and
+deployed in seven steps. Each step either deploys nothing or ends in
+something that can be checked on mainnet on its own. The typed query and
+the frontend follow each step.
+
+| Step | What's built | What it delivers |
+|---|---|---|
+| 2a Groundwork | The script interpreter that collects signature checks, the three signature-hash algorithms, ECDSA and Schnorr in Motoko, the Rust verifier, calibration | Nothing deployed; Bitcoin Core's test vectors and every input of staged mainnet blocks pass |
+| 2b Script checks, stateless | The verifier deployed; a query that returns a recent transaction's checks | Every input of the last 100 blocks verified on mainnet through queries |
+| 2c The mempool, first-seen | The upload, `inspect`'s filter, admission in the verifier's callback, a store that rejects conflicts, the sync, the mempool uploader | Unconfirmed transactions in `/tx/:txid`, the mempool's txid lists, outspends that name a mempool spender |
+| 2d Conflicts kept | Spent-by sets, conflict groups and their statuses, fee bump or double-spend, the per-group cap | Replacement history and pending double-spends |
+| 2e The mempool view | Package fee rates, the counting rule, eviction under the global cap, the mempool's address index | Fee advice, "how many are in front", `/mempool`, `/fee-estimates`, address `mempool_stats` |
+| 2f The per-transaction record | The Region, written by the raw upload; re-entry after a reorg from the raw buffer | Time pending and history for confirmed transactions |
+| 2g `POST /api/tx` | The HTTP upgrade; single uploads sharing a verifier call | Submitting a transaction over HTTP, into the explorer's mempool only |
+
+**Why this order:**
+- **The interpreter meets real transactions before anything depends on
+  it** (2b), as the upload path did in 1b. Every mined transaction has
+  to pass, the queries cost nothing, and nothing is stored that can go
+  wrong for good. The per-input cost, still an estimate under "Cost", is
+  measured there.
+- **The mempool's state can be thrown away until 2f.** An upgrade can
+  drop it. The uploader, restarted after the upgrade, sends the node's
+  whole mempool again (see 2c). What's lost:
+  - first-seen times;
+  - from 2d on, the replaced versions of each conflict, which the node
+    doesn't keep.
+
+  Before 2f none of that goes into a permanent record, so 2c to 2e accept
+  the loss at their upgrades. Each of them can change the store's format
+  without a migration, unlike the set's.
+- **The one permanent piece comes late** (2f). The per-transaction
+  record is kept forever, so it waits until 2d has settled the history it
+  holds. From 2f on, a dropped mempool loses first-seen times that would
+  have gone into it.
+- **Each open question sits in one step:** the per-group cap N and
+  valid spam in 2d, the global cap's value in 2e, `POST /api/tx` in 2g.
+- **2g needs only 2c,** so it can move earlier.
+
+**2a. Groundwork.** No canister change.
+- **The check format first:** a single check is a public key, a
+  signature hash and a signature. Legacy `CHECKMULTISIG` goes as one
+  unit: the keys, the signatures and each signature's hash (see "The
+  update verifies every signature"). The two parts below share only this
+  format, so they can be built in parallel.
+- **The interpreter and the signature hashes,** in a package, as Stage
+  1's codecs are:
+  - the legacy, segwit v0 (BIP143) and taproot (BIP341, with BIP342 for
+    tapscript) signature hashes, each transaction's shared hashes
+    computed once;
+  - the interpreter runs every input's scripts and records each check
+    instead of verifying it, taking an empty signature as a failed check
+    (see "Collecting the checks");
+  - ECDSA and Schnorr verification in Motoko, for `inspect`'s sample;
+  - **which of Core's standardness rules it applies** beyond NULLFAIL is
+    open.
+- **The Rust verifier:** C libsecp256k1 as measured in
+  `experiments/ecdsa-rust`, with BIP340 Schnorr added; up to about 1,000
+  checks a call; multisig matched in order.
+- **Tests:**
+  - Bitcoin Core's `script_tests.json`, `tx_valid.json`,
+    `tx_invalid.json` and `sighash.json`, and the BIP340 and BIP341 test
+    vectors. A vector that is valid only because a non-empty signature
+    fails doesn't fit the collecting rule: such vectors are listed, not
+    skipped silently.
+  - Staged mainnet blocks with their prevouts (`getblock` at verbosity
+    3): every input's checks pass.
+  - The Motoko and the Rust verification agree on every check, failing
+    ones included.
+- **Calibration:**
+  - the interpreter and the signature hashes per input type;
+  - the legacy hash's worst case, which grows with the square of the
+    transaction's size;
+  - a Motoko and a Rust check of each kind (the experiment measured only
+    ECDSA in Rust).
+
+  The figures under "Cost" are then redone at 2 cycles per instruction.
+
+**2b. Script checks, stateless.** No new stable state.
+- **The verifier** is deployed on the explorer's subnet, where 2c calls
+  it. Its method is a query: anyone can call it for free, and the
+  explorer's inter-canister call runs it replicated.
+- **The explorer gains a query** that returns a transaction's checks and
+  its instruction count, for a transaction whose prevouts it serves (the
+  rule in "Spent outputs of recent transactions").
+- **The check:** a script runs every transaction whose prevouts the
+  explorer serves through both queries, and every check must pass. That
+  is the last 100 applied blocks once the deletion index covers them,
+  which it does from 100 blocks after the 1g upgrade (979,375). A failure is a
+  bug, or a transaction that is valid only because a non-empty signature
+  fails. Outside tapscript that's allowed by consensus but not
+  standard, so the mempool can reject it; 2b counts such transactions.
+- **Measured on mainnet:** the instructions per input, for "Cost".
+
+**2c. The mempool, first-seen.** "Block uploads and the mempool" from the
+upload to admission, with a simpler store.
+- **The upload:** batches of about 300 transactions, parents first, or a
+  single one, with `inspect`'s filter as specified: parsing, every input
+  present, the fee rules, the sampled signatures, the 1.8B limit.
+- **Admission** in the verifier's callback: inputs re-checked,
+  transactions admitted in batch order.
+- **The store:** each transaction with its outputs, available to its
+  children, and a spent-by map with one spender per outpoint. An upload
+  that conflicts with a stored transaction is rejected: the first seen
+  wins. 2d replaces this.
+- **A global size cap:** when the mempool is full, an upload is
+  rejected. 2e replaces this with eviction.
+- **The sync,** as in "Mempool sync":
+  - when a block's txids are complete, its mempool transactions are
+    marked confirmed;
+  - when its wtxids are complete, a different witness is noted;
+  - when a raw transaction is applied, its mempool copy is removed, and a
+    mempool transaction that spends one of its outpoints is dropped with
+    its descendants;
+  - after a reorg, the confirmed marks of the displaced blocks are
+    undone. Their transactions come back through the uploader, since the
+    node takes them back into its own mempool. Re-entry from the raw
+    buffer waits for 2f.
+- **The mempool uploader** on the DAppNode reads the node's mempool,
+  sends new transactions in batches, parents first, and retries what
+  stale state rejected. At its start it sends the whole mempool, so it
+  is restarted after every upgrade that drops the mempool.
+- **Routes:**
+  - `/tx/:txid`, `/tx/:txid/status`, `/hex` and `/raw` for mempool
+    transactions;
+  - `/mempool/txids` and `/mempool/recent`;
+  - in outspends, an output spent in the mempool answers with the
+    spender's `txid` and `vin`, unconfirmed;
+  - `status` gains the mempool's counts.
+- **The check:**
+  - our txids against the node's `getrawmempool`. The node replaces by
+    fee and we don't yet, so replacements are the expected difference;
+  - the cost per transaction, measured against "Cost".
+
+**2d. Conflicts kept.** "Conflicts are kept" in full.
+- **Spent-by sets and conflict groups:**
+  - each entry has its first-seen time, its links and a status (pending,
+    replaced, double-spent, confirmed);
+  - fee bump or double-spend, told apart by the outputs.
+- **The per-group cap:** N is decided here.
+- **Lost transactions** stay visible for a while, then are dropped. How
+  long is decided here.
+- **Valid spam** is decided here: whether `inspect` applies Core's fee
+  rule. Either way, a replacement Core would have refused can be
+  labeled.
+- **What the uploader can give:** the node keeps only the winner of each
+  conflict, and relays only replacements it accepts. So the versions we
+  see are the ones it took, in turn. Other versions reach us only through
+  direct uploads.
+- **Routes:** a transaction's replacements and conflicts, and its status.
+  Esplora has no such route; mempool.space's `/api/v1/tx/:txid/rbf` is a
+  model. The names are open.
+
+**2e. The mempool view.** "The mempool view" and the global cap.
+- **Package fee rates,** with each transaction's unconfirmed ancestors.
+  Only counted transactions take part (the rule under "Conflicts are
+  kept").
+- **"How many are in front"** and the fee advice at the first 1M vbytes.
+- **The global cap** evicts the lowest package fee rates first. Its value
+  is decided here.
+- **An address index of the mempool:** the transactions that pay an
+  address or spend its coins.
+- **Routes:**
+  - `/mempool` with its fee histogram;
+  - `/fee-estimates`. Only the next block's rate is computed; what the
+    other targets answer is open;
+  - `mempool_stats` in the address and scripthash routes, zeros until
+    now (see "Address record"), and their `/txs/mempool`.
+- **The check:** the fee advice against mempool.space's first projected
+  block.
+
+**2f. The per-transaction record.** As specified under "Per-transaction
+record".
+- **The Region starts at this step's upgrade:** F₀ is the F of the first
+  block applied after it.
+- **The raw upload writes** each transaction's seconds pending and
+  history flags, from its mempool entry.
+- **After a reorg:**
+  - the displaced transactions' records are copied back into mempool
+    entries before the Region is truncated;
+  - the displaced transactions re-enter from the raw buffer, through the
+    admission checks, with their first-seen times.
+- **A reorg below the Region's first block:** blocks applied before this
+  step's upgrade have no records.
+  - Their displaced transactions re-enter with the reorg's time as first
+    seen and no history.
+  - The Region is emptied, after its records are copied back. F₀ becomes
+    the F of the next block applied, since the new branch's blocks need
+    not start at the old F₀.
+- **Routes:** a confirmed transaction's time pending and history, in the
+  typed query. Esplora has no such field.
+
+**2g. `POST /api/tx`.** Still open (see the list above).
+- **The upgrade:** `http_request` answers with an upgrade, and
+  `http_request_update` takes the body as a single upload, through
+  `inspect`'s filter.
+- **A hex body** doubles the byte fee (see "Cost").
+- **Single uploads share** one verifier call per round.
+- **The reply** is the txid, once admitted. The explorer doesn't relay:
+  a transaction sent here reaches the network only if someone else
+  broadcasts it.
 
 **Address queries (decided 2026-12-05).** The explorer serves them from
 Stage 1 on, with the address-linked UTXO set at the start of this
