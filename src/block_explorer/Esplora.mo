@@ -94,9 +94,11 @@
 //     a 404, and so is a fork block (the set follows the best chain).
 //   - A JSON over a reply is refused (a 404 that says so, as for `/hex`)
 //     before the spent outputs are read: a lower bound on its length
-//     (leastJson) bounds a query's work by the inputs a reply can hold,
-//     about 13,000, at about 310K instructions an input at most (a P2PKH
-//     or P2TR prevout, its key searched through 100 blocks): under 5B. The spent
+//     (leastJson) bounds a query's work by what a reply can hold. The
+//     dearest per byte of the bound are the smallest inputs: about 13,000,
+//     about 250K instructions each (a P2SH prevout's address, its key
+//     searched through 100 blocks), 3.3B; an input's witness and
+//     scriptSig bytes and the outputs cost less per byte. Under 5B. The spent
 //     scripts' hex (a long one has up to 10,000 bytes) counts as they are
 //     read, so the JSON isn't built when they take it over.
 //   - Each input's outpoint is checked against the Removed record read

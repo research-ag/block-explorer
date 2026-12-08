@@ -2443,14 +2443,17 @@ applied after this step's upgrade, so it is complete 100 blocks later.
     of a few thousand inputs to hundreds of MB before the final check.
 - **Within one round, as queries** (measured with `mops bench`, not on a
   replica: Appendix A, "Calibration, step 1g"): `/tx/:txid` with 1,000
-  inputs 232M (P2WPKH prevouts) to 259M (P2PKH); a page of 25 transactions
-  of 40 inputs 252M. An input costs at most about 310K: a P2PKH or P2TR
-  prevout's address and script, and a 100-block lookup. A reply-sized answer, about 13,000
-  inputs with the smallest scriptSigs, stays under 3.5B (the calibration's
-  last note); a standard transaction (400K weight, at most about 2,400
-  inputs) under 0.8B. Most
-  of it is the JSON: script disassembly, hex and addresses (an address
-  44K to 63K, P2WPKH's the cheapest and P2TR's the dearest).
+  inputs 310M (P2WPKH, with their witnesses) to 377M (P2PKH, with their
+  scriptSigs); without witnesses or scriptSigs 232M to 259M, and a page
+  of 25 transactions of 40 such inputs 252M. An input costs about 230K to
+  310K before its own bytes (a P2PKH or P2TR prevout's address and
+  script, and a 100-block lookup); its witness adds about 500
+  instructions a byte, its scriptSig about 1,100. A reply-sized answer
+  stays under 3.5B: the dearest per byte of the reply are about 13,000
+  of the smallest inputs, 3.3B (the calibration's last note). A standard
+  transaction (400K weight, at most about 2,400 inputs) stays under 0.8B.
+  Most of it is the JSON: script disassembly, hex and addresses (an
+  address 44K to 63K, P2WPKH's the cheapest and P2TR's the dearest).
 - **Applying:** an entry is about 16K instructions, inside an input's
   1.42M estimate. `seal` runs in `finishBlock`, in the ~200M the 1.8B
   apply budget leaves under the round's 2B, with the fee percentiles'
@@ -2857,25 +2860,36 @@ address record read is a page charge (Appendix A, "Calibration, step
 | The fee percentiles' sort, at 24,000 rates | — | 54M |
 | A lookup, the key in no block of a full window | 100 binary searches | 39K with the filters; 846K without |
 | A lookup, the key in the first block searched | — | 21K |
-| `/tx/:txid`, 1 / 100 / 1,000 inputs (prevouts a third each P2WPKH, P2TR, P2PKH) | — | 1.25M / 27M / 248M |
-| `/tx/:txid`, 1,000 inputs, P2WPKH prevouts | — | 232M |
-| `/tx/:txid`, 1,000 inputs, P2PKH prevouts | — | 259M (272M with a17ea0d's Base58, 363M with Core's) |
-| `/block/:hash/txs`, 25 transactions of 40 inputs | — | 252M |
-| `/block/:hash/txs/25`, 3 transactions of 1,101 inputs | — | 285M |
+| `/tx/:txid`, 1 / 100 / 1,000 P2WPKH inputs with their witnesses (a 72-byte signature, a 33-byte key) | — | 1.33M / 32M / 310M |
+| `/tx/:txid`, 1,000 P2PKH inputs with their scriptSigs (107 bytes) | — | 377M |
+| `/tx/:txid`, 1 / 100 / 1,000 inputs without witness or scriptSig (prevouts a third each P2WPKH, P2TR, P2PKH) | — | 1.25M / 27M / 248M |
+| `/tx/:txid`, 1,000 inputs without witness, P2WPKH prevouts | — | 232M |
+| `/tx/:txid`, 1,000 inputs without scriptSig, P2PKH prevouts | — | 259M (272M with a17ea0d's Base58, 363M with Core's) |
+| `/block/:hash/txs`, 25 transactions of 40 inputs without witness or scriptSig | — | 252M |
+| `/block/:hash/txs/25`, 3 transactions of 1,101 such inputs | — | 285M |
+| The JSON, a byte of a witness (hex) / of a scriptSig or witness script (hex and disassembly) | — | about 480 / 1,100 |
+| Parsing, a byte of a large witness item | — | about 170 |
+| The JSON of an output: OP_RETURN / P2WPKH / P2PKH / P2TR | — | 18K / 92K / 119K / 127K |
 | `Base58.encode`, 25 bytes / 82 bytes | — | 23K / 101K (Core's algorithm: 146K / 1.43M) |
 | `Base58.decode`, 25 bytes / 82 bytes | — | 25K / 107K (Core's algorithm: 146K / 1.43M) |
 
-- **Where 1,000 inputs' 232M go** (P2WPKH prevouts): the JSON 146M, of
-  which the prevouts 94M (an address 44K, disassembly 21K, hex); the spent
-  outputs 43M (`SpentOutputs`, no lookup: each input emptied its
-  address); parsing 9M; the txid lookups for the outpoints 4M.
+- **Where 1,000 inputs' 232M go** (P2WPKH prevouts, the inputs without
+  their witnesses): the JSON 146M, of which the prevouts 94M (an address
+  44K, disassembly 21K, hex); the spent outputs 43M (`SpentOutputs`, no
+  lookup: each input emptied its address); parsing 9M; the txid lookups
+  for the outpoints 4M. With their witnesses (105 bytes each) the same
+  inputs cost 52M more, in a block of their own bench (258M to 310M):
+  the witnesses' hex and parsing.
 - **A reply holds about 13,000 inputs at most** (`leastJson`), with the
-  smallest scriptSigs. An input with a P2PKH prevout and a key no later
-  block deleted costs about 300K, but its scriptSig (over 100 bytes)
-  leaves room for about 7,000: 2.1B. The smallest inputs (no witness, a
-  scriptSig of a byte or two) spend P2SH outputs of a one-byte redeem
-  script, anchors, or scripts without an address: about 250K each at
-  most, 3.3B for 13,000.
+  smallest scriptSigs. An input with a P2PKH prevout, its scriptSig (107
+  bytes) and a key no later block deleted costs about 430K, and its
+  scriptSig leaves room for about 7,000: 3.0B. The smallest inputs (no
+  witness, a scriptSig of a byte or two) spend P2SH outputs of a
+  one-byte redeem script, anchors, or scripts without an address: about
+  250K each at most, 3.3B for 13,000. They are the dearest per byte of
+  the bound (about 1,040 instructions); a P2PKH input with its scriptSig
+  is about 950, a P2TR output about 880, a scriptSig byte about 640 and
+  a witness byte about 330 (each byte counts twice in the bound, as hex).
 
 ## Appendix B: access paths and page counts
 
