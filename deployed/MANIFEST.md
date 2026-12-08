@@ -9,7 +9,7 @@ every deploy (the git history of this directory is the deploy log).
 | commit | `e08a1dc` (`main`, squash of PR #57, on `ce9c7fb`, the squash of #54): the typed query `get`, the `Headers.lookup` fix, a page of `max` 0 `#invalid`, and the raw buffer's 404 texts |
 | date | 2026-12-08, 17:46 UTC |
 | canister upgraded | block_explorer (stopped 17:45:49, upgraded 17:45:50–17:45:55, started 17:45:56); header_fetcher unchanged |
-| frontend | assets of `fbc9b85` (`claude/frontend-typed-query`, PR #55's head, **not yet merged**) synced 20:00:16–20:00:22 UTC (`icp sync frontend -e ic`), asset state hash `5b4f99f1…2cd1`; before them, `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
+| frontend | assets of `434162b` (`claude/frontend-tip-progress`, PR #62's head, **not yet merged**) synced 22:17:25–22:17:32 UTC (`icp sync frontend -e ic`), asset state hash `4f656347…715a`; before them, `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
 | module hash | `0xa2a480b88a1bd3169ca3297aaa2cfa8997bcc9e8e835ec99ebb3f0c49a6bd258` |
 | moc | 2.2.5 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@7ba0e46`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
@@ -87,6 +87,21 @@ every deploy (the git history of this directory is the deploy log).
 >     are links.
 >
 >   The back-out is a sync of `5fc5131`'s `frontend/`.
+> - **At 22:17 UTC the frontend moved to `434162b`** (#62: the six
+>   newest blocks as upload bars in three thirds, txids, wtxids and raw
+>   transactions, polled every 2 s; the canister's state on its own
+>   page, `#status`; CodeRabbit's first findings fixed, its re-review
+>   not yet in). Its five files, `stages.js` new, match `434162b`'s
+>   byte for byte, at the canister's URL and at `bitcoin.ic0.info`; the
+>   module is unchanged. Checked at `bitcoin.ic0.info`, with no console
+>   errors:
+>   - the strip at the tip, 979,343, with its raw upload under way
+>     ("raw transactions 306 of 342"), then complete;
+>   - the Canister page: the UTXO set at 979,343, five forks, the
+>     leaderboard.
+>
+>   The back-out is a sync of `2bda36d`'s `frontend/` (main, the same
+>   files as `fbc9b85`).
 >
 > Before that, `ba3fa43` (15:55 UTC, module `0x95dd62a7…d449`, no
 > snapshot) left the stable layout **unchanged** from `e66dd27` (module
