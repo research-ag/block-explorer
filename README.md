@@ -121,6 +121,14 @@ Update calls:
 
 Query calls:
 
+- `query(req : QueryRequest)` — the typed query: one call for all a view
+  needs. The request's optional fields name the parts (the header chain,
+  the uploads and the set's status, blocks with their fees, a block and
+  a page of its transactions, transactions by txid with their prevouts
+  and spent flags, a script's UTXOs). The reply holds only those parts,
+  read from one state, as raw bytes (no hex, no addresses, no JSON).
+  Its limits and errors are in `docs/utxo-set-spec.md`, "After Stage 1:
+  the typed query".
 - `get_view(height : ?Nat)` — tip + total + forks + canonical block at
   height + all siblings at that height. One round trip for the
   frontend.
