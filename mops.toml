@@ -40,11 +40,11 @@ enumeration = "0.3.1"
 # Bitcoin codecs and header rules (headers, transactions, scripts, addresses,
 # merkleblocks). Not on mops yet: pinned to a commit. Step 1g's
 # Script.lastPush (a P2SH spend's redeem script, which esplora's
-# InnerScripts takes) and a Base58.encode 4x faster (an address per P2PKH
-# and P2SH prevout) are research-ag/bitcoin-primitives#4, not merged yet:
+# InnerScripts takes) and a Base58 6x faster (an address per P2PKH and
+# P2SH prevout) are research-ag/bitcoin-primitives#4, not merged yet:
 # its branch, on main 7d6ed82. mops does not install a GitHub dependency's
 # own dependencies; its core and sha2 are the ones above.
-bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#script-last-push@a17ea0df2a9aa6d7653a8412b52623abcd439651"
+bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#script-last-push@aec71fc493a5969be88a26afc9e1850aa2890651"
 # Esplora's HTTP API formats (records, JSON writers, error answers, path
 # parsing, scriptpubkey_type names, transaction JSON with each input's
 # prevout and inner scripts, address stats, UTXO lists, outspends, block
@@ -52,7 +52,7 @@ bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#script-l
 # (Json.tx with prevouts, Json.txs, InnerScripts) are research-ag/esplora#5,
 # not merged yet: its branch, on main 89a9f45 (#4, step 1f's formats). Its
 # core, sha2 and bitcoin-primitives are the ones above.
-esplora = "https://github.com/research-ag/esplora#stage1g-tx-json@caf46135f898c63378f4f6eafe642da8ee2d2549"
+esplora = "https://github.com/research-ag/esplora#stage1g-tx-json@df53dce7e1d6e0279c4b0221370e445265d8bcf1"
 heaviest-chain = "./packages/heaviest-chain"
 
 [dev-dependencies]

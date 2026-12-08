@@ -2443,14 +2443,14 @@ applied after this step's upgrade, so it is complete 100 blocks later.
     of a few thousand inputs to hundreds of MB before the final check.
 - **Within one round, as queries** (measured with `mops bench`, not on a
   replica: Appendix A, "Calibration, step 1g"): `/tx/:txid` with 1,000
-  inputs 252M (P2WPKH prevouts) to 271M (P2PKH); a page of 25 transactions
-  of 40 inputs 256M. An input costs at most about 310K: a P2PKH prevout's
-  address and a 100-block lookup. A reply-sized answer, about 13,000
+  inputs 232M (P2WPKH prevouts) to 259M (P2PKH); a page of 25 transactions
+  of 40 inputs 252M. An input costs at most about 310K: a P2PKH or P2TR
+  prevout's address and script, and a 100-block lookup. A reply-sized answer, about 13,000
   inputs with the smallest scriptSigs, stays under 3.5B (the calibration's
   last note); a standard transaction (400K weight, at most about 2,400
   inputs) under 0.8B. Most
   of it is the JSON: script disassembly, hex and addresses (an address
-  44K to 70K, Base58Check the dearer).
+  44K to 63K, P2WPKH's the cheapest and P2TR's the dearest).
 - **Applying:** an entry is about 16K instructions, inside an input's
   1.42M estimate. `seal` runs in `finishBlock`, in the ~200M the 1.8B
   apply budget leaves under the round's 2B, with the fee percentiles'
@@ -2468,8 +2468,9 @@ applied after this step's upgrade, so it is complete 100 blocks later.
 - **Packages** (pinned by commit, unmerged): research-ag/esplora#5,
   `Json.tx` with each input's prevout and inner scripts (electrs's
   `get_innerscripts`), and `Json.txs`; research-ag/bitcoin-primitives#4,
-  `Script.lastPush` (a P2SH spend's redeem script) and `Base58.encode` on
-  limbs of 58^5 (39K instructions for an address's 25 bytes, from 146K).
+  `Script.lastPush` (a P2SH spend's redeem script) and Base58 on limbs
+  (`encode` 23K instructions for an address's 25 bytes, `decode` 25K,
+  both from 146K).
 - **Tests** (`mops test`):
   - `Esplora`, block 759,892 (fetched from blockstream.info 2026-12-08)
     on a chain rooted at 759,891, applied over a set of the outputs it
@@ -2499,7 +2500,8 @@ applied after this step's upgrade, so it is complete 100 blocks later.
     P2SH-P2WPKH, P2SH-P2WSH, v0_p2wpkh, v0_p2wsh, v1_p2tr by key and by
     script path), byte for byte; `InnerScripts` case by case;
     bitcoin-primitives' `Base58.encode` against Core's byte-at-a-time
-    algorithm at every length to 64.
+    algorithm at every length to 64, and `decode` against Core's
+    digit-at-a-time one at every length to 90.
   - A test hook, `Chain.pushRootBodyForTest`, gives the test chain's root
     a body (its txids), so a real block can be applied on it.
 
@@ -2855,20 +2857,22 @@ address record read is a page charge (Appendix A, "Calibration, step
 | The fee percentiles' sort, at 24,000 rates | — | 54M |
 | A lookup, the key in no block of a full window | 100 binary searches | 39K with the filters; 846K without |
 | A lookup, the key in the first block searched | — | 21K |
-| `/tx/:txid`, 1 / 100 / 1,000 inputs (P2WPKH prevouts) | — | 1.25M / 27M / 252M |
-| `/tx/:txid`, 1,000 inputs, P2PKH prevouts | — | 271M (363M before the faster Base58) |
-| `/block/:hash/txs`, 25 transactions of 40 inputs | — | 256M |
-| `/block/:hash/txs/25`, 3 transactions of 1,101 inputs | — | 290M |
-| `Base58.encode`, 25 bytes / 82 bytes | — | 39K / 161K (Core's algorithm: 146K / 1.43M) |
+| `/tx/:txid`, 1 / 100 / 1,000 inputs (prevouts a third each P2WPKH, P2TR, P2PKH) | — | 1.25M / 27M / 248M |
+| `/tx/:txid`, 1,000 inputs, P2WPKH prevouts | — | 232M |
+| `/tx/:txid`, 1,000 inputs, P2PKH prevouts | — | 259M (272M with a17ea0d's Base58, 363M with Core's) |
+| `/block/:hash/txs`, 25 transactions of 40 inputs | — | 252M |
+| `/block/:hash/txs/25`, 3 transactions of 1,101 inputs | — | 285M |
+| `Base58.encode`, 25 bytes / 82 bytes | — | 23K / 101K (Core's algorithm: 146K / 1.43M) |
+| `Base58.decode`, 25 bytes / 82 bytes | — | 25K / 107K (Core's algorithm: 146K / 1.43M) |
 
-- **Where 1,000 inputs' 252M go** (P2WPKH prevouts): the JSON 146M, of
+- **Where 1,000 inputs' 232M go** (P2WPKH prevouts): the JSON 146M, of
   which the prevouts 94M (an address 44K, disassembly 21K, hex); the spent
   outputs 43M (`SpentOutputs`, no lookup: each input emptied its
   address); parsing 9M; the txid lookups for the outpoints 4M.
 - **A reply holds about 13,000 inputs at most** (`leastJson`), with the
   smallest scriptSigs. An input with a P2PKH prevout and a key no later
-  block deleted costs about 310K, but its scriptSig (over 100 bytes)
-  leaves room for about 7,000: 2.2B. The smallest inputs (no witness, a
+  block deleted costs about 300K, but its scriptSig (over 100 bytes)
+  leaves room for about 7,000: 2.1B. The smallest inputs (no witness, a
   scriptSig of a byte or two) spend P2SH outputs of a one-byte redeem
   script, anchors, or scripts without an address: about 250K each at
   most, 3.3B for 13,000.

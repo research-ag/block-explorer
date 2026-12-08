@@ -96,7 +96,7 @@
 //     before the spent outputs are read: a lower bound on its length
 //     (leastJson) bounds a query's work by the inputs a reply can hold,
 //     about 13,000, at about 310K instructions an input at most (a P2PKH
-//     prevout, its key searched through 100 blocks): under 5B. The spent
+//     or P2TR prevout, its key searched through 100 blocks): under 5B. The spent
 //     scripts' hex (a long one has up to 10,000 bytes) counts as they are
 //     read, so the JSON isn't built when they take it over.
 //   - Each input's outpoint is checked against the Removed record read
