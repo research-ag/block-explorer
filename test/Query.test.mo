@@ -38,6 +38,7 @@ import Chain "../src/block_explorer/Chain";
 import DeletionIndex "../src/block_explorer/DeletionIndex";
 import Esplora "../src/block_explorer/Esplora";
 import HeaderValue "../src/block_explorer/HeaderValue";
+import Headers "../src/block_explorer/Headers";
 import Query "../src/block_explorer/Query";
 import RawBlocks "../src/block_explorer/RawBlocks";
 import UndoLog "../src/block_explorer/UndoLog";
@@ -517,6 +518,11 @@ suite(
         assert hashOf(Query.blockAt(w.chain, #hash(b.hash))) == ?b.hash;
         assert hashOf(Query.blockAt(w.chain, #hash("\00"))) == null;
         assert hashOf(Query.blockAt(w.chain, #height(1_000))) == null;
+        // A hash no block can have, on a chain of production key width (28
+        // bytes): null, where the header trie's lookup used to trap.
+        let p = Chain.fromRootHex("0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c", Headers.KEY_SIZE);
+        assert hashOf(Query.blockAt(p, #hash(B.fill(32, 7)))) == null;
+        assert hashOf(Query.blockAt(p, #hash(p.tipBlock().hash))) == ?p.tipBlock().hash;
       },
     );
   },

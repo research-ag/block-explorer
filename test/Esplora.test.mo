@@ -203,6 +203,7 @@ func pushBody(c : Chain.State, hash : Blob, b : Body) {
 
 // The real genesis coinbase: `emptyForTest` seeds the chain with the real
 // genesis header, so its body needs these bytes.
+let GENESIS_HEADER_HEX = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c";
 let GENESIS_COINBASE = Header.hexToBlob("01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000");
 
 // Its `/tx/:txid`, as Blockstream's esplora serves it (fetched 2026-12-07).
@@ -675,6 +676,14 @@ suite(
           expect(c, "/api/block/" # unknown # route, 404, "Block not found");
         };
         expect(c, "/api/block/" # unknown # "/txid/x", 400, "Invalid number");
+        // A hash no block can have (its last bytes in internal order aren't
+        // zero, as the header trie's 28-byte keys need): 404, where the
+        // lookup used to trap. Genesis's coinbase txid, on a chain of
+        // production key width.
+        let p = Chain.fromRootHex(GENESIS_HEADER_HEX, Headers.KEY_SIZE);
+        expect(p, "/api/block/" # be(dSha(GENESIS_COINBASE)), 404, "Block not found");
+        expect(p, "/api/block/" # be(dSha(GENESIS_COINBASE)) # "/txs", 404, "Block not found");
+        assert p.byHashInternal(dSha(GENESIS_COINBASE)) == null and p.byHashInternal(p.tipBlock().hash) != null;
         expect(c, "/api/block/" # gHex # "/txid/0", 200, be(dSha(GENESIS_COINBASE)));
         expect(c, "/api/block/" # gHex # "/nope", 404, "not found");
         expect(c, "/api/block/" # gHex # "/txid/0/x", 404, "not found");
