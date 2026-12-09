@@ -1,7 +1,8 @@
-//! Verifies checks dumped by bitcoin-primitives' `scripts/dump-checks.mo`
-//! or `scripts/dump-blocks.mo` with this crate's code (natively) and
-//! compares each verdict with the Motoko verifier's, failing ones
-//! included. The format is `verifier::dump`'s.
+//! Verifies checks dumped by bitcoin-primitives' scripts with this crate's
+//! code (natively) and compares each verdict with the dumped one, failing
+//! ones included: the Motoko verifier's (`scripts/dump-checks.mo`), 1 for
+//! a mined block's checks (`scripts/dump-blocks.mo`), or the one
+//! `scripts/sample-checks.py` expects. The format is `verifier::dump`'s.
 //!
 //!     cargo run --release --example crosscheck -- FILE...
 //!
@@ -18,7 +19,7 @@ fn main() {
     let mut disagree = 0;
     for path in std::env::args().skip(1) {
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-        for (check, motoko) in parse_all(&text) {
+        for (check, dumped) in parse_all(&text) {
             let rust = check.verify();
             let kind = match check {
                 Check::Ecdsa { .. } => "ecdsa",
@@ -32,10 +33,10 @@ fn main() {
             if rust {
                 e.1 += 1;
             }
-            if rust != motoko {
+            if rust != dumped {
                 e.2 += 1;
                 disagree += 1;
-                eprintln!("disagree (Rust {rust}, Motoko {motoko}): {check:?}");
+                eprintln!("disagree (Rust {rust}, dumped {dumped}): {check:?}");
             }
         }
     }

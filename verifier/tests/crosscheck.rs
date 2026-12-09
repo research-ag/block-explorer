@@ -1,7 +1,11 @@
-//! The checks the Motoko interpreter collects from Bitcoin Core's and the
-//! BIPs' vectors (tests/data/checks-core.txt, from bitcoin-primitives'
-//! `scripts/dump-checks.mo`): this crate's verdict equals the Motoko
-//! verifier's on every one, failing ones included.
+//! Checks dumped by bitcoin-primitives' scripts, with verdicts this crate
+//! must agree with, failing ones included:
+//!   - tests/data/checks-core.txt: what the Motoko interpreter collects from
+//!     Bitcoin Core's and the BIPs' vectors, with the Motoko verifier's
+//!     verdicts (`scripts/dump-checks.mo`);
+//!   - tests/data/checks-mainnet-sample.txt: the sample of mainnet checks
+//!     and variants that the package's `test/Check.test.mo` verifies in
+//!     Motoko, with the same verdicts (`scripts/sample-checks.py`).
 
 use verifier::dump::parse_all;
 
@@ -17,4 +21,18 @@ fn agrees_with_motoko_on_core_vectors() {
         }
     }
     assert_eq!(failing, 68);
+}
+
+#[test]
+fn agrees_with_motoko_test_on_mainnet_sample() {
+    let checks = parse_all(include_str!("data/checks-mainnet-sample.txt"));
+    assert_eq!(checks.len(), 34);
+    let mut failing = 0;
+    for (check, expected) in &checks {
+        assert_eq!(check.verify(), *expected, "{check:?}");
+        if !expected {
+            failing += 1;
+        }
+    }
+    assert_eq!(failing, 16);
 }

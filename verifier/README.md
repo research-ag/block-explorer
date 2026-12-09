@@ -82,15 +82,22 @@ cargo test
 
 bitcoin-primitives' `scripts/stage-block.py` and `scripts/dump-blocks.mo`
 run every input of a block (from `getblock <hash> 3`, with its prevouts)
-through the Motoko interpreter and verifier, and dump each check with the
-Motoko verdict (the format is in [src/dump.rs](src/dump.rs)). Then:
+through the Motoko interpreter and dump each check with the verdict 1: a
+mined block's checks must all pass (the format is in
+[src/dump.rs](src/dump.rs)). They are verified here, not in Motoko. Then:
 
 ```bash
 cargo run --release --example crosscheck -- checks-450000.txt
 ```
 
-prints a table per kind and exits 1 if Rust and Motoko disagree on any
-check. The dumps are large and are not checked in.
+prints a table per kind and exits 1 if this crate's verdict differs from
+the dumped one on any check. The dumps are large and are not checked in.
+
+The package verifies only a sample in Motoko: its `test/Check.test.mo`
+(from `scripts/sample-checks.py`) holds mainnet checks and variants that
+reach every branch of its verifier. `tests/data/checks-mainnet-sample.txt`
+has the same cases with their verdicts, and `cargo test` checks that this
+crate agrees on each.
 
 ## Cost
 

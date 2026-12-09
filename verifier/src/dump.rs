@@ -1,8 +1,10 @@
-//! The cross-check format: checks dumped by bitcoin-primitives'
-//! `scripts/dump-checks.mo` and `scripts/dump-blocks.mo`, each with the
-//! Motoko verifier's verdict.
+//! The cross-check format: checks dumped by bitcoin-primitives' scripts,
+//! each with a verdict: the Motoko verifier's (`scripts/dump-checks.mo`),
+//! 1 for a mined block's checks, which must all pass
+//! (`scripts/dump-blocks.mo`), or the one `scripts/sample-checks.py`
+//! expects for its mainnet sample and variants.
 //!
-//! One check per line, hex fields, the Motoko verdict (0 or 1) last:
+//! One check per line, hex fields, the verdict (0 or 1) last:
 //!
 //! ```text
 //! ecdsa KEY SIGHASH SIG R
@@ -19,7 +21,7 @@ use serde_bytes::ByteBuf;
 
 use crate::{Check, Signed};
 
-/// The checks in `text`, each with the Motoko verdict.
+/// The checks in `text`, each with its dumped verdict.
 pub fn parse_all(text: &str) -> Vec<(Check, bool)> {
     joined(text).iter().filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| parse(l)).collect()
 }
