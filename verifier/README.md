@@ -8,8 +8,9 @@ collects (bitcoin-primitives' `Interpreter` and `Check`) and returns
 whether each passes. It gets no transactions and no prevouts; the
 explorer computes every signature hash itself.
 
-Step 2b deploys it on the explorer's subnet, where the mempool's update
-(2c) calls it. Its method is a query: anyone can call it for free.
+Deployed in step 2b on the explorer's subnet as
+`74vyd-jyaaa-aaaag-azlmq-cai`, where the mempool's update (2c) calls it.
+Its method is a query: anyone can call it for free.
 
 ## Interface
 
