@@ -29,10 +29,10 @@
 // of one block. One that an answer shows has left the best chain or the
 // window is skipped whole, and a run with skipped blocks is incomplete;
 // one that leaves after its last query goes unnoticed. The range starts
-// no lower than the window (summary.json's `from` is the first height
-// checked). Exit code: 0 every block of the range checked and passing;
-// 1 a transaction fails; 3 none fails but blocks were skipped (rerun
-// them); 2 an error.
+// no lower than the window (summary.json's `from` and `to` are its
+// bounds, its skipped blocks in `skipped`). Exit code: 0 every block of
+// the range checked and passing; 1 a transaction fails; 3 none fails but
+// blocks were skipped (rerun them); 2 an error.
 //
 //   cd scripts/script-check && npm ci
 //   node check.mjs --verifier <id> [--blocks 100] [--out results]

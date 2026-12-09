@@ -36,10 +36,10 @@ as those of the block it was when checked (`blocks.json` has its hash).
 
 The range: its start (`--from`, or what `--blocks` gives) is raised to
 the lowest height whose prevouts the explorer serves, and `--to` must
-not be above the newest applied block. The run prints the range it
-checks, and `summary.json` records it (`from` is the first height
-checked, `to` the last). For example, `--from 100 --to 200` with prevouts
-from 150 checks 150 to 200.
+not be above the newest applied block. The run prints that range, and
+`summary.json` records its bounds (`from` and `to`); a block of it that
+was skipped stays within them and is listed in `skipped`. For example,
+`--from 100 --to 200` with prevouts from 150 checks 150 to 200.
 
 Exit code: 0, every block of that range checked and every transaction
 passes; 1, a transaction fails; 3, none fails but blocks were skipped
