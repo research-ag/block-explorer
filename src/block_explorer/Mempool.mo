@@ -639,13 +639,14 @@ module {
       // Its descendants in the mempool may be the ancestor's already: a
       // descendant can spend an output of each.
       // A descendant in the batch is the ancestor's already if it was
-      // when it passed.
+      // when it passed, or a returning parent made it one since
+      // (`inherited`).
       var gain = 1;
       if (down > 0) {
         let mine = linkedDescendants(self, null, a, MAX_DESCENDANTS);
         let got = listed(batch.credited, a);
         for (c in below.values()) {
-          let had = isIn(mine, c) or isIn(got, c) or (switch (batch.passed.get(Blob.compare, c)) { case (?ok) isIn(ok.ancestors, a); case null false });
+          let had = isIn(mine, c) or isIn(got, c) or isIn(listed(batch.inherited, c), a) or (switch (batch.passed.get(Blob.compare, c)) { case (?ok) isIn(ok.ancestors, a); case null false });
           if (not had) gain += 1;
         };
       };

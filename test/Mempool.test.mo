@@ -698,6 +698,50 @@ suite(
       },
     );
     test(
+      "parents back after an undo, after a batch descendant: counted once",
+      func() {
+        let s = setup(1);
+        // R pays D0 and A; D1 spends D0's and A's outputs; D2 to D21 after
+        // it. R's family is 24.
+        let half = AMOUNT / 2;
+        let r = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], [(half, SCRIPT), (half - 1_000 : Nat, SCRIPT)]);
+        let d0 = pay([(r.txid, 0, half)], 1_000);
+        let a = pay([(r.txid, 1, half - 1_000 : Nat)], 1_000);
+        let d1 = pay([out0(d0, half - 1_000 : Nat), out0(a, half - 2_000 : Nat)], 1_000);
+        let chain = List.empty<B.Tx>();
+        var prev = out0(d1, 2 * half - 4_000 : Nat);
+        for (i in Nat.range(0, 20)) {
+          let t = pay([prev], 1_000);
+          chain.add(t);
+          prev := out0(t, prev.2 - 1_000);
+        };
+        let all = [r.full, d0.full, a.full, d1.full].concat(chain.toArray().map<B.Tx, Blob>(func t = t.full));
+        for (v in upload(s, all).values()) assert v.outcome == #admitted;
+        // A block mines R and A; undone, they come back after Y, which
+        // extends D21.
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(r, [(half, SCRIPT), (half - 1_000 : Nat, SCRIPT)], 1_000), (a, [(half - 2_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(76), true), 10, 10_000_000);
+        s.w.notHalted();
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(77), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(78), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        // R's family with Y and A is 25: Y, R's through R's return, isn't
+        // counted again for A.
+        let y = pay([prev], 1_000);
+        let items = s.pool.filter(base(s.w), SHA, [y.full, r.full, a.full], true, func() = false);
+        for (it in items.values()) assert (switch (it.outcome) { case (#ok _) true; case _ false });
+        expectOutcomes(upload(s, [y.full, r.full, a.full]), ["admitted", "admitted", "admitted"]);
+        switch (s.pool.family(r.txid)) {
+          case (?f) assert f.descendants == 24;
+          case null assert false;
+        };
+      },
+    );
+    test(
       "a parent back after an undo, over the descendant limit",
       func() {
         let s = setup(1);
