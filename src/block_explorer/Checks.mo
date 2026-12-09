@@ -142,9 +142,10 @@ module {
   public let COST_TX_BYTE : Nat = 1_000;
 
   // A byte of the scripts a transaction spends: read from the deletion
-  // index, and hashed once, for its first taproot input to run, into
-  // BIP341's sha_scriptpubkeys over all of them (sha2's Digest: 131 a
-  // byte). The hashing is lazy, so that input's estimate carries it.
+  // index, and hashed once into BIP341's sha_scriptpubkeys over all of
+  // them (sha2's Digest: 131 a byte). The interpreter hashes them lazily,
+  // for the first taproot signature hash without ANYONECANPAY, so each
+  // taproot input's estimate carries it until its cache holds the hash.
   public let COST_SPENT_BYTE : Nat = 200;
 
   // Reply bytes, besides the checks': an input's record and a
@@ -209,7 +210,7 @@ module {
   public func spentRoom(room : Nat) : Nat = room / COST_SPENT_BYTE;
 
   // The cost of hashing spent scripts of `bytes` bytes into a taproot
-  // input's shared data: carried by the first taproot input to run.
+  // input's shared data: carried by each taproot input until it's done.
   public func sharedCost(bytes : Nat) : Nat = COST_SPENT_BYTE * bytes;
 
   // The reply bytes input `k`'s checks may take: a check is a key, a hash
@@ -390,8 +391,9 @@ module {
       };
       var spentBytes = 0;
       for (o in spent.values()) spentBytes += o.script.size();
-      // Hashed once, for the first taproot input to run.
-      var hashing = sharedCost(spentBytes);
+      // Hashed once, by a taproot input that computes a signature hash
+      // without ANYONECANPAY, so not always the first one.
+      let hashing = sharedCost(spentBytes);
       let t1 = counter();
       let ctx = Interpreter.context(tx, spent);
       let t2 = counter();
@@ -401,7 +403,7 @@ module {
       label ins while (k < nIn) {
         let prev = spent[k].script;
         let taproot = Script.isP2tr(prev);
-        let cost = estimate(tx, k, prev) + (if (taproot) hashing else 0);
+        let cost = estimate(tx, k, prev) + (if (taproot and ctx.cache.shaScripts == null) hashing else 0);
         if (isFirst and k == start) {
           // The first input of an answer runs whatever is left, but not
           // one that even a fresh query couldn't take.
@@ -419,7 +421,6 @@ module {
         };
         inputs.add({ kind; result; instructions });
         budget.take(INPUT_BYTES + kind.size());
-        if (taproot) hashing := 0;
         k += 1;
       };
       // A later transaction whose first input didn't fit after all is
