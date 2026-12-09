@@ -1,7 +1,9 @@
 //! The checks and their verification, with C libsecp256k1 (the `secp256k1`
 //! crate). Each kind is verified as Bitcoin Core verifies it, so that a
 //! check passes here iff it passes in Core and in bitcoin-primitives'
-//! Motoko verifier (`Check.verify`).
+//! Motoko verifier (`Check.verify`). One exception: a Schnorr check whose
+//! signature hash isn't 32 bytes fails here, as in Core, while
+//! `Check.verify` takes BIP340's message of any size.
 
 use candid::{CandidType, Deserialize};
 use secp256k1::{Message, Parity, PublicKey, Scalar, XOnlyPublicKey, ecdsa, schnorr};
@@ -40,7 +42,10 @@ impl Check {
     pub fn verify(&self) -> bool {
         match self {
             Check::Ecdsa { key, sighash, sig } => verify_ecdsa(key, sighash, sig),
-            Check::Schnorr { key, sighash, sig } => verify_schnorr(key, sighash, sig),
+            // A BIP341 signature hash is 32 bytes, and Core's
+            // `XOnlyPubKey::VerifySchnorr` takes a `uint256`: any other
+            // length fails, though BIP340 itself takes any message.
+            Check::Schnorr { key, sighash, sig } => sighash.len() == 32 && verify_schnorr(key, sighash, sig),
             Check::Multisig { keys, sigs } => match_in_order(keys, sigs),
             Check::Taptweak { internal, tweak, output, odd } => check_tap_tweak(internal, tweak, output, *odd),
         }
@@ -84,7 +89,9 @@ fn verify_parsed(key: &[u8], parsed: &Parsed) -> bool {
     ecdsa::verify(s, Message::from_digest(*digest), &pk).is_ok()
 }
 
-/// BIP340, as Core's `XOnlyPubKey::VerifySchnorr`.
+/// BIP340's Verify, for a message of any length (its test vectors have
+/// messages of 0, 1, 17 and 100 bytes). As a check, `Check::verify` takes
+/// only a 32-byte signature hash, as Core's `XOnlyPubKey::VerifySchnorr`.
 pub fn verify_schnorr(key: &[u8], sighash: &[u8], sig: &[u8]) -> bool {
     let Some(pk) = xonly(key) else { return false };
     let Ok(s) = <[u8; 64]>::try_from(sig) else { return false };
@@ -268,6 +275,27 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 19);
+    }
+
+    #[test]
+    fn schnorr_check_needs_a_32_byte_sighash() {
+        // Every valid BIP340 vector verifies, but as a check only those
+        // whose message is 32 bytes: a signature hash's size.
+        let csv = include_str!("../tests/data/bip340-test-vectors.csv");
+        let mut lengths = vec![];
+        for line in csv.lines().skip(1) {
+            let f: Vec<&str> = line.split(',').collect();
+            if f[6] != "TRUE" {
+                continue;
+            }
+            let (key, msg, sig) = (unhex(f[2]), unhex(f[4]), unhex(f[5]));
+            assert!(verify_schnorr(&key, &msg, &sig), "BIP340 vector {}", f[0]);
+            lengths.push(msg.len());
+            let check = Check::Schnorr { key: ByteBuf::from(key), sighash: ByteBuf::from(msg.clone()), sig: ByteBuf::from(sig) };
+            assert_eq!(check.verify(), msg.len() == 32, "BIP340 vector {}", f[0]);
+        }
+        lengths.sort();
+        assert_eq!(lengths, [0, 1, 17, 32, 32, 32, 32, 32, 100]);
     }
 
     #[test]

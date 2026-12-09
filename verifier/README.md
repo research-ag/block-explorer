@@ -26,7 +26,9 @@ Four kinds of check, the same as `Check.mo`:
   Core's `CPubKey::Verify`: Core's lax DER parser (ported), then S
   normalized to low S.
 - **`schnorr`:** BIP340, a 32-byte x-only key, the signature hash, a
-  64-byte signature.
+  64-byte signature. The signature hash must be 32 bytes, as Core's
+  `XOnlyPubKey::VerifySchnorr` takes it, though BIP340 verifies a message
+  of any size (`verify_schnorr`, tested on BIP340's vectors, does).
 - **`multisig`:** legacy `CHECKMULTISIG` as one unit, keys and
   signatures in the order Core tries them, each signature with its own
   hash. A signature is tried against the next key; on a match both
