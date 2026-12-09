@@ -48,8 +48,15 @@ every deploy (the git history of this directory is the deploy log).
 >   that passes and one that fails, a Schnorr check of 32 bytes that
 >   passes and one of 17 bytes that fails.
 > - **The mainnet check of step 2b** followed (14:02–14:06 UTC), with
->   both canisters, over blocks 979,336 to 979,435. All 728,906 checks
->   pass. See the spec's 2b "Done".
+>   both canisters, over blocks 979,336 to 979,435:
+>   - 381,486 transactions and 696,935 inputs;
+>   - all 728,906 checks pass, and no input fails under the mandatory
+>     flags;
+>   - one mined input is non-standard.
+>
+>   The full results are in `docs/utxo-set-spec.md` on #69 (step 2b's
+>   "Done", and Appendix A, "Calibration, step 2b"), which brings them
+>   to main.
 > - **At 14:11 UTC the frontend moved to `7d0e026`** (main, the
 >   frontend part of #68 and #70), with `icp sync frontend -e ic
 >   --identity me` from the frontend's session, after the upgrade.
