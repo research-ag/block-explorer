@@ -455,6 +455,37 @@ suite(
       },
     );
     test(
+      "a parent back after an undo, at the limits: a chain of 25 again",
+      func() {
+        let s = setup(1);
+        let chain = List.empty<B.Tx>();
+        var prev = inOf(s.coins[0]);
+        for (i in Nat.range(0, 25)) {
+          let t = pay([prev], 1_000);
+          chain.add(t);
+          prev := out0(t, prev.2 - 1_000);
+        };
+        let a = chain.at(0);
+        for (v in upload(s, chain.toArray().map<B.Tx, Blob>(func t = t.full)).values()) assert v.outcome == #admitted;
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(53), true), 10, 10_000_000);
+        s.w.notHalted();
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(54), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(55), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        // A back: 24 descendants, the last with 24 ancestors.
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        switch (s.pool.family(a.txid)) {
+          case (?f) assert f.descendants == 24;
+          case null assert false;
+        };
+      },
+    );
+    test(
       "a parent back after an undo, over the descendant limit",
       func() {
         let s = setup(1);

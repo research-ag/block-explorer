@@ -551,12 +551,13 @@ module {
     for (a in ancestors.values()) {
       if (descendantsOf(self, batch, a) + 2 + down > MAX_DESCENDANTS) return #err "too-long-mempool-chain: too many descendants of an ancestor";
     };
-    // Its descendants gain it and its ancestors.
+    // Its descendants gain it and its ancestors: each one's count, itself
+    // included, stays within the limit.
     for (c in below.values()) {
       let ?up = ancestorsOf(self, batch, c) else return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
       var n = up.size() + 1;
       for (a in ([txid].concat(ancestors.toArray())).values()) if (up.find(func(x : Blob) : Bool = x == a) == null) n += 1;
-      if (n + 1 > MAX_ANCESTORS) return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
+      if (n > MAX_ANCESTORS) return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
     };
     #ok((ancestors.toArray(), down));
   };
