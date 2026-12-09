@@ -9,7 +9,7 @@ every deploy (the git history of this directory is the deploy log).
 | commit | `a6492b5` (#69's head: `main` at `7d0e026`, the squash of #70, plus step 2b's three commits): the checks query `script_checks`, `get`'s `state_time` and `txid_tip` (#70), moc 2.2.8 (#67), bitcoin-primitives#8's interpreter |
 | date | 2026-12-09, 14:01 UTC |
 | canister upgraded | block_explorer, with identity `mrr` (stopped 14:01:35, upgraded 14:01:36–14:01:41, started 14:01:42); header_fetcher unchanged; the verifier created (below) |
-| frontend | assets of `7d0e026` (`main`, the squash of #70) synced after the block_explorer upgrade of 14:01 UTC (its five files match `7d0e026`'s at 14:12 UTC); before them, `e17a213`'s (`main`, the squash of #62) synced 2026-12-09 09:04:31–09:04:38 UTC (`icp sync frontend -e ic`), asset state hash `48d13856…4a58`; before them, `f84eaa5`'s (#62's head) from 22:36 UTC (state hash `e83a8780…a516`), `4cf9be6`'s from 22:28 UTC (state hash `0563c676…5432`), `434162b`'s from 22:17 UTC (state hash `4f656347…715a`), `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
+| frontend | assets of `7d0e026` (`main`, the squash of #70) synced 2026-12-09 14:11:05–14:11:14 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `ee0f0d80…ff62`; before them, `e17a213`'s (`main`, the squash of #62) synced 2026-12-09 09:04:31–09:04:38 UTC (`icp sync frontend -e ic`), asset state hash `48d13856…4a58`; before them, `f84eaa5`'s (#62's head) from 22:36 UTC (state hash `e83a8780…a516`), `4cf9be6`'s from 22:28 UTC (state hash `0563c676…5432`), `434162b`'s from 22:17 UTC (state hash `4f656347…715a`), `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
 | module hash | `0x426d0d0f722b7b44b111985b9951747f82a5d0ac78651b1786912b37399871e9` |
 | moc | 2.2.8 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `script-interpreter@7cecd27` (#8), bitcoin (motoko-bitcoin) `main@43430a4`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
@@ -50,10 +50,31 @@ every deploy (the git history of this directory is the deploy log).
 > - **The mainnet check of step 2b** followed (14:02–14:06 UTC), with
 >   both canisters, over blocks 979,336 to 979,435. All 728,906 checks
 >   pass. See the spec's 2b "Done".
-> - **The frontend** was then synced to `7d0e026`'s files (main, #68 and
->   #70) apart from this deploy: by 14:12 UTC its five files at the
->   canister's URL matched `7d0e026`'s byte for byte. The sync's time and
->   state hash belong to the frontend's own record.
+> - **At 14:11 UTC the frontend moved to `7d0e026`** (main, the
+>   frontend part of #68 and #70), with `icp sync frontend -e ic
+>   --identity me` from the frontend's session, after the upgrade.
+>   - **What it brings:**
+>     - `@icp-sdk/core` 6.1.4 in place of `@dfinity/agent` 2.4.1;
+>     - replies ordered by `get`'s `state_time`, and a reply from an
+>       older state asked again;
+>     - the txid tip read from the same reply;
+>     - "updated" showing the state's time;
+>     - confirmations counted from each view's own reply.
+>   - **The sync:** 7 assets, asset state hash
+>     `ee0f0d80767c8d15417f643ad7ca9efd10b7b2ed05a402c81f5012f39c46ff62`;
+>     the module is unchanged.
+>   - **The files:** its five files match `7d0e026`'s byte for byte, at
+>     the canister's URL and at `bitcoin.ic0.info`.
+>   - **Checked at `bitcoin.ic0.info`,** with no console errors:
+>     - it loads `@icp-sdk/core` 6.1.4;
+>     - the home page at the tip, 979,436, with its strip and Latest
+>       blocks;
+>     - "updated" stepping every two seconds, a second or two behind
+>       the browser's clock;
+>     - a transaction's confirmations (`0aefe070…`, 92);
+>     - the Canister page, with its 5 forks.
+>
+>   The back-out is a sync of `e17a213`'s `frontend/`.
 
 > Before that, `e08a1dc`'s stable layout was **unchanged** from the previous deploy (`ba3fa43`, module
 > hash `0x95dd62a7…d449`): `block_explorer.most` is identical, and no
