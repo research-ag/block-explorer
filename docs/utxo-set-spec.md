@@ -2902,7 +2902,12 @@ the frontend follow each step.
     to 1,736 verifications), 64 of P2WPKH inputs (1,002 to 1,469) and 67
     of P2WSH multisig inputs (61 of them 500 inputs of 3 keys, 1,500).
     None needed more than 2,000. Their interpreter work is small: 0.17B
-    for 1,736 P2TR key-path inputs, 0.64B for 1,469 P2WPKH ones.
+    for 1,736 P2TR key-path inputs, 0.64B for 1,469 P2WPKH ones. In a
+    sample of every 100th block from 400,000 to 978,300 (13.8M
+    transactions), 588 needed more than 1,000 and 2 more than 2,000,
+    both P2WSH multisig consolidations: 558 inputs of 2-of-4 (2,232) and
+    1,039 of 2-of-2 (2,078). The cap of 2,000 would have refused about
+    200 transactions since 2016, a few a month at most.
   - **Not here:** the rules on outputs and fees (dust, OP_RETURN size,
     bare multisig, the minimum fee rate) go with the fee rules in 2c and
     2d.
