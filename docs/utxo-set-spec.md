@@ -3015,9 +3015,15 @@ non-empty signature, and one mined input is not standard.
     legacy signature hash of the whole transaction for each sigop of its
     legacy scripts (Core's accurate count, over its scriptSig, the spent
     script and a P2SH redeem script) at 100 instructions a byte, plus
-    1,000 a byte of its scriptSig and witness. The first input of an
-    answer always runs. A transaction answered in parts reads its
-    prevouts and computes its shared data in each.
+    1,000 a byte of its scriptSig and witness. The first taproot input
+    to run also carries the hashing of all the spent scripts into
+    BIP341's sha_scriptpubkeys, which is lazy: 200 a byte, to read and
+    hash them. A transaction's spent scripts are read only as far as the
+    instructions left can hash them, or a fresh query's for the first
+    transaction (#too_large past that). The first input of an answer
+    always runs, unless even a fresh query couldn't take its estimate
+    (#too_large). A transaction answered in parts reads its prevouts
+    and computes its shared data in each.
 - **The interpreter:** bitcoin-primitives' main at b254c25, the squash of
   #8 (deployed from #8's 7cecd27, the same library), with motoko-bitcoin's
   main at 43430a4, which it depends on.

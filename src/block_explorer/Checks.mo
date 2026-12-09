@@ -25,8 +25,9 @@
 // inputs takes 4.75B), so an answer ends where the budget (Query.Budget)
 // runs out, and `next` says where to go on: a transaction and its input.
 // An input is started only when its estimate (`estimate`) fits what is
-// left; the first input of a query always is. A transaction answered in
-// parts reads its prevouts and computes its shared data in each.
+// left; the first input of a query always is, unless even a fresh query
+// couldn't take it (#too_large). A transaction answered in parts reads its
+// prevouts and computes its shared data in each.
 //
 // Free and public: it changes no state, and stays after 2b as the
 // mainnet regression check of the interpreter (spec, "2b").
@@ -140,6 +141,12 @@ module {
   // data: per byte; and each prevout read (Query.COST_INPUT).
   public let COST_TX_BYTE : Nat = 1_000;
 
+  // A byte of the scripts a transaction spends: read from the deletion
+  // index, and hashed once, for its first taproot input to run, into
+  // BIP341's sha_scriptpubkeys over all of them (sha2's Digest: 131 a
+  // byte). The hashing is lazy, so that input's estimate carries it.
+  public let COST_SPENT_BYTE : Nat = 200;
+
   // Reply bytes, besides the checks': an input's record and a
   // transaction's.
   public let INPUT_BYTES : Nat = 64;
@@ -196,6 +203,14 @@ module {
     };
     COST_INPUT_RUN + legacy * COST_SIGHASH_BYTE * tx.size + COST_SCRIPT_BYTE * (scriptSig.size() + witnessBytes(tx, k));
   };
+
+  // The bytes of spent scripts a transaction may read when `room`
+  // instructions are left for them: reading them and hashing them once.
+  public func spentRoom(room : Nat) : Nat = room / COST_SPENT_BYTE;
+
+  // The cost of hashing spent scripts of `bytes` bytes into a taproot
+  // input's shared data: carried by the first taproot input to run.
+  public func sharedCost(bytes : Nat) : Nat = COST_SPENT_BYTE * bytes;
 
   // The reply bytes input `k`'s checks may take: a check is a key, a hash
   // and a signature, about twice a signature's bytes, which come from the
@@ -360,11 +375,23 @@ module {
           break txs;
         };
       };
-      let spent = switch (Esplora.spentOf(r.chain, b, pos, tx, sp, Nat.pow(2, 62))) {
+      // Its spent scripts, as far as the instructions left can read and
+      // hash them: the first transaction's, those of a fresh query.
+      let left = if (isFirst) Query.INSTRUCTIONS.toNat() else budget.instructionsLeft();
+      let room = if (left > readCost) spentRoom(left - readCost : Nat) else 0;
+      let spent = switch (Esplora.spentOf(r.chain, b, pos, tx, sp, 2 * room)) {
         case (#ok(s, _)) s.map<{ amount : Nat; script : Blob }, BitcoinTx.Output>(func(o) = { value = o.amount.toNat64(); script = o.script });
-        case (#over _) return #err(#internal("a budget of 2^62 passed"));
+        case (#over hex) {
+          if (isFirst) return #err(#too_large("Prevouts not read: their scripts take over " # (hex / 2).toText() # " bytes, over what one query can read and hash"));
+          next := ?{ position = pos; input = 0 };
+          break txs;
+        };
         case (#err e) return #err e;
       };
+      var spentBytes = 0;
+      for (o in spent.values()) spentBytes += o.script.size();
+      // Hashed once, for the first taproot input to run.
+      var hashing = sharedCost(spentBytes);
       let t1 = counter();
       let ctx = Interpreter.context(tx, spent);
       let t2 = counter();
@@ -373,7 +400,13 @@ module {
       var k = start;
       label ins while (k < nIn) {
         let prev = spent[k].script;
-        if (not (isFirst and k == start) and not budget.fits(estimateBytes(tx, k, prev), estimate(tx, k, prev))) break ins;
+        let taproot = Script.isP2tr(prev);
+        let cost = estimate(tx, k, prev) + (if (taproot) hashing else 0);
+        if (isFirst and k == start) {
+          // The first input of an answer runs whatever is left, but not
+          // one that even a fresh query couldn't take.
+          if (readCost + cost > Query.INSTRUCTIONS.toNat()) return #err(#too_large("Input " # k.toText() # " not run: about " # cost.toText() # " instructions by its estimate, over what one query can take"));
+        } else if (not budget.fits(estimateBytes(tx, k, prev), cost)) break ins;
         let witness = if (k < tx.witnesses.size()) tx.witnesses[k] else [];
         let kind = kindOf(prev, tx.inputs[k].scriptSig, witness);
         let checks = List.empty<Check>();
@@ -386,6 +419,7 @@ module {
         };
         inputs.add({ kind; result; instructions });
         budget.take(INPUT_BYTES + kind.size());
+        if (taproot) hashing := 0;
         k += 1;
       };
       // A later transaction whose first input didn't fit after all is

@@ -9,6 +9,9 @@
 //     transaction and input by input;
 //   - where answers stop: a coinbase, a txid not indexed, a block below
 //     the window, the block in progress, bad flags or ranges;
+//   - what one query can take: the spent scripts' hashing on the first
+//     taproot input, a later transaction's spent scripts as far as the
+//     instructions left go, an input too large for any query;
 //   - Core's sigop count, and the estimates.
 // The interpreter itself is tested in bitcoin-primitives (Core's and the
 // BIPs' vectors, mainnet blocks).
@@ -18,6 +21,7 @@ import Array "mo:core/Array";
 import List "mo:core/List";
 import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
 import Runtime "mo:core/Runtime";
 
 import Sha256 "mo:sha2/Sha256";
@@ -340,6 +344,118 @@ suite(
         w.notHalted();
         let all = ok(run(w, page(b.hash, 0, 10, 0)));
         assert all.txs.size() == 3 and all.next == null;
+      },
+    );
+  },
+);
+
+// --- What one query can take ---------------------------------------------
+
+// A coin with script `script`, alone in the world's wallet.
+func coinOf(w : W.World, script : Blob) : W.Coin {
+  ignore w.fund(script);
+  let cs = w.takeWhere(func(c : W.Coin) : Bool = c.script == script, 1);
+  if (cs.size() != 1) Runtime.trap("no coin");
+  cs[0];
+};
+
+// A transaction of `spends` to one P2WPKH output, in a block of its own.
+func mined(w : W.World, spends : [Spend]) : W.Paid {
+  var sum = 0;
+  for (s in spends.values()) sum += s.coin.amount;
+  let t = payWith(w, spends, [(sum - 5_000 : Nat, p2wpkh(40))], 0);
+  ignore w.upload(w.blockOf([t], p2wpkh(41), true), 10, 1_000);
+  w.notHalted();
+  t;
+};
+
+// A bare script of `n` bytes of pushes, no sigops: 75-byte pushes, then
+// OP_TRUEs.
+func pushes(n : Nat) : Blob {
+  let parts = List.empty<Blob>();
+  var left = n;
+  while (left >= 76) { parts.add(push(B.fill(75, left))); left -= 76 };
+  while (left > 0) { parts.add(OP_TRUE); left -= 1 };
+  B.join(parts.toArray());
+};
+
+suite(
+  "Checks: what one query can take",
+  func() {
+    test(
+      "the spent scripts' hashing is carried by the first taproot input to run",
+      func() {
+        let w = W.World(12, 0);
+        let big = pushes(10_000);
+        let coins = [coinOf(w, big), coinOf(w, p2tr(31)), coinOf(w, p2tr(32))];
+        let txid = mined(w, [
+          { coin = coins[0]; scriptSig = ""; witness = [] },
+          { coin = coins[1]; scriptSig = ""; witness = [B.fill(64, 11)] },
+          { coin = coins[2]; scriptSig = ""; witness = [B.fill(64, 12)] },
+        ]).0.txid;
+        // A P2TR key path's estimate, and the hashing of the spent scripts.
+        let keyPath = Checks.COST_INPUT_RUN + Checks.COST_SCRIPT_BYTE * 65;
+        let hashing = Checks.sharedCost(10_000 + 34 + 34);
+        func answer(instructions : Nat, input : Nat) : Checks.TxChecks {
+          let r = ok(Checks.run(readsWith(w, Query.Budget(Query.REPLY_BYTES, Nat64.fromNat(instructions), zero)), zero, byTxid(txid, input, null)));
+          r.txs[0];
+        };
+        // Input 1 needs its run and the hashing: without room for both,
+        // the answer ends after input 0, which it starts with.
+        assert answer(keyPath + hashing - 1, 0).inputs.size() == 1;
+        assert answer(keyPath + hashing, 0).inputs.size() == 3;
+        // Input 2 needs only its run: input 1, which starts the answer,
+        // took the hashing.
+        assert answer(keyPath, 1).inputs.size() == 2;
+        assert answer(keyPath - 1, 1).inputs.size() == 1;
+      },
+    );
+
+    test(
+      "a later transaction's spent scripts are read only as far as the instructions left can hash them",
+      func() {
+        let w = W.World(12, 0);
+        let big = [coinOf(w, pushes(10_000)), coinOf(w, pushes(9_999))];
+        let small = coinOf(w, OP_TRUE);
+        let a = payWith(w, [{ coin = small; scriptSig = ""; witness = [] }], [(small.amount - 1_000 : Nat, p2wpkh(42))], 0);
+        let spends : [Spend] = big.map<W.Coin, Spend>(func(c) = { coin = c; scriptSig = ""; witness = [] });
+        let tb = payWith(w, spends, [(big[0].amount + big[1].amount - 5_000 : Nat, p2wpkh(43))], 0);
+        let blk = w.blockOf([a, tb], p2wpkh(44), true);
+        ignore w.upload(blk, 10, 1_000);
+        w.notHalted();
+        // Room for the second transaction's read and its first input's
+        // run, but not for its spent scripts' 19,999 bytes: the answer
+        // ends before it.
+        let p = parse(tb.0);
+        let readCost = Query.COST_TX + Checks.COST_TX_BYTE * p.size + Query.COST_INPUT * 2;
+        let enough = readCost + Checks.estimate(p, 0, "");
+        assert Checks.spentRoom(enough - readCost : Nat) < 19_999;
+        let r = ok(Checks.run(readsWith(w, Query.Budget(Query.REPLY_BYTES, Nat64.fromNat(enough), zero)), zero, page(blk.hash, 1, 10, 0)));
+        assert r.txs.size() == 1 and r.next == ?{ position = 2; input = 0 };
+        // With room for them, it is answered.
+        let more = readCost + Checks.sharedCost(19_999);
+        let r2 = ok(Checks.run(readsWith(w, Query.Budget(Query.REPLY_BYTES, Nat64.fromNat(more), zero)), zero, page(blk.hash, 1, 10, 0)));
+        assert r2.txs.size() == 2 and r2.txs[1].inputs.size() == 2 and r2.next == null;
+      },
+    );
+
+    test(
+      "an input that even a fresh query couldn't take is too large",
+      func() {
+        let w = W.World(12, 0);
+        // A bare script of 10,000 CHECKMULTISIGs without a key count:
+        // 200,000 sigops, each a legacy hash of the whole transaction.
+        let sigops = Array.tabulate<Nat8>(10_000, func(_) = 0xae).toBlob();
+        let coin = coinOf(w, sigops);
+        let scriptSig = B.join([push(B.fill(75, 1)), push(B.fill(75, 2))]);
+        let t = mined(w, [{ coin; scriptSig; witness = [] }]);
+        let cost = Checks.estimate(parse(t.0), 0, sigops);
+        assert cost > Query.INSTRUCTIONS.toNat();
+        assert run(w, byTxid(t.0.txid, 0, null)) == #err(#too_large("Input 0 not run: about " # cost.toText() # " instructions by its estimate, over what one query can take"));
+        // In a block's page too: no answer could take it.
+        let ?l = w.chain.indexedTxLocation(t.0.txid) else Runtime.trap("not indexed");
+        let ?b = w.chain.canonicalAt(l.height) else Runtime.trap("no block");
+        assert run(w, page(b.hash, 1, 10, 0)) == run(w, byTxid(t.0.txid, 0, null));
       },
     );
   },

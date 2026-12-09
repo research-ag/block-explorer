@@ -24,6 +24,13 @@
 // per transaction to read it with its prevouts and to compute its shared
 // signature-hash data, for "Cost".
 //
+// A block is asked for by height once, then by the hash of that answer:
+// its pages, its mandatory run and its non-standard inputs' runs are all
+// of one block. One that left the best chain meanwhile, or left the
+// window, is skipped whole, and a run with skipped blocks is incomplete.
+// Exit code: 0 every block checked and passing; 1 a transaction fails;
+// 3 none fails but blocks were skipped (rerun them); 2 an error.
+//
 //   cd scripts/script-check && npm ci
 //   node check.mjs --verifier <id> [--blocks 100] [--out results]
 //
@@ -57,20 +64,32 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    const v = () => argv[++i];
+    // An option's operand: present, and not the next option.
+    const v = () => {
+      const x = argv[++i];
+      if (x === undefined || x.startsWith("--")) throw new Error(`${a} needs a value`);
+      return x;
+    };
+    // A whole number, at least `min`.
+    const int = (min) => {
+      const x = v();
+      if (!/^\d+$/.test(x) || Number(x) < min || !Number.isSafeInteger(Number(x))) throw new Error(`${a} ${x}: a whole number of at least ${min}`);
+      return Number(x);
+    };
     if (a === "--host") o.host = v();
     else if (a === "--explorer") o.explorer = v();
     else if (a === "--verifier") o.verifier = v();
-    else if (a === "--blocks") o.blocks = Number(v());
-    else if (a === "--from") o.from = Number(v());
-    else if (a === "--to") o.to = Number(v());
-    else if (a === "--concurrency") o.concurrency = Number(v());
+    else if (a === "--blocks") o.blocks = int(1);
+    else if (a === "--from") o.from = int(0);
+    else if (a === "--to") o.to = int(0);
+    else if (a === "--concurrency") o.concurrency = int(1);
     else if (a === "--no-mandatory") o.mandatory = false;
     else if (a === "--out") o.out = v();
     else if (a === "--local") o.local = true;
     else throw new Error(`unknown option ${a}`);
   }
   if (!o.verifier) throw new Error("--verifier <canister id> is required");
+  if (o.from !== null && o.to !== null && o.from > o.to) throw new Error(`--from ${o.from} is above --to ${o.to}`);
   return o;
 }
 
@@ -188,21 +207,27 @@ class Stats {
 // The explorer: a block's transactions, page by page, parts merged.
 // ---------------------------------------------------------------------------
 
+// An explorer's error answer, as an exception that keeps it.
+const answerError = (what, e) => Object.assign(new Error(`${what}: ${variant(e)}: ${e[variant(e)]}`), { answer: e });
+
 // Every transaction of block `height` but the coinbase, under `flags`:
 // [{ txid, position, size, weight, inputs: [Input], read: [n], context: [n] }]
-// (a transaction answered in parts has a read and a context per part), and
-// the number of answers.
-async function blockChecks(explorer, height, flags) {
+// (a transaction answered in parts has a read and a context per part), the
+// block's hash, and the number of answers. The block is the one of hash
+// `hash` if given, else the best chain's at `height` when first asked, by
+// its hash from then on. Position 0: a block of its coinbase alone is an
+// empty page.
+async function blockChecks(explorer, height, flags, hash = null) {
   const txs = new Map();
-  let cursor = { position: 1n, input: 0n };
+  let cursor = { position: 0n, input: 0n };
   let answers = 0;
   for (;;) {
-    const req = { tx: { block: { id: { height: BigInt(height) }, position: cursor.position, max: 1000n } }, input: cursor.input, flags: [flags] };
+    const id = hash ? { hash } : { height: BigInt(height) };
+    const req = { tx: { block: { id, position: cursor.position, max: 1000n } }, input: cursor.input, flags: [flags] };
     const r = await retry(`script_checks ${height}`, () => explorer.script_checks(req));
-    if ("err" in r) {
-      const e = r.err;
-      throw Object.assign(new Error(`block ${height}: ${variant(e)}: ${e[variant(e)]}`), { answer: e });
-    }
+    if ("err" in r) throw answerError(`block ${height}`, r.err);
+    if (Number(r.ok.height) !== height || (hash && hex(r.ok.hash) !== hex(hash))) throw new Error(`block ${height}: an answer for block ${r.ok.height} ${txidHex(r.ok.hash)}`);
+    hash = r.ok.hash;
     answers++;
     for (const t of r.ok.txs) {
       const pos = Number(t.position);
@@ -221,16 +246,19 @@ async function blockChecks(explorer, height, flags) {
   }
   const list = [...txs.values()].sort((a, b) => a.position - b.position);
   for (const t of list) if (t.inputs.length !== t.inputCount) throw new Error(`block ${height} tx ${t.position}: ${t.inputs.length} of ${t.inputCount} inputs`);
-  return { txs: list, answers };
+  return { txs: list, hash, answers };
 }
 
-// One transaction under `flags`, all its parts.
-async function txChecks(explorer, txidInternal, flags) {
+// One transaction of block `hash` under `flags`, all its parts. A
+// transaction is asked for by txid: one whose block left the best chain
+// is not found, or found in another block, which is refused.
+async function txChecks(explorer, txidInternal, flags, height, hash) {
   const inputs = [];
   let input = 0n;
   for (;;) {
     const r = await retry("script_checks tx", () => explorer.script_checks({ tx: { txid: txidInternal }, input, flags: [flags] }));
-    if ("err" in r) throw new Error(`tx: ${JSON.stringify(r.err)}`);
+    if ("err" in r) throw answerError(`block ${height}, tx ${txidHex(txidInternal)}`, r.err);
+    if (hex(r.ok.hash) !== hex(hash)) throw answerError(`block ${height}, tx ${txidHex(txidInternal)}`, { not_found: `now in block ${r.ok.height} ${txidHex(r.ok.hash)}` });
     inputs.push(...r.ok.txs[0].inputs);
     if (r.ok.next.length === 0) return inputs;
     input = r.ok.next[0].input;
@@ -273,10 +301,14 @@ async function verifyAll(verifier, checks) {
 // A block.
 // ---------------------------------------------------------------------------
 
+// Block `height`'s results, added to `ctx.totals` once all are in: a
+// block skipped part way adds none.
 async function checkBlock(ctx, height) {
-  const { explorer, verifier, opts, totals } = ctx;
+  const { explorer, verifier, opts } = ctx;
+  const totals = newTotals();
   const std = await blockChecks(explorer, height, STANDARD);
-  const man = opts.mandatory ? await blockChecks(explorer, height, MANDATORY) : null;
+  const man = opts.mandatory ? await blockChecks(explorer, height, MANDATORY, std.hash) : null;
+  if (man && man.txs.length !== std.txs.length) throw new Error(`block ${height}: the runs differ in transactions`);
 
   // The checks to verify, each with where it came from.
   const checks = [];
@@ -345,7 +377,7 @@ async function checkBlock(ctx, height) {
     const by = [];
     for (const [name, bit] of POLICY) {
       const flags = MANDATORY | bit;
-      const ins = await txChecks(explorer, Buffer.from(ns.t.txid, "hex").reverse(), flags);
+      const ins = await txChecks(explorer, Buffer.from(ns.t.txid, "hex").reverse(), flags, height, std.hash);
       if ("err" in ins[ns.k].result) by.push(name);
     }
     totals.nonstandard.push({ height, txid: ns.t.txid, input: ns.k, kind: ns.t.inputs[ns.k].kind, error: ns.error, flags: by, checksPass: !failed });
@@ -354,8 +386,35 @@ async function checkBlock(ctx, height) {
 
   for (const f of failures.values()) totals.failures.push(f);
   totals.answers += std.answers + (man ? man.answers : 0);
-  totals.blocks.push({ height, txs: std.txs.length, answers: std.answers, checks: checks.length, calls, failures: failures.size, nonstandard: nonstandard.length });
+  totals.blocks.push({ height, hash: txidHex(std.hash), txs: std.txs.length, answers: std.answers, checks: checks.length, calls, failures: failures.size, nonstandard: nonstandard.length });
+  merge(ctx.totals, totals);
   console.log(`${height}: ${std.txs.length} txs, ${checks.length} checks in ${calls} verifier calls, ${std.answers} answers; ${failures.size} failing, ${nonstandard.length} non-standard inputs`);
+}
+
+// ---------------------------------------------------------------------------
+// Totals.
+// ---------------------------------------------------------------------------
+
+function newTotals() {
+  return {
+    txs: 0, inputs: 0, checks: 0, verifications: 0, failedChecks: 0, verifierCalls: 0, answers: 0, differing: 0,
+    checkKinds: {}, kinds: new Map(), read: new Stats(), context: new Stats(), txInstructions: new Stats(),
+    failures: [], nonstandard: [], byFlag: {}, blocks: [], skipped: [],
+  };
+}
+
+// Adds `b`'s totals to `a`'s.
+function merge(a, b) {
+  for (const k of ["txs", "inputs", "checks", "verifications", "failedChecks", "verifierCalls", "answers", "differing"]) a[k] += b[k];
+  for (const k of ["checkKinds", "byFlag"]) for (const [x, n] of Object.entries(b[k])) a[k][x] = (a[k][x] ?? 0) + n;
+  for (const [kind, s] of b.kinds) {
+    const t = a.kinds.get(kind) ?? { first: new Stats(), next: new Stats() };
+    a.kinds.set(kind, t);
+    t.first.xs.push(...s.first.xs);
+    t.next.xs.push(...s.next.xs);
+  }
+  for (const k of ["read", "context", "txInstructions"]) a[k].xs.push(...b[k].xs);
+  for (const k of ["failures", "nonstandard", "blocks", "skipped"]) a[k].push(...b[k]);
 }
 
 // ---------------------------------------------------------------------------
@@ -377,13 +436,11 @@ async function main() {
   let from = opts.from ?? newest - opts.blocks + 1;
   const to = opts.to ?? newest;
   if (from < covered) from = covered;
+  if (to > newest) throw new Error(`--to ${to} is above the newest applied block, ${newest}`);
+  if (from > to) throw new Error(`no block to check: the window is ${covered} to ${newest}, ${from} to ${to} asked`);
   console.log(`newest applied ${newest}, prevouts from ${covered}: blocks ${from} to ${to}`);
 
-  const totals = {
-    txs: 0, inputs: 0, checks: 0, verifications: 0, failedChecks: 0, verifierCalls: 0, answers: 0, differing: 0,
-    checkKinds: {}, kinds: new Map(), read: new Stats(), context: new Stats(), txInstructions: new Stats(),
-    failures: [], nonstandard: [], byFlag: {}, blocks: [], skipped: [],
-  };
+  const totals = newTotals();
   const ctx = { explorer, verifier, opts, totals };
 
   // Oldest first, `concurrency` at a time: the oldest leave the window first.
@@ -410,7 +467,7 @@ async function main() {
   for (const [k, s] of [...totals.kinds.entries()].sort()) kinds[k] = { first: s.first.summary(), next: s.next.summary() };
   const summary = {
     explorer: opts.explorer, verifier: opts.verifier, from, to, newestAtStart: newest, seconds: Math.round((Date.now() - started) / 1000),
-    blocks: totals.blocks.length, skipped: totals.skipped, txs: totals.txs, inputs: totals.inputs,
+    blocks: totals.blocks.length, complete: totals.skipped.length === 0, skipped: totals.skipped, txs: totals.txs, inputs: totals.inputs,
     checks: totals.checks, checkKinds: totals.checkKinds, verifications: totals.verifications, verifierCalls: totals.verifierCalls,
     explorerAnswers: totals.answers,
     failedChecks: totals.failedChecks, failingTxs: totals.failures.length,
@@ -428,6 +485,9 @@ async function main() {
   if (totals.failures.length > 0) {
     console.log(`${totals.failures.length} failing transactions: see ${join(opts.out, "failures.json")}`);
     process.exitCode = 1;
+  } else if (totals.skipped.length > 0) {
+    console.log(`incomplete: ${totals.skipped.length} blocks skipped (${totals.skipped.map((s) => s.height).join(", ")}); rerun them`);
+    process.exitCode = 3;
   }
 }
 
