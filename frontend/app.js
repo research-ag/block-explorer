@@ -1049,7 +1049,7 @@ async function loadHome() {
   renderCommon(r);
   showRecent(opt(r.blocks) ?? [], orderOf(r));
   const [k, d] = variant(opt(r.block));
-  if (k === "ok") renderBlock(d);
+  if (k === "ok") renderBlock(d, r.tip.height);
   show("home");
   setUrl("");
   setStatus($("search-status"), "");
@@ -1169,7 +1169,7 @@ async function loadBlock(id, txStart = 0, push = false, home = false) {
     setStatus($("search-status"), `Block ${errorText(d)}`, "error");
     return false;
   }
-  renderBlock(d, txStart);
+  renderBlock(d, r.tip.height, txStart);
   if (home && d.info.is_canonical) {
     show("home");
     setUrl("");
@@ -1182,7 +1182,10 @@ async function loadBlock(id, txStart = 0, push = false, home = false) {
   return true;
 }
 
-function renderBlock(d, txStart = 0) {
+// `tip`: the tip's height in the reply `d` came from. A view's reply can
+// be older than the tip shown above it (renderCommon keeps the newest):
+// its confirmations count from its own.
+function renderBlock(d, tip, txStart = 0) {
   const bi = d.info;
   const sum = d.summary;
   currentHeight = bi.height;
@@ -1194,7 +1197,7 @@ function renderBlock(d, txStart = 0) {
   setCell("bi-time", fmtTime(bi.time), el("span", { class: "sub" }, fmtAgo(bi.time)));
   $("bi-time").title = `unix ${bi.time}`;
   $("bi-mediantime").textContent = fmtTime(d.mediantime);
-  setCell("bi-confirmations", bi.is_canonical ? fmtNat(tipHeight - bi.height + 1n) : missing("not in the best chain"));
+  setCell("bi-confirmations", bi.is_canonical ? fmtNat(tip - bi.height + 1n) : missing("not in the best chain"));
   $("bi-version").textContent = "0x" + Number(bi.version).toString(16);
   $("bi-bits").textContent = fmtBits(bi.bits);
   $("bi-difficulty").textContent = fmtDifficulty(bi.difficulty_x1e8);
@@ -1515,7 +1518,7 @@ async function loadTx(txidHex) {
     setStatus($("search-status"), `Transaction ${errorText(v)}`, "error");
     return false;
   }
-  renderTx(v[0]);
+  renderTx(v[0], r.tip.height);
   show("tx");
   setUrl(`#tx=${txidHex}`);
   setStatus($("search-status"), "");
@@ -1530,14 +1533,15 @@ function txBlockCell(b) {
   return [heightLink(b.height), `, position ${fmtNat(b.position)}, `, fmtTime(b.time), " UTC — ", blockLink(b.hash)];
 }
 
-function renderTx(tx) {
+// `tip` as renderBlock's.
+function renderTx(tx, tip) {
   const card = $("tx-view-card");
   $("tx-view-id").textContent = hashToHex(tx.txid);
   const block = opt(tx.block);
   const [bk, body] = variant(tx.body);
 
   if (block) {
-    setCell("tx-view-status-cell", el("span", { class: "ok" }, `${plural(tipHeight - block.height + 1n, "confirmation")}`));
+    setCell("tx-view-status-cell", el("span", { class: "ok" }, `${plural(tip - block.height + 1n, "confirmation")}`));
     setCell("tx-view-block", heightLink(block.height), el("span", { class: "sub" }, `transaction ${fmtNat(block.position)}, ${fmtAgo(block.time)}`));
     setCell("tx-view-block-hash", blockLink(block.hash));
   } else {
@@ -1755,7 +1759,7 @@ async function loadAddress(text, page = 0, after = null) {
         el("td", {}, txLink(u.txid, `${hashToHex(u.txid)}:${u.vout}`)),
         el("td", {}, fmtBtc(u.value)),
         el("td", {}, heightLink(u.height)),
-        el("td", {}, fmtNat(tipHeight - u.height + 1n)),
+        el("td", {}, fmtNat(r.tip.height - u.height + 1n)),
       ),
     ),
   );
@@ -1803,7 +1807,7 @@ async function search(text) {
     renderCommon(r);
     const [bk, b] = variant(opt(r.block));
     if (bk === "ok") {
-      renderBlock(b);
+      renderBlock(b, r.tip.height);
       show("block");
       setUrl(b.info.is_canonical ? `#h=${b.info.height}` : `#hash=${hex}`, true);
       setStatus($("search-status"), "");
@@ -1813,7 +1817,7 @@ async function search(text) {
     const [tk, ts] = variant(opt(r.txs));
     const tx = tk === "ok" ? ts[0] : null;
     if (tx && (opt(tx.block) || tx.forks.length)) {
-      renderTx(tx);
+      renderTx(tx, r.tip.height);
       show("tx");
       setUrl(`#tx=${hex}`, true);
       setStatus($("search-status"), "");

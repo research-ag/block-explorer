@@ -134,6 +134,12 @@ await test("replies in order: the state's time first, then when they were sent",
   // A canister without state times: the send order alone.
   assert.ok(isOlder({ time: 0n, seq: 1 }, { time: 0n, seq: 2 }));
   assert.ok(isOlder(NO_ORDER, { time: 0n, seq: 1 }));
+  // One upgraded to give them, or rolled back to before them: the send
+  // order between a reply with a state time and one without.
+  assert.ok(isOlder({ time: 0n, seq: 1 }, { time: 6n, seq: 2 }));
+  assert.ok(isOlder({ time: 6n, seq: 1 }, { time: 0n, seq: 2 }));
+  assert.ok(!isOlder({ time: 0n, seq: 2 }, { time: 6n, seq: 1 }));
+  assert.ok(isOlder(NO_ORDER, { time: 6n, seq: 1 }));
 });
 
 // A fake query: answers with the state times in `times`, one per call.
@@ -158,10 +164,13 @@ await test("a replica that stays behind: STALE_RETRIES more, then its reply", as
   assert.equal(q.calls(), 1 + STALE_RETRIES);
 });
 
-await test("a canister without state times: one call", async () => {
+await test("a canister without state times: one call, also after replies with them", async () => {
   const q = replies([0n]);
   assert.equal((await askFresh(q.send, (r) => r.t, () => 0n)).time, 0n);
   assert.equal(q.calls(), 1);
+  const back = replies([0n]);
+  assert.equal((await askFresh(back.send, (r) => r.t, () => 8n)).time, 0n);
+  assert.equal(back.calls(), 1);
 });
 
 console.log(`${passed} tests passed`);
