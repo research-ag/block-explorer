@@ -1122,6 +1122,10 @@ verifier decides.**
 mempool sync, or a single one through `POST /api/tx`.
 - **Size limit:** like a chain chunk, a batch has an estimated cost of at
   most 1.8B instructions, and `inspect` rejects a batch over it.
+  - **A transaction over it alone (decided 2026-12-09):** such as a large
+    legacy one, whose signature hashes take up to 4.75B (see "Cost"). It
+    comes as a single upload, and its update runs over several rounds
+    with deterministic time slicing.
 - **Order:** a child comes after its parent.
 
 **`inspect` (Motoko) is the spam filter.**
@@ -1198,13 +1202,13 @@ mempool sync, or a single one through `POST /api/tx`.
 - **Trust:** the explorer accepts verdicts only as replies to its own
   calls.
 
-**Cost (redone in step 2a).** Figures for a 13-node subnet at 2 cycles
-per instruction, as step 1a measured for the explorer, which is Wasm64;
-1T cycles = 1 XDR ≈ $1.37; a 34-node subnet costs 2.6 times as much. The
-instruction counts are step 2a's (Appendix A, "Calibration, step 2a").
-The verifier is Wasm32 and may be charged less per instruction; 2b
-measures it.
-- **Per transaction in a batch of about 300: about 12M cycles,** for an
+**Cost (redone in step 2a).** Figures for a 13-node subnet, where the
+IC's cost table charges 1 cycle per instruction for a Wasm32 canister
+and 2 for a Wasm64 one. The explorer is Wasm64 (2, as step 1a
+measured); the verifier is Wasm32 (1). 1T cycles = 1 XDR ≈ $1.37; a
+34-node subnet costs 2.6 times as much. The instruction counts are step
+2a's (Appendix A, "Calibration, step 2a").
+- **Per transaction in a batch of about 300: about 8M cycles,** for an
   average transaction of 600 bytes and 2.2 inputs of one signature each:
   - 2,000 per byte, about 1.2M;
   - about 2.2M for the interpreter and the signature hashes: 1.1M
@@ -1215,26 +1219,27 @@ measures it.
     prevouts' lookups with their page charges, the store (modeled from
     Stage 1's figures; 2c measures it). Before 2a, the update's own work
     was estimated at 10M, interpreter included;
-  - about 6.8M in the verifier, at 1.55M instructions per check;
+  - about 3.4M in the verifier, at 1.55M instructions per check;
   - about 0.4M for the verifier call: 1,000 per byte of its checks,
     about 150 bytes each, and under 0.1M as its share of the per-call
     fees (ingress 1.2M, the update's base fee 5M, two message executions
     for the verifier and the callback at 5M each, and the call fee of
     260K).
-- **Each further input adds about 4M,** three quarters of it in the
-  verifier. The staged mainnet blocks of step 2a average 2.4 to 5.0
+- **Each further input adds about 3M,** half of it in the verifier. The staged mainnet blocks of step 2a average 2.4 to 5.0
   inputs a transaction.
-- **A single upload: about 28M,** since it pays the per-call fees alone,
-  or about 18M when the update shares the verifier call.
-- **Per day, at 500k transactions,** mostly in batches: about 6T cycles,
-  $8.
+- **A single upload: about 25M,** since it pays the per-call fees alone,
+  or about 14M when the update shares the verifier call.
+- **Per day, at 500k transactions,** mostly in batches: about 4T cycles,
+  $6.
 - **Comparison:** verifying the same signatures in Motoko in the update
-  would add about 110T cycles ($150) a day.
+  (Wasm64, 2 cycles per instruction) would add about 115T cycles ($155)
+  a day.
 - **The legacy signature hash** grows with the square of the
   transaction's size. A transaction of P2PKH inputs takes 1.27B
   instructions in the interpreter at 50 kB and 4.75B at 100 kB, the
   standard limit; from about 60 kB, it is over a batch's 1.8B on its own
-  (see "Calibration, step 2a").
+  and takes several rounds (see "Size limit" and "Calibration, step
+  2a").
 - **Latency:** the uploader's call returns 1–2 rounds later.
 - **Hex bodies:** through `POST /api/tx` the body is hex, which doubles
   the byte fee.
@@ -2862,8 +2867,9 @@ the frontend follow each step.
 - **For 2b and 2c:**
   - a 100 kB transaction of legacy inputs takes 4.75B instructions, near
     a query's 5B. 2b's query of a transaction's checks may have to
-    answer such a transaction in parts, and 2c's batch limit of 1.8B
-    doesn't fit it;
+    answer such a transaction in parts. 2c's batch limit of 1.8B doesn't
+    fit it, so it comes alone and its update takes several rounds
+    (decided 2026-12-09, see "Size limit");
   - a standard transaction can need more checks than a verifier call's
     1,000: about 1,700 P2TR key-path inputs fit in 100,000 vbytes.
 - **Still open: Core's standardness rules beyond NULLFAIL.** The
@@ -3570,9 +3576,10 @@ outpoint, and one output.
   once. A unit of 1,000 keys against a 511-byte signature that parses
   but matches nothing takes 1.49B; against a 1 MB signature, 72K and
   5.8M to decode it.
-- **Not measured:** the rest of the update's work (2c); the cycles per
-  instruction of the verifier, a Wasm32 canister (2b); the mainnet
-  inputs per transaction in the mempool (2c). The staged blocks average
+- **Not measured:** the rest of the update's work (2c); the mainnet
+  inputs per transaction in the mempool (2c). The verifier, a Wasm32
+  canister, pays 1 cycle per instruction by the IC's cost table, half of
+  the explorer's rate; 2b can confirm it. The staged blocks average
   2.4 (450,000), 5.0 (700,000), 2.8 (900,000) and 4.4 (979,340).
 
 ## Appendix B: access paths and page counts
