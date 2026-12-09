@@ -3140,16 +3140,28 @@ word.
   CheckTransaction; IsStandardTx (version, weight, scriptSig size and
   push-only, output types, bare multisig up to 3 keys, OP_RETURN data,
   dust at 3,000 sat/kvB; Core's multisig template, with up to 20 keys
-  for a spent output); IsFinalTx; every input in the UTXO set, the
-  mempool or earlier in the batch, and not spent in either (first seen);
+  for a spent output); IsFinalTx; every input in the UTXO set (not an
+  output of the block the raw upload has in progress, which an undo
+  could take away), the mempool or earlier in the batch, and not spent
+  in either (first seen);
   a coinbase's maturity; inputs at least the outputs; AreInputsStandard
   (with BIP54's 2,500 legacy sigops) and IsWitnessStandard; the sigop
   limit; the fee over the min relay fee
   (100 sat/kvB, v31.3's default of 0.1 sat/vB, on the sigop-adjusted
-  vsize; the DAppNode's Core 26.2 relays from 1 sat/vB);
-  BIP68; Core's ancestor and descendant limits (25, by count); the
-  global cap. Core v31.3's policy, as far as it doesn't need the
-  mempool's package rules.
+  vsize; the DAppNode's Core 26.2 relays from 1 sat/vB); a version 3
+  (TRUC) transaction's 10,000 vB; BIP68; Core's ancestor and descendant
+  limits (25, by count, a returning parent's descendants in the mempool
+  included); the global cap. Core v31.3's policy, as far as it doesn't
+  need the mempool's package rules (nor TRUC's topology: one
+  unconfirmed parent and child, a child of 1,000 vB).
+- **The filter's work** is bounded per batch: the mempool's ancestors
+  and descendant counts are looked up once per transaction they're
+  asked for (many children of one transaction don't each walk its
+  family), and a transaction's children are read from the spent-by
+  map's range for its txid, not by its outputs. The update stops its
+  filter at 900M instructions (the rest rejected, "send a smaller
+  batch") and counts them in the batch's 1.8B; the callback stops its
+  admission at 1.8B.
 - **`inspect`:** the argument up to 1.9 MB; the filter as above, without
   the header reads, stopped (a rejection) once the instructions left
   couldn't take the sample; every transaction passing, at least one new,
@@ -3199,19 +3211,22 @@ word.
     its spends removed and dropped is kept in a journal until the block
     is applied whole, and put back when an undo begins. Until then the
     outpoints they spend stay reserved for them, so an upload can't take
-    one meanwhile (it is a conflict); applied whole, the block releases
-    them.
+    one meanwhile (it is a conflict), and their bytes count against
+    the cap; applied whole, the block releases them.
   - **After an undo of a whole block,** a transaction it applied comes
     back only through the uploader, once the node takes it back. A
     mempool child of it waits for it, its input in neither the set nor
-    the mempool until then, and is its child again when it comes.
+    the mempool until then, and is its child again when it comes, if
+    the family that makes stays within the ancestor and descendant
+    limits (otherwise it's rejected).
 - **The routes** (Esplora's `handleWith`, with the mempool as a `Pool`):
   `/tx/:txid`, `/status`, `/hex`, `/raw` for mempool transactions,
   unconfirmed; the outspends of a mempool transaction's outputs, and a
   confirmed output's mempool spender, `{spent:true, txid, vin, status}`,
   confirmed once a block whose txids are complete holds it;
   `/mempool/txids` (up to 10,000 in the store, each checked against the
-  txid index) and `/mempool/recent`, without the confirmed ones. The
+  txid index) and `/mempool/recent` (each once), without the confirmed
+  ones. The
   typed query `get` doesn't know the mempool yet.
 - **The uploader:**
   [mempool-uploader.ts](../scripts/body-uploader/src/mempool-uploader.ts).
@@ -3988,6 +4003,14 @@ checks take about 104M.
   stable pages.
 - **The heap,** what a batch of 300 allocates: the filter 8.0 MiB, the
   checks collected 30.5 MiB, admission 3.4 MiB more.
+- **After the family lookups were kept per batch** (CodeRabbit's
+  review): the batch of 300 takes 159.6M to filter and 586.4M to admit,
+  6% and 3% more, for the range read of each transaction's children.
+  200 children of one mempool transaction with 2,000 outputs, each
+  spending one of them (24 pass the descendant limit): the filter
+  44.9M, 0.22M a child, as for any transaction; the parent's family is
+  looked up once, its 2,000 outputs not at all. Before, each child
+  looked up the spender of each of the parent's outputs again.
 
 ## Appendix B: access paths and page counts
 

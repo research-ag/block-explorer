@@ -23,9 +23,12 @@
 //   - `dust`: IsDust at Core's dust relay fee, 3,000 sat/kvB;
 //   - `final` and `sequenceLocks`: IsFinalTx and BIP68 at the next block.
 //
-// What Core does that isn't here: ephemeral dust and TRUC (version 3)
-// packages, which need package relay; the ancestor and descendant limits
-// are Mempool.mo's.
+//   - `trucSize`: a version 3 (TRUC) transaction's 10,000 virtual bytes.
+//
+// What Core does that isn't here: ephemeral dust, which needs package
+// relay, and TRUC's topology (one unconfirmed parent and one child, a
+// child of 1,000 virtual bytes, no mixing with other versions); the
+// ancestor and descendant limits are Mempool.mo's.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -55,6 +58,7 @@ module {
   public let MAX_P2SH_SIGOPS : Nat = 15;
   public let MAX_STANDARD_TX_SIGOPS_COST : Nat = 16_000;
   public let MAX_TX_LEGACY_SIGOPS : Nat = 2_500; // BIP54, v30
+  public let TRUC_MAX_VSIZE : Nat = 10_000;
   public let MAX_STANDARD_P2WSH_SCRIPT_SIZE : Nat = 3_600;
   public let MAX_STANDARD_P2WSH_STACK_ITEMS : Nat = 100;
   public let MAX_STANDARD_P2WSH_STACK_ITEM_SIZE : Nat = 80;
@@ -280,6 +284,13 @@ module {
   // Core's GetVirtualTransactionSize: the larger of the weight and the
   // sigop cost at 20 bytes a sigop, a quarter, rounded up.
   public func sigopVsize(weight : Nat, sigopCost_ : Nat) : Nat = (Nat.max(weight, sigopCost_ * BYTES_PER_SIGOP) + 3) / 4;
+
+  // Core's SingleTRUCChecks, its size: a version 3 transaction of at most
+  // TRUC_MAX_VSIZE virtual bytes (`sigopVsize`), with or without an
+  // unconfirmed parent.
+  public func trucSize(version : Nat32, vsize : Nat) : ?Text {
+    if (version == 3 and vsize > TRUC_MAX_VSIZE) ?("TRUC-violation: version=3 tx is too big: " # vsize.toText() # " > " # TRUC_MAX_VSIZE.toText() # " virtual bytes") else null;
+  };
 
   // CFeeRate::GetFee: `rate` sat/kvB for `bytes`, rounded up, at least 1
   // for a positive rate.

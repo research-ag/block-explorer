@@ -1513,8 +1513,8 @@ actor BlockExplorer {
       case (#ok b) b;
       case (#err e) return #err e;
     };
-    let items = mempool.filter(b, sha, txs, true, func() = false);
-    switch (Mempool.sizeError(items)) { case (?e) return #err e; case null {} };
+    let items = mempool.filter(b, sha, txs, true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
+    switch (Mempool.sizeError(items, Prim.performanceCounter(0).toNat())) { case (?e) return #err e; case null {} };
     let col = Mempool.collect(items);
     let groups = Mempool.groups(col.checks);
     let verdicts = List.empty<Bool>();
@@ -1543,7 +1543,7 @@ actor BlockExplorer {
       case (#ok b) b;
       case (#err e) return #err("after the verifier call: " # e);
     };
-    #ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now()));
+    #ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64()));
   };
 
   // What `push_mempool` would make of a batch now, without the signatures:

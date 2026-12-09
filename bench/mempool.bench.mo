@@ -11,7 +11,10 @@
 //     collected (the interpreter on every input);
 //   - admission in the callback, into an empty mempool: each transaction
 //     checked again and stored.
-// And a single transaction's `inspect`.
+// And a single transaction's `inspect`, and the filter and admission of
+// 200 children of one mempool transaction with 2,000 outputs (each child
+// spends one; 24 pass the descendant limit): the work that grew with
+// children times outputs before the family lookups were kept per batch.
 //
 //   mops toolchain use pocket-ic 15.0.0   # not pinned, so CI doesn't fetch it;
 //   mops bench mempool                     # leave it out of the commit
@@ -54,6 +57,8 @@ module {
       rows.add("admit, " # n.toText() # " txs");
     };
     rows.add("inspect, a single tx");
+    rows.add("filter, 200 children of a 2,000-output parent");
+    rows.add("admit, 200 children of a 2,000-output parent");
     bench.rows(rows.toArray());
     bench.cols(["instructions"]);
 
@@ -66,7 +71,7 @@ module {
     let txs = 300;
     // 4 in 5 transactions spend two coins, 1 in 5 three.
     func inputsOf(i : Nat) : Nat = if (i % 5 == 4) 3 else 2;
-    var coins = 0;
+    var coins = 1; // the last: the parent's
     for (i in Nat.range(0, txs + 1)) coins += inputsOf(i);
     let fan = w.pay([seed], Array.tabulate<B.Out>(coins, func(_) = (1_000_000, script)), null, 0);
     ignore w.upload(w.blockOf([fan], W.p2wpkh(3), false), 10, 10_000_000);
@@ -84,6 +89,10 @@ module {
       raws.add(Sign.spendP2wpkh(d, KEY, ins, outs).full);
     };
     let all = raws.toArray();
+    // The parent: 2,000 outputs of 450, from the last coin; its children.
+    let pc = cs[coins - 1 : Nat];
+    let parent = Sign.spendP2wpkh(d, KEY, [(pc.txid, pc.vout, pc.amount)], Array.tabulate<B.Out>(2_000, func(_) = (450, script)));
+    let kids = Array.tabulate<Blob>(200, func(i) = Sign.spendP2wpkh(d, KEY, [(parent.txid, i, 450)], [(350, script)]).full);
     let single = [all[txs]];
     var bytes = 0;
     for (r in all.sliceToArray(0, txs).values()) bytes += r.size();
@@ -111,7 +120,7 @@ module {
       };
       let (cost, _) = Mempool.batchCost(items);
       Debug.print(n.toText() # " txs: an estimated " # cost.toText() # " in the update");
-      switch (Mempool.sizeError(items)) { case (?e) Debug.print(n.toText() # ": " # e); case null {} };
+      switch (Mempool.sizeError(items, 0)) { case (?e) Debug.print(n.toText() # ": " # e); case null {} };
       if (not Mempool.sample(items, 7, func() = 0)) Runtime.trap("the sample fails for " # n.toText());
       measured(func(counter) = Debug.print(n.toText() # " txs: inspect " # (if (pool.inspect(base, d, batch(n), 7, counter)) "passes" else "rejects") # " at " # counter().toText()));
       let col = Mempool.collect(items);
@@ -120,16 +129,46 @@ module {
       let groups = Mempool.groups(col.checks);
       Debug.print(n.toText() # " txs: " # col.checks.size().toText() # " checks, " # groups.size().toText() # " verifier calls");
       let fresh = Mempool.new();
-      for (v in fresh.admit(base, base, d, items, col, verdicts, 0).values()) switch (v.outcome) {
+      for (v in fresh.admit(base, base, d, items, col, verdicts, 0, func() = false).values()) switch (v.outcome) {
         case (#admitted) {};
         case _ Runtime.trap("not admitted: " # debug_show v.outcome);
       };
     };
     if (not pool.inspect(base, d, single, 7, func() = 0)) Runtime.trap("inspect rejects the single");
 
+    // The parent in a mempool of its own.
+    let family = Mempool.new();
+    do {
+      let items = family.filter(base, d, [parent.full], true, func() = false);
+      let col = Mempool.collect(items);
+      let vs = family.admit(base, base, d, items, col, Array.tabulate<Bool>(col.checks.size(), func(_) = true), 0, func() = false);
+      if (vs[0].outcome != #admitted) Runtime.trap("the parent: " # debug_show vs[0].outcome);
+      var passed = 0;
+      for (it in family.filter(base, d, kids, true, func() = false).values()) switch (it.outcome) {
+        case (#ok _) passed += 1;
+        case _ {};
+      };
+      Debug.print("children passing the filter: " # passed.toText());
+    };
+
     bench.runner(
       func(row, _col) {
         if (row == "inspect, a single tx") return measured(func(counter) = ignore pool.inspect(base, d, single, 7, counter));
+        if (row == "filter, 200 children of a 2,000-output parent") return ignore family.filter(base, d, kids, true, func() = false);
+        if (row == "admit, 200 children of a 2,000-output parent") {
+          let items = family.filter(base, d, kids, true, func() = false);
+          let col = Mempool.collect(items);
+          let verdicts = Array.tabulate<Bool>(col.checks.size(), func(_) = true);
+          // Into a copy of the parent's mempool: a fresh one with the parent.
+          let m = Mempool.new();
+          let pi = m.filter(base, d, [parent.full], true, func() = false);
+          let pcol = Mempool.collect(pi);
+          ignore m.admit(base, base, d, pi, pcol, Array.tabulate<Bool>(pcol.checks.size(), func(_) = true), 0, func() = false);
+          let start = Prim.performanceCounter(0);
+          ignore m.admit(base, base, d, items, col, verdicts, 0, func() = false);
+          Debug.print("admit 200 children: " # (Prim.performanceCounter(0) - start).toText());
+          return;
+        };
         for (n in sizes.values()) {
           let suffix = ", " # n.toText() # " txs";
           if (row == "filter" # suffix) return ignore pool.filter(base, d, batch(n), true, func() = false);
@@ -142,7 +181,7 @@ module {
             let col = Mempool.collect(items);
             let verdicts = Array.tabulate<Bool>(col.checks.size(), func(_) = true);
             let start = Prim.performanceCounter(0);
-            ignore Mempool.new().admit(base, base, d, items, col, verdicts, 0);
+            ignore Mempool.new().admit(base, base, d, items, col, verdicts, 0, func() = false);
             Debug.print("admit " # n.toText() # ": " # (Prim.performanceCounter(0) - start).toText());
             return;
           };

@@ -85,7 +85,7 @@ func upload(s : Setup, raws : [Blob]) : [Mempool.Verdict] {
   let items = s.pool.filter(b, SHA, raws, true, func() = false);
   let col = Mempool.collect(items);
   let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
-  s.pool.admit(b, base(s.w), SHA, items, col, verdicts, 0);
+  s.pool.admit(b, base(s.w), SHA, items, col, verdicts, 0, func() = false);
 };
 
 func outcomes(vs : [Mempool.Verdict]) : Text = debug_show (vs.map<Mempool.Verdict, { #ok : Nat; #admitted; #known; #rejected : Text }>(func v = v.outcome));
@@ -108,6 +108,12 @@ func has(s : Setup, txid : Blob) : Bool = switch (s.pool.get(txid)) { case (?_) 
 func inspect(s : Setup, raws : [Blob]) : Bool = s.pool.inspect(base(s.w), SHA, raws, 7, func() = 0);
 
 func hex(txid : Blob) : Text = Header.bytesToHex(Header.reverse32(txid));
+
+func occurrences(t : Text, part : Text) : Nat {
+  var n = 0;
+  for (_ in t.split(#text part)) n += 1;
+  n - 1 : Nat;
+};
 
 func route(s : Setup, url : Text) : (Nat16, Text) {
   let set = ?s.w.eng();
@@ -205,6 +211,39 @@ suite(
         let b = pay([inOf(s.coins[1])], 1_000);
         s.pool.cap := a.full.size() + b.full.size() - 1;
         expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "mempool full"]);
+      },
+    );
+    test(
+      "the descendant limit: 24 children of one parent, in a batch and after",
+      func() {
+        let s = setup(1);
+        let share = AMOUNT / 40;
+        let p = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], Array.tabulate<B.Out>(30, func(_) = (share, SCRIPT)));
+        expectOutcomes(upload(s, [p.full]), ["admitted"]);
+        let kids = Array.tabulate<Blob>(26, func(i) = pay([(p.txid, i, share)], 1_000).full);
+        let vs = upload(s, kids);
+        for (i in vs.keys()) assert (if (i < 24) vs[i].outcome == #admitted else vs[i].outcome == #rejected "too-long-mempool-chain: too many descendants of an ancestor");
+        expectOutcomes(upload(s, [pay([(p.txid, 29, share)], 1_000).full]), ["too many descendants of an ancestor"]);
+        switch (s.pool.family(p.txid)) {
+          case (?f) assert f.children.size() == 24 and f.descendants == 24;
+          case null assert false;
+        };
+      },
+    );
+    test(
+      "the update's and the callback's stops reject the rest",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([inOf(s.coins[1])], 1_000);
+        let stopped = s.pool.filter(base(s.w), SHA, [a.full, b.full], true, func() = true);
+        for (it in stopped.values()) assert it.outcome == #rejected(Mempool.OVER_UPDATE);
+        let items = s.pool.filter(base(s.w), SHA, [a.full, b.full], true, func() = false);
+        let col = Mempool.collect(items);
+        let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
+        var calls = 0;
+        let vs = s.pool.admit(base(s.w), base(s.w), SHA, items, col, verdicts, 0, func() { calls += 1; calls > 1 });
+        assert vs[0].outcome == #admitted and vs[1].outcome == #rejected(Mempool.OVER_UPDATE);
       },
     );
     test(
@@ -313,15 +352,16 @@ suite(
         assert not has(s, c.txid) and not has(s, d.txid) and has(s, e.txid);
         let st = s.pool.status();
         assert st.count == 1 and st.dropped == 2 and st.removed == 0 and st.bytes == e.full.size();
-        // The block applied whole: C's other coin is free again.
+        // The block applied whole: C's other coin is free again, and C2's
+        // output is spendable.
         assert s.pool.spender(s.coins[2].txid, s.coins[2].vout) == null;
-        expectOutcomes(upload(s, [pay([inOf(s.coins[2])], 2_000).full]), ["admitted"]);
+        expectOutcomes(upload(s, [pay([inOf(s.coins[2])], 2_000).full, pay([out0(c2, AMOUNT - 5_000)], 1_000).full]), ["admitted", "admitted"]);
       },
     );
     test(
       "a block undone in progress puts back what its spends removed and dropped",
       func() {
-        let s = setup(4);
+        let s = setup(5);
         // A is mined as it is, C's first outpoint by C2; D is C's child.
         let a = pay([inOf(s.coins[0])], 1_000);
         let c = pay([inOf(s.coins[1]), inOf(s.coins[3])], 1_000);
@@ -348,6 +388,13 @@ suite(
         let z = pay([inOf(s.coins[3])], 9_000);
         expectOutcomes(upload(s, [z.full]), ["txn-mempool-conflict"]);
         assert s.pool.spender(s.coins[3].txid, s.coins[3].vout) == null;
+        // An output of the block in progress (C2's) isn't spendable yet.
+        expectOutcomes(upload(s, [pay([out0(c2, AMOUNT - 5_000)], 1_000).full]), ["bad-txns-inputs-missingorspent"]);
+        // What the block removed and dropped still counts against the cap.
+        let cap = s.pool.cap;
+        s.pool.cap := st0.bytes;
+        expectOutcomes(upload(s, [pay([inOf(s.coins[4])], 1_000).full]), ["mempool full"]);
+        s.pool.cap := cap;
         // Displaced by two headers on its parent: undone, and the three are back.
         var prev = parent.0;
         for (i in Nat.range(0, 2)) {
@@ -396,12 +443,46 @@ suite(
           case (?f) assert f.children == [b.txid] and f.descendants == 1;
           case null assert false;
         };
+        // Admitted twice, listed once.
+        let (_, recent) = route(s, "/api/mempool/recent");
+        assert occurrences(recent, hex(a.txid)) == 1 and occurrences(recent, hex(b.txid)) == 1;
         // A block spending A's input another way drops A and B with it.
         let a2 = pay([inOf(s.coins[0])], 7_000);
         ignore s.w.upload(s.w.blockOf([(a2, [(AMOUNT - 7_000 : Nat, SCRIPT)], 7_000)], W.p2wpkh(46), true), 10, 10_000_000);
         s.w.notHalted();
         assert not has(s, a.txid) and not has(s, b.txid);
         assert s.pool.status().count == 0 and s.pool.status().bytes == 0;
+      },
+    );
+    test(
+      "a parent back after an undo, over the descendant limit",
+      func() {
+        let s = setup(1);
+        // A and 24 descendants: the limit.
+        let chain = List.empty<B.Tx>();
+        var prev = inOf(s.coins[0]);
+        for (i in Nat.range(0, 25)) {
+          let t = pay([prev], 1_000);
+          chain.add(t);
+          prev := out0(t, prev.2 - 1_000);
+        };
+        let a = chain.at(0);
+        for (v in upload(s, chain.toArray().map<B.Tx, Blob>(func t = t.full)).values()) assert v.outcome == #admitted;
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(50), true), 10, 10_000_000);
+        s.w.notHalted();
+        // Without A, the chain has room for one more.
+        expectOutcomes(upload(s, [pay([prev], 1_000).full]), ["admitted"]);
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(51), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(52), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        // A back would have 25 descendants.
+        expectOutcomes(upload(s, [a.full]), ["too-long-mempool-chain: too many descendants"]);
+        assert not has(s, a.txid) and s.pool.status().count == 25;
       },
     );
     test(
@@ -415,7 +496,7 @@ suite(
         let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
         // The txid upload indexes a block holding A; the set doesn't move.
         ignore s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(47), true);
-        expectOutcomes(s.pool.admit(before, base(s.w), SHA, items, col, verdicts, 0), ["txn-already-known: in a block"]);
+        expectOutcomes(s.pool.admit(before, base(s.w), SHA, items, col, verdicts, 0, func() = false), ["txn-already-known: in a block"]);
         assert not has(s, a.txid);
       },
     );

@@ -110,6 +110,12 @@ module {
   public let INSPECT_LIMIT : Nat = 190_000_000;
   public let COST_VERIFY : Nat = 55_000_000;
 
+  // Where the update stops its filter, and the callback its admission:
+  // the rest of the batch is rejected (OVER_UPDATE). The batch's estimate
+  // (`sizeError`) counts the filter's instructions too.
+  public let FILTER_LIMIT : Nat = 900_000_000;
+  public let ADMIT_LIMIT : Nat = 1_800_000_000;
+
   // Core's ancestor and descendant limits: counts, each with the
   // transaction itself.
   public let MAX_ANCESTORS : Nat = 25;
@@ -168,8 +174,10 @@ module {
     var lastF : ?Nat;
     var lastTxid : Blob;
     // What the block in progress removed (true) and dropped (false), put
-    // back if it's undone (`applied`).
+    // back if it's undone (`applied`), and their bytes, which count
+    // against the cap until the block is applied whole.
     journal : List.List<(Entry, Bool)>;
+    var journalBytes : Nat;
   };
 
   public func new() : State = {
@@ -188,6 +196,7 @@ module {
     var lastF = null;
     var lastTxid = "";
     journal = List.empty();
+    var journalBytes = 0;
   };
 
   public type Status = {
@@ -264,9 +273,11 @@ module {
     fee : Nat;
     sigops : Nat;
     vsize : Nat;
-    // In-mempool or in-batch parents and ancestors.
+    // In-mempool or in-batch parents and ancestors, and its descendants
+    // already in the mempool (a parent back after an undo).
     parents : [Blob];
     ancestors : [Blob];
+    down : Nat;
     cost : Nat; // the update's estimate (`costOf`)
   };
 
@@ -283,12 +294,17 @@ module {
   // ------------------------------------------------------------------
 
   // The batch so far: its transactions that passed, by txid, the
-  // outpoints they spend, and the descendants each ancestor gains.
+  // outpoints they spend, and the descendants each ancestor gains. `ups`
+  // and `downs` keep the mempool's ancestors and descendant counts once
+  // looked up, so that many children of one transaction don't each walk
+  // its family again (`admit` keeps them up to date as it inserts).
   type Batch = {
     passed : Map.Map<Blob, Ok>;
     spends : Map.Map<Blob, ()>;
     gains : Map.Map<Blob, Nat>;
     var bytes : Nat;
+    ups : Map.Map<Blob, ?[Blob]>;
+    downs : Map.Map<Blob, Nat>;
   };
 
   func emptyBatch() : Batch = {
@@ -296,6 +312,8 @@ module {
     spends = Map.empty();
     gains = Map.empty();
     var bytes = 0;
+    ups = Map.empty();
+    downs = Map.empty();
   };
 
   // The coin an input spends: its output, and its height and whether it
@@ -315,6 +333,9 @@ module {
       case null {};
     };
     let ?(f, height) = b.chain.txIndexOf(txid) else return null;
+    // An output of the block in progress isn't spendable yet: an undo of
+    // the block would take it away from under its spender.
+    if (height >= b.next) return null;
     let ?c = b.en.state.set.get(f, v) else return null;
     let first = if (not full) f + 1 else switch (b.chain.bodyAt(height)) {
       case (?body) body.first_tx_index;
@@ -324,12 +345,22 @@ module {
   };
 
   // The ancestors of the mempool's or the batch's transaction `txid`,
-  // itself not included, or null when there are more than `limit`.
-  func ancestorsOf(self : State, batch : Batch, txid : Blob, limit : Nat) : ?[Blob] {
+  // itself not included, or null when there are more than MAX_ANCESTORS.
+  func ancestorsOf(self : State, batch : Batch, txid : Blob) : ?[Blob] {
     switch (batch.passed.get(Blob.compare, txid)) {
-      case (?ok) return if (ok.ancestors.size() > limit) null else ?ok.ancestors;
+      case (?ok) return if (ok.ancestors.size() > MAX_ANCESTORS) null else ?ok.ancestors;
       case null {};
     };
+    switch (batch.ups.get(Blob.compare, txid)) {
+      case (?up) return up;
+      case null {};
+    };
+    let up = storeAncestors(self, txid, MAX_ANCESTORS);
+    batch.ups.add(Blob.compare, txid, up);
+    up;
+  };
+
+  func storeAncestors(self : State, txid : Blob, limit : Nat) : ?[Blob] {
     let found = List.empty<Blob>();
     let queue = List.empty<Blob>();
     queue.add(txid);
@@ -354,7 +385,15 @@ module {
   // batch.
   func descendantsOf(self : State, batch : Batch, a : Blob) : Nat {
     let gained = switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 };
-    gained + countDescendants(self, a, MAX_DESCENDANTS);
+    let stored = switch (batch.downs.get(Blob.compare, a)) {
+      case (?n) n;
+      case null {
+        let n = descendantsIn(self, a, MAX_DESCENDANTS).size();
+        batch.downs.add(Blob.compare, a, n);
+        n;
+      };
+    };
+    gained + stored;
   };
 
   // The links between the mempool's transactions aren't stored: a
@@ -372,40 +411,49 @@ module {
     out.toArray();
   };
 
-  // The mempool's transactions that spend an output of `e` (not the
-  // journal's, whose outpoints are only reserved).
-  func childrenOf(self : State, e : Entry) : [Blob] {
+  // The mempool's transactions that spend an output of `txid`, whether
+  // or not `txid` is in the mempool (not the journal's, whose outpoints
+  // are only reserved). The spent-by map's keys for its outputs are
+  // contiguous (the txid, then the output's index), so this reads only
+  // the spent ones, however many outputs it has.
+  func childrenOf(self : State, txid : Blob) : [Blob] {
     let out = List.empty<Blob>();
-    for (v in e.outputs.keys()) switch (spender(self, e.txid, v)) {
-      case (?(c, _)) if (out.find(func(x : Blob) : Bool = x == c) == null) out.add(c);
-      case null {};
+    label scan for ((key, (c, _)) in self.spentBy.entriesFrom(Blob.compare, Policy.outpoint(txid, 0))) {
+      if (not hasPrefix(key, txid)) break scan;
+      if (self.txs.containsKey(Blob.compare, c) and out.find(func(x : Blob) : Bool = x == c) == null) out.add(c);
     };
     out.toArray();
   };
 
-  // The mempool's descendants of `txid`, counted up to `limit` + 1.
-  func countDescendants(self : State, txid : Blob, limit : Nat) : Nat {
-    let ?root = self.txs.get(Blob.compare, txid) else return 0;
+  func hasPrefix(key : Blob, txid : Blob) : Bool {
+    let n = txid.size();
+    if (key.size() < n) return false;
+    var i = 0;
+    while (i < n) {
+      if (key[i] != txid[i]) return false;
+      i += 1;
+    };
+    true;
+  };
+
+  // The mempool's descendants of `txid`, whether or not `txid` is in the
+  // mempool, up to `limit` + 1.
+  func descendantsIn(self : State, txid : Blob, limit : Nat) : [Blob] {
     let seen = List.empty<Blob>();
-    let queue = List.empty<Entry>();
-    queue.add(root);
+    let queue = List.empty<Blob>();
+    queue.add(txid);
     var i = 0;
     while (i < queue.size()) {
-      let e = queue.at(i);
-      for (v in e.outputs.keys()) switch (spender(self, e.txid, v)) {
-        case (?(c, _)) if (seen.find(func(x : Blob) : Bool = x == c) == null) {
+      for (c in childrenOf(self, queue.at(i)).values()) {
+        if (seen.find(func(x : Blob) : Bool = x == c) == null) {
           seen.add(c);
-          if (seen.size() > limit) return seen.size();
-          switch (self.txs.get(Blob.compare, c)) {
-            case (?ce) queue.add(ce);
-            case null {};
-          };
+          if (seen.size() > limit) return seen.toArray();
+          queue.add(c);
         };
-        case null {};
       };
       i += 1;
     };
-    seen.size();
+    seen.toArray();
   };
 
   // The update's estimated cost of transaction `tx` spending `spent`.
@@ -423,7 +471,7 @@ module {
     if (self.txs.containsKey(Blob.compare, txid)) return #known;
     if (batch.passed.containsKey(Blob.compare, txid)) return #rejected "duplicate in the batch";
     if (b.chain.txIndexOf(txid) != null) return #rejected "txn-already-known: in a block";
-    if (self.bytes + batch.bytes + raw.size() > self.cap) return #rejected "mempool full";
+    if (self.bytes + self.journalBytes + batch.bytes + raw.size() > self.cap) return #rejected "mempool full";
     switch (Policy.checkTx(tx)) { case (?e) return #rejected e; case null {} };
     switch (Policy.standardTx(tx)) { case (?e) return #rejected e; case null {} };
     if (not Policy.final(tx, b.next, b.mtp)) return #rejected "non-final";
@@ -432,7 +480,7 @@ module {
     let parents = List.empty<Blob>();
     var inSum = 0;
     for (input in tx.inputs.values()) {
-      if (stop()) return #rejected OVER_INSPECT;
+      if (stop()) return #rejected(if full OVER_UPDATE else OVER_INSPECT);
       let key = Policy.outpoint(input.prevTxid, input.prevVout);
       if (self.spentBy.containsKey(Blob.compare, key) or batch.spends.containsKey(Blob.compare, key)) return #rejected "txn-mempool-conflict";
       let ?c = coinOf(self, b, batch, input.prevTxid, input.prevVout, full) else return #rejected "bad-txns-inputs-missingorspent";
@@ -463,19 +511,13 @@ module {
     let sigops = Policy.sigopCost(tx, scripts);
     if (sigops > Policy.MAX_STANDARD_TX_SIGOPS_COST) return #rejected "bad-txns-too-many-sigops";
     let vsize = Policy.sigopVsize(tx.weight, sigops);
+    switch (Policy.trucSize(tx.version, vsize)) { case (?e) return #rejected e; case null {} };
     if (fee < Policy.feeAt(MIN_RELAY_FEE, vsize)) return #rejected "min relay fee not met";
     if (full and not Policy.sequenceLocks(tx, coins.toArray(), b.next, b.mtp)) return #rejected "non-BIP68-final";
     // Ancestors: each parent and its ancestors.
-    let ancestors = List.empty<Blob>();
-    for (p in parents.values()) {
-      let ?up = ancestorsOf(self, batch, p, MAX_ANCESTORS) else return #rejected "too-long-mempool-chain: too many unconfirmed ancestors";
-      for (a in ([p].concat(up)).values()) {
-        if (ancestors.find(func(x : Blob) : Bool = x == a) == null) ancestors.add(a);
-      };
-      if (ancestors.size() + 1 > MAX_ANCESTORS) return #rejected "too-long-mempool-chain: too many unconfirmed ancestors";
-    };
-    for (a in ancestors.values()) {
-      if (descendantsOf(self, batch, a) + 2 > MAX_DESCENDANTS) return #rejected "too-long-mempool-chain: too many descendants of an ancestor";
+    let (ancestors, down) = switch (limits(self, batch, txid, parents.toArray())) {
+      case (#ok l) l;
+      case (#err e) return #rejected e;
     };
     #ok {
       tx;
@@ -484,13 +526,45 @@ module {
       sigops;
       vsize;
       parents = parents.toArray();
-      ancestors = ancestors.toArray();
+      ancestors;
+      down;
       cost = costOf(tx, spentArr);
     };
   };
 
-  // Why inspect stopped its filter: no room left for its sample.
+  // Core's ancestor and descendant limits for `txid`, spending outputs of
+  // `parents`: its ancestors, and its descendants already in the mempool
+  // (a parent back after an undo has its children again), or the reason
+  // it's over. Each count is with the transaction itself.
+  func limits(self : State, batch : Batch, txid : Blob, parents : [Blob]) : Result.Result<([Blob], Nat), Text> {
+    let ancestors = List.empty<Blob>();
+    for (p in parents.values()) {
+      let ?up = ancestorsOf(self, batch, p) else return #err "too-long-mempool-chain: too many unconfirmed ancestors";
+      for (a in ([p].concat(up)).values()) {
+        if (ancestors.find(func(x : Blob) : Bool = x == a) == null) ancestors.add(a);
+      };
+      if (ancestors.size() + 1 > MAX_ANCESTORS) return #err "too-long-mempool-chain: too many unconfirmed ancestors";
+    };
+    let below = descendantsIn(self, txid, MAX_DESCENDANTS);
+    let down = below.size();
+    if (down + 1 > MAX_DESCENDANTS) return #err "too-long-mempool-chain: too many descendants";
+    for (a in ancestors.values()) {
+      if (descendantsOf(self, batch, a) + 2 + down > MAX_DESCENDANTS) return #err "too-long-mempool-chain: too many descendants of an ancestor";
+    };
+    // Its descendants gain it and its ancestors.
+    for (c in below.values()) {
+      let ?up = ancestorsOf(self, batch, c) else return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
+      var n = up.size() + 1;
+      for (a in ([txid].concat(ancestors.toArray())).values()) if (up.find(func(x : Blob) : Bool = x == a) == null) n += 1;
+      if (n + 1 > MAX_ANCESTORS) return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
+    };
+    #ok((ancestors.toArray(), down));
+  };
+
+  // Why inspect stopped its filter: no room left for its sample. Why the
+  // update stopped its filter, or the callback its admission.
   public let OVER_INSPECT = "over what inspect can check with its sample: send a smaller batch";
+  public let OVER_UPDATE = "over the instructions the update can spend on a batch: send a smaller batch";
 
   // The batch's transactions, each checked against the mempool and the
   // transactions before it that passed, in order. `full` and `stop`: see
@@ -499,7 +573,7 @@ module {
     let batch = emptyBatch();
     raws.map<Blob, Item>(
       func raw {
-        if (stop()) return { raw; txid = ""; outcome = #rejected OVER_INSPECT };
+        if (stop()) return { raw; txid = ""; outcome = #rejected(if full OVER_UPDATE else OVER_INSPECT) };
         let tx = switch (BitcoinTx.parse(raw)) {
           case (#ok t) t;
           case (#err e) return { raw; txid = ""; outcome = #rejected("TX decode failed: " # e) };
@@ -510,7 +584,7 @@ module {
           case (#ok ok) {
             batch.passed.add(Blob.compare, txid, ok);
             for (input in tx.inputs.values()) batch.spends.add(Blob.compare, Policy.outpoint(input.prevTxid, input.prevVout), ());
-            for (a in ok.ancestors.values()) batch.gains.add(Blob.compare, a, 1 + (switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 }));
+            for (a in ok.ancestors.values()) batch.gains.add(Blob.compare, a, 1 + ok.down + (switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 }));
             batch.bytes += raw.size();
           };
           case _ {};
@@ -534,11 +608,12 @@ module {
 
   // Whether the batch's size is one an update takes: 1 to MAX_BATCH
   // transactions, at most BATCH_LIMIT by its estimate unless it holds one.
-  public func sizeError(items : [Item]) : ?Text {
+  // `spent`: the instructions the update has spent so far (the filter's).
+  public func sizeError(items : [Item], spent : Nat) : ?Text {
     if (items.size() == 0) return ?"an empty batch";
     if (items.size() > MAX_BATCH) return ?("over " # MAX_BATCH.toText() # " transactions");
     let (cost, fresh) = batchCost(items);
-    if (fresh > 1 and cost > BATCH_LIMIT) return ?("an estimated " # cost.toText() # " instructions, over the batch limit of " # BATCH_LIMIT.toText());
+    if (fresh > 1 and spent + cost > BATCH_LIMIT) return ?("an estimated " # (spent + cost).toText() # " instructions, over the batch limit of " # BATCH_LIMIT.toText());
     null;
   };
 
@@ -571,7 +646,7 @@ module {
       case (#rejected _) return false;
       case _ {};
     };
-    if (sizeError(items) != null) return false;
+    if (sizeError(items, 0) != null) return false;
     let (_, fresh) = batchCost(items);
     if (fresh == 0) return false;
     sample(items, seed, counter);
@@ -722,27 +797,18 @@ module {
   // spending one of its outpoints, or not its parents from the batch; the
   // txid upload indexed a block that holds it; the cap; the ancestor and
   // descendant limits.
-  func recheck(self : State, b : Base, raw : Blob, txid : Blob, ok : Ok) : Outcome {
+  func recheck(self : State, b : Base, batch : Batch, raw : Blob, txid : Blob, ok : Ok) : Outcome {
     if (self.txs.containsKey(Blob.compare, txid)) return #known;
     if (b.chain.txIndexOf(txid) != null) return #rejected "txn-already-known: in a block";
-    if (self.bytes + raw.size() > self.cap) return #rejected "mempool full";
+    if (self.bytes + self.journalBytes + raw.size() > self.cap) return #rejected "mempool full";
     for (input in ok.tx.inputs.values()) {
       if (self.spentBy.containsKey(Blob.compare, Policy.outpoint(input.prevTxid, input.prevVout))) return #rejected "txn-mempool-conflict";
     };
     for (p in ok.parents.values()) if (not self.txs.containsKey(Blob.compare, p)) return #rejected "bad-txns-inputs-missingorspent";
-    let batch = emptyBatch();
-    let ancestors = List.empty<Blob>();
-    for (p in ok.parents.values()) {
-      let ?up = ancestorsOf(self, batch, p, MAX_ANCESTORS) else return #rejected "too-long-mempool-chain: too many unconfirmed ancestors";
-      for (a in ([p].concat(up)).values()) {
-        if (ancestors.find(func(x : Blob) : Bool = x == a) == null) ancestors.add(a);
-      };
-      if (ancestors.size() + 1 > MAX_ANCESTORS) return #rejected "too-long-mempool-chain: too many unconfirmed ancestors";
+    switch (limits(self, batch, txid, ok.parents)) {
+      case (#ok((ancestors, down))) #ok { ok with ancestors; down };
+      case (#err e) #rejected e;
     };
-    for (a in ancestors.values()) {
-      if (descendantsOf(self, batch, a) + 2 > MAX_DESCENDANTS) return #rejected "too-long-mempool-chain: too many descendants of an ancestor";
-    };
-    #ok { ok with ancestors = ancestors.toArray() };
   };
 
   // Admission, in the verifier's callback: `verdicts` holds one per check
@@ -756,8 +822,11 @@ module {
   // transactions, which only the raw upload removes: only what other
   // uploads admitted since is checked again (`recheck`), on the heap.
   // Otherwise each transaction gets the filter's checks again.
-  public func admit(self : State, before : Base, b : Base, d : Sha256.Digest, items : [Item], col : Collected, verdicts : [Bool], now : Int) : [Verdict] {
+  // The mempool's families looked up once (`memo`, kept up to date as
+  // transactions are inserted). `stop()`: the rest are rejected.
+  public func admit(self : State, before : Base, b : Base, d : Sha256.Digest, items : [Item], col : Collected, verdicts : [Bool], now : Int, stop : () -> Bool) : [Verdict] {
     let same = before.version == b.version and before.next == b.next;
+    let memo = emptyBatch();
     Array.tabulate<Verdict>(
       items.size(),
       func i {
@@ -770,6 +839,7 @@ module {
           case (#known) ({ txid = it.txid; outcome = #known });
           case (#rejected r) rejected r;
           case (#ok ok) {
+            if (stop()) return rejected OVER_UPDATE;
             switch (col.failed[i]) { case (?w) return rejected w; case null {} };
             switch (col.ranges[i]) {
               case (?(from, to)) {
@@ -781,11 +851,18 @@ module {
               };
               case null return rejected "no checks collected";
             };
-            switch (if (same) recheck(self, b, it.raw, it.txid, ok) else checkOne(self, b, emptyBatch(), it.raw, ok.tx, it.txid, true, func() = false)) {
+            switch (if (same) recheck(self, b, memo, it.raw, it.txid, ok) else checkOne(self, b, memo, it.raw, ok.tx, it.txid, true, func() = false)) {
               case (#known) ({ txid = it.txid; outcome = #known });
               case (#rejected r) rejected r;
               case (#ok now_) {
                 insert(self, d, it.raw, it.txid, now_, now);
+                // Its ancestors gain it and its descendants; a returning
+                // parent gives its descendants new ancestors.
+                for (a in now_.ancestors.values()) switch (memo.downs.get(Blob.compare, a)) {
+                  case (?n) memo.downs.add(Blob.compare, a, n + 1 + now_.down);
+                  case null {};
+                };
+                if (now_.down > 0) memo.ups.clear();
                 { txid = it.txid; outcome = #admitted };
               };
             };
@@ -845,6 +922,7 @@ module {
       case (#finish) {
         for ((e, _) in self.journal.values()) if (not self.txs.containsKey(Blob.compare, e.txid)) release(self, e);
         self.journal.clear();
+        self.journalBytes := 0;
         self.lastF := null;
       };
       case (#undo) {
@@ -867,6 +945,7 @@ module {
       };
     };
     self.journal.clear();
+    self.journalBytes := 0;
   };
 
   // Whether outpoint `k` is free or spent by `txid`.
@@ -914,7 +993,7 @@ module {
     out.add(root);
     var i = 0;
     while (i < out.size()) {
-      for (c in childrenOf(self, out.at(i)).values()) switch (self.txs.get(Blob.compare, c)) {
+      for (c in childrenOf(self, out.at(i).txid).values()) switch (self.txs.get(Blob.compare, c)) {
         case (?ce) if (not out.any(func(x : Entry) : Bool = x.txid == c)) out.add(ce);
         case null {};
       };
@@ -930,6 +1009,7 @@ module {
   func removeAll(self : State, gone : [Entry], removed : Bool) {
     for (e in gone.values()) {
       self.journal.add((e, removed));
+      self.journalBytes += e.raw.size();
       self.txs.remove(Blob.compare, e.txid);
       self.bytes -= Nat.min(e.raw.size(), self.bytes);
       self.vsize -= Nat.min(e.vsize, self.vsize);
@@ -959,8 +1039,8 @@ module {
     let ?e = self.txs.get(Blob.compare, txid) else return null;
     ?{
       parents = parentsOf(self, e);
-      children = childrenOf(self, e);
-      descendants = countDescendants(self, txid, MAX_DESCENDANTS);
+      children = childrenOf(self, txid);
+      descendants = descendantsIn(self, txid, MAX_DESCENDANTS).size();
     };
   };
 
@@ -996,7 +1076,7 @@ module {
       weight = e.weight;
       size = e.raw.size();
       parents = parentsOf(self, e);
-      children = childrenOf(self, e);
+      children = childrenOf(self, txid);
       status;
     };
   };
@@ -1071,7 +1151,9 @@ module {
         var i = self.recent.size();
         while (i > 0 and out.size() < RECENT) {
           i -= 1;
-          switch (pending(self.recent.at(i))) {
+          // A transaction admitted again (after an undo) is there twice.
+          let t = self.recent.at(i);
+          switch (if (out.any(func(r : Esplora.PoolRecent) : Bool = r.txid == t)) null else pending(t)) {
             case (?e) {
               var value = 0;
               for (o in e.outputs.values()) value += o.value.toNat();

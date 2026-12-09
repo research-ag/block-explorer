@@ -165,6 +165,14 @@ suite(
       },
     );
     test(
+      "TRUC's size",
+      func() {
+        assert Policy.trucSize(3, 10_000) == null;
+        assert Policy.trucSize(3, 10_001) == ?"TRUC-violation: version=3 tx is too big: 10001 > 10000 virtual bytes";
+        assert Policy.trucSize(2, 100_000) == null;
+      },
+    );
+    test(
       "IsFinalTx and BIP68",
       func() {
         let fin = input(1, 0, "", 0xffff_ffff);
