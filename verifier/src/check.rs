@@ -1,9 +1,7 @@
 //! The checks and their verification, with C libsecp256k1 (the `secp256k1`
 //! crate). Each kind is verified as Bitcoin Core verifies it, so that a
 //! check passes here iff it passes in Core and in bitcoin-primitives'
-//! Motoko verifier (`Check.verify`). One exception: a Schnorr check whose
-//! signature hash isn't 32 bytes fails here, as in Core, while
-//! `Check.verify` takes BIP340's message of any size.
+//! Motoko verifier (`Check.verify`).
 
 use candid::{CandidType, Deserialize};
 use secp256k1::{Message, Parity, PublicKey, Scalar, XOnlyPublicKey, ecdsa, schnorr};

@@ -2974,7 +2974,7 @@ deploy.
     1,000 a byte of its scriptSig and witness. The first input of an
     answer always runs. A transaction answered in parts reads its
     prevouts and computes its shared data in each.
-- **The interpreter:** bitcoin-primitives#8 at c63b95e, with
+- **The interpreter:** bitcoin-primitives#8 at 7cecd27, with
   motoko-bitcoin's main at 43430a4, which it depends on.
 - **Bench** (`bench/checks.bench.mo`, a synthetic world, the work only):
   - the 100 kB transaction of 679 P2PKH inputs answers in two parts,

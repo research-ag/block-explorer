@@ -40,11 +40,11 @@ enumeration = "0.3.1"
 # Bitcoin codecs and header rules (headers, transactions, scripts, addresses,
 # merkleblocks), and since step 2b the script interpreter that collects
 # signature checks (Interpreter, Sighash, Check). Not on mops yet: pinned to
-# a commit of branch script-interpreter (c63b95e: research-ag/bitcoin-primitives#8,
+# a commit of branch script-interpreter (7cecd27: research-ag/bitcoin-primitives#8,
 # step 2a, on 74433de of its main: #6's segwit addresses, #4's Script.lastPush
 # and Base58 on limbs). mops does not install a GitHub dependency's own
 # dependencies; its core and sha2 are the ones above, its bitcoin below.
-bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#script-interpreter@c63b95e347d52372979cac3e7ba4ea84e0ac2142"
+bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#script-interpreter@7cecd27a4993defab8bd7d9f99f2670a72759ca0"
 # motoko-bitcoin, for bitcoin-primitives' interpreter (Ripemd160, ECDSA and
 # BIP340 Schnorr): the commit of its main that bitcoin-primitives#8 pins,
 # unreleased after 0.3.1. Its core and sha2 are the ones above.
