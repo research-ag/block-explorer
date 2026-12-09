@@ -9,9 +9,10 @@
 //     transaction and input by input;
 //   - where answers stop: a coinbase, a txid not indexed, a block below
 //     the window, the block in progress, bad flags or ranges;
-//   - what one query can take: the spent scripts' hashing on the first
-//     taproot input, a later transaction's spent scripts as far as the
-//     instructions left go, an input too large for any query;
+//   - what one query can take: the spent scripts' hashing on each taproot
+//     input until one hashes them (not one signed ANYONECANPAY), a later
+//     transaction's spent scripts as far as the instructions left go, an
+//     input too large for any query;
 //   - Core's sigop count, and the estimates.
 // The interpreter itself is tested in bitcoin-primitives (Core's and the
 // BIPs' vectors, mainnet blocks).
@@ -383,7 +384,7 @@ suite(
   "Checks: what one query can take",
   func() {
     test(
-      "the spent scripts' hashing is carried by the first taproot input to run",
+      "the spent scripts' hashing is carried by the first taproot input to run, when it hashes them",
       func() {
         let w = W.World(12, 0);
         let big = pushes(10_000);
@@ -408,6 +409,41 @@ suite(
         // took the hashing.
         assert answer(keyPath, 1).inputs.size() == 2;
         assert answer(keyPath - 1, 1).inputs.size() == 1;
+      },
+    );
+
+    test(
+      "a taproot input signed ANYONECANPAY hashes no spent scripts: the next one carries them",
+      func() {
+        let w = W.World(12, 0);
+        let big = pushes(10_000);
+        let coins = [coinOf(w, big), coinOf(w, p2tr(33)), coinOf(w, p2tr(34))];
+        let txid = mined(w, [
+          { coin = coins[0]; scriptSig = ""; witness = [] },
+          // SIGHASH_ALL | ANYONECANPAY: its signature hash leaves out the
+          // other inputs' spent scripts.
+          { coin = coins[1]; scriptSig = ""; witness = [B.join([B.fill(64, 13), "\81"])] },
+          { coin = coins[2]; scriptSig = ""; witness = [B.fill(64, 14)] },
+        ]).0.txid;
+        let keyPath = Checks.COST_INPUT_RUN + Checks.COST_SCRIPT_BYTE * 65;
+        let hashing = Checks.sharedCost(10_000 + 34 + 34);
+        func answer(instructions : Nat) : Checks.TxChecks {
+          let r = ok(Checks.run(readsWith(w, Query.Budget(Query.REPLY_BYTES, Nat64.fromNat(instructions), zero)), zero, byTxid(txid, 1, null)));
+          r.txs[0];
+        };
+        // Input 1 starts the answer and runs: a Schnorr check collected.
+        let a = answer(keyPath + hashing - 1);
+        switch (a.inputs[0].result) {
+          case (#ok cs) if (cs.size() != 1) Runtime.trap(debug_show cs) else switch (cs[0]) {
+            case (#schnorr _) {};
+            case c Runtime.trap(debug_show c);
+          };
+          case (#err e) Runtime.trap(e);
+        };
+        // It hashed no spent scripts, so input 2 needs its run and the
+        // hashing.
+        assert a.inputs.size() == 1;
+        assert answer(keyPath + hashing).inputs.size() == 2;
       },
     );
 

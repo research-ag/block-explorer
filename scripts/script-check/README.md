@@ -29,12 +29,21 @@ is listed in `failures.json` with its inputs, for a closer look.
 
 A block is asked for by height once, then by the hash of that answer: its
 pages, its mandatory run and its non-standard inputs' runs are all of one
-block. One that left the best chain or the window meanwhile is skipped
-whole (`skipped` in `summary.json`, with `complete` false).
+block. One that an answer shows has left the best chain or the window is
+skipped whole (`skipped` in `summary.json`, with `complete` false). One
+that leaves after its last query goes unnoticed, and its results stand
+as those of the block it was when checked (`blocks.json` has its hash).
 
-Exit code: 0, every block checked and every transaction passes; 1, a
-transaction fails; 3, none fails but blocks were skipped (rerun them); 2,
-an error, such as a bad option or an empty range.
+The range: its start (`--from`, or what `--blocks` gives) is raised to
+the lowest height whose prevouts the explorer serves, and `--to` must
+not be above the newest applied block. The run prints that range, and
+`summary.json` records its bounds (`from` and `to`); a block of it that
+was skipped stays within them and is listed in `skipped`. For example,
+`--from 100 --to 200` with prevouts from 150 checks 150 to 200.
+
+Exit code: 0, every block of that range checked and every transaction
+passes; 1, a transaction fails; 3, none fails but blocks were skipped
+(rerun them); 2, an error, such as a bad option or an empty range.
 
 Results in `--out` (default `results/`): `summary.json` (counts, what
 each standard flag changed, the instructions per input by kind and per

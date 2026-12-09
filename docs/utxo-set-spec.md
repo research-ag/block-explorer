@@ -3042,10 +3042,11 @@ non-empty signature, and one mined input is not standard.
     legacy signature hash of the whole transaction for each sigop of its
     legacy scripts (Core's accurate count, over its scriptSig, the spent
     script and a P2SH redeem script) at 100 instructions a byte, plus
-    1,000 a byte of its scriptSig and witness. The first taproot input
-    to run also carries the hashing of all the spent scripts into
-    BIP341's sha_scriptpubkeys, which is lazy: 200 a byte, to read and
-    hash them. A transaction's spent scripts are read only as far as the
+    1,000 a byte of its scriptSig and witness. A taproot input also
+    carries the hashing of all the spent scripts into BIP341's
+    sha_scriptpubkeys (200 a byte, to read and hash them) until the
+    interpreter's cache holds it: the hash is lazy, and a signature hash
+    with ANYONECANPAY doesn't compute it. A transaction's spent scripts are read only as far as the
     instructions left can hash them, or a fresh query's for the first
     transaction (#too_large past that). The first input of an answer
     always runs, unless even a fresh query couldn't take its estimate
