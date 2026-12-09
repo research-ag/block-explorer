@@ -42,11 +42,18 @@
  * waits for 6 headers above a block (#waiting #depth, which only a 1d
  * canister answers).
  *
+ * Bitcoin Core's RPC is plain HTTP with the password in every request, so
+ * the node must be local: a BTC_RPC_HOST other than a loopback address
+ * (localhost, 127.x.x.x, ::1) is refused at startup (exit 2) unless
+ * BTC_RPC_REMOTE=1 says that the path to it is encrypted (an SSH tunnel, a
+ * TLS proxy) or otherwise trusted (btc-rpc.ts).
+ *
  * Environment variables (all optional with shown defaults):
- *   BTC_RPC_HOST=127.0.0.1
+ *   BTC_RPC_HOST=127.0.0.1                # loopback, or BTC_RPC_REMOTE=1
  *   BTC_RPC_PORT=8332
  *   BTC_RPC_USER=bitcoin
  *   BTC_RPC_PASSWORD=changeme
+ *   BTC_RPC_REMOTE=                       # 1: allow a host that isn't loopback
  *   IC_URL=https://icp0.io
  *   CANISTER_ID=                          # required
  *   IDENTITY_JSON=                        # path; if unset, anonymous identity
@@ -74,16 +81,14 @@ import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 import { idlFactory } from "../block_explorer.did.js";
 import type { _SERVICE, WtxidStart } from "../block_explorer.did.js";
 
+import { btcRpcFromEnv } from "./btc-rpc.js";
 import { type Block, CHUNK_COST_TARGET, MAX_WTXID_CHUNK, displayHex, parseBlock, rawChunk, wtxidChunk } from "./raw-upload.js";
 
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
-const BTC_RPC_HOST     = process.env.BTC_RPC_HOST     ?? "127.0.0.1";
-const BTC_RPC_PORT     = Number(process.env.BTC_RPC_PORT ?? 8332);
-const BTC_RPC_USER     = process.env.BTC_RPC_USER     ?? "bitcoin";
-const BTC_RPC_PASSWORD = process.env.BTC_RPC_PASSWORD ?? "changeme";
+const btc = btcRpcFromEnv();
 
 const IC_URL          = process.env.IC_URL          ?? "https://icp0.io";
 const CANISTER_ID     = required("CANISTER_ID");
@@ -130,24 +135,6 @@ function logErr(msg: string): void {
   console.error(`${new Date().toISOString()} ERROR ${msg}`);
 }
 
-// ---------------------------------------------------------------------------
-// Bitcoin Core JSON-RPC
-// ---------------------------------------------------------------------------
-
-const BTC_RPC_URL  = `http://${BTC_RPC_HOST}:${BTC_RPC_PORT}/`;
-const BTC_RPC_AUTH = "Basic " + Buffer.from(`${BTC_RPC_USER}:${BTC_RPC_PASSWORD}`).toString("base64");
-
-async function btcRpc<T = unknown>(method: string, params: unknown[] = []): Promise<T> {
-  const res = await fetch(BTC_RPC_URL, {
-    method: "POST",
-    headers: { "content-type": "application/json", "authorization": BTC_RPC_AUTH },
-    body: JSON.stringify({ jsonrpc: "1.0", id: method, method, params }),
-  });
-  if (!res.ok) throw new Error(`bitcoind RPC ${method} HTTP ${res.status}: ${await res.text()}`);
-  const body = await res.json() as { result: T; error: unknown };
-  if (body.error) throw new Error(`bitcoind RPC ${method} error: ${JSON.stringify(body.error)}`);
-  return body.result;
-}
 
 // ---------------------------------------------------------------------------
 // Blocks: fetched by hash, parsed and checked once, kept for a while. The
@@ -166,7 +153,7 @@ function loadBlock(hash: Uint8Array): Promise<Block> {
     cache.set(key, hit); // most recently used last
     return hit;
   }
-  const p = btcRpc<string>("getblock", [key, 0]).then((hex) => parseBlock(Buffer.from(hex, "hex"), hash));
+  const p = btc.call<string>("getblock", [key, 0]).then((hex) => parseBlock(Buffer.from(hex, "hex"), hash));
   p.catch(() => cache.delete(key));
   cache.set(key, p);
   while (cache.size > CACHE_BLOCKS) cache.delete(cache.keys().next().value!);
@@ -550,7 +537,7 @@ async function untilIdle(steps: [string, Step][], actor: _SERVICE): Promise<numb
 
 async function main(): Promise<number> {
   log(`raw-uploader starting: ${UPLOADS.join(" and ")} (stateless${DRY_RUN ? ", DRY RUN" : ""})`);
-  log(`  bitcoind = ${BTC_RPC_HOST}:${BTC_RPC_PORT}`);
+  log(`  bitcoind = ${btc.host}:${btc.port}`);
   log(`  canister = ${CANISTER_ID} via ${IC_URL}`);
   if (STOP_AT !== null) log(`  STOP_AT  = ${STOP_AT}: no raw block above it`);
   installSignalHandlers();

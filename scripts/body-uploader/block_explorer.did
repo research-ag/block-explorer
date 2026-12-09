@@ -40,6 +40,23 @@ type Walk =
    sum: nat;
    walked: nat;
  };
+type Verdict = 
+ record {
+   outcome: variant {
+              admitted;
+              known;
+              ok: nat;
+              rejected: text;
+            };
+   txid: blob;
+ };
+type Utxo = 
+ record {
+   height: nat;
+   txid: blob;
+   value: nat64;
+   vout: nat32;
+ };
 type UploaderEntry = 
  record {
    count: nat;
@@ -62,6 +79,17 @@ type TxView =
    occurrences: vec TxOccurrence;
    txid_be_hex: text;
  };
+type TxPage = 
+ record {
+   next: opt nat;
+   start: nat;
+   txs: vec Tx;
+ };
+type TxOut = 
+ record {
+   script: blob;
+   value: nat64;
+ };
 type TxOccurrence = 
  record {
    block_hash_be_hex: text;
@@ -75,6 +103,48 @@ type TxLocation =
    canonical_height: opt nat;
    fork_block_hashes_be: vec text;
  };
+type TxChecks = 
+ record {
+   context: nat64;
+   input_count: nat;
+   inputs: vec Input;
+   position: nat;
+   read: nat64;
+   size: nat;
+   start: nat;
+   txid: blob;
+   weight: nat;
+ };
+type TxBody = 
+ record {
+   inputs: vec Input__1;
+   locktime: nat32;
+   outputs: vec Output;
+   size: nat;
+   version: nat32;
+   weight: nat;
+ };
+type TxBlock = 
+ record {
+   hash: blob;
+   height: nat;
+   position: nat;
+   time: nat32;
+ };
+type Tx = 
+ record {
+   block: opt TxBlock;
+   body: variant {
+           err: Error;
+           ok: TxBody;
+         };
+   fee: opt nat;
+   forks: vec TxBlock;
+   index: opt nat;
+   prevouts_missing: opt Error;
+   spent_missing: opt Error;
+   txid: blob;
+ };
 type Token = 
  record {
    hash: blob;
@@ -82,6 +152,14 @@ type Token =
    pos: nat;
    route: text;
    size: nat;
+ };
+type SyncInfo = 
+ record {
+   cycles: nat;
+   expected: Expected;
+   rates_from: opt nat;
+   spent_index_from: opt nat;
+   status: Status;
  };
 type StreamingStrategy = variant {
                            Callback:
@@ -96,7 +174,7 @@ type StreamingCallbackResponse =
    body: blob;
    token: opt Token;
  };
-type Status__2 = 
+type Status__3 = 
  record {
    blocks_dropped: nat;
    blocks_undone: nat;
@@ -106,7 +184,7 @@ type Status__2 =
    window: nat;
    window_bytes: nat;
  };
-type Status__1 = 
+type Status__2 = 
  record {
    blocks_applied: nat;
    halted: opt text;
@@ -127,10 +205,23 @@ type Status__1 =
                   count: nat;
                   next: nat;
                 };
-   log: Status__2;
+   log: Status__3;
    outputs_applied: nat;
    pin: Pin;
    set: Stats;
+ };
+type Status__1 = 
+ record {
+   admitted: nat;
+   bytes: nat;
+   calls: nat;
+   cap: nat;
+   count: nat;
+   dropped: nat;
+   fees: nat;
+   rejected: nat;
+   removed: nat;
+   vsize: nat;
  };
 type Status = 
  record {
@@ -146,13 +237,14 @@ type Status =
        tx_count: nat;
      };
    invalid_block: opt blob;
+   mempool: opt Status__1;
    newest: opt record {
                  hash: blob;
                  height: nat;
                };
    records: nat;
    ring_position: nat64;
-   set: opt Status__1;
+   set: opt Status__2;
    start_height: nat;
    wtxid_blocks: nat;
  };
@@ -171,50 +263,69 @@ type StableTrieStats =
    leaf_count: nat;
    node_count: nat;
  };
-type Result_9 = 
- variant {
-   err: text;
-   ok: BodyBatchResult;
+type Signed = 
+ record {
+   sig: blob;
+   sighash: blob;
  };
-type Result_8 = 
+type ScriptUtxos = 
+ record {
+   balance: nat;
+   count: nat;
+   height: nat;
+   in_progress: opt nat;
+   next: opt Outpoint;
+   utxos: vec Utxo;
+ };
+type Result_9 = 
  variant {
    err: text;
    ok: PushBodyOk;
  };
-type Result_7 = 
+type Result_8 = 
  variant {
    err: text;
    ok: BodyChunkOk;
  };
-type Result_6 = 
+type Result_7 = 
  variant {
    err: text;
    ok: record {accepted: nat;};
  };
-type Result_5 = 
+type Result_6 = 
  variant {
    err: text;
    ok;
  };
-type Result_4 = 
+type Result_5 = 
  variant {
    err: text;
    ok: PushOk;
  };
-type Result_3 = 
+type Result_4 = 
  variant {
    err: text;
    ok: PushOkHex;
  };
-type Result_2 = 
+type Result_3 = 
  variant {
    err: text;
    ok: BatchPushResult;
  };
-type Result_10 = 
+type Result_2 = 
+ variant {
+   err: text;
+   ok: vec Verdict;
+ };
+type Result_11 = 
  variant {
    err: text;
    ok: LoadOk;
+ };
+type Result_10 = 
+ variant {
+   err: text;
+   ok: BodyBatchResult;
  };
 type Result_1 = 
  variant {
@@ -226,7 +337,12 @@ type Result =
    err: text;
    ok: WtxidOk;
  };
-type Request = 
+type Response = 
+ variant {
+   err: Error;
+   ok: Reply;
+ };
+type Request__1 = 
  record {
    body: blob;
    headers: vec record {
@@ -235,6 +351,28 @@ type Request =
                 };
    method: text;
    url: text;
+ };
+type Request = 
+ record {
+   flags: opt nat32;
+   input: nat;
+   tx:
+    variant {
+      block: record {
+               id: BlockId;
+               max: nat;
+               position: nat;
+             };
+      txid: blob;
+    };
+ };
+type Reply = 
+ record {
+   flags: nat32;
+   hash: blob;
+   height: nat;
+   next: opt Cursor;
+   txs: vec TxChecks;
  };
 type ReorgEvent = 
  record {
@@ -277,6 +415,54 @@ type RawNext =
                               wtxids;
                             };};
  };
+type QueryResponse = 
+ record {
+   block: opt variant {
+                err: Error;
+                ok: BlockDetail;
+              };
+   blocks: opt vec BlockSummary;
+   chain: opt ChainInfo;
+   script: opt variant {
+                 err: Error;
+                 ok: ScriptUtxos;
+               };
+   state_time: nat64;
+   sync: opt SyncInfo;
+   tip: record {
+          hash: blob;
+          height: nat;
+          time: nat32;
+        };
+   txs: opt variant {
+              err: Error;
+              ok: vec Tx;
+            };
+   uploaders: opt vec UploaderEntry;
+ };
+type QueryRequest = 
+ record {
+   block: opt record {
+                id: BlockId;
+                txs: opt record {
+                           max: nat;
+                           start: nat;
+                         };
+              };
+   blocks: opt record {
+                 count: nat;
+                 from: opt nat;
+               };
+   chain: opt null;
+   script: opt record {
+                 after: opt Outpoint;
+                 max: opt nat;
+                 script: blob;
+               };
+   sync: opt null;
+   txs: opt vec blob;
+   uploaders: opt nat;
+ };
 type PushOkHex = 
  record {
    hash_be_hex: text;
@@ -306,12 +492,61 @@ type Pin =
    height: nat;
    root: blob;
  };
+type Output = 
+ record {
+   script: blob;
+   spent: opt bool;
+   value: nat64;
+ };
+type Outpoint = 
+ record {
+   txid: blob;
+   vout: nat32;
+ };
 type LoadOk = 
  record {
    coins: nat;
    complete: bool;
    count: nat;
    next: nat;
+ };
+type Input__1 = 
+ record {
+   prev_txid: blob;
+   prev_vout: nat32;
+   prevout: opt TxOut;
+   script_sig: blob;
+   sequence: nat32;
+   witness: vec blob;
+ };
+type Input = 
+ record {
+   instructions: nat64;
+   kind: text;
+   result: variant {
+             err: text;
+             ok: vec Check;
+           };
+ };
+type Info = 
+ record {
+   children: vec blob;
+   fee: nat;
+   first_seen: int;
+   parents: vec blob;
+   size: nat;
+   status:
+    variant {
+      confirmed: record {
+                   height: nat;
+                   same_witness: opt bool;
+                 };
+      pending;
+    };
+   txid: blob;
+   vsize: nat;
+   weight: nat;
+   wtxid: blob;
  };
 type HttpResponse = 
  record {
@@ -331,10 +566,23 @@ type Fork =
    tip_hash_be_hex: text;
    tip_height: nat;
  };
+type Fees = 
+ record {
+   rates: vec nat;
+   total: nat;
+ };
 type Expected = 
  record {
    raw: RawNext;
    wtxids: WtxidsNext;
+ };
+type Error = 
+ variant {
+   internal: text;
+   invalid: text;
+   not_found: text;
+   too_large: text;
+   unavailable: text;
  };
 type Entry = 
  variant {
@@ -357,6 +605,11 @@ type DumpEntry =
    txid: blob;
    vout: nat;
  };
+type Cursor = 
+ record {
+   input: nat;
+   position: nat;
+ };
 type CoinbaseBackfillStatus = 
  record {
    canonical_tip: nat;
@@ -378,6 +631,29 @@ type CheckPage =
    next: nat;
    walk: opt Walk;
  };
+type Check = 
+ variant {
+   ecdsa: record {
+            key: blob;
+            sig: blob;
+            sighash: blob;
+          };
+   multisig: record {
+               keys: vec blob;
+               sigs: vec Signed;
+             };
+   schnorr: record {
+              key: blob;
+              sig: blob;
+              sighash: blob;
+            };
+   taptweak: record {
+               internal: blob;
+               odd: bool;
+               output: blob;
+               tweak: blob;
+             };
+ };
 type ChainView = 
  record {
    block: opt BlockInfo;
@@ -385,6 +661,14 @@ type ChainView =
    siblings: vec BlockInfo;
    tip: BlockInfo;
    total_blocks: nat;
+ };
+type ChainInfo = 
+ record {
+   forks: vec Fork;
+   tip: BlockInfo;
+   total_blocks: nat;
+   txid_tip: TxidTip;
+   txids: TxidStatus;
  };
 type BodyInfo = 
  record {
@@ -415,6 +699,16 @@ type BlockWitness =
    none;
    uncommitted;
  };
+type BlockSummary = 
+ record {
+   fees: opt Fees;
+   hash: blob;
+   height: nat;
+   size: opt nat;
+   time: nat32;
+   tx_count: opt nat;
+   weight: opt nat;
+ };
 type BlockInfo = 
  record {
    bits: nat32;
@@ -432,6 +726,23 @@ type BlockInfo =
    uploader: principal;
    version: nat32;
    witness: BlockWitness;
+ };
+type BlockId = 
+ variant {
+   hash: blob;
+   height: nat;
+   tip;
+ };
+type BlockDetail = 
+ record {
+   info: BlockInfo;
+   mediantime: nat32;
+   siblings: vec BlockInfo;
+   summary: BlockSummary;
+   txs: opt variant {
+              err: Error;
+              ok: TxPage;
+            };
  };
 type BatchPushResult = 
  record {
@@ -459,6 +770,7 @@ service : {
     }) query;
   expected_next: () -> (Expected) query;
   find_tx: (txid_be_hex: text) -> (opt TxView) query;
+  get: (req: QueryRequest) -> (QueryResponse) query;
   get_body: (height: nat) -> (opt BodyInfo) query;
   get_by_hash: (hash_be_hex: text) -> (opt BlockInfo) query;
   get_coinbase: (height: nat) -> (opt blob) query;
@@ -466,33 +778,42 @@ service : {
   get_view: (height: opt nat) -> (ChainView) query;
   have_hashes: (hashes_be_hex: vec text) -> (vec bool) query;
   header_db_memory_stats: () -> (StableTrieStats) query;
-  http_request: (req: Request) -> (HttpResponse) query;
+  http_request: (req: Request__1) -> (HttpResponse) query;
   http_request_streaming_callback: (token: Token) ->
    (StreamingCallbackResponse) query;
-  load_chunk: (index: nat, chunk: blob, proof: vec blob) -> (Result_10);
+  load_chunk: (index: nat, chunk: blob, proof: vec blob) -> (Result_11);
   lookup_txid: (txid: blob) -> (TxLocation) query;
+  mempool_entry: (txid: blob) -> (opt Info) query;
+  mempool_precheck: (txs: vec blob) -> (Result_2) query;
+  mempool_txids: (start: opt blob, max: nat) ->
+   (record {
+      next: opt blob;
+      txids: vec blob;
+    }) query;
   push_bodies: (batch: vec record {
                              blob;
                              vec blob;
                              blob;
-                           }) -> (Result_9);
+                           }) -> (Result_10);
   push_body: (block_hash_internal: blob, txids: vec blob, coinbase_tx:
-   blob) -> (Result_8);
+   blob) -> (Result_9);
   push_body_chunk: (block_hash_internal: blob, start: ChunkStart, txids:
-   vec blob, proof: vec blob) -> (Result_7);
+   vec blob, proof: vec blob) -> (Result_8);
   push_coinbases_backfill: (start_height: nat, coinbases: vec blob) ->
-   (Result_6);
+   (Result_7);
   push_fork_coinbase: (block_hash_internal: blob, coinbase: blob) ->
-   (Result_5);
-  push_header: (raw_header: blob) -> (Result_4);
-  push_header_hex: (raw_hex: text) -> (Result_3);
-  push_headers: (headers: vec blob) -> (Result_2);
+   (Result_6);
+  push_header: (raw_header: blob) -> (Result_5);
+  push_header_hex: (raw_hex: text) -> (Result_4);
+  push_headers: (headers: vec blob) -> (Result_3);
+  push_mempool: (txs: vec blob) -> (Result_2);
   push_raw: (block_hash_internal: blob, pos: nat, entries: vec Entry) ->
    (Result_1);
   push_wtxids: (block_hash_internal: blob, start: WtxidStart, wtxids:
    vec blob, proof: vec blob) -> (Result);
   rehash: (start: nat, n: nat) -> (opt blob) query;
   reorg_log: (offset: nat, limit: nat) -> (vec ReorgEvent) query;
+  script_checks: (req: Request) -> (Response) query;
   status: () -> (Status) query;
   total_indexed_txids: () -> (nat) query;
   tx_count_of: (height: nat) -> (opt nat) query;

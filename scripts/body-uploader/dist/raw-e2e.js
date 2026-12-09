@@ -32,7 +32,8 @@
  *   icp canister create --detached -n local --identity anonymous -q
  *   icp canister install <id> --wasm /tmp/h.wasm -n local --identity anonymous
  *
- * Then, with bitcoind's RPC reachable:
+ * Then, with bitcoind's RPC reachable (on a loopback address, or with
+ * BTC_RPC_REMOTE=1: see btc-rpc.ts):
  *
  *   CANISTER_ID=<id> IC_URL=http://localhost:8001 BTC_RPC_HOST=... \
  *     node dist/raw-e2e.js 774628 955609 976949-976951
@@ -47,26 +48,13 @@ import { spawn } from "node:child_process";
 import { HttpAgent, Actor, AnonymousIdentity } from "@icp-sdk/core/agent";
 import { idlFactory } from "../block_explorer.did.js";
 import { displayHex, equal, parseBlock, rawChunk, strippedBytes, toHex, wtxidChunk, } from "./raw-upload.js";
-const BTC_RPC_URL = `http://${process.env.BTC_RPC_HOST ?? "127.0.0.1"}:${process.env.BTC_RPC_PORT ?? 8332}/`;
-const BTC_RPC_AUTH = "Basic " + Buffer.from(`${process.env.BTC_RPC_USER ?? "bitcoin"}:${process.env.BTC_RPC_PASSWORD ?? "changeme"}`).toString("base64");
+import { btcRpcFromEnv } from "./btc-rpc.js";
+const btc = btcRpcFromEnv();
 const IC_URL = process.env.IC_URL ?? "http://localhost:8001";
 const CANISTER_ID = process.env.CANISTER_ID ?? "";
 if (!CANISTER_ID) {
     console.error("CANISTER_ID (the harness) is required");
     process.exit(2);
-}
-async function btcRpc(method, params = []) {
-    const res = await fetch(BTC_RPC_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json", "authorization": BTC_RPC_AUTH },
-        body: JSON.stringify({ jsonrpc: "1.0", id: method, method, params }),
-    });
-    if (!res.ok)
-        throw new Error(`bitcoind RPC ${method} HTTP ${res.status}`);
-    const body = await res.json();
-    if (body.error)
-        throw new Error(`bitcoind RPC ${method} error: ${JSON.stringify(body.error)}`);
-    return body.result;
 }
 const harnessIdl = ({ IDL }) => {
     const Bytes = IDL.Vec(IDL.Nat8);
@@ -190,8 +178,8 @@ async function race(be, last) {
 // One case
 // ---------------------------------------------------------------------------
 async function fetchBlock(height) {
-    const hashHex = await btcRpc("getblockhash", [height]);
-    const raw = Buffer.from(await btcRpc("getblock", [hashHex, 0]), "hex");
+    const hashHex = await btc.call("getblockhash", [height]);
+    const raw = Buffer.from(await btc.call("getblock", [hashHex, 0]), "hex");
     const hash = Uint8Array.from(Buffer.from(hashHex, "hex")).reverse();
     return { hashHex, raw: new Uint8Array(raw), block: parseBlock(new Uint8Array(raw), hash) };
 }
@@ -256,7 +244,7 @@ async function runCase(h, be, first, last) {
     for (const { height, hashHex, raw, block } of blocks) {
         const r = await get(h, `/api/block/${hashHex}/raw`);
         check(served(r, raw), `${height}: /block/:hash/raw is getblock(hash, 0) (${raw.length} bytes)${shown(r)}`);
-        const v = await btcRpc("getblock", [hashHex, 1]);
+        const v = await btc.call("getblock", [hashHex, 1]);
         const j = await get(h, `/api/block/${hashHex}`);
         const json = "status" in j ? JSON.parse(Buffer.from(j.body).toString()) : {};
         check(json.size === v.size && json.weight === v.weight && json.tx_count === v.nTx, `${height}: size ${json.size}/${v.size}, weight ${json.weight}/${v.weight}, tx_count ${json.tx_count}/${v.nTx}`);
@@ -264,7 +252,7 @@ async function runCase(h, be, first, last) {
         const largest = txs.reduce((m, t, i) => (t.raw.length > txs[m].raw.length ? i : m), 0);
         for (const i of [...new Set([0, largest, txs.length - 1])]) {
             const txid = displayHex(txs[i].txid);
-            const want = await btcRpc("getrawtransaction", [txid, 0, hashHex]);
+            const want = await btc.call("getrawtransaction", [txid, 0, hashHex]);
             const t = await get(h, `/api/tx/${txid}/hex`);
             check(served(t, Buffer.from(want)), `${height}: /tx/:txid/hex of transaction ${i} (${txs[i].raw.length} bytes)${shown(t)}`);
             const tr = await get(h, `/api/tx/${txid}/raw`);

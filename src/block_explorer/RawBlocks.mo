@@ -409,6 +409,16 @@ module {
 
   func wtxidsComplete(w : Wtxids) : Bool = w.wtxids.size() == w.txCount;
 
+  // The wtxid at position `pos` of block `hash` while the wtxid upload
+  // holds its complete list (until the block is stored), or null (step 2c:
+  // a confirmed mempool transaction's witness against the block's).
+  public func wtxidAt(self : State, hash : Blob, pos : Nat) : ?Blob {
+    switch (self.wtxids.get(Blob.compare, hash)) {
+      case (?w) if (wtxidsComplete(w) and pos < w.txCount) ?w.wtxids.at(pos) else null;
+      case null null;
+    };
+  };
+
   func nextPiece(big : ?Big) : ?Nat = switch big {
     case (?g) ?g.next;
     case null null;

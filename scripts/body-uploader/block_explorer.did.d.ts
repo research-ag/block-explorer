@@ -7,6 +7,16 @@ export interface BatchPushResult {
   'tip_height' : bigint,
   'accepted' : bigint,
 }
+export interface BlockDetail {
+  'txs' : [] | [{ 'ok' : TxPage } | { 'err' : Error }],
+  'info' : BlockInfo,
+  'siblings' : Array<BlockInfo>,
+  'summary' : BlockSummary,
+  'mediantime' : number,
+}
+export type BlockId = { 'tip' : null } |
+  { 'height' : bigint } |
+  { 'hash' : Uint8Array | number[] };
 export interface BlockInfo {
   'height' : bigint,
   'difficulty_x1e8' : bigint,
@@ -23,6 +33,15 @@ export interface BlockInfo {
   'merkle_root_be_hex' : string,
   'uploader' : Principal,
   'cum_work' : bigint,
+}
+export interface BlockSummary {
+  'weight' : [] | [bigint],
+  'height' : bigint,
+  'fees' : [] | [Fees],
+  'hash' : Uint8Array | number[],
+  'size' : [] | [bigint],
+  'time' : number,
+  'tx_count' : [] | [bigint],
 }
 export type BlockWitness = { 'none' : null } |
   {
@@ -49,6 +68,13 @@ export interface BodyInfo {
   'tx_count' : bigint,
   'first_tx_index' : bigint,
 }
+export interface ChainInfo {
+  'tip' : BlockInfo,
+  'forks' : Array<Fork>,
+  'txids' : TxidStatus,
+  'txid_tip' : TxidTip,
+  'total_blocks' : bigint,
+}
 export interface ChainView {
   'tip' : BlockInfo,
   'forks' : Array<Fork>,
@@ -56,6 +82,34 @@ export interface ChainView {
   'block' : [] | [BlockInfo],
   'total_blocks' : bigint,
 }
+export type Check = {
+    'ecdsa' : {
+      'key' : Uint8Array | number[],
+      'sig' : Uint8Array | number[],
+      'sighash' : Uint8Array | number[],
+    }
+  } |
+  {
+    'schnorr' : {
+      'key' : Uint8Array | number[],
+      'sig' : Uint8Array | number[],
+      'sighash' : Uint8Array | number[],
+    }
+  } |
+  {
+    'taptweak' : {
+      'odd' : boolean,
+      'output' : Uint8Array | number[],
+      'tweak' : Uint8Array | number[],
+      'internal' : Uint8Array | number[],
+    }
+  } |
+  {
+    'multisig' : {
+      'keys' : Array<Uint8Array | number[]>,
+      'sigs' : Array<Signed>,
+    }
+  };
 export interface CheckPage {
   'errs' : Array<string>,
   'next' : bigint,
@@ -72,6 +126,7 @@ export interface CoinbaseBackfillStatus {
   'region_bytes' : bigint,
   'complete' : boolean,
 }
+export interface Cursor { 'input' : bigint, 'position' : bigint }
 export interface DumpEntry {
   'script' : Uint8Array | number[],
   'txid' : Uint8Array | number[],
@@ -93,7 +148,13 @@ export type Entry = { 'head' : Uint8Array | number[] } |
     }
   } |
   { 'whole' : Uint8Array | number[] };
+export type Error = { 'internal' : string } |
+  { 'invalid' : string } |
+  { 'not_found' : string } |
+  { 'too_large' : string } |
+  { 'unavailable' : string };
 export interface Expected { 'raw' : RawNext, 'wtxids' : WtxidsNext }
+export interface Fees { 'total' : bigint, 'rates' : Array<bigint> }
 export interface Fork {
   'branch_hash_be_hex' : string,
   'tip_height' : bigint,
@@ -107,11 +168,44 @@ export interface HttpResponse {
   'streaming_strategy' : [] | [StreamingStrategy],
   'status_code' : number,
 }
+export interface Info {
+  'fee' : bigint,
+  'weight' : bigint,
+  'status' : { 'pending' : null } |
+    { 'confirmed' : { 'height' : bigint, 'same_witness' : [] | [boolean] } },
+  'vsize' : bigint,
+  'size' : bigint,
+  'txid' : Uint8Array | number[],
+  'children' : Array<Uint8Array | number[]>,
+  'first_seen' : bigint,
+  'wtxid' : Uint8Array | number[],
+  'parents' : Array<Uint8Array | number[]>,
+}
+export interface Input {
+  'result' : { 'ok' : Array<Check> } |
+    { 'err' : string },
+  'kind' : string,
+  'instructions' : bigint,
+}
+export interface Input__1 {
+  'prevout' : [] | [TxOut],
+  'script_sig' : Uint8Array | number[],
+  'prev_txid' : Uint8Array | number[],
+  'prev_vout' : number,
+  'witness' : Array<Uint8Array | number[]>,
+  'sequence' : number,
+}
 export interface LoadOk {
   'next' : bigint,
   'coins' : bigint,
   'count' : bigint,
   'complete' : boolean,
+}
+export interface Outpoint { 'txid' : Uint8Array | number[], 'vout' : number }
+export interface Output {
+  'value' : bigint,
+  'script' : Uint8Array | number[],
+  'spent' : [] | [boolean],
 }
 export interface Pin {
   'height' : bigint,
@@ -137,6 +231,38 @@ export interface PushOkHex {
   'hash_be_hex' : string,
   'is_canonical' : boolean,
   'reorg_depth' : bigint,
+}
+export interface QueryRequest {
+  'txs' : [] | [Array<Uint8Array | number[]>],
+  'chain' : [] | [null],
+  'script' : [] | [
+    {
+      'max' : [] | [bigint],
+      'after' : [] | [Outpoint],
+      'script' : Uint8Array | number[],
+    }
+  ],
+  'sync' : [] | [null],
+  'uploaders' : [] | [bigint],
+  'blocks' : [] | [{ 'from' : [] | [bigint], 'count' : bigint }],
+  'block' : [] | [
+    { 'id' : BlockId, 'txs' : [] | [{ 'max' : bigint, 'start' : bigint }] }
+  ],
+}
+export interface QueryResponse {
+  'tip' : {
+    'height' : bigint,
+    'hash' : Uint8Array | number[],
+    'time' : number,
+  },
+  'txs' : [] | [{ 'ok' : Array<Tx> } | { 'err' : Error }],
+  'chain' : [] | [ChainInfo],
+  'script' : [] | [{ 'ok' : ScriptUtxos } | { 'err' : Error }],
+  'sync' : [] | [SyncInfo],
+  'uploaders' : [] | [Array<UploaderEntry>],
+  'blocks' : [] | [Array<BlockSummary>],
+  'block' : [] | [{ 'ok' : BlockDetail } | { 'err' : Error }],
+  'state_time' : bigint,
 }
 export type RawNext = {
     'raw' : {
@@ -175,34 +301,63 @@ export interface ReorgEvent {
   'new_tip_hash_be_hex' : string,
   'displaced' : bigint,
 }
+export interface Reply {
+  'txs' : Array<TxChecks>,
+  'height' : bigint,
+  'flags' : number,
+  'hash' : Uint8Array | number[],
+  'next' : [] | [Cursor],
+}
 export interface Request {
+  'tx' : { 'txid' : Uint8Array | number[] } |
+    { 'block' : { 'id' : BlockId, 'max' : bigint, 'position' : bigint } },
+  'flags' : [] | [number],
+  'input' : bigint,
+}
+export interface Request__1 {
   'url' : string,
   'method' : string,
   'body' : Uint8Array | number[],
   'headers' : Array<[string, string]>,
 }
+export type Response = { 'ok' : Reply } |
+  { 'err' : Error };
 export type Result = { 'ok' : WtxidOk } |
   { 'err' : string };
 export type Result_1 = { 'ok' : RawOk } |
   { 'err' : string };
-export type Result_10 = { 'ok' : LoadOk } |
+export type Result_10 = { 'ok' : BodyBatchResult } |
   { 'err' : string };
-export type Result_2 = { 'ok' : BatchPushResult } |
+export type Result_11 = { 'ok' : LoadOk } |
   { 'err' : string };
-export type Result_3 = { 'ok' : PushOkHex } |
+export type Result_2 = { 'ok' : Array<Verdict> } |
   { 'err' : string };
-export type Result_4 = { 'ok' : PushOk } |
+export type Result_3 = { 'ok' : BatchPushResult } |
   { 'err' : string };
-export type Result_5 = { 'ok' : null } |
+export type Result_4 = { 'ok' : PushOkHex } |
   { 'err' : string };
-export type Result_6 = { 'ok' : { 'accepted' : bigint } } |
+export type Result_5 = { 'ok' : PushOk } |
   { 'err' : string };
-export type Result_7 = { 'ok' : BodyChunkOk } |
+export type Result_6 = { 'ok' : null } |
   { 'err' : string };
-export type Result_8 = { 'ok' : PushBodyOk } |
+export type Result_7 = { 'ok' : { 'accepted' : bigint } } |
   { 'err' : string };
-export type Result_9 = { 'ok' : BodyBatchResult } |
+export type Result_8 = { 'ok' : BodyChunkOk } |
   { 'err' : string };
+export type Result_9 = { 'ok' : PushBodyOk } |
+  { 'err' : string };
+export interface ScriptUtxos {
+  'height' : bigint,
+  'balance' : bigint,
+  'in_progress' : [] | [bigint],
+  'next' : [] | [Outpoint],
+  'count' : bigint,
+  'utxos' : Array<Utxo>,
+}
+export interface Signed {
+  'sig' : Uint8Array | number[],
+  'sighash' : Uint8Array | number[],
+}
 export interface StableTrieStats {
   'byte_size' : bigint,
   'node_count' : bigint,
@@ -217,10 +372,11 @@ export interface Stats {
   'allocPages' : bigint,
 }
 export interface Status {
-  'set' : [] | [Status__1],
+  'set' : [] | [Status__2],
   'wtxid_blocks' : bigint,
   'start_height' : bigint,
   'buffered_blocks' : bigint,
+  'mempool' : [] | [Status__1],
   'records' : bigint,
   'in_progress' : [] | [
     {
@@ -237,8 +393,20 @@ export interface Status {
   'ring_position' : bigint,
 }
 export interface Status__1 {
+  'cap' : bigint,
+  'dropped' : bigint,
+  'vsize' : bigint,
+  'calls' : bigint,
+  'admitted' : bigint,
+  'fees' : bigint,
+  'count' : bigint,
+  'rejected' : bigint,
+  'bytes' : bigint,
+  'removed' : bigint,
+}
+export interface Status__2 {
   'lag' : bigint,
-  'log' : Status__2,
+  'log' : Status__3,
   'pin' : Pin,
   'set' : Stats,
   'loading' : [] | [{ 'next' : bigint, 'count' : bigint }],
@@ -258,7 +426,7 @@ export interface Status__1 {
   'blocks_applied' : bigint,
   'loaded_coins' : bigint,
 }
-export interface Status__2 {
+export interface Status__3 {
   'floor' : bigint,
   'window_bytes' : bigint,
   'window' : bigint,
@@ -274,12 +442,55 @@ export interface StreamingCallbackResponse {
 export type StreamingStrategy = {
     'Callback' : { 'token' : Token, 'callback' : [Principal, string] }
   };
+export interface SyncInfo {
+  'status' : Status,
+  'expected' : Expected,
+  'spent_index_from' : [] | [bigint],
+  'cycles' : bigint,
+  'rates_from' : [] | [bigint],
+}
 export interface Token {
   'pos' : bigint,
   'hash' : Uint8Array | number[],
   'size' : bigint,
   'offset' : bigint,
   'route' : string,
+}
+export interface Tx {
+  'fee' : [] | [bigint],
+  'forks' : Array<TxBlock>,
+  'prevouts_missing' : [] | [Error],
+  'body' : { 'ok' : TxBody } |
+    { 'err' : Error },
+  'txid' : Uint8Array | number[],
+  'spent_missing' : [] | [Error],
+  'block' : [] | [TxBlock],
+  'index' : [] | [bigint],
+}
+export interface TxBlock {
+  'height' : bigint,
+  'hash' : Uint8Array | number[],
+  'time' : number,
+  'position' : bigint,
+}
+export interface TxBody {
+  'weight' : bigint,
+  'size' : bigint,
+  'version' : number,
+  'inputs' : Array<Input__1>,
+  'locktime' : number,
+  'outputs' : Array<Output>,
+}
+export interface TxChecks {
+  'weight' : bigint,
+  'input_count' : bigint,
+  'context' : bigint,
+  'read' : bigint,
+  'size' : bigint,
+  'txid' : Uint8Array | number[],
+  'start' : bigint,
+  'inputs' : Array<Input>,
+  'position' : bigint,
 }
 export interface TxLocation {
   'canonical_height' : [] | [bigint],
@@ -291,6 +502,12 @@ export interface TxOccurrence {
   'is_canonical' : boolean,
   'position' : bigint,
   'block_hash_be_hex' : string,
+}
+export interface TxOut { 'value' : bigint, 'script' : Uint8Array | number[] }
+export interface TxPage {
+  'txs' : Array<Tx>,
+  'next' : [] | [bigint],
+  'start' : bigint,
 }
 export interface TxView {
   'txid_be_hex' : string,
@@ -304,6 +521,19 @@ export interface TxidStatus {
 }
 export interface TxidTip { 'height' : bigint, 'offset' : bigint }
 export interface UploaderEntry { 'count' : bigint, 'uploader' : Principal }
+export interface Utxo {
+  'height' : bigint,
+  'value' : bigint,
+  'txid' : Uint8Array | number[],
+  'vout' : number,
+}
+export interface Verdict {
+  'txid' : Uint8Array | number[],
+  'outcome' : { 'ok' : bigint } |
+    { 'admitted' : null } |
+    { 'rejected' : string } |
+    { 'known' : null },
+}
 export interface Walk {
   'sum' : bigint,
   'last' : [] | [[bigint, bigint]],
@@ -353,6 +583,7 @@ export interface _SERVICE {
   >,
   'expected_next' : ActorMethod<[], Expected>,
   'find_tx' : ActorMethod<[string], [] | [TxView]>,
+  'get' : ActorMethod<[QueryRequest], QueryResponse>,
   'get_body' : ActorMethod<[bigint], [] | [BodyInfo]>,
   'get_by_hash' : ActorMethod<[string], [] | [BlockInfo]>,
   'get_coinbase' : ActorMethod<[bigint], [] | [Uint8Array | number[]]>,
@@ -360,16 +591,25 @@ export interface _SERVICE {
   'get_view' : ActorMethod<[[] | [bigint]], ChainView>,
   'have_hashes' : ActorMethod<[Array<string>], Array<boolean>>,
   'header_db_memory_stats' : ActorMethod<[], StableTrieStats>,
-  'http_request' : ActorMethod<[Request], HttpResponse>,
+  'http_request' : ActorMethod<[Request__1], HttpResponse>,
   'http_request_streaming_callback' : ActorMethod<
     [Token],
     StreamingCallbackResponse
   >,
   'load_chunk' : ActorMethod<
     [bigint, Uint8Array | number[], Array<Uint8Array | number[]>],
-    Result_10
+    Result_11
   >,
   'lookup_txid' : ActorMethod<[Uint8Array | number[]], TxLocation>,
+  'mempool_entry' : ActorMethod<[Uint8Array | number[]], [] | [Info]>,
+  'mempool_precheck' : ActorMethod<[Array<Uint8Array | number[]>], Result_2>,
+  'mempool_txids' : ActorMethod<
+    [[] | [Uint8Array | number[]], bigint],
+    {
+      'txids' : Array<Uint8Array | number[]>,
+      'next' : [] | [Uint8Array | number[]],
+    }
+  >,
   'push_bodies' : ActorMethod<
     [
       Array<
@@ -380,7 +620,7 @@ export interface _SERVICE {
         ]
       >,
     ],
-    Result_9
+    Result_10
   >,
   'push_body' : ActorMethod<
     [
@@ -388,7 +628,7 @@ export interface _SERVICE {
       Array<Uint8Array | number[]>,
       Uint8Array | number[],
     ],
-    Result_8
+    Result_9
   >,
   'push_body_chunk' : ActorMethod<
     [
@@ -397,19 +637,20 @@ export interface _SERVICE {
       Array<Uint8Array | number[]>,
       Array<Uint8Array | number[]>,
     ],
-    Result_7
+    Result_8
   >,
   'push_coinbases_backfill' : ActorMethod<
     [bigint, Array<Uint8Array | number[]>],
-    Result_6
+    Result_7
   >,
   'push_fork_coinbase' : ActorMethod<
     [Uint8Array | number[], Uint8Array | number[]],
-    Result_5
+    Result_6
   >,
-  'push_header' : ActorMethod<[Uint8Array | number[]], Result_4>,
-  'push_header_hex' : ActorMethod<[string], Result_3>,
-  'push_headers' : ActorMethod<[Array<Uint8Array | number[]>], Result_2>,
+  'push_header' : ActorMethod<[Uint8Array | number[]], Result_5>,
+  'push_header_hex' : ActorMethod<[string], Result_4>,
+  'push_headers' : ActorMethod<[Array<Uint8Array | number[]>], Result_3>,
+  'push_mempool' : ActorMethod<[Array<Uint8Array | number[]>], Result_2>,
   'push_raw' : ActorMethod<
     [Uint8Array | number[], bigint, Array<Entry>],
     Result_1
@@ -425,6 +666,7 @@ export interface _SERVICE {
   >,
   'rehash' : ActorMethod<[bigint, bigint], [] | [Uint8Array | number[]]>,
   'reorg_log' : ActorMethod<[bigint, bigint], Array<ReorgEvent>>,
+  'script_checks' : ActorMethod<[Request], Response>,
   'status' : ActorMethod<[], Status>,
   'total_indexed_txids' : ActorMethod<[], bigint>,
   'tx_count_of' : ActorMethod<[bigint], [] | [bigint]>,
