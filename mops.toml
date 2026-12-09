@@ -40,13 +40,14 @@ enumeration = "0.3.1"
 # Bitcoin codecs and header rules (headers, transactions, scripts, addresses,
 # merkleblocks), and since step 2b the script interpreter that collects
 # signature checks (Interpreter, Sighash, Check). Not on mops yet: pinned to
-# a commit of branch script-interpreter (7cecd27: research-ag/bitcoin-primitives#8,
-# step 2a, on 74433de of its main: #6's segwit addresses, #4's Script.lastPush
-# and Base58 on limbs). mops does not install a GitHub dependency's own
-# dependencies; its core and sha2 are the ones above, its bitcoin below.
-bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#script-interpreter@7cecd27a4993defab8bd7d9f99f2670a72759ca0"
+# a commit of its main (b254c25: the squash of research-ag/bitcoin-primitives#8,
+# step 2a, on 74433de: #6's segwit addresses, #4's Script.lastPush and Base58
+# on limbs; its library is #8's 7cecd27's, which the 2b deploy ran). mops does
+# not install a GitHub dependency's own dependencies; its core and sha2 are
+# the ones above, its bitcoin below.
+bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@b254c251aece8c831f327df29b49459793ebb0e2"
 # motoko-bitcoin, for bitcoin-primitives' interpreter (Ripemd160, ECDSA and
-# BIP340 Schnorr): the commit of its main that bitcoin-primitives#8 pins,
+# BIP340 Schnorr): the commit of its main that bitcoin-primitives pins,
 # unreleased after 0.3.1. Its core and sha2 are the ones above.
 bitcoin = "https://github.com/research-ag/motoko-bitcoin#main@43430a42602f172c0d0c50f835a538ea4fdbca5a"
 # Esplora's HTTP API formats (records, JSON writers, error answers, path

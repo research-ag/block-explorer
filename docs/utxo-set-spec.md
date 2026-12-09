@@ -3018,8 +3018,9 @@ non-empty signature, and one mined input is not standard.
     1,000 a byte of its scriptSig and witness. The first input of an
     answer always runs. A transaction answered in parts reads its
     prevouts and computes its shared data in each.
-- **The interpreter:** bitcoin-primitives#8 at 7cecd27, with
-  motoko-bitcoin's main at 43430a4, which it depends on.
+- **The interpreter:** bitcoin-primitives' main at b254c25, the squash of
+  #8 (deployed from #8's 7cecd27, the same library), with motoko-bitcoin's
+  main at 43430a4, which it depends on.
 - **Bench** (`bench/checks.bench.mo`, a synthetic world, the work only):
   - the 100 kB transaction of 679 P2PKH inputs answers in two parts,
     3.99B and 0.88B;
