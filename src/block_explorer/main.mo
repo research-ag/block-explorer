@@ -290,14 +290,14 @@ actor BlockExplorer {
   transient let VERIFIER = "74vyd-jyaaa-aaaag-azlmq-cai";
   transient let verifier = actor (VERIFIER) : actor { verify : query [Checks.Check] -> async [Bool] };
 
-  // The raw upload's spends, for the mempool's sync (Mempool.spent).
-  func mempoolSpent(f : Nat, txid : Blob, vout : Nat) = mempool.spent(chain, f, txid, vout);
+  // What the raw upload does, for the mempool's sync (Mempool.applied).
+  func mempoolApplied(a : BlockEngine.Apply) = mempool.applied(chain, a);
 
   // The engine with its undo log and its deletion index, for the raw
   // upload (step 1e) and the routes (1f, 1g); and the mempool's hook on
   // what the raw upload spends (2c).
   func live() : ?BlockEngine.Engine = switch (engine, undoLog, spentIndex, ratesFrom) {
-    case (?state, ?log, ?index, ?from) ?{ state; log; index; ratesFrom = from; onSpend = mempoolSpent };
+    case (?state, ?log, ?index, ?from) ?{ state; log; index; ratesFrom = from; onApply = mempoolApplied };
     case _ null;
   };
 
@@ -894,7 +894,9 @@ actor BlockExplorer {
   // the pending frees, and the block being undone, if any (`undoing`: the
   // set is in transition). With the set, the newest stored block is the
   // newest applied one, in transition or not.
-  public type Status = RawBlocks.Status and { set : ?BlockEngine.Status; mempool : Mempool.Status };
+  // `mempool` is optional so that clients built against this interface
+  // still decode the status of a canister without the mempool (a rollback).
+  public type Status = RawBlocks.Status and { set : ?BlockEngine.Status; mempool : ?Mempool.Status };
 
   public query func status() : async Status = statusNow();
 
@@ -905,7 +907,7 @@ actor BlockExplorer {
         case (?x) ?BlockEngine.status(x);
         case null null;
       };
-      mempool = mempool.status()
+      mempool = ?mempool.status()
     };
   };
 
@@ -1063,6 +1065,7 @@ actor BlockExplorer {
       #push_mempool : () -> (txs : [Blob]);
       #mempool_precheck : () -> (txs : [Blob]);
       #mempool_txids : () -> (start : ?Blob, max : Nat);
+      #mempool_entry : () -> (txid : Blob);
       #get : () -> (req : QueryRequest);
       #rehash : () -> (start : Nat, n : Nat);
       #reorg_log : () -> (offset : Nat, limit : Nat);
@@ -1498,8 +1501,14 @@ actor BlockExplorer {
   // at most Mempool.MAX_VERIFICATIONS a call, and admits in the callback,
   // in batch order, each transaction whose checks all pass and whose
   // inputs are still there. #err: nothing was admitted (the set can't be
-  // read, the batch is over its limit, or the verifier call failed).
+  // read, the batch is over its limit, or the verifier call failed). A
+  // call from a canister has no `inspect`: its count and bytes are
+  // checked here first, before the filter's work.
   public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
+    if (txs.size() > Mempool.MAX_BATCH) return #err("over " # Mempool.MAX_BATCH.toText() # " transactions");
+    var bytes = 0;
+    for (t in txs.values()) bytes += t.size();
+    if (bytes > MEMPOOL_ARG_LIMIT) return #err("over " # MEMPOOL_ARG_LIMIT.toText() # " bytes");
     let b = switch (Mempool.base(chain, raw, live())) {
       case (#ok b) b;
       case (#err e) return #err e;
@@ -1554,6 +1563,16 @@ actor BlockExplorer {
   // starts.
   public query func mempool_txids(start : ?Blob, max : Nat) : async { txids : [Blob]; next : ?Blob } {
     mempool.txids(start, Nat.min(max, 10_000));
+  };
+
+  // A mempool transaction (internal byte order): when it was first seen,
+  // its fee and sizes, its parents and children in the mempool, and
+  // whether a block whose txids are complete holds it, with the same
+  // witness or another (null while the block's wtxids aren't complete).
+  // Null if the mempool doesn't hold it (the raw upload applied it, or it
+  // never came).
+  public query func mempool_entry(txid : Blob) : async ?Mempool.Info {
+    mempool.info(chain, raw, txid);
   };
 
   // ---------------------------------------------------------------------

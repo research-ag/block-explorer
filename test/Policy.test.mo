@@ -26,7 +26,11 @@ let P2SH = Script.p2sh(B.fill(20, 6));
 // A minimal push of up to 255 bytes.
 func push(b : Blob) : Blob = if (b.size() <= 75) B.join([B.le(b.size(), 1), b]) else B.join(["\4c", B.le(b.size(), 1), b]);
 
-func multisig(m : Nat, n : Nat) : Blob = B.join([[(0x50 + m).toNat8()].toBlob(), B.join(Array.tabulate<Blob>(n, func(_) = push(KEY33))), [(0x50 + n).toNat8()].toBlob(), "\ae"]);
+// A count as Core's minimal encoding has it: OP_1..OP_16, or a push of
+// one byte from 17.
+func count(n : Nat) : Blob = if (n <= 16) [(0x50 + n).toNat8()].toBlob() else B.join(["\01", [n.toNat8()].toBlob()]);
+
+func multisig(m : Nat, n : Nat) : Blob = B.join([count(m), B.join(Array.tabulate<Blob>(n, func(_) = push(KEY33))), count(n), "\ae"]);
 
 func input(txid : Nat, vout : Nat32, scriptSig : Blob, sequence : Nat32) : BitcoinTx.Input = {
   prevTxid = B.fill(32, txid);
@@ -67,6 +71,12 @@ suite(
         assert Policy.outputType(P2SH) == #p2sh;
         assert Policy.outputType(B.join([push(KEY33), "\ac"])) == #p2pk;
         assert Policy.outputType(multisig(1, 3)) == #multisig(1, 3);
+        // Up to 20 keys, the counts past 16 a push of one byte; not as a
+        // push of 1 to 16, nor past 20.
+        assert Policy.outputType(multisig(1, 17)) == #multisig(1, 17);
+        assert Policy.outputType(multisig(20, 20)) == #multisig(20, 20);
+        assert Policy.outputType(multisig(1, 21)) == #nonstandard;
+        assert Policy.outputType(B.join(["\01\01", push(KEY33), "\51\ae"])) == #nonstandard;
         assert Policy.outputType("\51\02\4e\73") == #anchor;
         assert Policy.outputType(Script.witness(2, B.fill(32, 7))) == #witnessUnknown;
         assert Policy.outputType(Script.witness(0, B.fill(25, 7))) == #nonstandard;
@@ -121,6 +131,7 @@ suite(
         assert Policy.standardTx(plain([input(1, 0, "\ac", 0)], [OUT])) == ?"scriptsig-not-pushonly";
         assert Policy.standardTx(plain([i], [{ value = 10_000; script = multisig(1, 4) }])) == ?"scriptpubkey";
         assert Policy.standardTx(plain([i], [{ value = 10_000; script = multisig(1, 3) }])) == null;
+        assert Policy.standardTx(plain([i], [{ value = 10_000; script = multisig(1, 17) }])) == ?"scriptpubkey";
         assert Policy.standardTx(plain([i], [{ value = 100; script = P2WPKH }])) == ?"dust";
         assert Policy.standardTx(plain([i], [{ value = 0; script = B.join(["\6a", push(B.fill(80, 8))]) }, OUT])) == null;
         assert Policy.standardTx(txOf(2, [i], [OUT], [], 0, 64, 64)) == ?"tx-size-small";
@@ -134,6 +145,14 @@ suite(
         assert Policy.standardInputs(t, ["\51"]) == ?"bad-txns-nonstandard-inputs";
         assert Policy.standardInputs(t, [Script.witness(2, B.fill(32, 1))]) == ?"bad-txns-nonstandard-inputs";
         assert Policy.standardInputs(t, [P2WPKH]) == null;
+        // A mined 1-of-17 bare multisig is a standard input.
+        assert Policy.standardInputs(plain([input(1, 0, B.join(["\00", push(B.fill(71, 1))]), 0)], [OUT]), [multisig(1, 17)]) == null;
+        // BIP54: 167 P2SH inputs of 15 sigops each is 2,505 legacy sigops,
+        // over 2,500; 166 is 2,490.
+        let fifteen = B.join(Array.tabulate<Blob>(15, func(_) = "\ac"));
+        let p2shIn = func(k : Nat) : BitcoinTx.Input = input(k + 1, 0, push(fifteen), 0);
+        assert Policy.standardInputs(plain(Array.tabulate<BitcoinTx.Input>(167, p2shIn), [OUT]), Array.tabulate<Blob>(167, func(_) = P2SH)) == ?"bad-txns-nonstandard-inputs";
+        assert Policy.standardInputs(plain(Array.tabulate<BitcoinTx.Input>(166, p2shIn), [OUT]), Array.tabulate<Blob>(166, func(_) = P2SH)) == null;
         // P2SH: a redeem script of over 15 sigops.
         let many = B.join(Array.tabulate<Blob>(16, func(_) = "\ac"));
         assert Policy.standardInputs(plain([input(1, 0, push(many), 0)], [OUT]), [P2SH]) == ?"bad-txns-nonstandard-inputs";

@@ -116,6 +116,10 @@ module {
   // `/mempool/recent`: the last admitted.
   public let RECENT : Nat = 10;
 
+  // `/mempool/txids` checks each transaction against the txid index (a
+  // stable lookup), so it answers up to this many.
+  public let LIST_LIMIT : Nat = 10_000;
+
   // The update's cost besides the interpreter's (Checks.estimate): per
   // transaction (parsing, hashing, the policy, the store), per byte, per
   // input (the txid trie, the set, a header, the maps) and per output.
@@ -133,17 +137,15 @@ module {
     wtxid : Blob;
     raw : Blob;
     outputs : [BitcoinTx.Output];
-    // Each input's outpoint (Policy.outpoint), in input order.
+    // Each input's outpoint (Policy.outpoint), and its txid, in input
+    // order.
     prevouts : [Blob];
+    prevTxids : [Blob];
     fee : Nat;
     weight : Nat;
     // Core's virtual size, with the sigops (Policy.sigopVsize).
     vsize : Nat;
     time : Int; // first seen, nanoseconds
-    // In-mempool parents at admission (later, some may have left).
-    parents : [Blob];
-    var children : [Blob];
-    var descendants : Nat; // in the mempool, without itself
   };
 
   public type State = {
@@ -159,9 +161,13 @@ module {
     var removed : Nat; // applied by the raw upload
     var dropped : Nat; // conflicting with an applied transaction, or its descendant
     var calls : Nat; // verifier calls in flight
-    // The txid of the transaction the block engine applies (`spent`).
-    var lastF : Nat;
+    // The txid of the transaction the block engine applies (`spent`), by
+    // its F, for the block in progress only.
+    var lastF : ?Nat;
     var lastTxid : Blob;
+    // What the block in progress removed (true) and dropped (false), put
+    // back if it's undone (`applied`).
+    journal : List.List<(Entry, Bool)>;
   };
 
   public func new() : State = {
@@ -177,8 +183,9 @@ module {
     var removed = 0;
     var dropped = 0;
     var calls = 0;
-    var lastF = 0;
+    var lastF = null;
     var lastTxid = "";
+    journal = List.empty();
   };
 
   public type Status = {
@@ -327,7 +334,7 @@ module {
     var i = 0;
     while (i < queue.size()) {
       switch (self.txs.get(Blob.compare, queue.at(i))) {
-        case (?e) for (p in e.parents.values()) {
+        case (?e) for (p in parentsOf(self, e).values()) {
           if (self.txs.containsKey(Blob.compare, p) and found.find(func(x : Blob) : Bool = x == p) == null) {
             found.add(p);
             if (found.size() > limit) return null;
@@ -345,12 +352,57 @@ module {
   // batch.
   func descendantsOf(self : State, batch : Batch, a : Blob) : Nat {
     let gained = switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 };
-    gained + (
-      switch (self.txs.get(Blob.compare, a)) {
-        case (?e) e.descendants;
-        case null 0;
-      }
-    );
+    gained + countDescendants(self, a, MAX_DESCENDANTS);
+  };
+
+  // The links between the mempool's transactions aren't stored: a
+  // transaction's parents are those of its inputs' txids in the mempool,
+  // and its children the spenders of its outputs in the spent-by map. So
+  // they hold whatever order transactions come and go in (a parent that
+  // comes back after an undo has its children again).
+
+  // The mempool's transactions that `e` spends an output of.
+  func parentsOf(self : State, e : Entry) : [Blob] {
+    let out = List.empty<Blob>();
+    for (p in e.prevTxids.values()) {
+      if (self.txs.containsKey(Blob.compare, p) and out.find(func(x : Blob) : Bool = x == p) == null) out.add(p);
+    };
+    out.toArray();
+  };
+
+  // The mempool's transactions that spend an output of `e`.
+  func childrenOf(self : State, e : Entry) : [Blob] {
+    let out = List.empty<Blob>();
+    for (v in e.outputs.keys()) switch (self.spentBy.get(Blob.compare, Policy.outpoint(e.txid, v.toNat32()))) {
+      case (?(c, _)) if (out.find(func(x : Blob) : Bool = x == c) == null) out.add(c);
+      case null {};
+    };
+    out.toArray();
+  };
+
+  // The mempool's descendants of `txid`, counted up to `limit` + 1.
+  func countDescendants(self : State, txid : Blob, limit : Nat) : Nat {
+    let ?root = self.txs.get(Blob.compare, txid) else return 0;
+    let seen = List.empty<Blob>();
+    let queue = List.empty<Entry>();
+    queue.add(root);
+    var i = 0;
+    while (i < queue.size()) {
+      let e = queue.at(i);
+      for (v in e.outputs.keys()) switch (self.spentBy.get(Blob.compare, Policy.outpoint(e.txid, v.toNat32()))) {
+        case (?(c, _)) if (seen.find(func(x : Blob) : Bool = x == c) == null) {
+          seen.add(c);
+          if (seen.size() > limit) return seen.size();
+          switch (self.txs.get(Blob.compare, c)) {
+            case (?ce) queue.add(ce);
+            case null {};
+          };
+        };
+        case null {};
+      };
+      i += 1;
+    };
+    seen.size();
   };
 
   // The update's estimated cost of transaction `tx` spending `spent`.
@@ -665,9 +717,11 @@ module {
   // What may have changed for a transaction that passed the filter while
   // the set stayed the same: another upload admitted it, or a transaction
   // spending one of its outpoints, or not its parents from the batch; the
-  // cap; the ancestor and descendant limits.
-  func recheck(self : State, raw : Blob, txid : Blob, ok : Ok) : Outcome {
+  // txid upload indexed a block that holds it; the cap; the ancestor and
+  // descendant limits.
+  func recheck(self : State, b : Base, raw : Blob, txid : Blob, ok : Ok) : Outcome {
     if (self.txs.containsKey(Blob.compare, txid)) return #known;
+    if (b.chain.txIndexOf(txid) != null) return #rejected "txn-already-known: in a block";
     if (self.bytes + raw.size() > self.cap) return #rejected "mempool full";
     for (input in ok.tx.inputs.values()) {
       if (self.spentBy.containsKey(Blob.compare, Policy.outpoint(input.prevTxid, input.prevVout))) return #rejected "txn-mempool-conflict";
@@ -724,7 +778,7 @@ module {
               };
               case null return rejected "no checks collected";
             };
-            switch (if (same) recheck(self, it.raw, it.txid, ok) else checkOne(self, b, emptyBatch(), it.raw, ok.tx, it.txid, true, func() = false)) {
+            switch (if (same) recheck(self, b, it.raw, it.txid, ok) else checkOne(self, b, emptyBatch(), it.raw, ok.tx, it.txid, true, func() = false)) {
               case (#known) ({ txid = it.txid; outcome = #known });
               case (#rejected r) rejected r;
               case (#ok now_) {
@@ -739,34 +793,19 @@ module {
   };
 
   func insert(self : State, d : Sha256.Digest, raw : Blob, txid : Blob, ok : Ok, now : Int) {
-    let prevouts = ok.tx.inputs.map<BitcoinTx.Input, Blob>(func i = Policy.outpoint(i.prevTxid, i.prevVout));
     let e : Entry = {
       txid;
       wtxid = if (ok.tx.segwit) BitcoinTx.wtxid(d, raw) else txid;
       raw;
       outputs = ok.tx.outputs;
-      prevouts;
+      prevouts = ok.tx.inputs.map<BitcoinTx.Input, Blob>(func i = Policy.outpoint(i.prevTxid, i.prevVout));
+      prevTxids = ok.tx.inputs.map<BitcoinTx.Input, Blob>(func i = i.prevTxid);
       fee = ok.fee;
       weight = ok.tx.weight;
       vsize = ok.vsize;
       time = now;
-      parents = ok.parents;
-      var children = [];
-      var descendants = 0;
     };
-    self.txs.add(Blob.compare, txid, e);
-    for (k in prevouts.keys()) self.spentBy.add(Blob.compare, prevouts[k], (txid, k));
-    for (p in ok.parents.values()) switch (self.txs.get(Blob.compare, p)) {
-      case (?pe) pe.children := pe.children.concat([txid]);
-      case null {};
-    };
-    for (a in ok.ancestors.values()) switch (self.txs.get(Blob.compare, a)) {
-      case (?ae) ae.descendants += 1;
-      case null {};
-    };
-    self.bytes += raw.size();
-    self.vsize += ok.vsize;
-    self.fees += ok.fee;
+    add(self, e);
     self.admitted += 1;
     self.recent.add(txid);
     if (self.recent.size() > 2 * RECENT) {
@@ -776,29 +815,71 @@ module {
     };
   };
 
+  // `e` into the store.
+  func add(self : State, e : Entry) {
+    self.txs.add(Blob.compare, e.txid, e);
+    for (k in e.prevouts.keys()) self.spentBy.add(Blob.compare, e.prevouts[k], (e.txid, k));
+    self.bytes += e.raw.size();
+    self.vsize += e.vsize;
+    self.fees += e.fee;
+  };
+
   // ------------------------------------------------------------------
   // The sync: the raw upload's spends.
   // ------------------------------------------------------------------
 
+  // What the block engine does (BlockEngine.Engine.onApply). A spend acts
+  // at once (`spent`), so that an upload can't take the outpoint while
+  // the block is in progress; what it removes and drops goes into the
+  // journal. The block applied whole, its spends stand: the journal is
+  // cleared. An undo begins: the block in progress, if any, is the first
+  // undone, so what its spends removed and dropped comes back.
+  public func applied(self : State, chain : Chain.State, a : BlockEngine.Apply) {
+    switch a {
+      case (#spend(f, txid, vout)) spent(self, chain, f, txid, vout);
+      case (#finish) {
+        self.journal.clear();
+        self.lastF := null;
+      };
+      case (#undo) {
+        restore(self);
+        self.lastF := null;
+      };
+    };
+  };
+
+  // The journal's transactions back into the store, each unless it's
+  // there again or an outpoint it spends has another spender.
+  func restore(self : State) {
+    for ((e, removed) in self.journal.values()) {
+      if (not self.txs.containsKey(Blob.compare, e.txid) and not e.prevouts.any(func(k : Blob) : Bool = self.spentBy.containsKey(Blob.compare, k))) {
+        add(self, e);
+        if (removed) self.removed -= Nat.min(1, self.removed) else self.dropped -= Nat.min(1, self.dropped);
+      };
+    };
+    self.journal.clear();
+  };
+
   // Output `vout` of `prevTxid` is spent by the transaction at F `f`,
-  // which the raw upload applies (BlockEngine.Engine.onSpend). If the
-  // mempool's spender of it is that transaction, it's removed; if another,
-  // that one is dropped with its descendants.
-  public func spent(self : State, chain : Chain.State, f : Nat, prevTxid : Blob, vout : Nat) {
+  // which the raw upload applies. If the mempool's spender of it is that
+  // transaction, it's removed; if another, that one is dropped with its
+  // descendants. The applied transaction's txid is looked up once for its
+  // inputs, and never across an undo or a block (`applied`).
+  func spent(self : State, chain : Chain.State, f : Nat, prevTxid : Blob, vout : Nat) {
     if (self.txs.size() == 0) return;
     let ?(s, _) = spender(self, prevTxid, vout) else return;
-    if (self.lastF != f or self.lastTxid.size() == 0) {
-      self.lastF := f;
+    if (self.lastF != ?f) {
+      self.lastF := ?f;
       self.lastTxid := switch (chain.txidAtIndex(f)) { case (?(t, _)) t; case null "" };
     };
     if (s == self.lastTxid) {
       switch (self.txs.get(Blob.compare, s)) {
-        case (?e) { removeAll(self, [e]); self.removed += 1 };
+        case (?e) { removeAll(self, [e], true); self.removed += 1 };
         case null {};
       };
     } else {
       let gone = subtree(self, s);
-      removeAll(self, gone);
+      removeAll(self, gone, false);
       self.dropped += gone.size();
     };
   };
@@ -810,7 +891,7 @@ module {
     out.add(root);
     var i = 0;
     while (i < out.size()) {
-      for (c in out.at(i).children.values()) switch (self.txs.get(Blob.compare, c)) {
+      for (c in childrenOf(self, out.at(i)).values()) switch (self.txs.get(Blob.compare, c)) {
         case (?ce) if (not out.any(func(x : Entry) : Bool = x.txid == c)) out.add(ce);
         case null {};
       };
@@ -819,31 +900,19 @@ module {
     out.toArray();
   };
 
-  // Remove `gone` (a transaction with its descendants, or one alone): the
-  // ancestors that stay lose them as descendants; the parents that stay
-  // lose them as children.
-  func removeAll(self : State, gone : [Entry]) {
-    let isGone = func(t : Blob) : Bool = gone.any(func(x : Entry) : Bool = x.txid == t);
+  // Remove `gone` (a transaction with its descendants, or one alone, the
+  // applied one: `removed`), into the journal.
+  func removeAll(self : State, gone : [Entry], removed : Bool) {
     for (e in gone.values()) {
-      let ?up = ancestorsOf(self, emptyBatch(), e.txid, 2 * MAX_ANCESTORS + gone.size()) else Runtime.trap("Mempool: an ancestry over its limit");
-      for (a in up.values()) if (not isGone(a)) switch (self.txs.get(Blob.compare, a)) {
-        case (?ae) ae.descendants -= Nat.min(1, ae.descendants);
-        case null {};
-      };
-      for (p in e.parents.values()) if (not isGone(p)) switch (self.txs.get(Blob.compare, p)) {
-        case (?pe) pe.children := pe.children.filter(func(c : Blob) : Bool = c != e.txid);
-        case null {};
-      };
-    };
-    for (e in gone.values()) {
+      self.journal.add((e, removed));
       self.txs.remove(Blob.compare, e.txid);
       for (key in e.prevouts.values()) switch (self.spentBy.get(Blob.compare, key)) {
         case (?(s, _)) if (s == e.txid) self.spentBy.remove(Blob.compare, key);
         case null {};
       };
-      self.bytes -= e.raw.size();
-      self.vsize -= e.vsize;
-      self.fees -= e.fee;
+      self.bytes -= Nat.min(e.raw.size(), self.bytes);
+      self.vsize -= Nat.min(e.vsize, self.vsize);
+      self.fees -= Nat.min(e.fee, self.fees);
     };
   };
 
@@ -857,6 +926,54 @@ module {
   public func spender(self : State, txid : Blob, vout : Nat) : ?(Blob, Nat) {
     if (vout >= 0x1_0000_0000) return null;
     self.spentBy.get(Blob.compare, Policy.outpoint(txid, vout.toNat32()));
+  };
+
+  // A transaction's links: its parents and children in the mempool, and
+  // its descendants, counted up to MAX_DESCENDANTS + 1.
+  public func family(self : State, txid : Blob) : ?{ parents : [Blob]; children : [Blob]; descendants : Nat } {
+    let ?e = self.txs.get(Blob.compare, txid) else return null;
+    ?{
+      parents = parentsOf(self, e);
+      children = childrenOf(self, e);
+      descendants = countDescendants(self, txid, MAX_DESCENDANTS);
+    };
+  };
+
+  // A mempool transaction as `mempool_entry` (main.mo) answers it: when it
+  // was first seen, its fee and sizes, its links, and whether a block
+  // whose txids are complete holds it, with the same witness or not
+  // (`witnessOf`; null while the block's wtxids aren't complete).
+  public type Info = {
+    txid : Blob;
+    wtxid : Blob;
+    first_seen : Int; // nanoseconds
+    fee : Nat;
+    vsize : Nat;
+    weight : Nat;
+    size : Nat;
+    parents : [Blob];
+    children : [Blob];
+    status : { #pending; #confirmed : { height : Nat; same_witness : ?Bool } };
+  };
+
+  public func info(self : State, chain : Chain.State, raw : RawBlocks.State, txid : Blob) : ?Info {
+    let ?e = self.txs.get(Blob.compare, txid) else return null;
+    let status = switch (witnessOf(self, chain, raw, txid)) {
+      case (? #confirmed c) #confirmed { height = c.height; same_witness = c.same };
+      case _ #pending;
+    };
+    ?{
+      txid;
+      wtxid = e.wtxid;
+      first_seen = e.time;
+      fee = e.fee;
+      vsize = e.vsize;
+      weight = e.weight;
+      size = e.raw.size();
+      parents = parentsOf(self, e);
+      children = childrenOf(self, e);
+      status;
+    };
   };
 
   // Whether a confirmed transaction's witness is the one the block holds:
@@ -918,13 +1035,18 @@ module {
         case null null;
       };
       spender = func(txid : Blob, vout : Nat) : ?(Blob, Nat) = spender(self, txid, vout);
-      txids = func() : [Blob] = self.txs.keys().toArray();
+      txids = func() : ?[Blob] {
+        if (self.txs.size() > LIST_LIMIT) return null;
+        let out = List.empty<Blob>();
+        for (t in self.txs.keys()) if (chain.indexedTxLocation(t) == null) out.add(t);
+        ?out.toArray();
+      };
       recent = func() : [Esplora.PoolRecent] {
         let out = List.empty<Esplora.PoolRecent>();
         var i = self.recent.size();
         while (i > 0 and out.size() < RECENT) {
           i -= 1;
-          switch (self.txs.get(Blob.compare, self.recent.at(i))) {
+          switch (pending(self.recent.at(i))) {
             case (?e) {
               var value = 0;
               for (o in e.outputs.values()) value += o.value.toNat();

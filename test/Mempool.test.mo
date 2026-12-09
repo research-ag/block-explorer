@@ -30,6 +30,7 @@ import Check "mo:bitcoin-primitives/Check";
 import Header "mo:bitcoin-primitives/Header";
 import BitcoinTx "mo:bitcoin-primitives/Tx";
 
+import BlockEngine "../src/block_explorer/BlockEngine";
 import Esplora "../src/block_explorer/Esplora";
 import RawBlocks "../src/block_explorer/RawBlocks";
 import Mempool "../src/block_explorer/Mempool";
@@ -57,7 +58,7 @@ func setup(n : Nat) : Setup {
   w.notHalted();
   let coins = w.takeWhere(func(c) = c.txid == fan.0.txid, n);
   let pool = Mempool.new();
-  w.onSpend := func(f, t, v) = pool.spent(w.chain, f, t, v);
+  w.onApply := func(a) = pool.applied(w.chain, a);
   { w; pool; coins };
 };
 
@@ -135,8 +136,8 @@ suite(
         assert st.count == 2 and st.bytes == a.full.size() + b.full.size() and st.fees == 2_000;
         assert s.pool.spender(a.txid, 0) == ?(b.txid, 0);
         assert s.pool.spender(s.coins[1].txid, s.coins[1].vout) == ?(a.txid, 1);
-        switch (s.pool.get(a.txid), s.pool.get(b.txid)) {
-          case (?ea, ?eb) assert ea.descendants == 1 and ea.children == [b.txid] and eb.parents == [a.txid] and ea.wtxid == a.wtxid;
+        switch (s.pool.family(a.txid), s.pool.family(b.txid), s.pool.get(a.txid)) {
+          case (?fa, ?fb, ?ea) assert fa.descendants == 1 and fa.children == [b.txid] and fb.parents == [a.txid] and ea.wtxid == a.wtxid;
           case _ assert false;
         };
         // Uploaded again: known.
@@ -221,8 +222,8 @@ suite(
         let vs = upload(s, raws.sliceToArray(0, 25));
         for (v in vs.values()) assert v.outcome == #admitted;
         expectOutcomes(upload(s, [raws[25]]), ["too-long-mempool-chain"]);
-        switch (s.pool.get(chain.at(0).txid)) {
-          case (?e) assert e.descendants == 24;
+        switch (s.pool.family(chain.at(0).txid)) {
+          case (?f) assert f.descendants == 24;
           case null assert false;
         };
       },
@@ -314,6 +315,122 @@ suite(
         assert st.count == 1 and st.dropped == 2 and st.removed == 0 and st.bytes == e.full.size();
       },
     );
+    test(
+      "a block undone in progress puts back what its spends removed and dropped",
+      func() {
+        let s = setup(3);
+        // A is mined as it is, C's outpoint by C2; D is C's child.
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let c = pay([inOf(s.coins[1])], 1_000);
+        let d = pay([out0(c, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [a.full, c.full, d.full]), ["admitted", "admitted", "admitted"]);
+        let st0 = s.pool.status();
+        let parent = (s.w.tip, s.w.height);
+        let c2 = pay([inOf(s.coins[1])], 5_000);
+        // One more transaction, to pause in.
+        let fan = pay([inOf(s.coins[2])], 1_000);
+        let blk = s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000), (c2, [(AMOUNT - 5_000 : Nat, SCRIPT)], 5_000), (fan, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(42), true);
+        B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), blk);
+        // Stored; then the coinbase (2 outputs), A and C2 applied, and the
+        // last transaction's input: paused before its output.
+        ignore B.get(B.pushBoth(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
+        ignore B.get(s.w.raw.continueRaw(s.w.chain, SHA, s.w.eng(), B.steps(7)));
+        switch (BlockEngine.status(s.w.eng()).in_progress) {
+          case (?p) assert p.applied == 3;
+          case null Runtime.trap("nothing in progress");
+        };
+        assert not has(s, a.txid) and not has(s, c.txid) and not has(s, d.txid);
+        // Displaced by two headers on its parent: undone, and the three are back.
+        var prev = parent.0;
+        for (i in Nat.range(0, 2)) {
+          let h = B.mkBlock(SHA, prev, parent.1 + 1 + i, [(1 + i, W.p2wpkh(900 + i))], [], false);
+          B.addHeader(SHA, s.w.chain, h);
+          s.w.raw.syncSet(s.w.chain, ?s.w.eng());
+          prev := h.hash;
+        };
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        assert BlockEngine.status(s.w.eng()).in_progress == null;
+        assert has(s, a.txid) and has(s, c.txid) and has(s, d.txid);
+        let st = s.pool.status();
+        assert st.count == 3 and st.bytes == st0.bytes and st.fees == st0.fees and st.removed == 0 and st.dropped == 0;
+        assert s.pool.spender(c.txid, 0) == ?(d.txid, 0);
+        switch (s.pool.family(c.txid)) {
+          case (?f) assert f.children == [d.txid] and f.descendants == 1;
+          case null assert false;
+        };
+      },
+    );
+    test(
+      "a parent back after an undo has its child again",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
+        let m = s.w.mark();
+        let parent = (s.w.tip, s.w.height);
+        ignore s.w.upload(s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(43), true), 10, 10_000_000);
+        s.w.notHalted();
+        assert not has(s, a.txid) and has(s, b.txid);
+        // A longer branch without A: the block is undone, A's outputs leave
+        // the set, and A comes back through an upload.
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(44), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(45), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        assert s.w.raw.newest == ?(e2.hash, parent.1 + 2);
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        switch (s.pool.family(a.txid)) {
+          case (?f) assert f.children == [b.txid] and f.descendants == 1;
+          case null assert false;
+        };
+        // A block spending A's input another way drops A and B with it.
+        let a2 = pay([inOf(s.coins[0])], 7_000);
+        ignore s.w.upload(s.w.blockOf([(a2, [(AMOUNT - 7_000 : Nat, SCRIPT)], 7_000)], W.p2wpkh(46), true), 10, 10_000_000);
+        s.w.notHalted();
+        assert not has(s, a.txid) and not has(s, b.txid);
+        assert s.pool.status().count == 0 and s.pool.status().bytes == 0;
+      },
+    );
+    test(
+      "a block indexed while the verifier answers: rejected in the callback",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let before = base(s.w);
+        let items = s.pool.filter(before, SHA, [a.full], true, func() = false);
+        let col = Mempool.collect(items);
+        let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
+        // The txid upload indexes a block holding A; the set doesn't move.
+        ignore s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(47), true);
+        expectOutcomes(s.pool.admit(before, base(s.w), SHA, items, col, verdicts, 0), ["txn-already-known: in a block"]);
+        assert not has(s, a.txid);
+      },
+    );
+    test(
+      "a block holding a mempool transaction with another witness",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let a2 = Sign.spendP2wpkhNonce(SHA, KEY, [inOf(s.coins[0])], [(AMOUNT - 1_000 : Nat, SCRIPT)], 5);
+        assert a2.txid == a.txid and a2.wtxid != a.wtxid;
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        let blk = s.w.blockOf([(a2, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(48), true);
+        // Txids complete, wtxids not yet: confirmed, the witness unknown.
+        switch (s.pool.info(s.w.chain, s.w.raw, a.txid)) {
+          case (?i) assert i.status == #confirmed { height = blk.height; same_witness = null } and i.wtxid == a.wtxid;
+          case null assert false;
+        };
+        B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), blk);
+        switch (s.pool.info(s.w.chain, s.w.raw, a.txid)) {
+          case (?i) assert i.status == #confirmed { height = blk.height; same_witness = ?false };
+          case null assert false;
+        };
+      },
+    );
   },
 );
 
@@ -347,6 +464,24 @@ suite(
           case (?n) assert s.pool.txids(?n, 10).txids.size() == 1 and s.pool.txids(?n, 10).next == null;
           case null {};
         };
+      },
+    );
+    test(
+      "confirmed before it's applied: out of the lists, a confirmed spender",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
+        let blk = s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(49), true);
+        let (_, ids) = route(s, "/api/mempool/txids");
+        assert not ids.contains(#text (hex(a.txid))) and ids.contains(#text (hex(b.txid)));
+        let (_, recent) = route(s, "/api/mempool/recent");
+        assert not recent.contains(#text (hex(a.txid))) and recent.contains(#text (hex(b.txid)));
+        // The funding output's spender is A, in the block now.
+        expectRoute(s, "/api/tx/" # hex(s.coins[0].txid) # "/outspend/" # s.coins[0].vout.toText(), 200, "\"txid\":\"" # hex(a.txid) # "\",\"vin\":0,\"status\":{\"confirmed\":true,\"block_height\":" # blk.height.toText());
+        // The candid list is the store's: A is there until it's applied.
+        assert s.pool.txids(null, 10).txids.size() == 2;
       },
     );
   },

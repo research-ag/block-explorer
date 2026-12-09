@@ -168,6 +168,19 @@ export interface HttpResponse {
   'streaming_strategy' : [] | [StreamingStrategy],
   'status_code' : number,
 }
+export interface Info {
+  'fee' : bigint,
+  'weight' : bigint,
+  'status' : { 'pending' : null } |
+    { 'confirmed' : { 'height' : bigint, 'same_witness' : [] | [boolean] } },
+  'vsize' : bigint,
+  'size' : bigint,
+  'txid' : Uint8Array | number[],
+  'children' : Array<Uint8Array | number[]>,
+  'first_seen' : bigint,
+  'wtxid' : Uint8Array | number[],
+  'parents' : Array<Uint8Array | number[]>,
+}
 export interface Input {
   'result' : { 'ok' : Array<Check> } |
     { 'err' : string },
@@ -363,7 +376,7 @@ export interface Status {
   'wtxid_blocks' : bigint,
   'start_height' : bigint,
   'buffered_blocks' : bigint,
-  'mempool' : Status__1,
+  'mempool' : [] | [Status__1],
   'records' : bigint,
   'in_progress' : [] | [
     {
@@ -588,6 +601,7 @@ export interface _SERVICE {
     Result_11
   >,
   'lookup_txid' : ActorMethod<[Uint8Array | number[]], TxLocation>,
+  'mempool_entry' : ActorMethod<[Uint8Array | number[]], [] | [Info]>,
   'mempool_precheck' : ActorMethod<[Array<Uint8Array | number[]>], Result_2>,
   'mempool_txids' : ActorMethod<
     [[] | [Uint8Array | number[]], bigint],

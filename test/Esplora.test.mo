@@ -811,7 +811,7 @@ func realSet() : RealSet {
   };
   let state = BlockEngine.new(UtxoSet.testConfig(12), { root = ""; count = 0; height = 1; hash = hashOf(h) });
   let log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 1, hashOf(h));
-  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log); ratesFrom = 0; onSpend = BlockEngine.noSpend };
+  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log); ratesFrom = 0; onApply = BlockEngine.noApply };
   let script = switch (Address.toScript(Address.MAINNET, ADDR_14XB)) {
     case (?s) s;
     case null Runtime.trap("14xb's script");
@@ -1229,7 +1229,7 @@ func real759892() : RealSet {
   };
   let state = BlockEngine.new(UtxoSet.testConfig(12), { root = ""; count = 0; height = 0; hash = hashOf(root) });
   let log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 0, hashOf(root));
-  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log); ratesFrom = 0; onSpend = BlockEngine.noSpend };
+  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log); ratesFrom = 0; onApply = BlockEngine.noApply };
   // The outputs it spends, in (F, vout) order as blocks add them.
   let outs = F759892.PREVOUTS.map<(Text, Nat, Nat, Text), (Nat, Nat, Nat, Blob)>(func((txid, vout, value, script)) = (fOf(c, txid), vout, value, Header.hexToBlob(script)));
   let sorted = outs.sort(func(a, b) = if (a.0 != b.0) Nat.compare(a.0, b.0) else Nat.compare(a.1, b.1));

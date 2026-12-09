@@ -279,7 +279,7 @@ export const idlFactory = ({ IDL }) => {
     'wtxid_blocks' : IDL.Nat,
     'start_height' : IDL.Nat,
     'buffered_blocks' : IDL.Nat,
-    'mempool' : Status__1,
+    'mempool' : IDL.Opt(Status__1),
     'records' : IDL.Nat,
     'in_progress' : IDL.Opt(
       IDL.Record({
@@ -402,6 +402,24 @@ export const idlFactory = ({ IDL }) => {
   const TxLocation = IDL.Record({
     'canonical_height' : IDL.Opt(IDL.Nat),
     'fork_block_hashes_be' : IDL.Vec(IDL.Text),
+  });
+  const Info = IDL.Record({
+    'fee' : IDL.Nat,
+    'weight' : IDL.Nat,
+    'status' : IDL.Variant({
+      'pending' : IDL.Null,
+      'confirmed' : IDL.Record({
+        'height' : IDL.Nat,
+        'same_witness' : IDL.Opt(IDL.Bool),
+      }),
+    }),
+    'vsize' : IDL.Nat,
+    'size' : IDL.Nat,
+    'txid' : IDL.Vec(IDL.Nat8),
+    'children' : IDL.Vec(IDL.Vec(IDL.Nat8)),
+    'first_seen' : IDL.Int,
+    'wtxid' : IDL.Vec(IDL.Nat8),
+    'parents' : IDL.Vec(IDL.Vec(IDL.Nat8)),
   });
   const Verdict = IDL.Record({
     'txid' : IDL.Vec(IDL.Nat8),
@@ -636,6 +654,7 @@ export const idlFactory = ({ IDL }) => {
         [],
       ),
     'lookup_txid' : IDL.Func([IDL.Vec(IDL.Nat8)], [TxLocation], ['query']),
+    'mempool_entry' : IDL.Func([IDL.Vec(IDL.Nat8)], [IDL.Opt(Info)], ['query']),
     'mempool_precheck' : IDL.Func(
         [IDL.Vec(IDL.Vec(IDL.Nat8))],
         [Result_2],

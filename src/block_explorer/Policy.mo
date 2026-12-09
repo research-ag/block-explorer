@@ -54,6 +54,7 @@ module {
   public let MAX_OP_RETURN_RELAY : Nat = 100_000; // v30: the whole transaction
   public let MAX_P2SH_SIGOPS : Nat = 15;
   public let MAX_STANDARD_TX_SIGOPS_COST : Nat = 16_000;
+  public let MAX_TX_LEGACY_SIGOPS : Nat = 2_500; // BIP54, v30
   public let MAX_STANDARD_P2WSH_SCRIPT_SIZE : Nat = 3_600;
   public let MAX_STANDARD_P2WSH_STACK_ITEMS : Nat = 100;
   public let MAX_STANDARD_P2WSH_STACK_ITEM_SIZE : Nat = 80;
@@ -85,10 +86,10 @@ module {
 
   // CPubKey::ValidSize: 33 bytes with prefix 02 or 03, 65 with 04, 06
   // or 07.
-  func validKeySize(k : Blob) : Bool {
-    let n = k.size();
+  // CPubKey::ValidSize of the `n` bytes at `from` in `s`, read in place.
+  func validKeyAt(s : Blob, from : Nat, n : Nat) : Bool {
     if (n == 0) return false;
-    let p = k[0];
+    let p = s[from];
     (n == 33 and (p == 0x02 or p == 0x03)) or (n == 65 and (p == 0x04 or p == 0x06 or p == 0x07));
   };
 
@@ -114,42 +115,51 @@ module {
     ?(op, i, len, i + len);
   };
 
-  func slice(s : Blob, from : Nat, len : Nat) : Blob {
-    if (len == 0) return "";
-    let a = s.toArray();
-    a.sliceToArray(from, from + len).toBlob();
+  // MAX_PUBKEYS_PER_MULTISIG.
+  let MAX_MULTISIG_KEYS = 20;
+
+  // Core's GetScriptNumber for a multisig's counts, 1 to 20: OP_1..OP_16,
+  // or a minimal push of a minimally encoded number (17 to 20 are a push
+  // of one byte; a push of 1 to 16 isn't minimal, OP_N is).
+  func scriptNumber(s : Blob, op : Nat8, from : Nat, len : Nat) : ?Nat {
+    let v = if (op >= 0x51 and op <= 0x60) (op - 0x50 : Nat8).toNat() else if (op >= 0x01 and op <= 0x4b and len == 1) {
+      // A push of one byte; minimal only for 17 to 127 (a sign bit makes
+      // it negative, and 1 to 16 have OP_N).
+      let b = s[from];
+      if (b <= 0x10 or b >= 0x80) return null;
+      b.toNat();
+    } else return null;
+    if (v < 1 or v > MAX_MULTISIG_KEYS) null else ?v;
   };
 
-  // A small integer as OP_1..OP_16 (Core's GetScriptNumber for the
-  // counts of a standard multisig, which are at most 3: a minimal push of
-  // 1 to 16 is OP_N, so a data push of one is never minimal).
-  func smallInt(op : Nat8) : ?Nat = if (op >= 0x51 and op <= 0x60) ?(op - 0x50 : Nat8).toNat() else null;
-
-  // Core's MatchMultisig: OP_m <keys> OP_n OP_CHECKMULTISIG.
+  // Core's MatchMultisig: m <keys> n OP_CHECKMULTISIG, with m <= n <= 20.
+  // Each key is checked where it is in the script; the scan stops past
+  // 20 keys, which no count matches.
   func matchMultisig(s : Blob) : ?(Nat, Nat) {
     let n = s.size();
     if (n < 1 or s[n - 1 : Nat] != 0xae) return null;
-    let ?(op0, _, _, after0) = getOp(s, 0) else return null;
-    let ?m = smallInt(op0) else return null;
+    let ?(op0, from0, len0, after0) = getOp(s, 0) else return null;
+    let ?m = scriptNumber(s, op0, from0, len0) else return null;
     var pc = after0;
     var keys = 0;
-    var last : ?(Nat8, Nat) = null;
+    var last : ?(Nat8, Nat, Nat, Nat) = null;
     label scan loop {
       switch (getOp(s, pc)) {
         case null { last := null; break scan };
         case (?(op, from, len, next)) {
-          if (op <= 0x4e and validKeySize(slice(s, from, len))) {
+          if (op <= 0x4e and validKeyAt(s, from, len)) {
             keys += 1;
+            if (keys > MAX_MULTISIG_KEYS) return null;
             pc := next;
           } else {
-            last := ?(op, next);
+            last := ?(op, from, len, next);
             break scan;
           };
         };
       };
     };
-    let ?(opN, afterN) = last else return null;
-    let ?k = smallInt(opN) else return null;
+    let ?(opN, fromN, lenN, afterN) = last else return null;
+    let ?k = scriptNumber(s, opN, fromN, lenN) else return null;
     if (k < m or k != keys) return null;
     if (afterN + 1 != n) return null;
     ?(m, k);
@@ -176,7 +186,7 @@ module {
     if (n >= 1 and s[0] == 0x6a) {
       return if (pushOnlyFrom(s, 1)) #nullData else #nonstandard;
     };
-    if (((n == 35 and s[0] == 0x21) or (n == 67 and s[0] == 0x41)) and s[n - 1 : Nat] == 0xac and validKeySize(slice(s, 1, n - 2 : Nat))) return #p2pk;
+    if (((n == 35 and s[0] == 0x21) or (n == 67 and s[0] == 0x41)) and s[n - 1 : Nat] == 0xac and validKeyAt(s, 1, n - 2 : Nat)) return #p2pk;
     if (Script.isP2pkh(s)) return #p2pkh;
     switch (matchMultisig(s)) {
       case (?(m, k)) return #multisig(m, k);
@@ -382,6 +392,19 @@ module {
         };
         case _ {};
       };
+    };
+    // BIP54's limit on the legacy sigops a transaction may execute (Core's
+    // CheckSigopsBIP54): each input's scriptSig, and the script it spends
+    // or, for a P2SH, its redeem script, counted accurately.
+    var legacy = 0;
+    for (k in tx.inputs.keys()) {
+      let scriptSig = tx.inputs[k].scriptSig;
+      legacy += sigops(scriptSig, true);
+      legacy += if (Script.isP2sh(prevs[k])) switch (Script.lastPush(scriptSig)) {
+        case (?redeem) sigops(redeem, true);
+        case null 0;
+      } else sigops(prevs[k], true);
+      if (legacy > MAX_TX_LEGACY_SIGOPS) return ?"bad-txns-nonstandard-inputs";
     };
     for (k in tx.inputs.keys()) {
       let witness = if (k < tx.witnesses.size()) tx.witnesses[k] else [];

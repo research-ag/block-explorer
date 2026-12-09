@@ -79,7 +79,7 @@ actor SetHarness {
 
   // The engine with its log and index, as block_explorer's live().
   func live() : ?BlockEngine.Engine = switch (engine, log, index) {
-    case (?state, ?log, ?index) ?{ state; log; index; ratesFrom = 0; onSpend = BlockEngine.noSpend };
+    case (?state, ?log, ?index) ?{ state; log; index; ratesFrom = 0; onApply = BlockEngine.noApply };
     case _ null;
   };
 

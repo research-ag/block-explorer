@@ -56,9 +56,13 @@ module {
   // A signature by `d` of the 32-byte signature hash `hash` (as the
   // interpreter computes it, read big-endian as secp256k1 reads a
   // message), DER, with hash type `hashType` appended.
-  public func sign(d : Nat, hash : Blob, hashType : Nat8) : Blob {
+  public func sign(d : Nat, hash : Blob, hashType : Nat8) : Blob = signWith(d, hash, hashType, 0);
+
+  // As `sign`, with `nonce` in the deterministic k: another valid
+  // signature of the same hash.
+  public func signWith(d : Nat, hash : Blob, hashType : Nat8, nonce : Nat) : Blob {
     let z = be(hash) % N;
-    let k = (d * 0x9e3779b97f4a7c15 + z + 1) % N;
+    let k = (d * 0x9e3779b97f4a7c15 + z + 1 + nonce) % N;
     let r = switch (Jacobi.toAffine(Jacobi.mulBase(k, curve))) {
       case (#point(x, _, _)) x.value % N;
       case (#infinity _) Runtime.trap("Sign: R at infinity");
@@ -75,13 +79,17 @@ module {
 
   // A version-2 transaction spending P2WPKH coins of `key`, each
   // (txid, vout, amount), to `outs`, every input signed (SIGHASH_ALL).
-  public func spendP2wpkh(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false);
+  public func spendP2wpkh(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false, 0);
+
+  // As `spendP2wpkh`, signed with another nonce: the same txid, another
+  // witness (and wtxid).
+  public func spendP2wpkhNonce(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], nonce : Nat) : B.Tx = spendWith(d, key, ins, outs, false, nonce);
 
   // As `spendP2wpkh`, each signature made for another hash: well-formed,
   // and failing its check.
-  public func spendP2wpkhBadSig(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, true);
+  public func spendP2wpkhBadSig(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, true, 0);
 
-  func spendWith(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], bad : Bool) : B.Tx {
+  func spendWith(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], bad : Bool, nonce : Nat) : B.Tx {
     let pub = publicKey(key);
     let pkh = Interpreter.hash160(pub);
     let unsigned = B.tx(d, ins.map<(Blob, Nat, Nat), B.In>(func((t, v, _)) = (t, v)), outs, null, 0);
@@ -95,7 +103,7 @@ module {
     let wit = List.empty<Blob>();
     for (k in ins.keys()) {
       let h = Sighash.segwitV0(c, code, k, 1, spent[k].value);
-      let sig = sign(key, if bad B.dsha(d, h) else h, 1);
+      let sig = signWith(key, if bad B.dsha(d, h) else h, 1, nonce);
       wit.add(B.join([B.cs(2), B.cs(sig.size()), sig, B.cs(pub.size()), pub]));
     };
     let n = unsigned.stripped.size();

@@ -3116,14 +3116,20 @@ word.
   - `push_mempool : (vec blob) -> (Result<vec Verdict, text>)`, a batch
     of raw transactions, parents first. Each gets `#admitted`, `#known`
     (in the mempool already) or `#rejected` with Core's reason. `#err`
-    for the whole batch: no set to read, over 1,000 transactions or
-    1.8B, or a verifier call that failed (nothing admitted).
+    for the whole batch: over 1,000 transactions or 1.9 MB (checked
+    first, for a canister's call, which has no `inspect`), no set to
+    read, over 1.8B, or a verifier call that failed (nothing admitted).
   - `mempool_precheck`, a query: the update's filter without the
     scripts, each transaction's outcome, `#ok` with its cost estimate.
     The uploader sends only what passes it.
-  - `mempool_txids(start, max)`, a query: the mempool's txids in txid
-    order, in pages of up to 10,000.
-  - `status` gains `mempool`: count, bytes, vsize, fees, the cap, and
+  - `mempool_txids(start, max)`, a query: the store's txids in txid
+    order, in pages of up to 10,000 (with those confirmed and not yet
+    applied).
+  - `mempool_entry(txid)`, a query: when it was first seen, its fee and
+    sizes, its parents and children, and whether a block whose txids are
+    complete holds it, with the same witness or another.
+  - `status` gains `mempool` (optional, so that new clients decode an
+    older canister's status): count, bytes, vsize, fees, the cap, and
     what was admitted, rejected, removed, dropped, and the verifier calls
     in flight. The metrics gain `mempool_txs`, `mempool_bytes`,
     `mempool_admitted`, `_rejected`, `_removed` and `_dropped`.
@@ -3132,10 +3138,12 @@ word.
   Core's reasons: it parses; isn't in the mempool or a block already;
   CheckTransaction; IsStandardTx (version, weight, scriptSig size and
   push-only, output types, bare multisig up to 3 keys, OP_RETURN data,
-  dust at 3,000 sat/kvB); IsFinalTx; every input in the UTXO set, the
+  dust at 3,000 sat/kvB; Core's multisig template, with up to 20 keys
+  for a spent output); IsFinalTx; every input in the UTXO set, the
   mempool or earlier in the batch, and not spent in either (first seen);
   a coinbase's maturity; inputs at least the outputs; AreInputsStandard
-  and IsWitnessStandard; the sigop limit; the fee over the min relay fee
+  (with BIP54's 2,500 legacy sigops) and IsWitnessStandard; the sigop
+  limit; the fee over the min relay fee
   (100 sat/kvB, v31.3's default of 0.1 sat/vB, on the sigop-adjusted
   vsize; the DAppNode's Core 26.2 relays from 1 sat/vB);
   BIP68; Core's ancestor and descendant limits (25, by count); the
@@ -3154,7 +3162,8 @@ word.
   await. In the callback, while the set has applied and undone nothing
   since the filter (its counts of inputs and outputs applied, and the
   undo log's), only what the mempool decides is checked again: known,
-  first seen, the parents still there, the cap, the ancestor limits.
+  in a block the txid upload indexed meanwhile, first seen, the parents
+  still there, the cap, the ancestor limits.
   Otherwise each transaction gets the whole filter again. Then, in batch
   order, a transaction with a failed check is rejected
   (`mandatory-script-verify-flag-failed (a signature check failed)`),
@@ -3163,10 +3172,12 @@ word.
   line). Which ones admission applies is open: 2b's window had one mined
   input that only CONST_SCRIPTCODE and CLEANSTACK reject.
 - **The store:** on the heap, `transient`, so an upgrade drops it. Per
-  transaction: its raw bytes, outputs, prevouts' scripts, fee, weight and
-  vsize, first-seen time, parents and children, and its count of
-  descendants. A spent-by map, outpoint → (txid, vin), and the 10 newest
-  for `/mempool/recent`.
+  transaction: its raw bytes, outputs, outpoints, fee, weight and vsize,
+  and first-seen time. A spent-by map, outpoint → (txid, vin), and the
+  10 newest for `/mempool/recent`. The links aren't stored: a
+  transaction's parents are its inputs' txids in the mempool, its
+  children the spenders of its outputs in the spent-by map, so they hold
+  in whatever order transactions come and go.
 - **The global cap:** 100 MB of raw transactions (`Mempool.CAP_BYTES`),
   open. Full, its heap (a few times the raw bytes) costs under 0.01T
   cycles a day in storage, at 318K cycles a GiB a second.
@@ -3179,19 +3190,25 @@ word.
   - **The witness** is compared on demand (`witnessOf`), once the
     block's wtxids are complete (`RawBlocks.wtxidAt`).
   - **Applied:** the block engine reports every outpoint a raw
-    transaction spends (`BlockEngine.Engine.onSpend`). When the
+    transaction spends (`BlockEngine.Engine.onApply`). When the
     mempool's spender of it is that transaction, it is removed;
-    otherwise the spender is dropped with its descendants.
-  - **After an undo,** a transaction applied and removed comes back
-    only through the uploader, once the node takes it back. A mempool
-    child of it waits for it, its input in neither the set nor the
-    mempool until then.
+    otherwise the spender is dropped with its descendants. At once, so
+    no upload takes the outpoint while the block is in progress.
+  - **The block in progress undone** (a reorg, or a failed check): what
+    its spends removed and dropped is kept in a journal until the block
+    is applied whole, and put back when an undo begins.
+  - **After an undo of a whole block,** a transaction it applied comes
+    back only through the uploader, once the node takes it back. A
+    mempool child of it waits for it, its input in neither the set nor
+    the mempool until then, and is its child again when it comes.
 - **The routes** (Esplora's `handleWith`, with the mempool as a `Pool`):
   `/tx/:txid`, `/status`, `/hex`, `/raw` for mempool transactions,
   unconfirmed; the outspends of a mempool transaction's outputs, and a
-  confirmed output's mempool spender, `{spent:true, txid, vin,
-  status:{confirmed:false}}`; `/mempool/txids` and `/mempool/recent`.
-  The typed query `get` doesn't know the mempool yet.
+  confirmed output's mempool spender, `{spent:true, txid, vin, status}`,
+  confirmed once a block whose txids are complete holds it;
+  `/mempool/txids` (up to 10,000 in the store, each checked against the
+  txid index) and `/mempool/recent`, without the confirmed ones. The
+  typed query `get` doesn't know the mempool yet.
 - **The uploader:**
   [mempool-uploader.ts](../scripts/body-uploader/src/mempool-uploader.ts).
   Each pass reads the node's `getrawmempool` and the canister's
@@ -3200,7 +3217,9 @@ word.
   dropped it, without a restart. Batches of 20 (BATCH_SIZE), prechecked;
   a batch `inspect` refuses goes again once, then in halves. A rejection
   for a failing script is final; any other is asked about again after 10
-  minutes. `--compare` is the check against `getrawmempool`.
+  minutes. `--compare` is the check against `getrawmempool`. The RPC
+  password goes in clear text, so a host other than a loopback address
+  needs BTC_RPC_REMOTE=1.
 - **Tests:** test/Policy.test.mo (Core's rules and reasons) and
   test/Mempool.test.mo, on worlds whose coins are spent by transactions
   signed for real (test/support/Sign.mo): admission, first seen, a bad

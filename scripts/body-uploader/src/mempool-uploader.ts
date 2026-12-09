@@ -27,8 +27,13 @@
  * after RETRY_AFTER seconds: the transaction is asked about again, by the
  * free precheck first.
  *
+ * Bitcoin Core's RPC is plain HTTP with the password in every request, so
+ * the node must be local: a BTC_RPC_HOST other than a loopback address is
+ * refused unless BTC_RPC_REMOTE=1 says that the path to it is encrypted
+ * (an SSH tunnel, a TLS proxy) or otherwise trusted.
+ *
  * Environment variables (all optional with shown defaults):
- *   BTC_RPC_HOST=127.0.0.1
+ *   BTC_RPC_HOST=127.0.0.1                # loopback, or BTC_RPC_REMOTE=1
  *   BTC_RPC_PORT=8332
  *   BTC_RPC_USER=bitcoin
  *   BTC_RPC_PASSWORD=changeme
@@ -63,6 +68,7 @@ const BTC_RPC_HOST     = process.env.BTC_RPC_HOST     ?? "127.0.0.1";
 const BTC_RPC_PORT     = Number(process.env.BTC_RPC_PORT ?? 8332);
 const BTC_RPC_USER     = process.env.BTC_RPC_USER     ?? "bitcoin";
 const BTC_RPC_PASSWORD = process.env.BTC_RPC_PASSWORD ?? "changeme";
+const BTC_RPC_REMOTE   = process.env.BTC_RPC_REMOTE === "1";
 
 const IC_URL          = process.env.IC_URL          ?? "https://icp0.io";
 const CANISTER_ID     = required("CANISTER_ID");
@@ -83,6 +89,12 @@ const DRY_RUN         = process.argv.includes("--dry-run");
 const ONCE            = process.argv.includes("--once");
 const COMPARE         = process.argv.includes("--compare");
 
+const LOOPBACK = /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\])$/;
+if (!LOOPBACK.test(BTC_RPC_HOST) && !BTC_RPC_REMOTE) {
+  console.error(`BTC_RPC_HOST=${BTC_RPC_HOST} isn't a loopback address: the RPC password would cross the network in clear text. ` +
+    `Use a tunnel to a local port, or set BTC_RPC_REMOTE=1 if the path is encrypted or trusted.`);
+  process.exit(2);
+}
 if (!Number.isInteger(BATCH_SIZE) || BATCH_SIZE < 1 || BATCH_SIZE > MAX_BATCH) {
   console.error(`BATCH_SIZE must be an integer in 1..${MAX_BATCH}, got ${process.env.BATCH_SIZE}`);
   process.exit(2);
@@ -374,14 +386,22 @@ async function compare(actor: _SERVICE): Promise<void> {
   const canisterOnly = [...have].filter((t) => !(t in entries));
   const both = order.length - nodeOnly.length;
   log(`node ${order.length}, canister ${have.size}: both ${both}, node only ${nodeOnly.length}, canister only ${canisterOnly.length}`);
-  // What only the node has, asked about in order (each batch's parents
-  // first; a child of one in an earlier batch counts as missing its input).
+  // What only the node has, asked about in order, in batches of up to 200
+  // and MAX_BATCH_BYTES (each batch's parents first; a child of one in an
+  // earlier batch counts as missing its input).
   const raws = await rawOf(nodeOnly);
+  const sendable = nodeOnly.filter((t) => raws.has(t));
   const tally = new Tally();
   let passes = 0;
-  for (let i = 0; i < nodeOnly.length; i += 200) {
-    const part = nodeOnly.slice(i, i + 200).filter((t) => raws.has(t));
-    if (part.length === 0) continue;
+  let i = 0;
+  while (i < sendable.length) {
+    const part: string[] = [];
+    let bytes = 0;
+    while (i < sendable.length && part.length < 200 && (part.length === 0 || bytes + raws.get(sendable[i])!.length <= MAX_BATCH_BYTES)) {
+      part.push(sendable[i]);
+      bytes += raws.get(sendable[i])!.length;
+      i++;
+    }
     const pre = await actor.mempool_precheck(part.map((t) => raws.get(t)!));
     if ("err" in pre) throw new Error(`mempool_precheck: ${pre.err}`);
     for (const v of pre.ok) {

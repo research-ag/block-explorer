@@ -237,7 +237,7 @@ type Status =
        tx_count: nat;
      };
    invalid_block: opt blob;
-   mempool: Status__1;
+   mempool: opt Status__1;
    newest: opt record {
                  hash: blob;
                  height: nat;
@@ -528,6 +528,26 @@ type Input =
              ok: vec Check;
            };
  };
+type Info = 
+ record {
+   children: vec blob;
+   fee: nat;
+   first_seen: int;
+   parents: vec blob;
+   size: nat;
+   status:
+    variant {
+      confirmed: record {
+                   height: nat;
+                   same_witness: opt bool;
+                 };
+      pending;
+    };
+   txid: blob;
+   vsize: nat;
+   weight: nat;
+   wtxid: blob;
+ };
 type HttpResponse = 
  record {
    body: blob;
@@ -763,6 +783,7 @@ service : {
    (StreamingCallbackResponse) query;
   load_chunk: (index: nat, chunk: blob, proof: vec blob) -> (Result_11);
   lookup_txid: (txid: blob) -> (TxLocation) query;
+  mempool_entry: (txid: blob) -> (opt Info) query;
   mempool_precheck: (txs: vec blob) -> (Result_2) query;
   mempool_txids: (start: opt blob, max: nat) ->
    (record {

@@ -163,10 +163,12 @@
 //   GET /api/tx/:txid/outspend/:vout      -> json; a mempool transaction's
 //   GET /api/tx/:txid/outspends              outputs, and a confirmed
 //                                            output's mempool spender, as
-//                                            {spent:true, txid, vin,
-//                                            status:{confirmed:false}}
-//   GET /api/mempool/txids                -> json [txid, ...] (a 404 when
-//                                            over the reply's limit)
+//                                            {spent:true, txid, vin, status}
+//                                            (confirmed while a block whose
+//                                            txids are complete holds it and
+//                                            the raw upload hasn't applied it)
+//   GET /api/mempool/txids                -> json [txid, ...] (a 404 over
+//                                            10,000 in the store)
 //   GET /api/mempool/recent               -> json [{txid, fee, vsize,
 //                                            value}, ...], the 10 newest
 //
@@ -558,14 +560,15 @@ module {
   // What the routes read of the mempool: its transactions that no block
   // whose txids are complete holds (`raw`, `tx`, `outputs`: their bytes,
   // their record with each input's spent output and the fee, their output
-  // count), the spender of an outpoint in the mempool and its input, all
-  // txids, and the last admitted.
+  // count; `txids`, null when there are too many to check; `recent`, the
+  // last admitted), and the spender of an outpoint in the mempool and its
+  // input, which may be confirmed by now.
   public type Pool = {
     raw : (txid : Blob) -> ?Blob;
     tx : (txid : Blob) -> ?PoolTx;
     outputs : (txid : Blob) -> ?Nat;
     spender : (txid : Blob, vout : Nat) -> ?(Blob, Nat);
-    txids : () -> [Blob];
+    txids : () -> ?[Blob];
     recent : () -> [PoolRecent];
   };
 
@@ -587,11 +590,12 @@ module {
   };
 
   // An output's outspend with the mempool: an output unspent in the set
-  // but spent in the mempool names its spender, unconfirmed.
-  func withPool(pool : ?Pool, txid : Blob, vout : Nat, o : Types.Outspend) : Types.Outspend {
+  // but spent in the mempool names its spender, with its status: a block
+  // whose txids are complete may hold it, until the raw upload applies it.
+  func withPool(chain : Chain.State, pool : ?Pool, txid : Blob, vout : Nat, o : Types.Outspend) : Types.Outspend {
     switch (o, pool) {
       case (#unspent, ?p) switch (p.spender(txid, vout)) {
-        case (?(s, vin)) #spent(?{ txid = s; vin; status = #unconfirmed });
+        case (?(s, vin)) #spent(?{ txid = s; vin; status = txStatusOf(chain, chain.indexedTxLocation(s)) });
         case null #unspent;
       };
       case _ o;
@@ -865,7 +869,7 @@ module {
         case (?n) {
           if (one) {
             if (vout >= n) return notFound("Transaction output not found");
-            return json(200, Json.outspend(withPool(pool, txid, vout, #unspent)));
+            return json(200, Json.outspend(withPool(chain, pool, txid, vout, #unspent)));
           };
           var v = 0;
           return json(
@@ -873,7 +877,7 @@ module {
             Json.outspends({
               next = func() : ?Types.Outspend {
                 if (v >= n) return null;
-                let o = withPool(pool, txid, v, #unspent);
+                let o = withPool(chain, pool, txid, v, #unspent);
                 v += 1;
                 ?o;
               };
@@ -899,7 +903,7 @@ module {
         // Not stored: the set alone (see "The UTXO set" above).
         case null outspendInSet(en, l.index, vout);
       };
-      return json(200, Json.outspend(withPool(pool, txid, vout, o)));
+      return json(200, Json.outspend(withPool(chain, pool, txid, vout, o)));
     };
     let s = switch scripts {
       case (?s) s;
@@ -912,7 +916,7 @@ module {
       Json.outspends({
         next = func() : ?Types.Outspend {
           if (v >= s.size()) return null;
-          let o = withPool(pool, txid, v, outspendOf(en, l.index, v, s[v]));
+          let o = withPool(chain, pool, txid, v, outspendOf(en, l.index, v, s[v]));
           v += 1;
           ?o;
         };
@@ -1259,8 +1263,7 @@ module {
     if (p[0] == "mempool" and p.size() == 2 and (p[1] == "txids" or p[1] == "recent")) {
       let ?pl = pool else return notFound("not found");
       if (p[1] == "recent") return json(200, recentJson(pl.recent()));
-      let ids = pl.txids();
-      if (67 * ids.size() > MAX_BODY) return tooLarge("The mempool's txids", 67 * ids.size());
+      let ?ids = pl.txids() else return notFound("The mempool holds over 10,000 transactions, too many to check against the chain here; the Candid query mempool_txids pages them");
       return bytes(200, "application/json", Json.txids(ids));
     };
 
