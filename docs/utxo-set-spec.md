@@ -914,8 +914,9 @@ Today `push_raw` stores a chunk and applies it in the same call, so the
 estimate of applying limits a chunk to about 300 transactions, and a
 block takes about 13 calls in sequence. The proposal: `push_raw` only
 stores, and the canister applies what's stored by itself, in a chain of
-short self-calls. Nothing here is built. What it rests on is measured on
-PocketIC first (see "To measure first" below).
+short self-calls. Nothing here is built. What it rests on was measured
+on PocketIC on 2026-12-09 (see "Measured" below, and Appendix A,
+"Calibration, storing apart from applying").
 - **`push_raw` only stores.**
   - **The checks stay:** each transaction is checked against its stored
     wtxid (or txid) and written to the raw buffer, and the update makes
@@ -927,7 +928,9 @@ PocketIC first (see "To measure first" below).
     transactions of 475 bytes. The uploader's own bound is 150M
     (`CHUNK_COST_TARGET`, after `inspect` overran its estimate on
     2026-12-07), about 0.84 MB and 1,770 transactions, so 2 to 3 calls a
-    block.
+    block. The update's own checks (the parse, the txid, the ring's
+    writes) took about 600 instructions a byte when measured, about 0.5B
+    for such a chunk: one round.
   - **The estimate of applying goes:** `BlockEngine.APPLY_LIMIT` and the
     `COST_PER_*` terms leave `push_raw`'s checks, and with them
     `inspect`'s counting of inputs and outputs (`setCosts`, `countIO`)
@@ -971,8 +974,9 @@ PocketIC first (see "To measure first" below).
   - **A step** does the first of these that applies, in the order
     `continue_raw()` uses today: undo steps of a marked block, pending
     frees, then the stored transactions not yet applied, in block order.
-    It stops at a budget by the instruction counter (`budget()`, 0.5B to
-    1B, settled by the measurements), or when that work is done.
+    It stops at a budget by the instruction counter (`budget()`, 1.8B:
+    `APPLY_LIMIT` stays, as the step's budget; see "Measured"), or when
+    that work is done.
   - **Work is pending** while any of these is left:
     - a block to undo: the newest applied block, or the block being
       applied, is no longer canonical, or failed a check (the mark);
@@ -990,16 +994,15 @@ PocketIC first (see "To measure first" below).
     run when a self-call fails. The loop has both: the chain's context
     and one step are open at a time, and its `catch` and `finally` run
     whatever ends it.
-  - **Several steps fit in a round.** The scheduler starts a canister's
-    messages until it has used about 2B in the round
-    (`MAX_INSTRUCTIONS_PER_ROUND` 4B less the 2B slice, plus 1), and a
-    self-call and its response are inducted between the round's inner
-    iterations. So a round holds about 2.5B of 0.5B steps, 3B of 1B
-    steps or 3.6B of 1.8B steps. Outside calls (header pushes,
-    `push_raw`, the txid and wtxid uploads) take their turn in between:
-    a canister's input queues are served in turn, so a push waits for at
-    most one step, or for the next round once the canister's 2B are
-    used.
+  - **About 2B of steps a round.** The scheduler starts a canister's
+    messages only while it has used less than about 2B in the round
+    (`MAX_INSTRUCTIONS_PER_ROUND` 4B less the 2B slice), and a self-call
+    and its response are inducted between the round's inner iterations.
+    Measured: four 0.5B steps a round, two 1B steps, one 1.8B step (two
+    in a chain's first round). Outside calls (header pushes, `push_raw`,
+    the txid and wtxid uploads) take their turn in between: an update
+    sent while the chain ran was answered in the round that inducted it,
+    at every step size.
   - **Applying starts with a block's first chunk.** It doesn't wait for
     the whole block. Block-level work stays at the block's end: the
     coinbase check (`finishBlock`), `seal` of the deletion index, the
@@ -1013,8 +1016,8 @@ PocketIC first (see "To measure first" below).
     `expected_next` no longer says `#continue` (`#continue_` in Motoko).
     `#undo { hash }` stays, meaning "wait".
   - **No step relies on DTS:** a step of at most 1.8B ends within one
-    slice, so "One round per call" holds, and a checkpoint aborts
-    nothing.
+    slice (measured: every step ended within 1M of its budget), so "One
+    round per call" holds, and a checkpoint aborts nothing.
   - **Failures:** the chain answers no one. A failed check flags the
     block and sets the mark (see Stage 1's "Checks that come free"), as
     today; blocks stored above it are dropped with it, as they build on
@@ -1049,10 +1052,10 @@ PocketIC first (see "To measure first" below).
     of the last step, the last error), and we call `resume()`, or
     upgrade for a flag a bug left set. Work-arounds wait until such a
     problem has been seen.
-  - **Stopping must end the chain:** a stopping canister rejects the
+  - **Stopping ends the chain:** a stopping canister rejects the
     self-call, the chain's `catch` and `finally` run, its context and its
-    starter's close, and the canister stops. If stopping hangs instead,
-    the design must change (measured below).
+    starter's close, and the canister stops. Measured: stopped in 3
+    rounds, and the timer started the chain again after the upgrade.
 - **Racing uploaders:** a duplicate byte chunk fails the update's
   position check before any hashing, and costs only its ingress, about
   2B cycles for 1 MB, and its decoding. Applying no longer races at all.
@@ -1063,17 +1066,22 @@ PocketIC first (see "To measure first" below).
     over 1,305 calls, against the 1.8B limit. (The 71 calls since the
     deploy of 2026-12-09 14:01 UTC, blocks 979,436 to 979,441: 1.04B on
     average, at most 1.11B.)
-  - **Proposed:** 2 to 3 byte calls a block, and about 9B to 12B of
-    applying a block at 2.5B to 3.6B a round, overlapping. About 5 s a
-    block, if the heap-delta rate limit allows: the bytes' 2 to 3 calls
-    at 1.7 s and applying's 3 to 5 rounds take about as long.
+  - **Proposed:** 2 to 3 byte calls a block, and about 9.4B of applying
+    a block in 1.8B steps, about 1.75B a round: about 5 to 6 rounds,
+    overlapping the byte calls. Scaled from the harness by mainnet's
+    instructions a block (about 1.7 times the harness's; see "Measured").
+    The heap-delta rate limit doesn't bind at one step a round, and
+    costs a round after a round of two.
   - **What it's for:** catching up after downtime. A day's 144 blocks
-    take about 53 minutes today, about 12 at 5 s.
-  - **Cycles:** about the same. Each step is two messages, the
-    self-call and its response, about 10M cycles in fees, and a block
-    takes 10 to 24 steps: about 0.015T to 0.035T a day. The 10 ingress
-    calls a block it saves pay for a quarter to a half of that. The pages
-    each step touches again (measured below) come on top.
+    take about 53 minutes today, and about 860 rounds then, about 15
+    minutes at a round a second.
+  - **Cycles:** a little less. On the harness, storing and then applying
+    in 1.8B steps took 9% fewer instructions than today's calls, since
+    each message pays again for the pages its operations share. About
+    0.3T a day at mainnet's 12.3B a block (the 71 calls above). Each
+    step's two messages, the self-call and its response, cost about 10M
+    cycles in fees, about 6 a block: about 0.01T a day, which the 9
+    ingress calls a block it saves pay for.
 - **The frontend:** the per-block strip in `frontend/app.js` (`stripRow`,
   `stagesOf`, `stageLine`) and `frontend/stages.js` (`blockStages`) shows
   three segments today: txids, wtxids, raw. Raw splits into two, so four
@@ -1098,20 +1106,35 @@ PocketIC first (see "To measure first" below).
   "Per call", "Calls that bring no bytes", "What's expected next", the
   undo log's "Drops are budgeted" and "Undo runs in steps", and the raw
   uploader of steps 1d and 1e.
-- **To measure first,** on PocketIC with the snapshot load's
-  `pocketic-rounds` tool and the existing harnesses:
-  1. **An upgrade while the chain runs:** stopping the canister must end
-     the chain, and the timer must start it again after the upgrade. A
-     step that traps must come back rejected, its message kept, and the
-     flag cleared.
-  2. **The heap-delta rate limit,** 75 MiB a canister and round on an
-     application subnet: a canister whose debit is at or above it is
-     skipped for the round, and the debit drops by 75 MiB each round. How
-     much a block's applying writes, and how many rounds a block takes.
-  3. **Instructions a transaction at 0.5B, 1B and 1.8B steps:** a page is
-     charged once a message, so the pages every step touches are charged
-     again in each step. A dirty page also counts toward the heap delta
-     once a message, so smaller steps may write more too.
+- **Measured** (2026-12-09, PocketIC on Linux, so with mainnet's 4 KiB
+  pages; Appendix A, "Calibration, storing apart from applying"):
+  1. **An upgrade while the chain runs:** `stop_canister` ended the chain
+     in 3 rounds: the step was rejected ("is stopping"), the `catch` kept
+     that message and the `finally` cleared the flag. After the upgrade
+     the timer started the chain, and it went on from where it stopped.
+     A step that traps comes back rejected with the trap's message, its
+     changes rolled back, and the chain ends with the flag cleared.
+     3,001 steps in one chain ran without error. The design stands.
+  2. **The heap-delta rate limit,** 75 MiB a canister and round: a
+     written page counts 4 KiB toward it, though its instructions are
+     charged by the 64 KiB Wasm page, and a canister runs messages in a
+     round while its debit is under the limit. Applying dirtied about
+     40 MiB per 1B on the harness, about 230 MiB a block. On mainnet the
+     same pages are written over about 1.7 times the instructions, about
+     25 MiB per 1B. So a round of one 1.8B step stays under the limit,
+     and a round of two costs the next round.
+  3. **Instructions at 0.5B, 1B and 1.8B steps:** ten mainnet blocks,
+     979,449 to 979,458, on a snapshot of 389,055 coins:
+
+     | | Today's calls | 0.5B steps | 1B | 1.8B |
+     |---|---|---|---|---|
+     | Rounds of applying | one a call, 98 | 33 | 31 | 28 |
+     | Storing and applying | 64.2B | 67.3B | 62.2B | 58.4B |
+
+     A step's first operations take about 1M each and its 1,000th about
+     350K: each message pays again for the pages its operations share,
+     about 60M to 80M. So larger steps cost less and take fewer rounds,
+     and the step's budget is 1.8B, not 0.5B to 1B.
 
 **Big transactions, uploaded back to front.** Consensus allows a single
 transaction of nearly 4 MB, and one has been mined: the "Taproot Wizards"
@@ -4238,6 +4261,131 @@ checks take about 104M.
   the parent's family is looked up once, its 2,000 outputs not at all.
   Before, each child looked up the spender of each of the parent's
   outputs again.
+
+### Calibration, storing apart from applying (2026-12-09)
+
+The measurements that "Storing apart from applying" waited for.
+PocketIC 16.1.0's Linux arm64 build, in a container: 4 KiB pages, so the
+page charges and the heap delta are mainnet's. One application subnet
+with the production configuration; moc 2.2.8. Two canisters, neither
+kept:
+- **a probe:** the proposed loop and flag (`chain`, `resume`, the start
+  timer), its steps synthetic work of a set number of instructions and
+  written pages;
+- **SetHarness with a step chain,** on main at 19897c0: `push_raw`
+  stores only (its chunks still cut by the apply estimate), and
+  `run_chain` applies a stored block by the loop, its step
+  `continue_raw`'s work under a budget of 0.5B, 1B or 1.8B. Step 1c's
+  `set-e2e` on new data from the node: a snapshot at 979,448 (389,055
+  coins: every 485th height, and the coins the next ten blocks spend),
+  then blocks 979,449 to 979,458 (26,696 transactions, 70,806 inputs,
+  71,267 outputs; 979,451 holds only its coinbase). Each block's chain
+  is counted in rounds, ticked by hand (`pocketic-rounds`). Every run
+  ended with the set equal to the node's `dumptxoutset` at 979,458.
+
+**1. Stopping, upgrading, a step that traps (the probe):**
+
+| Case | What happened |
+|---|---|
+| `stop_canister` while the chain runs | Stopped after 3 rounds. The next step was rejected ("Canister … is stopping"); the `catch` kept that message and the `finally` cleared the flag. |
+| `start_canister` after that | The chain stays stopped: no timer runs on a start. `resume()` starts it. |
+| Stop, upgrade, start | The timer that the actor's body sets started the chain in the first round after the start. It went on from where it stopped. |
+| A step that traps | Its changes were rolled back. The loop got the reject with the trap's message (IC0503) and ended; the flag was cleared. `resume()` with the cause still there traps again in the same step; once it's fixed, the chain goes on. |
+| 3,001 steps in one chain | 62 rounds, no error: call contexts don't pile up. |
+| An update from outside while the chain runs | Answered in the round that inducted it, 8 times of 8 at each step size. |
+
+So stopping ends the chain, and the design stands as proposed.
+
+**2. Steps a round (the probe, instructions only):**
+
+| Step | Steps a round | Instructions a round |
+|---|---|---|
+| 0.5B | 4 | 2.0B |
+| 1B | 1 and 2 in turn | 1.5B on average |
+| 1.8B | 1 | 1.8B |
+| 20M | about 48 | about 1B |
+
+A canister's round ends once it has used about 2B, not at the 2.5B to
+3.6B that the proposal first estimated.
+
+**3. The heap delta (the probe):**
+- **A written page counts 4 KiB toward the limit,** though its
+  instructions are charged by the 64 KiB Wasm page. 1,000 pages written
+  a step, each in its own Wasm page (161M a step), ran 11 steps a round,
+  43 MiB, and no round was skipped. At 64 KiB a page that would have
+  been 688 MiB a round.
+- **The limit acts as modeled:** 25,000 pages a step written in
+  sequence (97.7 MiB) ran one step a round, and every fourth round was
+  skipped; 10,000 (39 MiB) ran two steps a round, and none was skipped.
+  A canister runs messages in a round while its debit is under 75 MiB,
+  and the debit drops by 75 MiB a round.
+- **Random writes alone can't reach it:** a page written at random
+  costs at least 160K instructions, so a round's 2B writes at most
+  12,500 of them, 49 MiB. Writes in sequence can: the heap's
+  allocations, the raw ring, the undo log, new leaves.
+
+**4. Applying blocks (SetHarness):** the ten blocks, applied four ways.
+Today's `push_raw` stores and applies in one call. The other three
+store first (98 calls, 9.55B in all: about 600 instructions a byte, at
+most 385M a call) and then apply by the chain.
+
+| | Today's calls | 0.5B steps | 1B | 1.8B |
+|---|---|---|---|---|
+| Calls or steps | 98 | 120 | 58 | 31 |
+| Rounds of applying | one a call | 33 | 31 | 28 |
+| Rounds a block, but 979,451 | — | 2–5 | 2–4 | 2–4 |
+| Steps a round | — | 4 | 2 | 2 in a chain's first round, then 1 |
+| Rounds that ran no step | — | 0 | 0 | 6 |
+| Applying | — | 57.75B | 52.63B | 48.80B |
+| Storing and applying | 64.22B | 67.30B | 62.18B | 58.35B |
+| Against today | — | +5% | −3% | −9% |
+| Instructions a transaction | 2.41M | 2.52M | 2.33M | 2.19M |
+
+- **Every step ended within 1M of its budget,** so a 1.8B step never
+  needs DTS.
+- **A step pays to warm up.** The 1B run again, with the counter read
+  at a step's 1st, 2nd, 4th, … input or output: the first check came
+  at 1.8M, the first 8 operations took about 1M each, the first 128
+  about 550K each, and from about the 1,000th each took about 350K. The
+  pages that the operations share (the block's txids, the leaves and the
+  log appended to, the maps' busy pages) are paid again in each
+  message: about 60M to 80M a step. Today's calls pay it too: the
+  least-squares fit of their 98 gives a base of 108M a call. So a step
+  costs less the larger it is.
+- **The rounds that ran no step** each followed a round of two 1.8B
+  steps: about 3.6B of applying dirties more than the limit allows
+  (see 5).
+
+**5. The heap delta of applying:** the 1B run again, each step also
+writing 75 MiB of padding in sequence (19,200 pages of 4 KiB) after its
+work. So every step meets the limit: one step a round, and the skipped
+rounds tell the step's own heap delta, D = 75 MiB × (rounds ÷ steps − 1).
+
+| Steps | Rounds | D, a 1B step | A block (5.85B of applying, on average) |
+|---|---|---|---|
+| 57 | 87 | about 40 MiB | about 230 MiB, about 59,000 pages of 4 KiB |
+
+- **About 15 KiB an input or output,** close to Appendix B's upper
+  estimate for the linked layout (a third to a half of about 120K pages
+  written, 40K to 60K).
+- **So the harness applies at about the limit:** 2B of applying a round
+  dirties about 80 MiB.
+
+**What it means for mainnet:**
+- **Instructions:** mainnet's blocks take about 12.3B today (the 71
+  calls of 2026-12-09, blocks 979,436 to 979,441: 1.04B a call, about 12
+  a block), about 1.7 times the harness's 7.1B a block (98 calls for
+  nine blocks). The dense set's pages cost more to read; the work is
+  otherwise the same. At that ratio, applying a block in 1.8B steps
+  takes about 9.4B, about 5 to 6 rounds, and storing about 1B in 2 to 3
+  calls.
+- **The heap delta:** mainnet writes about the pages the harness writes,
+  over about 1.7 times the instructions: about 25 MiB per 1B, 45 MiB a
+  1.8B step. A round of one step stays under the limit; a round of two
+  costs the next round.
+- **The step:** 1.8B, `APPLY_LIMIT` kept as the step's budget. It takes
+  the fewest rounds and the fewest instructions, needs no DTS, and
+  delays no outside call.
 
 ## Appendix B: access paths and page counts
 
