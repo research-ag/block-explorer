@@ -1,0 +1,30 @@
+// The verifier: stateless, it verifies the signature checks the explorer's
+// script interpreter collects (bitcoin-primitives' Check.mo), and nothing
+// else. See README.md.
+
+// One signature of a legacy CHECKMULTISIG, with its own signature hash. An
+// empty `sig` matches no key.
+type Signed = record { sighash : blob; sig : blob };
+
+type Check = variant {
+  // A public key as pushed (33 or 65 bytes), the signature hash, and the
+  // DER signature without its hash-type byte: Bitcoin Core's
+  // CPubKey::Verify (lax DER, S normalized).
+  ecdsa : record { key : blob; sighash : blob; sig : blob };
+  // BIP340: a 32-byte x-only key, the BIP341 signature hash, 64 bytes.
+  schnorr : record { key : blob; sighash : blob; sig : blob };
+  // Legacy CHECKMULTISIG as one unit, keys and signatures in the order
+  // Core tries them: a signature is tried against the next key; on a
+  // match both advance, otherwise only the key. Fails when more
+  // signatures remain than keys.
+  multisig : record { keys : vec blob; sigs : vec Signed };
+  // A taproot script path's commitment (BIP341): Q = P + tweak·G for the
+  // x-only internal key P has x(Q) = output and odd y iff `odd`.
+  taptweak : record { internal : blob; tweak : blob; output : blob; odd : bool };
+};
+
+service : {
+  // Whether each check passes, in order. Traps if the checks need more
+  // than 2,500 verifications (a multisig counts one per key).
+  verify : (vec Check) -> (vec bool) query;
+};
