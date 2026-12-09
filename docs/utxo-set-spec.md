@@ -955,13 +955,19 @@ PocketIC first (see "To measure first" below).
 
     ```motoko
     try {
-      while (workPending()) { step(); await async {} };
+      while (workPending()) { await async { step() } };
     } catch e { lastError := ?(Error.message e, Time.now()) }
     finally { chain := null };
     ```
 
-    Each pass does one step, then awaits an empty self-call, so the next
-    step runs in a message of its own, with its own instruction counter.
+    - **Each step is a self-call** that the loop awaits, so it runs in a
+      message of its own, with its own instruction counter. The loop's
+      own messages only check for work and send the next step.
+    - **The `try` wraps the whole loop.** A step that traps comes back
+      rejected, with the trap's message, and its changes rolled back; the
+      `catch` keeps the message, and the chain ends. Caught in each pass
+      instead, the loop would send the same step again at once, and trap
+      again, for good.
   - **A step** does the first of these that applies, in the order
     `continue_raw()` uses today: undo steps of a marked block, pending
     frees, then the stored transactions not yet applied, in block order.
@@ -982,8 +988,8 @@ PocketIC first (see "To measure first" below).
     chain ends, each holding a reserved slot in a queue of about 500. A
     step that didn't await would answer at once, but then nothing would
     run when a self-call fails. The loop has both: the chain's context
-    and one self-call are open at a time, and its `catch` and `finally`
-    run whatever ends it.
+    and one step are open at a time, and its `catch` and `finally` run
+    whatever ends it.
   - **Several steps fit in a round.** The scheduler starts a canister's
     messages until it has used about 2B in the round
     (`MAX_INSTRUCTIONS_PER_ROUND` 4B less the 2B slice, plus 1), and a
@@ -1096,8 +1102,8 @@ PocketIC first (see "To measure first" below).
   `pocketic-rounds` tool and the existing harnesses:
   1. **An upgrade while the chain runs:** stopping the canister must end
      the chain, and the timer must start it again after the upgrade. A
-     step that traps must run the chain's `finally`, so the flag is
-     cleared.
+     step that traps must come back rejected, its message kept, and the
+     flag cleared.
   2. **The heap-delta rate limit,** 75 MiB a canister and round on an
      application subnet: a canister whose debit is at or above it is
      skipped for the round, and the debit drops by 75 MiB each round. How
