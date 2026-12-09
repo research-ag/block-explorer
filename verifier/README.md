@@ -8,7 +8,8 @@ collects (bitcoin-primitives' `Interpreter` and `Check`) and returns
 whether each passes. It gets no transactions and no prevouts; the
 explorer computes every signature hash itself.
 
-Not deployed yet: step 2b deploys it on the explorer's subnet.
+Step 2b deploys it on the explorer's subnet, where the mempool's update
+(2c) calls it. Its method is a query: anyone can call it for free.
 
 ## Interface
 
@@ -59,7 +60,10 @@ Wasm; the 10x26 field (native `i64.mul`) verifies about 3 times cheaper.
 cargo build --release --target wasm32-unknown-unknown
 ```
 
-The Wasm is about 1.9 MB.
+The Wasm is about 1.9 MB. In the project it is the canister `verifier`
+of `icp.yaml`, a path-based one ([canister.yaml](canister.yaml), the
+`@dfinity/rust` recipe with `verifier.did`), so that `icp build verifier`
+runs cargo in this directory and reads `.cargo/config.toml`.
 
 ## Tests
 

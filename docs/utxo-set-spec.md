@@ -2950,6 +2950,47 @@ the frontend follow each step.
   standard, so the mempool can reject it; 2b counts such transactions.
 - **Measured on mainnet:** the instructions per input, for "Cost".
 
+**Built (2026-12-09).** Not deployed yet; the mainnet check follows the
+deploy.
+- **The query:** `script_checks` ([Checks.mo](../src/block_explorer/Checks.mo)),
+  a query anyone can call, by the typed query's conventions (txids in
+  internal byte order, `Query.Error`, its budget):
+  - **What it takes:** `#txid`, one transaction from input `input`; or
+    `#block`, a page of a canonical block's transactions from `position`,
+    up to `max` (at most 1,000), the coinbase skipped. And Core's script
+    flags, null for the standard ones.
+  - **What it answers:** per transaction, its inputs from `start`, each
+    with its kind (what it spends, and for P2SH and P2TR how), its checks
+    or the script error that fails it whatever its signatures (Core's
+    name), and the interpreter's instructions on it. Per transaction
+    `read` (its bytes, its parsing and its prevouts) and `context` (its
+    shared signature-hash data). And `next`, a transaction and an input,
+    where the budget ended the answer.
+  - **The budget:** the typed query's, 4B instructions and 2.5 MiB of
+    reply. An input starts only when its estimate fits: 2M, plus a
+    legacy signature hash of the whole transaction for each sigop of its
+    legacy scripts (Core's accurate count, over its scriptSig, the spent
+    script and a P2SH redeem script) at 100 instructions a byte, plus
+    1,000 a byte of its scriptSig and witness. The first input of an
+    answer always runs. A transaction answered in parts reads its
+    prevouts and computes its shared data in each.
+- **The interpreter:** bitcoin-primitives#8 at c63b95e, with
+  motoko-bitcoin's main at 43430a4, which it depends on.
+- **Bench** (`bench/checks.bench.mo`, a synthetic world, the work only):
+  - the 100 kB transaction of 679 P2PKH inputs answers in two parts,
+    3.99B and 0.88B;
+  - 1,700 P2TR key-path inputs (97,750 vB) in one answer, 0.39B;
+  - a page of 1,000 transactions of one P2WPKH input, 0.69B.
+- **The verifier** is in `icp.yaml` as a path-based canister
+  ([verifier/canister.yaml](../verifier/canister.yaml)), so that its build
+  runs in `verifier/` and reads its `.cargo/config.toml`. Its Wasm is
+  1.85 MB.
+- **The check:** [scripts/script-check](../scripts/script-check/README.md).
+  It runs each block under Core's standard flags and under the mandatory
+  ones. An input that fails only under the standard flags is valid and
+  not standard: each standard flag is then added alone to the mandatory
+  ones, to see which fail it.
+
 **2c. The mempool, first-seen.** "Block uploads and the mempool" from the
 upload to admission, with a simpler store.
 - **The upload:** batches of about 300 transactions, parents first, or a

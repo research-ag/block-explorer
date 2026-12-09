@@ -1,0 +1,10 @@
+# The verifier (step 2b): a path-based canister, so that its build runs in
+# this directory and cargo reads .cargo/config.toml (Homebrew's LLVM for the
+# C libsecp256k1, the 10x26 field). See README.md, "Build".
+name: verifier
+recipe:
+  type: "@dfinity/rust@v3.4.0"
+  configuration:
+    package: verifier
+    candid: verifier.did
+    locked: true

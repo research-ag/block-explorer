@@ -27,3 +27,6 @@ canisters:
       type: "@dfinity/static-site@v0.4.1"
       configuration:
         dir: frontend
+  # The signature verifier (verifier/, step 2b), on block_explorer's subnet:
+  # its build and recipe are in verifier/canister.yaml.
+  - verifier
