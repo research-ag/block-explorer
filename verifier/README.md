@@ -35,8 +35,10 @@ Four kinds of check, the same as `Check.mo`:
   x-only internal key P, Q = P + tweak·G has x(Q) = `output` and odd y
   iff `odd`.
 
-A call traps if its checks need more than 1,000 verifications, a
-multisig counting one per key. Malformed input (a bad size, an invalid
+A call traps if its checks need more than 2,000 verifications, a
+multisig counting one per key: about 3.1B instructions at most, within
+the 5B of a query (replicated ones included) and the 4B of a round. Every mainnet transaction of the week to block 979,405 fits one
+call; the largest needed 1,736. Malformed input (a bad size, an invalid
 key or signature) is a failing check, not a trap. An ECDSA signature
 over 519 bytes fails at once: no script can pass one (a push holds at
 most 520 bytes, the hash-type byte included), and the bound keeps the
@@ -110,14 +112,16 @@ cargo build --release --target wasm32-unknown-unknown --features bench --target-
 | 10 ECDSA (mainnet, block 450,000) | 479K | 15.8M |
 | 100 ECDSA | 1.92M | 154M |
 | 1,000 ECDSA | 16.5M | 1.54B |
+| 2,000 ECDSA | 32.7M | 3.07B |
 
 So about 1.54M per ECDSA check in a full call, 16K to decode it, and a
 fixed 0.3M a call.
 
-**No input takes much more than 1,000 ordinary checks.** A multisig unit
+**No input takes more than 2,000 ordinary checks.** A multisig unit
 parses each signature once, however many keys it meets, and a signature
 over 519 bytes fails before it is parsed. A unit of 1,000 keys against a
-511-byte signature that parses but matches nothing takes 1.49B; one
+511-byte signature that parses but matches nothing takes 1.49B, one of
+2,000 keys 2.98B; one
 against a 1 MB signature takes 72K, plus 5.8M to decode the argument.
 Decoding grows with the argument's size, which the IC bounds. The Motoko verifier in bitcoin-primitives takes about
 50M per check (`mops bench checks` there), about 33 times as much.

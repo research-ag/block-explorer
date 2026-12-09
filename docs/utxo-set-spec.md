@@ -1187,8 +1187,9 @@ mempool sync, or a single one through `POST /api/tx`.
   - **Speed:** C libsecp256k1 takes about 1.55M instructions per
     check, ECDSA or Schnorr, in a full call (measured in step 2a), about
     34 times less than our Motoko code (about 52M).
-  - **One call** holds up to about 1,000 checks, a batch's worth, so
-    both sides stay within one round.
+  - **One call** holds up to 2,000 verifications (3.1B instructions,
+    measured), a batch's worth or one large transaction's, so both
+    sides stay within one round.
 - **Admission happens in the callback:**
   - **Inputs re-checked:** other messages can run during the call, so the
     callback first re-checks that each transaction's inputs still exist,
@@ -2795,11 +2796,11 @@ the frontend follow each step.
     (see "Collecting the checks");
   - ECDSA and Schnorr verification in Motoko, for `inspect`'s sample;
   - **which of Core's standardness rules it applies** beyond NULLFAIL:
-    decided on 2026-12-09, after 2a, and not built yet, except a cap on
-    a transaction's verifications, which is open (see "Done" below).
+    decided on 2026-12-09, after 2a, and not built yet (see "Done"
+    below).
 - **The Rust verifier:** C libsecp256k1 as measured in
-  `experiments/ecdsa-rust`, with BIP340 Schnorr added; up to about 1,000
-  checks a call; multisig matched in order.
+  `experiments/ecdsa-rust`, with BIP340 Schnorr added; up to 2,000
+  verifications a call (1,000 at first); multisig matched in order.
 - **Tests:**
   - Bitcoin Core's `script_tests.json`, `tx_valid.json`,
     `tx_invalid.json` and `sighash.json`, and the BIP340 and BIP341 test
@@ -2844,7 +2845,7 @@ the frontend follow each step.
 - **The verifier:** [verifier/](../verifier/README.md) in this
   repository. The `secp256k1` crate's C libsecp256k1, built with 32-bit
   limbs; one query, `verify : (vec Check) -> (vec bool)`, which traps
-  above 1,000 verifications.
+  above 2,000 verifications (1,000 in 2a, raised on 2026-12-09).
 - **Tests:**
   - Bitcoin Core v31.3's `script_tests.json` (1,222 tests, 13,847 runs
     with Core's flag variations), `tx_valid.json` (2,662 runs),
@@ -2871,9 +2872,9 @@ the frontend follow each step.
     answer such a transaction in parts. 2c's batch limit of 1.8B doesn't
     fit it, so it comes alone and its update takes several rounds
     (decided 2026-12-09, see "Size limit");
-  - a standard transaction can need more checks than a verifier call's
-    1,000: about 1,700 P2TR key-path inputs fit in 100,000 vbytes, and
-    such transactions are mined every day (below).
+  - a standard transaction can need more than 2a's 1,000 verifications
+    a call: about 1,700 P2TR key-path inputs fit in 100,000 vbytes, and
+    such transactions are mined every day. The cap is now 2,000 (below).
 - **Core's standardness rules beyond NULLFAIL (decided 2026-12-09).**
   The interpreter takes Core's script flags as a parameter, and nothing
   else of Core's policy is built in yet. The mempool applies:
@@ -2891,18 +2892,17 @@ the frontend follow each step.
     witness of at most 100 items of 80 bytes and a script of 3,600;
     tapscript items of 80 bytes; no annex; scriptSigs push-only and at
     most 1,650 bytes; versions 1 to 3.
-  - **A cap on a transaction's verifications: open.** A cap of 1,000,
-    counted as the verifier counts them (a CHECKMULTISIG unit counts
-    all its keys), would make a transaction's checks fit one verifier
-    call. It was chosen on 2026-12-09 and reopened the same day, after a
-    scan of the 1,008 mainnet blocks to 979,405 (3.54M transactions):
-    182 of them needed more, about 26 a day and 1.45% of the block
-    weight. All were consolidations: 51 of P2TR key-path inputs (1,029
+  - **At most 2,000 verifications a transaction,** counted as the
+    verifier counts them (a CHECKMULTISIG unit counts all its keys), so
+    that a transaction's checks fit one verifier call; the verifier's
+    cap is 2,000 too. Stricter than Core, which has no such limit. A cap
+    of 1,000 was chosen first and given up the same day, after a scan
+    of the 1,008 mainnet blocks to 979,405 (3.54M transactions): 182 of
+    them needed more, about 26 a day and 1.45% of the block weight. All were consolidations: 51 of P2TR key-path inputs (1,029
     to 1,736 verifications), 64 of P2WPKH inputs (1,002 to 1,469) and 67
     of P2WSH multisig inputs (61 of them 500 inputs of 3 keys, 1,500).
-    None needed more than 2,000. The alternative is no cap beyond Core's
-    limits, with a transaction's checks split over verifier calls of at
-    most 1,000 each.
+    None needed more than 2,000. Their interpreter work is small: 0.17B
+    for 1,736 P2TR key-path inputs, 0.64B for 1,469 P2WPKH ones.
   - **Not here:** the rules on outputs and fees (dust, OP_RETURN size,
     bare multisig, the minimum fee rate) go with the fee rules in 2c and
     2d.
@@ -3584,16 +3584,20 @@ outpoint, and one output.
   about 160M of its 200M.
 - **A call:** 1,000 ECDSA checks of block 450,000 take 1.54B, and 300
   multisig 2-of-3 units (900 verifications) 1.41B. So the cap of 1,000
-  verifications holds a call to about 1.6B, well within a query's 5B. A
+  verifications held a call to about 1.6B, well within a query's 5B. A
   check alone in a call costs about 0.35M more, the first check's
   setup.
+  - **The cap raised to 2,000 (2026-12-09),** after the mainnet scan in
+    2a's "Done": 2,000 ECDSA checks of block 450,000 take 3.07B, and
+    32.7M to decode them, within the 5B of a query (replicated ones
+    included, as the explorer's call is) and the 4B of a round.
 - **Whatever the input:** the query is public, so its cost must not
   depend on what a caller sends. An ECDSA signature over 519 bytes fails
   before it is parsed (no script can pass one: a push holds 520 bytes,
   the hash type included), and a multisig unit parses each signature
   once. A unit of 1,000 keys against a 511-byte signature that parses
-  but matches nothing takes 1.49B; against a 1 MB signature, 72K and
-  5.8M to decode it.
+  but matches nothing takes 1.49B, one of 2,000 keys 2.98B; against a
+  1 MB signature, 72K and 5.8M to decode it.
 - **Not measured:** the rest of the update's work (2c); the mainnet
   inputs per transaction in the mempool (2c). The verifier, a Wasm32
   canister, pays 1 cycle per instruction by the IC's cost table, half of

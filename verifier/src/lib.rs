@@ -7,10 +7,12 @@ pub mod dump;
 
 pub use check::{Check, Signed};
 
-/// Verifications per call, a multisig counting one per key: about 1.6B
-/// instructions at most (README.md has the measurements), well within a
-/// query's 5B.
-pub const MAX_VERIFICATIONS: usize = 1_000;
+/// Verifications per call, a multisig counting one per key: about 3.1B
+/// instructions at most (README.md has the measurements), within the 5B
+/// of a query, replicated ones included, and the 4B of a round. Every
+/// mainnet transaction of the week to block 979,405 fits one call; the
+/// largest needed 1,736.
+pub const MAX_VERIFICATIONS: usize = 2_000;
 
 /// Whether each check passes, or an error if they need more than
 /// `MAX_VERIFICATIONS` verifications.
@@ -65,7 +67,8 @@ mod tests {
     #[test]
     fn the_cap_counts_multisig_keys() {
         let ms = Check::Multisig { keys: vec![vec![].into(); 20], sigs: vec![] };
-        assert_eq!(verify_all(&vec![ms.clone(); 50]).unwrap(), vec![true; 50]);
-        assert!(verify_all(&vec![ms; 51]).is_err());
+        let n = MAX_VERIFICATIONS / 20;
+        assert_eq!(verify_all(&vec![ms.clone(); n]).unwrap(), vec![true; n]);
+        assert!(verify_all(&vec![ms; n + 1]).is_err());
     }
 }
