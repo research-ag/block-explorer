@@ -7,12 +7,12 @@ pub mod dump;
 
 pub use check::{Check, Signed};
 
-/// Verifications per call, a multisig counting one per key: about 3.1B
+/// Verifications per call, a multisig counting one per key: about 3.9B
 /// instructions at most (README.md has the measurements), within the 5B
-/// of a query, replicated ones included, and the 4B of a round. Every
-/// mainnet transaction of the week to block 979,405 fits one call; the
-/// largest needed 1,736.
-pub const MAX_VERIFICATIONS: usize = 2_000;
+/// of a query, replicated ones included, and just under the 4B of a
+/// round. Every transaction of a mainnet sample since block 400,000
+/// (13.8M) fits one call; the largest needed 2,232.
+pub const MAX_VERIFICATIONS: usize = 2_500;
 
 /// Whether each check passes, or an error if they need more than
 /// `MAX_VERIFICATIONS` verifications.

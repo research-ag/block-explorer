@@ -25,6 +25,6 @@ type Check = variant {
 
 service : {
   // Whether each check passes, in order. Traps if the checks need more
-  // than 2,000 verifications (a multisig counts one per key).
+  // than 2,500 verifications (a multisig counts one per key).
   verify : (vec Check) -> (vec bool) query;
 };
