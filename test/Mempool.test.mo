@@ -302,9 +302,9 @@ suite(
     test(
       "a block spending a mempool transaction's outpoint drops it with its descendants",
       func() {
-        let s = setup(2);
-        let c = pay([inOf(s.coins[0])], 1_000);
-        let d = pay([out0(c, AMOUNT - 1_000)], 1_000);
+        let s = setup(3);
+        let c = pay([inOf(s.coins[0]), inOf(s.coins[2])], 1_000);
+        let d = pay([out0(c, 2 * AMOUNT - 1_000)], 1_000);
         let e = pay([inOf(s.coins[1])], 1_000);
         expectOutcomes(upload(s, [c.full, d.full, e.full]), ["admitted", "admitted", "admitted"]);
         let c2 = pay([inOf(s.coins[0])], 5_000);
@@ -313,16 +313,19 @@ suite(
         assert not has(s, c.txid) and not has(s, d.txid) and has(s, e.txid);
         let st = s.pool.status();
         assert st.count == 1 and st.dropped == 2 and st.removed == 0 and st.bytes == e.full.size();
+        // The block applied whole: C's other coin is free again.
+        assert s.pool.spender(s.coins[2].txid, s.coins[2].vout) == null;
+        expectOutcomes(upload(s, [pay([inOf(s.coins[2])], 2_000).full]), ["admitted"]);
       },
     );
     test(
       "a block undone in progress puts back what its spends removed and dropped",
       func() {
-        let s = setup(3);
-        // A is mined as it is, C's outpoint by C2; D is C's child.
+        let s = setup(4);
+        // A is mined as it is, C's first outpoint by C2; D is C's child.
         let a = pay([inOf(s.coins[0])], 1_000);
-        let c = pay([inOf(s.coins[1])], 1_000);
-        let d = pay([out0(c, AMOUNT - 1_000)], 1_000);
+        let c = pay([inOf(s.coins[1]), inOf(s.coins[3])], 1_000);
+        let d = pay([out0(c, 2 * AMOUNT - 1_000)], 1_000);
         expectOutcomes(upload(s, [a.full, c.full, d.full]), ["admitted", "admitted", "admitted"]);
         let st0 = s.pool.status();
         let parent = (s.w.tip, s.w.height);
@@ -340,6 +343,11 @@ suite(
           case null Runtime.trap("nothing in progress");
         };
         assert not has(s, a.txid) and not has(s, c.txid) and not has(s, d.txid);
+        // C's other outpoint stays reserved for it while the block is in
+        // progress: an upload spending it is a conflict.
+        let z = pay([inOf(s.coins[3])], 9_000);
+        expectOutcomes(upload(s, [z.full]), ["txn-mempool-conflict"]);
+        assert s.pool.spender(s.coins[3].txid, s.coins[3].vout) == null;
         // Displaced by two headers on its parent: undone, and the three are back.
         var prev = parent.0;
         for (i in Nat.range(0, 2)) {
@@ -354,6 +362,7 @@ suite(
         let st = s.pool.status();
         assert st.count == 3 and st.bytes == st0.bytes and st.fees == st0.fees and st.removed == 0 and st.dropped == 0;
         assert s.pool.spender(c.txid, 0) == ?(d.txid, 0);
+        assert s.pool.spender(s.coins[3].txid, s.coins[3].vout) == ?(c.txid, 1);
         switch (s.pool.family(c.txid)) {
           case (?f) assert f.children == [d.txid] and f.descendants == 1;
           case null assert false;

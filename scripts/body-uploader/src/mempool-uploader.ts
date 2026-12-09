@@ -134,7 +134,8 @@ function refusedInInspect(e: unknown): boolean {
 // Bitcoin Core JSON-RPC
 // ---------------------------------------------------------------------------
 
-const BTC_RPC_URL  = `http://${BTC_RPC_HOST}:${BTC_RPC_PORT}/`;
+// An IPv6 literal goes in brackets in a URL.
+const BTC_RPC_URL  = `http://${BTC_RPC_HOST.includes(":") && !BTC_RPC_HOST.startsWith("[") ? `[${BTC_RPC_HOST}]` : BTC_RPC_HOST}:${BTC_RPC_PORT}/`;
 const BTC_RPC_AUTH = "Basic " + Buffer.from(`${BTC_RPC_USER}:${BTC_RPC_PASSWORD}`).toString("base64");
 
 async function btcRpc<T = unknown>(method: string, params: unknown[] = []): Promise<T> {

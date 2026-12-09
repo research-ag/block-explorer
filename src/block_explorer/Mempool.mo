@@ -40,9 +40,11 @@
 //   - the witness: once the block's wtxids are complete, a confirmed
 //     transaction's wtxid is compared with the block's (`witnessOf`);
 //   - applied: the block engine reports every outpoint a raw transaction
-//     spends (`spent`, BlockEngine.Engine.onSpend). The mempool's spender
-//     of it is the transaction itself, which is removed, or a conflicting
-//     one, which is dropped with its descendants.
+//     spends (`applied`, BlockEngine.Engine.onApply). The mempool's
+//     spender of it is the transaction itself, which is removed, or a
+//     conflicting one, which is dropped with its descendants. Until the
+//     block is applied whole, they are kept in a journal and their
+//     outpoints stay reserved; if the block is undone, they come back.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -370,10 +372,11 @@ module {
     out.toArray();
   };
 
-  // The mempool's transactions that spend an output of `e`.
+  // The mempool's transactions that spend an output of `e` (not the
+  // journal's, whose outpoints are only reserved).
   func childrenOf(self : State, e : Entry) : [Blob] {
     let out = List.empty<Blob>();
-    for (v in e.outputs.keys()) switch (self.spentBy.get(Blob.compare, Policy.outpoint(e.txid, v.toNat32()))) {
+    for (v in e.outputs.keys()) switch (spender(self, e.txid, v)) {
       case (?(c, _)) if (out.find(func(x : Blob) : Bool = x == c) == null) out.add(c);
       case null {};
     };
@@ -389,7 +392,7 @@ module {
     var i = 0;
     while (i < queue.size()) {
       let e = queue.at(i);
-      for (v in e.outputs.keys()) switch (self.spentBy.get(Blob.compare, Policy.outpoint(e.txid, v.toNat32()))) {
+      for (v in e.outputs.keys()) switch (spender(self, e.txid, v)) {
         case (?(c, _)) if (seen.find(func(x : Blob) : Bool = x == c) == null) {
           seen.add(c);
           if (seen.size() > limit) return seen.size();
@@ -831,13 +834,16 @@ module {
   // What the block engine does (BlockEngine.Engine.onApply). A spend acts
   // at once (`spent`), so that an upload can't take the outpoint while
   // the block is in progress; what it removes and drops goes into the
-  // journal. The block applied whole, its spends stand: the journal is
+  // journal, and the outpoints they spend stay reserved for them (an
+  // upload spending one is a conflict). The block applied whole, its
+  // spends stand: the reservations are released and the journal is
   // cleared. An undo begins: the block in progress, if any, is the first
   // undone, so what its spends removed and dropped comes back.
   public func applied(self : State, chain : Chain.State, a : BlockEngine.Apply) {
     switch a {
       case (#spend(f, txid, vout)) spent(self, chain, f, txid, vout);
       case (#finish) {
+        for ((e, _) in self.journal.values()) if (not self.txs.containsKey(Blob.compare, e.txid)) release(self, e);
         self.journal.clear();
         self.lastF := null;
       };
@@ -849,15 +855,32 @@ module {
   };
 
   // The journal's transactions back into the store, each unless it's
-  // there again or an outpoint it spends has another spender.
+  // there again. Their outpoints were reserved for them, so none has
+  // another spender; one that has (it can't) is released instead.
   func restore(self : State) {
     for ((e, removed) in self.journal.values()) {
-      if (not self.txs.containsKey(Blob.compare, e.txid) and not e.prevouts.any(func(k : Blob) : Bool = self.spentBy.containsKey(Blob.compare, k))) {
-        add(self, e);
-        if (removed) self.removed -= Nat.min(1, self.removed) else self.dropped -= Nat.min(1, self.dropped);
+      if (not self.txs.containsKey(Blob.compare, e.txid)) {
+        if (e.prevouts.all(func(k : Blob) : Bool = reservedFor(self, k, e.txid))) {
+          add(self, e);
+          if (removed) self.removed -= Nat.min(1, self.removed) else self.dropped -= Nat.min(1, self.dropped);
+        } else release(self, e);
       };
     };
     self.journal.clear();
+  };
+
+  // Whether outpoint `k` is free or spent by `txid`.
+  func reservedFor(self : State, k : Blob, txid : Blob) : Bool = switch (self.spentBy.get(Blob.compare, k)) {
+    case (?(s, _)) s == txid;
+    case null true;
+  };
+
+  // A journaled transaction's reservations, released.
+  func release(self : State, e : Entry) {
+    for (key in e.prevouts.values()) switch (self.spentBy.get(Blob.compare, key)) {
+      case (?(s, _)) if (s == e.txid) self.spentBy.remove(Blob.compare, key);
+      case null {};
+    };
   };
 
   // Output `vout` of `prevTxid` is spent by the transaction at F `f`,
@@ -901,15 +924,13 @@ module {
   };
 
   // Remove `gone` (a transaction with its descendants, or one alone, the
-  // applied one: `removed`), into the journal.
+  // applied one: `removed`), into the journal. The outpoints they spend
+  // stay in the spent-by map, reserved, until the block is applied whole
+  // or undone (`applied`).
   func removeAll(self : State, gone : [Entry], removed : Bool) {
     for (e in gone.values()) {
       self.journal.add((e, removed));
       self.txs.remove(Blob.compare, e.txid);
-      for (key in e.prevouts.values()) switch (self.spentBy.get(Blob.compare, key)) {
-        case (?(s, _)) if (s == e.txid) self.spentBy.remove(Blob.compare, key);
-        case null {};
-      };
       self.bytes -= Nat.min(e.raw.size(), self.bytes);
       self.vsize -= Nat.min(e.vsize, self.vsize);
       self.fees -= Nat.min(e.fee, self.fees);
@@ -922,10 +943,14 @@ module {
 
   public func get(self : State, txid : Blob) : ?Entry = self.txs.get(Blob.compare, txid);
 
-  // The mempool's spender of output `vout` of `txid`, and its input.
+  // The mempool's spender of output `vout` of `txid`, and its input; not
+  // a journaled transaction that only reserves it.
   public func spender(self : State, txid : Blob, vout : Nat) : ?(Blob, Nat) {
     if (vout >= 0x1_0000_0000) return null;
-    self.spentBy.get(Blob.compare, Policy.outpoint(txid, vout.toNat32()));
+    switch (self.spentBy.get(Blob.compare, Policy.outpoint(txid, vout.toNat32()))) {
+      case (?(s, vin)) if (self.txs.containsKey(Blob.compare, s)) ?(s, vin) else null;
+      case null null;
+    };
   };
 
   // A transaction's links: its parents and children in the mempool, and

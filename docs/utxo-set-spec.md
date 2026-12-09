@@ -3196,7 +3196,10 @@ word.
     no upload takes the outpoint while the block is in progress.
   - **The block in progress undone** (a reorg, or a failed check): what
     its spends removed and dropped is kept in a journal until the block
-    is applied whole, and put back when an undo begins.
+    is applied whole, and put back when an undo begins. Until then the
+    outpoints they spend stay reserved for them, so an upload can't take
+    one meanwhile (it is a conflict); applied whole, the block releases
+    them.
   - **After an undo of a whole block,** a transaction it applied comes
     back only through the uploader, once the node takes it back. A
     mempool child of it waits for it, its input in neither the set nor
