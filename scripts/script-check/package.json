@@ -1,0 +1,11 @@
+{
+  "name": "script-check",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Step 2b's check: every transaction of the explorer's window through its script_checks query and the verifier's verify query.",
+  "type": "module",
+  "main": "check.mjs",
+  "dependencies": {
+    "@icp-sdk/core": "6.1.1"
+  }
+}

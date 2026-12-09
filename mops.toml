@@ -38,12 +38,18 @@ stable-trie = "https://github.com/research-ag/stable-trie#claude/map-leaf-index-
 buddy-alloc = "https://github.com/research-ag/buddy-alloc#initial-package-16@980917e5d3fa2f9c8bf36b40b4c8562a91b32713"
 enumeration = "0.3.1"
 # Bitcoin codecs and header rules (headers, transactions, scripts, addresses,
-# merkleblocks). Not on mops yet: pinned to a commit of its main branch
-# (74433de: research-ag/bitcoin-primitives#6, segwit addresses in one pass,
-# 3.0-3.9x fewer instructions; on #4, step 1g's Script.lastPush and Base58
-# on limbs). mops does not install a GitHub dependency's own dependencies;
-# its core and sha2 are the ones above.
-bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@74433de4b9c356949770cef4497c6f4b448a7437"
+# merkleblocks), and since step 2b the script interpreter that collects
+# signature checks (Interpreter, Sighash, Check). Not on mops yet: pinned to
+# a commit of its main (b254c25: the squash of research-ag/bitcoin-primitives#8,
+# step 2a, on 74433de: #6's segwit addresses, #4's Script.lastPush and Base58
+# on limbs; its library is #8's 7cecd27's, which the 2b deploy ran). mops does
+# not install a GitHub dependency's own dependencies; its core and sha2 are
+# the ones above, its bitcoin below.
+bitcoin-primitives = "https://github.com/research-ag/bitcoin-primitives#main@b254c251aece8c831f327df29b49459793ebb0e2"
+# motoko-bitcoin, for bitcoin-primitives' interpreter (Ripemd160, ECDSA and
+# BIP340 Schnorr): the commit of its main that bitcoin-primitives pins,
+# unreleased after 0.3.1. Its core and sha2 are the ones above.
+bitcoin = "https://github.com/research-ag/motoko-bitcoin#main@43430a42602f172c0d0c50f835a538ea4fdbca5a"
 # Esplora's HTTP API formats (records, JSON writers, error answers, path
 # parsing, scriptpubkey_type names, transaction JSON with each input's
 # prevout and inner scripts, address stats, UTXO lists, outspends, block

@@ -1235,12 +1235,22 @@ measured); the verifier is Wasm32 (1). 1T cycles = 1 XDR ≈ $1.37; a
 - **Comparison:** verifying the same signatures in Motoko in the update
   (Wasm64, 2 cycles per instruction) would add about 115T cycles ($155)
   a day.
+- **Measured on mainnet in step 2b,** over 381,486 transactions of 100
+  blocks:
+  - the interpreter takes 1.22M instructions a transaction on average;
+  - the checks need 2.02 verifications;
+  - so 2.44M + 3.13M cycles, the same 5.6M as the 2.2M + 3.4M above;
+  - the verifier pays 1 cycle per instruction, as modeled.
+
+  The figures here stand. A transaction's median is 0.78M instructions
+  all told, and its 99th percentile 16M ("Calibration, step 2b").
 - **The legacy signature hash** grows with the square of the
   transaction's size. A transaction of P2PKH inputs takes 1.27B
   instructions in the interpreter at 50 kB and 4.75B at 100 kB, the
-  standard limit; from about 60 kB, it is over a batch's 1.8B on its own
+  standard limit. From about 60 kB, it is over a batch's 1.8B on its own
   and takes several rounds (see "Size limit" and "Calibration, step
-  2a").
+  2a"). Such transactions are mined: step 2b's 100 blocks held four of
+  60 to 104 kB, at 1.9B to 3.87B.
 - **Latency:** the uploader's call returns 1–2 rounds later.
 - **Hex bodies:** through `POST /api/tx` the body is hex, which doubles
   the byte fee.
@@ -2950,6 +2960,88 @@ the frontend follow each step.
   standard, so the mempool can reject it; 2b counts such transactions.
 - **Measured on mainnet:** the instructions per input, for "Cost".
 
+**Done (2026-12-09).** Deployed, and the mainnet check passed: every
+check of the last 100 blocks passes, no transaction depends on a failing
+non-empty signature, and one mined input is not standard.
+- **Deployed** with `mrr` (2026-12-09), at #69's head `a6492b5` (main at
+  `7d0e026`, #70, plus 2b):
+  - **The verifier:** `74vyd-jyaaa-aaaag-azlmq-cai`, created on the
+    explorer's subnet (`lspz2`), controllers `mrr` and `me`.
+  - **block_explorer** upgraded at 14:01 UTC, stopped for 7 seconds. Its
+    state is kept: `status` was the same before and after, and so were
+    all 158 Esplora answers of the deploy check, byte for byte.
+- **The mainnet check** (14:02–14:06 UTC, 194 seconds): blocks 979,336
+  to 979,435, the whole window. 381,486 transactions with 696,935
+  inputs, each run under Core's standard flags and under the mandatory
+  ones.
+  - **728,906 checks** came out of the standard run: 623,372 ECDSA,
+    78,139 Schnorr, 22,111 multisig units and 5,284 taproot commitments.
+    That is 769,490 verifications in 358 verifier calls, from 879
+    answers of the explorer.
+  - **Every check passes, and no input fails under the mandatory
+    flags.** So no bug showed, and no transaction is valid only because
+    a non-empty signature fails (NULLFAIL): 0.
+  - **One input is not standard:** input 0 of `f2ef7fd6…4a6ede` (block
+    979,433), which spends a bare script with `OP_CODESEPARATOR`. Under
+    the standard flags it fails with `OP_CODESEPARATOR`. Of the standard
+    flags, added one at a time to the mandatory ones, two fail it:
+    CONST_SCRIPTCODE and CLEANSTACK. Its checks pass. So in this window
+    the standard flags would have kept one mined transaction out of the
+    mempool, through those two flags. Which flags 2c applies is still
+    open.
+  - **31,730 inputs spend a witness program Core doesn't define** (the
+    kind `witness-unknown`; a sample is a pay-to-anchor, `OP_1 4e73`).
+    They have no checks, at 18K instructions each.
+  - **Instructions:** per input type in Appendix A, "Calibration, step 2b".
+    A transaction's average agrees with "Cost". Its largest are legacy:
+    four transactions of 60 to 104 kB took 1.9B to 3.87B each, over 2c's
+    batch of 1.8B.
+- **The query:** `script_checks` ([Checks.mo](../src/block_explorer/Checks.mo)),
+  a query anyone can call, by the typed query's conventions (txids in
+  internal byte order, `Query.Error`, its budget):
+  - **What it takes:** `#txid`, one transaction from input `input`; or
+    `#block`, a page of a canonical block's transactions from `position`,
+    up to `max` (at most 1,000), the coinbase skipped. And Core's script
+    flags, null for the standard ones.
+  - **What it answers:** per transaction, its inputs from `start`, each
+    with its kind (what it spends, and for P2SH and P2TR how), its checks
+    or the script error that fails it whatever its signatures (Core's
+    name), and the interpreter's instructions on it. Per transaction
+    `read` (its bytes, its parsing and its prevouts) and `context` (its
+    shared signature-hash data). And `next`, a transaction and an input,
+    where the budget ended the answer.
+  - **The budget:** the typed query's, 4B instructions and 2.5 MiB of
+    reply. An input starts only when its estimate fits: 2M, plus a
+    legacy signature hash of the whole transaction for each sigop of its
+    legacy scripts (Core's accurate count, over its scriptSig, the spent
+    script and a P2SH redeem script) at 100 instructions a byte, plus
+    1,000 a byte of its scriptSig and witness. The first taproot input
+    to run also carries the hashing of all the spent scripts into
+    BIP341's sha_scriptpubkeys, which is lazy: 200 a byte, to read and
+    hash them. A transaction's spent scripts are read only as far as the
+    instructions left can hash them, or a fresh query's for the first
+    transaction (#too_large past that). The first input of an answer
+    always runs, unless even a fresh query couldn't take its estimate
+    (#too_large). A transaction answered in parts reads its prevouts
+    and computes its shared data in each.
+- **The interpreter:** bitcoin-primitives' main at b254c25, the squash of
+  #8 (deployed from #8's 7cecd27, the same library), with motoko-bitcoin's
+  main at 43430a4, which it depends on.
+- **Bench** (`bench/checks.bench.mo`, a synthetic world, the work only):
+  - the 100 kB transaction of 679 P2PKH inputs answers in two parts,
+    3.99B and 0.88B;
+  - 1,700 P2TR key-path inputs (97,750 vB) in one answer, 0.39B;
+  - a page of 1,000 transactions of one P2WPKH input, 0.70B.
+- **The verifier** is in `icp.yaml` as a path-based canister
+  ([verifier/canister.yaml](../verifier/canister.yaml)), so that its build
+  runs in `verifier/` and reads its `.cargo/config.toml`. Its Wasm is
+  1.85 MB.
+- **The check:** [scripts/script-check](../scripts/script-check/README.md).
+  It runs each block under Core's standard flags and under the mandatory
+  ones. An input that fails only under the standard flags is valid and
+  not standard: each standard flag is then added alone to the mandatory
+  ones, to see which fail it.
+
 **2c. The mempool, first-seen.** "Block uploads and the mempool" from the
 upload to admission, with a simpler store.
 - **The upload:** batches of about 300 transactions, parents first, or a
@@ -3625,8 +3717,80 @@ outpoint, and one output.
 - **Not measured:** the rest of the update's work (2c); the mainnet
   inputs per transaction in the mempool (2c). The verifier, a Wasm32
   canister, pays 1 cycle per instruction by the IC's cost table, half of
-  the explorer's rate; 2b can confirm it. The staged blocks average
-  2.4 (450,000), 5.0 (700,000), 2.8 (900,000) and 4.4 (979,340).
+  the explorer's rate; 2b confirmed it (see "Calibration, step 2b"). The
+  staged blocks average 2.4 (450,000), 5.0 (700,000), 2.8 (900,000) and
+  4.4 (979,340).
+
+### Calibration, step 2b (2026-12-09)
+
+Mainnet, the deployed explorer's `script_checks` and verifier: blocks
+979,336 to 979,435, all 381,486 transactions after the coinbases, under
+Core's standard flags (`scripts/script-check`). The interpreter's
+instructions per input, checks collected and not verified. The first
+input of a transaction computes its shared signature-hash data, so its
+cost grows with the transaction.
+
+| Input type | Inputs (first + next) | The first input, mean (p99) | Each next input, mean (p99) |
+|---|---|---|---|
+| P2WPKH | 304,925 + 170,654 | 579K (728K) | 475K (520K) |
+| P2TR key path | 17,375 + 53,951 | 313K (1.89M) | 113K (202K) |
+| P2PKH | 8,860 + 44,025 | 687K (1.77M) | 2.27M (7.03M) |
+| P2SH-P2WPKH | 6,482 + 27,506 | 714K (2.61M) | 546K (587K) |
+| P2WSH | 8,061 + 11,811 | 3.65M (15.2M) | 875K (1.10M) |
+| P2TR script path | 4,351 + 933 | 4.93M (97.6M) | 833K (1.22M) |
+| P2SH multisig | 433 + 2,715 | 1.56M (3.15M) | 1.75M (3.31M) |
+| P2SH-P2WSH | 608 + 2,483 | 1.04M (1.88M) | 883K (1.30M) |
+| Witness program Core doesn't define | 30,379 + 1,351 | 20K (98K) | 19K (98K) |
+| P2PK | 9 + 20 | 621K | 546K |
+| Other P2SH | 2 + 0 | 937K | — |
+| Bare, not standard | 1 + 0 | 28.6M | — |
+
+Per transaction, besides its inputs: `read`, its bytes, its parsing and
+its prevouts, 314K on average (p99 2.25M, at most 143M); `context`, 66K
+(p99 418K, at most 40.6M). All told, a transaction takes 1.60M on
+average, 775K at the median, 16.0M at p99, and 3.87B at most.
+
+- **Against 2a's sample:** the typical input matches. A P2WPKH input
+  takes 579K first and 475K next (576K and 436K in 2a), a P2TR key path
+  313K and 113K (260K and 99K).
+- **The means are skewed by large transactions:**
+  - A P2PKH input next in its transaction averages 2.27M, against 478K
+    in 2a, because legacy inputs sit in large transactions and each
+    hashes all of it.
+  - A P2WSH or P2TR script path first input averages 3.65M or 4.93M,
+    since it computes the shared data. A script path also hashes and
+    runs its leaf script: the largest took 130M.
+- **The largest transactions are legacy:**
+
+  | Transaction | Block | Size | Inputs | Instructions |
+  |---|---|---|---|---|
+  | `315c5aae…b1fd58` | 979,404 | 104,189 B (359,780 WU) | 499 P2PKH, 172 P2SH-P2WPKH | 3.87B, in two answers |
+  | `5574735f…e43645` | 979,370 | 73,288 B | 498 P2PKH | 2.75B |
+  | `36a91190…007f27` | 979,371 | 68,586 B | 466 P2PKH | 2.43B |
+  | `dce52034…bccdd5` | 979,360 | 59,786 B | 405 P2PKH | 1.90B |
+
+  They follow 2a's square law (1.27B at 50 kB, 4.75B at 100 kB of P2PKH
+  inputs). Each is over 2c's batch of 1.8B, and about one in 25 blocks
+  holds such a transaction.
+- **Per transaction:**
+  - **Against "Cost":** the interpreter takes 1.22M instructions on
+    average, read and context aside, against the 1.1M modeled. The
+    checks need 2.02 verifications, against 2.2 modeled.
+  - **Cycles:** at 2 cycles an instruction in the explorer and 1.55M in
+    the verifier, that is 2.44M + 3.13M, against the modeled 2.2M +
+    3.4M. The 5.6M is unchanged.
+  - **Inputs:** a transaction has 1.83 on average, and 1.91 checks.
+- **The verifier's rate,** in one replicated call (an update call of
+  `verify`) of 2,000 ECDSA checks of block 979,435, 279,040 bytes of
+  argument:
+  - **What it cost:** the verifier's balance fell by 3.67B cycles.
+  - **The fees:** 0.56B for the argument at 2,000 a byte, and 6.2M for
+    the ingress message and the execution.
+  - **The instructions:** about 3.1B, as 2,000 checks and their decoding
+    take. So 1 cycle per instruction, as for Wasm32; at 2 the call would
+    have cost about 6.8B.
+  - **Idle:** the verifier burns about 2.2M cycles per 20 seconds,
+    about 9B a day.
 
 ## Appendix B: access paths and page counts
 

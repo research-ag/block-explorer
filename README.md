@@ -11,7 +11,8 @@ Computer. Four canisters:
 | `frontend`       | [frontend/](frontend/)              | Asset canister.                                       |
 
 The mempool's signature verifier, a stateless Rust canister, is in
-[verifier/](verifier/README.md); it is not deployed yet.
+[verifier/](verifier/README.md). It is deployed on mainnet as
+`74vyd-jyaaa-aaaag-azlmq-cai`, on `block_explorer`'s subnet.
 
 Canister wiring is in [icp.yaml](icp.yaml). `block_bodies` and
 `header_fetcher` resolve `block_explorer`'s principal at startup from

@@ -38,6 +38,7 @@ import Headers "Headers";
 import BlockEngine "BlockEngine";
 import DeletionIndex "DeletionIndex";
 import Chain "Chain";
+import Checks "Checks";
 import Coinbases "Coinbases";
 import Esplora "Esplora";
 import Query "Query";
@@ -1035,6 +1036,7 @@ actor BlockExplorer {
       #get : () -> (req : QueryRequest);
       #rehash : () -> (start : Nat, n : Nat);
       #reorg_log : () -> (offset : Nat, limit : Nat);
+      #script_checks : () -> (req : Checks.Request);
       #status : () -> ();
       #total_indexed_txids : () -> ();
       #tx_count_of : () -> (height : Nat);
@@ -1420,6 +1422,23 @@ actor BlockExplorer {
       txs;
       script;
     };
+  };
+
+  // ---------------------------------------------------------------------
+  // The checks query (Checks.mo, step 2b): a transaction's signature
+  // checks as the script interpreter collects them, with its instruction
+  // counts, for the transactions whose prevouts the explorer serves (the
+  // undo log's window that the deletion index covers). By txid, or a page
+  // of a block's; `next` says where to go on when the budget ends an
+  // answer. The verifier canister's `verify` takes the checks as they are.
+  // Not named after a keyword (see `get`).
+  // ---------------------------------------------------------------------
+
+  public query func script_checks(req : Checks.Request) : async Checks.Response {
+    syncForRecords();
+    let counter = func() : Nat64 = Prim.performanceCounter(0);
+    let budget = Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, counter);
+    Checks.run(Query.Reads(chain, raw, live(), budget), counter, req);
   };
 
   // ---------------------------------------------------------------------

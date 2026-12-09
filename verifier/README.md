@@ -8,7 +8,9 @@ collects (bitcoin-primitives' `Interpreter` and `Check`) and returns
 whether each passes. It gets no transactions and no prevouts; the
 explorer computes every signature hash itself.
 
-Not deployed yet: step 2b deploys it on the explorer's subnet.
+Deployed in step 2b on the explorer's subnet as
+`74vyd-jyaaa-aaaag-azlmq-cai`, where the mempool's update (2c) calls it.
+Its method is a query: anyone can call it for free.
 
 ## Interface
 
@@ -25,7 +27,9 @@ Four kinds of check, the same as `Check.mo`:
   Core's `CPubKey::Verify`: Core's lax DER parser (ported), then S
   normalized to low S.
 - **`schnorr`:** BIP340, a 32-byte x-only key, the signature hash, a
-  64-byte signature.
+  64-byte signature. The signature hash must be 32 bytes, as Core's
+  `XOnlyPubKey::VerifySchnorr` takes it, though BIP340 verifies a message
+  of any size (`verify_schnorr`, tested on BIP340's vectors, does).
 - **`multisig`:** legacy `CHECKMULTISIG` as one unit, keys and
   signatures in the order Core tries them, each signature with its own
   hash. A signature is tried against the next key; on a match both
@@ -59,7 +63,10 @@ Wasm; the 10x26 field (native `i64.mul`) verifies about 3 times cheaper.
 cargo build --release --target wasm32-unknown-unknown
 ```
 
-The Wasm is about 1.9 MB.
+The Wasm is about 1.9 MB. In the project it is the canister `verifier`
+of `icp.yaml`, a path-based one ([canister.yaml](canister.yaml), the
+`@dfinity/rust` recipe with `verifier.did`), so that `icp build verifier`
+runs cargo in this directory and reads `.cargo/config.toml`.
 
 ## Tests
 

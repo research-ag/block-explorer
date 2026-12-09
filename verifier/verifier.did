@@ -11,7 +11,9 @@ type Check = variant {
   // DER signature without its hash-type byte: Bitcoin Core's
   // CPubKey::Verify (lax DER, S normalized).
   ecdsa : record { key : blob; sighash : blob; sig : blob };
-  // BIP340: a 32-byte x-only key, the BIP341 signature hash, 64 bytes.
+  // BIP340: a 32-byte x-only key, the BIP341 signature hash (32 bytes, as
+  // Core's XOnlyPubKey::VerifySchnorr takes it: any other size fails),
+  // 64 bytes.
   schnorr : record { key : blob; sighash : blob; sig : blob };
   // Legacy CHECKMULTISIG as one unit, keys and signatures in the order
   // Core tries them: a signature is tried against the next key; on a

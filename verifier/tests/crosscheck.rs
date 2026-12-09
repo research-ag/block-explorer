@@ -7,20 +7,29 @@
 //!     and variants that the package's `test/Check.test.mo` verifies in
 //!     Motoko, with the same verdicts (`scripts/sample-checks.py`).
 
+use verifier::Check;
 use verifier::dump::parse_all;
 
 #[test]
 fn agrees_with_motoko_on_core_vectors() {
     let checks = parse_all(include_str!("data/checks-core.txt"));
     assert_eq!(checks.len(), 225);
-    let mut failing = 0;
+    let (mut failing, mut other_sizes) = (0, vec![]);
     for (check, motoko) in &checks {
         assert_eq!(check.verify(), *motoko, "{check:?}");
         if !motoko {
             failing += 1;
         }
+        if let Check::Schnorr { sighash, .. } = check
+            && sighash.len() != 32
+        {
+            other_sizes.push(sighash.len());
+        }
     }
-    assert_eq!(failing, 68);
+    assert_eq!(failing, 72);
+    // BIP340's valid vectors of 0, 1, 17 and 100 bytes fail on both sides
+    // as checks: a signature hash is 32 bytes.
+    assert_eq!(other_sizes, [0, 1, 17, 100]);
 }
 
 #[test]
