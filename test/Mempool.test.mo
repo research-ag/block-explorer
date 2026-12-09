@@ -742,6 +742,59 @@ suite(
       },
     );
     test(
+      "a parent back after two undos reaches the mempool through the batch",
+      func() {
+        for (n in [21, 20].values()) {
+          let s = setup(1);
+          // A pays P and X; P, R, C and n after C in a chain.
+          let half = AMOUNT / 2;
+          let a = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], [(half, SCRIPT), (half - 1_000 : Nat, SCRIPT)]);
+          let p = pay([(a.txid, 0, half)], 1_000);
+          let r = pay([out0(p, half - 1_000 : Nat)], 1_000);
+          let c = pay([out0(r, half - 2_000 : Nat)], 1_000);
+          let chain = List.empty<B.Tx>();
+          var prev = out0(c, half - 3_000 : Nat);
+          for (i in Nat.range(0, n)) {
+            let t = pay([prev], 1_000);
+            chain.add(t);
+            prev := out0(t, prev.2 - 1_000);
+          };
+          let all = [a.full, p.full, r.full, c.full].concat(chain.toArray().map<B.Tx, Blob>(func t = t.full));
+          for (v in upload(s, all).values()) assert v.outcome == #admitted;
+          // A block mines A, the next P and R.
+          let m1 = s.w.mark();
+          ignore s.w.upload(s.w.blockOf([(a, [(half, SCRIPT), (half - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(79), true), 10, 10_000_000);
+          s.w.notHalted();
+          let m2 = s.w.mark();
+          ignore s.w.upload(s.w.blockOf([(p, [(half - 1_000 : Nat, SCRIPT)], 1_000), (r, [(half - 2_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(80), true), 10, 10_000_000);
+          s.w.notHalted();
+          // The second undone: P comes back, R doesn't.
+          s.w.back(m2);
+          let e1 = s.w.blockOf([], W.p2wpkh(81), false);
+          let e2 = s.w.blockOf([], W.p2wpkh(82), false);
+          ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+          ignore s.w.upload(e1, 10, 10_000_000);
+          ignore s.w.upload(e2, 10, 10_000_000);
+          s.w.notHalted();
+          expectOutcomes(upload(s, [p.full]), ["admitted"]);
+          // The first undone too: P waits for A.
+          s.w.back(m1);
+          let fs = Array.tabulate<B.Blk>(4, func i = s.w.blockOf([], W.p2wpkh(83 + i), false));
+          ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+          for (f in fs.values()) ignore s.w.upload(f, 10, 10_000_000);
+          s.w.notHalted();
+          assert has(s, p.txid) and has(s, c.txid) and not has(s, a.txid) and not has(s, r.txid);
+          // [R, A, X]: A reaches C and its n through R, in the batch. With
+          // X, A's family is n + 5.
+          let x = pay([(a.txid, 1, half - 1_000 : Nat)], 1_000);
+          let items = s.pool.filter(base(s.w), SHA, [r.full, a.full, x.full], true, func() = false);
+          let expected = if (n == 21) ["admitted", "admitted", "too many descendants of an ancestor"] else ["admitted", "admitted", "admitted"];
+          assert (switch (items[0].outcome, items[1].outcome, items[2].outcome) { case (#ok _, #ok _, #rejected t) n == 21 and t.contains(#text "too many descendants of an ancestor"); case (#ok _, #ok _, #ok _) n == 20; case _ false });
+          expectOutcomes(upload(s, [r.full, a.full, x.full]), expected);
+        };
+      },
+    );
+    test(
       "a parent back after an undo, over the descendant limit",
       func() {
         let s = setup(1);

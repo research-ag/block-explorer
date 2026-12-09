@@ -692,11 +692,14 @@ module {
             };
             credit(batch, txid, ok);
             for (p in ok.parents.values()) batch.kids.add(Blob.compare, p, union(listed(batch.kids, p), [txid]));
-            // A returning parent's descendants that passed before it are
-            // its own (the mempool's are counted by the mempool's links).
-            var mine = 0;
-            for (c in ok.below.values()) if (batch.passed.containsKey(Blob.compare, c)) mine += 1;
-            if (mine > 0) batch.gains.add(Blob.compare, txid, mine + (switch (batch.gains.get(Blob.compare, txid)) { case (?n) n; case null 0 }));
+            // A returning parent's descendants that the mempool's links
+            // don't reach from it (`descendantsOf` counts those): the
+            // batch's that passed before it, and the mempool's below them.
+            if (ok.below.size() > 0) {
+              let linkedOnly = linkedDescendants(self, null, txid, MAX_DESCENDANTS).size();
+              let mine = ok.below.size() - Nat.min(linkedOnly, ok.below.size()) : Nat;
+              if (mine > 0) batch.gains.add(Blob.compare, txid, mine + (switch (batch.gains.get(Blob.compare, txid)) { case (?n) n; case null 0 }));
+            };
             batch.bytes += raw.size();
           };
           case _ {};
