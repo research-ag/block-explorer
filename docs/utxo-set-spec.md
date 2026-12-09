@@ -3031,7 +3031,7 @@ non-empty signature, and one mined input is not standard.
   - the 100 kB transaction of 679 P2PKH inputs answers in two parts,
     3.99B and 0.88B;
   - 1,700 P2TR key-path inputs (97,750 vB) in one answer, 0.39B;
-  - a page of 1,000 transactions of one P2WPKH input, 0.69B.
+  - a page of 1,000 transactions of one P2WPKH input, 0.70B.
 - **The verifier** is in `icp.yaml` as a path-based canister
   ([verifier/canister.yaml](../verifier/canister.yaml)), so that its build
   runs in `verifier/` and reads its `.cargo/config.toml`. Its Wasm is
