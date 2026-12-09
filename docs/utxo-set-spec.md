@@ -3563,6 +3563,13 @@ outpoint, and one output.
   verifications holds a call to about 1.6B, well within a query's 5B. A
   check alone in a call costs about 0.35M more, the first check's
   setup.
+- **Whatever the input:** the query is public, so its cost must not
+  depend on what a caller sends. An ECDSA signature over 519 bytes fails
+  before it is parsed (no script can pass one: a push holds 520 bytes,
+  the hash type included), and a multisig unit parses each signature
+  once. A unit of 1,000 keys against a 511-byte signature that parses
+  but matches nothing takes 1.49B; against a 1 MB signature, 72K and
+  5.8M to decode it.
 - **Not measured:** the rest of the update's work (2c); the cycles per
   instruction of the verifier, a Wasm32 canister (2b); the mainnet
   inputs per transaction in the mempool (2c). The staged blocks average

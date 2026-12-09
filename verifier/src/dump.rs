@@ -59,7 +59,8 @@ pub fn parse(line: &str) -> (Check, bool) {
     (check, motoko)
 }
 
-/// The lines, with pieces ending in a backslash joined to the next.
+/// The lines, with pieces ending in a backslash joined to the next. Panics
+/// if the text ends in such a piece: the dump was cut off.
 fn joined(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -72,6 +73,23 @@ fn joined(text: &str) -> Vec<String> {
             }
         }
     }
+    assert!(cur.is_empty(), "the dump ends in a continued line: {cur}");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continued_lines() {
+        assert_eq!(joined("a\\\nb\nc"), vec!["ab", "c"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "continued line")]
+    fn cut_off_dump() {
+        joined("a\\\nb\\\n");
+    }
 }
 

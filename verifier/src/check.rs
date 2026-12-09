@@ -47,19 +47,41 @@ impl Check {
     }
 }
 
+/// The longest ECDSA signature that verifies: no script can pass a longer
+/// one, since a push or a witness item holds at most 520 bytes (Core's
+/// `MAX_SCRIPT_ELEMENT_SIZE`), the hash-type byte included. The bound
+/// keeps the work per verification constant whatever the input
+/// (bitcoin-primitives' `Secp256k1.MAX_SIG_SIZE`).
+pub const MAX_SIG_SIZE: usize = 519;
+
 /// Core's `CPubKey::Verify(hash, sig)`: the key parsed as
 /// `secp256k1_ec_pubkey_parse` takes it (33 bytes 02/03, 65 bytes
 /// 04/06/07), the signature parsed laxly (`ecdsa_signature_parse_der_lax`)
 /// and normalized to low S.
 pub fn verify_ecdsa(key: &[u8], sighash: &[u8], sig: &[u8]) -> bool {
-    let Ok(digest) = <[u8; 32]>::try_from(sighash) else { return false };
-    let Ok(pk) = PublicKey::from_slice(key) else { return false };
-    let Some(compact) = parse_der_lax(sig) else { return false };
+    verify_parsed(key, &parse_ecdsa(sighash, sig))
+}
+
+/// A signature hash and an ECDSA signature, parsed; None if either can't
+/// verify.
+type Parsed = Option<([u8; 32], ecdsa::Signature)>;
+
+fn parse_ecdsa(sighash: &[u8], sig: &[u8]) -> Parsed {
+    if sig.len() > MAX_SIG_SIZE {
+        return None;
+    }
+    let digest = <[u8; 32]>::try_from(sighash).ok()?;
     // r or s at least N: Core substitutes the all-zero signature, which
     // fails; here the parse fails.
-    let Ok(mut s) = ecdsa::Signature::from_compact(&compact) else { return false };
+    let mut s = ecdsa::Signature::from_compact(&parse_der_lax(sig)?).ok()?;
     s.normalize_s();
-    ecdsa::verify(&s, Message::from_digest(digest), &pk).is_ok()
+    Some((digest, s))
+}
+
+fn verify_parsed(key: &[u8], parsed: &Parsed) -> bool {
+    let Some((digest, s)) = parsed else { return false };
+    let Ok(pk) = PublicKey::from_slice(key) else { return false };
+    ecdsa::verify(s, Message::from_digest(*digest), &pk).is_ok()
 }
 
 /// BIP340, as Core's `XOnlyPubKey::VerifySchnorr`.
@@ -71,16 +93,19 @@ pub fn verify_schnorr(key: &[u8], sighash: &[u8], sig: &[u8]) -> bool {
 
 /// Core's CHECKMULTISIG loop: signature i against key k; on a match both
 /// advance, otherwise only the key; it fails when more signatures remain
-/// than keys.
+/// than keys. Each signature is parsed once, however many keys it meets.
 pub fn match_in_order(keys: &[ByteBuf], sigs: &[Signed]) -> bool {
     let (n, m) = (keys.len(), sigs.len());
     let (mut ikey, mut isig) = (0, 0);
+    let mut parsed: Option<Parsed> = None; // signature isig, once parsed
     while isig < m {
         if m - isig > n - ikey {
             return false;
         }
-        if verify_ecdsa(&keys[ikey], &sigs[isig].sighash, &sigs[isig].sig) {
+        let p = parsed.get_or_insert_with(|| parse_ecdsa(&sigs[isig].sighash, &sigs[isig].sig));
+        if verify_parsed(&keys[ikey], p) {
             isig += 1;
+            parsed = None;
         }
         ikey += 1;
     }
@@ -317,5 +342,25 @@ mod tests {
         // A tweak of at least N fails.
         let g = unhex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
         assert!(!check_tap_tweak(&g, &[0xff; 32], &g, false));
+    }
+
+    #[test]
+    fn long_signatures_fail() {
+        // Core's lax parser ignores what follows S, so padding keeps a
+        // signature valid, up to the 519 bytes a push can hold.
+        let corpus = include_str!("../tests/data/checks-core.txt");
+        let line = corpus.lines().find(|l| l.starts_with("ecdsa ") && l.ends_with(" 1")).unwrap();
+        let f: Vec<&str> = line.split(' ').collect();
+        let (key, sighash, sig) = (ByteBuf::from(unhex(f[1])), unhex(f[2]), unhex(f[3]));
+        let mut padded = sig.clone();
+        padded.resize(MAX_SIG_SIZE, 0);
+        assert!(verify_ecdsa(&key, &sighash, &padded));
+        padded.push(0);
+        assert!(!verify_ecdsa(&key, &sighash, &padded));
+        // In a multisig unit too, before and after the matching key.
+        let other = ByteBuf::from(unhex("02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"));
+        let s = |sig: &[u8]| Signed { sighash: ByteBuf::from(sighash.clone()), sig: ByteBuf::from(sig.to_vec()) };
+        assert!(match_in_order(&[other.clone(), key.clone()], &[s(&padded[..MAX_SIG_SIZE])]));
+        assert!(!match_in_order(&[other, key], &[s(&padded)]));
     }
 }
