@@ -26,10 +26,13 @@
 //
 // A block is asked for by height once, then by the hash of that answer:
 // its pages, its mandatory run and its non-standard inputs' runs are all
-// of one block. One that left the best chain meanwhile, or left the
-// window, is skipped whole, and a run with skipped blocks is incomplete.
-// Exit code: 0 every block checked and passing; 1 a transaction fails;
-// 3 none fails but blocks were skipped (rerun them); 2 an error.
+// of one block. One that an answer shows has left the best chain or the
+// window is skipped whole, and a run with skipped blocks is incomplete;
+// one that leaves after its last query goes unnoticed. The range starts
+// no lower than the window (summary.json's `from` is the first height
+// checked). Exit code: 0 every block of the range checked and passing;
+// 1 a transaction fails; 3 none fails but blocks were skipped (rerun
+// them); 2 an error.
 //
 //   cd scripts/script-check && npm ci
 //   node check.mjs --verifier <id> [--blocks 100] [--out results]
