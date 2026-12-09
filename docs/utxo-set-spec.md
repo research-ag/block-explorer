@@ -3235,6 +3235,11 @@ word.
   - **The sample skips inputs whose worst case is over 3 checks** (bare
     or P2SH multisig of more than 3 keys). A batch of only such inputs
     passes `inspect` unverified, and the update verifies it in full.
+  - **A call from another canister** skips `inspect` and its sample.
+    The update checks the count and bytes first. After that, its work
+    is bounded by the batch's 1.8B and the verifier's 2,500 checks a
+    call, but nothing limits the work across callers. Sampling in the
+    update would cost more than the verifier call it spares.
 
 **2d. Conflicts kept.** "Conflicts are kept" in full.
 - **Spent-by sets and conflict groups:**
