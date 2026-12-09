@@ -3157,11 +3157,18 @@ word.
 - **The filter's work** is bounded per batch: the mempool's ancestors
   and descendant counts are looked up once per transaction they're
   asked for (many children of one transaction don't each walk its
-  family), and a transaction's children are read from the spent-by
-  map's range for its txid, not by its outputs. The update stops its
-  filter at 900M instructions (the rest rejected, "send a smaller
-  batch") and counts them in the batch's 1.8B; the callback stops its
-  admission at 1.8B.
+  family). A transaction's children are read from the spent-by map's
+  range for its txid, not by its outputs, and the walk stops once it
+  has more descendants than the limit. Not looked up once: a parent
+  back after an undo walks each of its ancestors' descendants, to count
+  those they share once.
+- **The stops are checkpoints, not caps.** The update's filter checks
+  its 900M before each transaction and each input. Past it, the rest
+  are rejected ("send a smaller batch"), and its instructions count in
+  the batch's 1.8B. The callback checks its 1.8B before each
+  transaction. Either way, the transaction in progress (its policy and
+  limits checks, or in the callback its checks again) finishes past
+  the stop.
 - **`inspect`:** the argument up to 1.9 MB; the filter as above, without
   the header reads, stopped (a rejection) once the instructions left
   couldn't take the sample; every transaction passing, at least one new,
@@ -3177,7 +3184,10 @@ word.
   undo log's), only what the mempool decides is checked again: known,
   in a block the txid upload indexed meanwhile, first seen, the parents
   still there, the cap, the ancestor limits.
-  Otherwise each transaction gets the whole filter again. Then, in batch
+  Otherwise each transaction gets the whole filter again. One the
+  filter found in the mempool and a block mined or dropped since is
+  rejected (`txn-already-known: in a block`, or
+  `bad-txns-inputs-missingorspent`). Then, in batch
   order, a transaction with a failed check is rejected
   (`mandatory-script-verify-flag-failed (a signature check failed)`),
   and so is a child of a rejected parent.
@@ -3213,12 +3223,24 @@ word.
     outpoints they spend stay reserved for them, so an upload can't take
     one meanwhile (it is a conflict), and their bytes count against
     the cap; applied whole, the block releases them.
+  - **The limits during a block in progress** count what its spends
+    removed and dropped as still in the mempool, since an undo puts them
+    back: a family can't outgrow the limits meanwhile. Applied whole,
+    the block releases them.
   - **After an undo of a whole block,** a transaction it applied comes
     back only through the uploader, once the node takes it back. A
     mempool child of it waits for it, its input in neither the set nor
     the mempool until then, and is its child again when it comes, if
     the family that makes stays within the ancestor and descendant
-    limits (otherwise it's rejected).
+    limits (otherwise it's rejected). The limits count its descendants
+    in the mempool and in the batch, each once.
+  - **Until 2f, such a child can wait for good:** if the new branch
+    spends its parent's input otherwise, the parent can't come back,
+    and the child stays pending, its outputs available to uploads. The
+    uploader sends only what the node has, and the node dropped it, so
+    only a direct upload can extend it. 2f's re-entry from the raw
+    buffer brings the parent back, and the new branch's spend then drops
+    it with its descendants.
 - **The routes** (Esplora's `handleWith`, with the mempool as a `Pool`):
   `/tx/:txid`, `/status`, `/hex`, `/raw` for mempool transactions,
   unconfirmed; the outspends of a mempool transaction's outputs, and a
@@ -4004,13 +4026,14 @@ checks take about 104M.
 - **The heap,** what a batch of 300 allocates: the filter 8.0 MiB, the
   checks collected 30.5 MiB, admission 3.4 MiB more.
 - **After the family lookups were kept per batch** (CodeRabbit's
-  review): the batch of 300 takes 159.6M to filter and 586.4M to admit,
+  review): the batch of 300 takes 159.9M to filter and 586.9M to admit,
   6% and 3% more, for the range read of each transaction's children.
   200 children of one mempool transaction with 2,000 outputs, each
   spending one of them (24 pass the descendant limit): the filter
-  44.9M, 0.22M a child, as for any transaction; the parent's family is
-  looked up once, its 2,000 outputs not at all. Before, each child
-  looked up the spender of each of the parent's outputs again.
+  45.6M, 0.23M a child, as for any transaction, and admission 150.2M;
+  the parent's family is looked up once, its 2,000 outputs not at all.
+  Before, each child looked up the spender of each of the parent's
+  outputs again.
 
 ## Appendix B: access paths and page counts
 

@@ -417,6 +417,82 @@ suite(
       },
     );
     test(
+      "a block in progress keeps room in a family for the parent it mined",
+      func() {
+        for (finish in [false, true].values()) {
+          let s = setup(2);
+          let chain = List.empty<B.Tx>();
+          var prev = inOf(s.coins[0]);
+          for (i in Nat.range(0, 25)) {
+            let t = pay([prev], 1_000);
+            chain.add(t);
+            prev := out0(t, prev.2 - 1_000);
+          };
+          let a = chain.at(0);
+          for (v in upload(s, chain.toArray().map<B.Tx, Blob>(func t = t.full)).values()) assert v.outcome == #admitted;
+          let parent = (s.w.tip, s.w.height);
+          // A block mines A, and one more transaction to pause in.
+          let fan = pay([inOf(s.coins[1])], 1_000);
+          let blk = s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000), (fan, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(if finish 71 else 70), true);
+          B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), blk);
+          ignore B.get(B.pushBoth(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
+          ignore B.get(s.w.raw.continueRaw(s.w.chain, SHA, s.w.eng(), B.steps(5)));
+          switch (BlockEngine.status(s.w.eng()).in_progress) {
+            case (?p) assert p.applied == 2;
+            case null Runtime.trap("nothing in progress");
+          };
+          assert not has(s, a.txid);
+          // Y, a child of the last descendant, would have 25 ancestors with
+          // A, which an undo puts back.
+          let y = pay([prev], 1_000);
+          expectOutcomes(upload(s, [y.full]), ["too many unconfirmed ancestors"]);
+          if (finish) {
+            // Applied whole: A is confirmed, and Y has 24.
+            ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+            assert BlockEngine.status(s.w.eng()).in_progress == null;
+            expectOutcomes(upload(s, [y.full]), ["admitted"]);
+          } else {
+            // Undone: A is back, with its 24 descendants.
+            var h = parent.0;
+            for (i in Nat.range(0, 2)) {
+              let hd = B.mkBlock(SHA, h, parent.1 + 1 + i, [(1 + i, W.p2wpkh(910 + i))], [], false);
+              B.addHeader(SHA, s.w.chain, hd);
+              s.w.raw.syncSet(s.w.chain, ?s.w.eng());
+              h := hd.hash;
+            };
+            ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+            assert BlockEngine.status(s.w.eng()).in_progress == null;
+            assert has(s, a.txid) and s.pool.status().count == 25;
+            switch (s.pool.family(a.txid)) {
+              case (?f) assert f.descendants == 24;
+              case null assert false;
+            };
+          };
+        };
+      },
+    );
+    test(
+      "a known transaction gone while the batch waited is rejected",
+      func() {
+        let s = setup(3);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let c = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(upload(s, [a.full, c.full]), ["admitted", "admitted"]);
+        let b = pay([inOf(s.coins[2])], 1_000);
+        let before = base(s.w);
+        let items = s.pool.filter(before, SHA, [a.full, c.full, b.full], true, func() = false);
+        let col = Mempool.collect(items);
+        let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
+        // While the verifier answers, a block mines A, and C2, which spends
+        // C's input.
+        let c2 = pay([inOf(s.coins[1])], 5_000);
+        ignore s.w.upload(s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000), (c2, [(AMOUNT - 5_000 : Nat, SCRIPT)], 5_000)], W.p2wpkh(72), true), 10, 10_000_000);
+        s.w.notHalted();
+        assert not has(s, a.txid) and not has(s, c.txid);
+        expectOutcomes(s.pool.admit(before, base(s.w), SHA, items, col, verdicts, 0, func() = false), ["txn-already-known: in a block", "bad-txns-inputs-missingorspent", "admitted"]);
+      },
+    );
+    test(
       "a parent back after an undo has its child again",
       func() {
         let s = setup(2);
@@ -482,6 +558,9 @@ suite(
         let y = pay([prev], 1_000);
         let items = s.pool.filter(base(s.w), SHA, [a.full, y.full], true, func() = false);
         assert (switch (items[0].outcome, items[1].outcome) { case (#ok _, #rejected r) r.contains(#text "too many unconfirmed ancestors"); case _ false });
+        // And with Y first: A would have Y as its 25th descendant.
+        let items2 = s.pool.filter(base(s.w), SHA, [y.full, a.full], true, func() = false);
+        assert (switch (items2[0].outcome, items2[1].outcome) { case (#ok _, #rejected r) r.contains(#text "too many descendants"); case _ false });
         // A back: 24 descendants, the last with 24 ancestors.
         expectOutcomes(upload(s, [a.full]), ["admitted"]);
         switch (s.pool.family(a.txid)) {
@@ -582,6 +661,40 @@ suite(
           case (?f) assert f.descendants == 15;
           case null assert false;
         };
+      },
+    );
+    test(
+      "a parent back after an undo has the batch's earlier descendants",
+      func() {
+        let s = setup(1);
+        // R pays two outputs; 23 in a chain after its first.
+        let half = AMOUNT / 2;
+        let r = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], [(half, SCRIPT), (half - 1_000 : Nat, SCRIPT)]);
+        let chain = List.empty<B.Tx>();
+        var prev = (r.txid, 0, half);
+        for (i in Nat.range(0, 23)) {
+          let t = pay([prev], 1_000);
+          chain.add(t);
+          prev := out0(t, prev.2 - 1_000);
+        };
+        for (v in upload(s, [r.full].concat(chain.toArray().map<B.Tx, Blob>(func t = t.full))).values()) assert v.outcome == #admitted;
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(r, [(half, SCRIPT), (half - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(73), true), 10, 10_000_000);
+        s.w.notHalted();
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(74), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(75), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        // Y extends the chain, R comes back, X spends R's other output:
+        // R's 23, Y and X are 25 descendants, one too many.
+        let y = pay([prev], 1_000);
+        let x = pay([(r.txid, 1, half - 1_000 : Nat)], 1_000);
+        let items = s.pool.filter(base(s.w), SHA, [y.full, r.full, x.full], true, func() = false);
+        assert (switch (items[0].outcome, items[1].outcome, items[2].outcome) { case (#ok _, #ok _, #rejected t) t.contains(#text "too many descendants of an ancestor"); case _ false });
+        expectOutcomes(upload(s, [y.full, r.full, x.full]), ["admitted", "admitted", "too many descendants of an ancestor"]);
       },
     );
     test(
