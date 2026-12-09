@@ -27,11 +27,18 @@
  * `have_hashes` query per iteration before submitting; if the header
  * isn't known yet, sleep and retry.
  *
+ * Bitcoin Core's RPC is plain HTTP with the password in every request, so
+ * the node must be local: a BTC_RPC_HOST other than a loopback address
+ * (localhost, 127.x.x.x, ::1) is refused at startup (exit 2) unless
+ * BTC_RPC_REMOTE=1 says that the path to it is encrypted (an SSH tunnel, a
+ * TLS proxy) or otherwise trusted (btc-rpc.ts).
+ *
  * Environment variables (all optional with shown defaults):
- *   BTC_RPC_HOST=127.0.0.1
+ *   BTC_RPC_HOST=127.0.0.1                # loopback, or BTC_RPC_REMOTE=1
  *   BTC_RPC_PORT=8332
  *   BTC_RPC_USER=bitcoin
  *   BTC_RPC_PASSWORD=changeme
+ *   BTC_RPC_REMOTE=                       # 1: allow a host that isn't loopback
  *   IC_URL=https://icp0.io
  *   CANISTER_ID=                          # required
  *   IDENTITY_JSON=                        # path; if unset, anonymous identity
@@ -42,13 +49,11 @@ import { createHash } from "node:crypto";
 import { HttpAgent, Actor, AnonymousIdentity } from "@icp-sdk/core/agent";
 import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 import { idlFactory } from "../block_explorer.did.js";
+import { btcRpcFromEnv } from "./btc-rpc.js";
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
-const BTC_RPC_HOST = process.env.BTC_RPC_HOST ?? "127.0.0.1";
-const BTC_RPC_PORT = Number(process.env.BTC_RPC_PORT ?? 8332);
-const BTC_RPC_USER = process.env.BTC_RPC_USER ?? "bitcoin";
-const BTC_RPC_PASSWORD = process.env.BTC_RPC_PASSWORD ?? "changeme";
+const btc = btcRpcFromEnv();
 const IC_URL = process.env.IC_URL ?? "https://icp0.io";
 const CANISTER_ID = required("CANISTER_ID");
 const IDENTITY_JSON = process.env.IDENTITY_JSON ?? "";
@@ -75,32 +80,17 @@ function logErr(msg, ...args) {
 // ---------------------------------------------------------------------------
 // Bitcoin Core JSON-RPC
 // ---------------------------------------------------------------------------
-const BTC_RPC_URL = `http://${BTC_RPC_HOST}:${BTC_RPC_PORT}/`;
-const BTC_RPC_AUTH = "Basic " + Buffer.from(`${BTC_RPC_USER}:${BTC_RPC_PASSWORD}`).toString("base64");
-async function btcRpc(method, params = []) {
-    const res = await fetch(BTC_RPC_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json", "authorization": BTC_RPC_AUTH },
-        body: JSON.stringify({ jsonrpc: "1.0", id: method, method, params }),
-    });
-    if (!res.ok)
-        throw new Error(`bitcoind RPC HTTP ${res.status}: ${await res.text()}`);
-    const body = await res.json();
-    if (body.error)
-        throw new Error(`bitcoind RPC error: ${JSON.stringify(body.error)}`);
-    return body.result;
-}
 async function getBlockCount() {
-    return await btcRpc("getblockcount");
+    return await btc.call("getblockcount");
 }
 async function getBlockHash(height) {
-    return await btcRpc("getblockhash", [height]);
+    return await btc.call("getblockhash", [height]);
 }
 async function getBlockVerbose(hash) {
-    return await btcRpc("getblock", [hash, 1]);
+    return await btc.call("getblock", [hash, 1]);
 }
 async function getRawTransactionHex(txid, blockhash) {
-    return await btcRpc("getrawtransaction", [txid, 0, blockhash]);
+    return await btc.call("getrawtransaction", [txid, 0, blockhash]);
 }
 // ---------------------------------------------------------------------------
 // Bitcoin transaction parsing — strip segwit witness to get the serialization
@@ -309,7 +299,7 @@ function installSignalHandlers() {
 }
 async function main() {
     log(`body-uploader starting (stateless, one block per call)`);
-    log(`  bitcoind = ${BTC_RPC_HOST}:${BTC_RPC_PORT}`);
+    log(`  bitcoind = ${btc.host}:${btc.port}`);
     log(`  canister = ${CANISTER_ID} via ${IC_URL}`);
     installSignalHandlers();
     const actor = await makeActor();

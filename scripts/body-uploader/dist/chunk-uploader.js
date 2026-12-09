@@ -32,11 +32,18 @@
  *   5. The first chunk (offset 0) carries the witness-stripped coinbase
  *      (#coinbase_tx), later chunks their offset (#offset).
  *
+ * Bitcoin Core's RPC is plain HTTP with the password in every request, so
+ * the node must be local: a BTC_RPC_HOST other than a loopback address
+ * (localhost, 127.x.x.x, ::1) is refused at startup (exit 2) unless
+ * BTC_RPC_REMOTE=1 says that the path to it is encrypted (an SSH tunnel, a
+ * TLS proxy) or otherwise trusted (btc-rpc.ts).
+ *
  * Environment variables (all optional with shown defaults):
- *   BTC_RPC_HOST=127.0.0.1
+ *   BTC_RPC_HOST=127.0.0.1                # loopback, or BTC_RPC_REMOTE=1
  *   BTC_RPC_PORT=8332
  *   BTC_RPC_USER=bitcoin
  *   BTC_RPC_PASSWORD=changeme
+ *   BTC_RPC_REMOTE=                       # 1: allow a host that isn't loopback
  *   IC_URL=https://icp0.io
  *   CANISTER_ID=                          # required
  *   IDENTITY_JSON=                        # path; if unset, anonymous identity
@@ -51,15 +58,13 @@ import * as fs from "node:fs";
 import { HttpAgent, Actor, AnonymousIdentity } from "@icp-sdk/core/agent";
 import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 import { idlFactory } from "../block_explorer.did.js";
+import { btcRpcFromEnv } from "./btc-rpc.js";
 import { buildLevels, closes, proofFor, rootOf, sha256d } from "./chunk-proof.js";
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 const MAX_CHUNK_SIZE = 10000;
-const BTC_RPC_HOST = process.env.BTC_RPC_HOST ?? "127.0.0.1";
-const BTC_RPC_PORT = Number(process.env.BTC_RPC_PORT ?? 8332);
-const BTC_RPC_USER = process.env.BTC_RPC_USER ?? "bitcoin";
-const BTC_RPC_PASSWORD = process.env.BTC_RPC_PASSWORD ?? "changeme";
+const btc = btcRpcFromEnv();
 const IC_URL = process.env.IC_URL ?? "https://icp0.io";
 const CANISTER_ID = required("CANISTER_ID");
 const IDENTITY_JSON = process.env.IDENTITY_JSON ?? "";
@@ -90,25 +95,10 @@ function logErr(msg, ...args) {
 // ---------------------------------------------------------------------------
 // Bitcoin Core JSON-RPC
 // ---------------------------------------------------------------------------
-const BTC_RPC_URL = `http://${BTC_RPC_HOST}:${BTC_RPC_PORT}/`;
-const BTC_RPC_AUTH = "Basic " + Buffer.from(`${BTC_RPC_USER}:${BTC_RPC_PASSWORD}`).toString("base64");
-async function btcRpc(method, params = []) {
-    const res = await fetch(BTC_RPC_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json", "authorization": BTC_RPC_AUTH },
-        body: JSON.stringify({ jsonrpc: "1.0", id: method, method, params }),
-    });
-    if (!res.ok)
-        throw new Error(`bitcoind RPC HTTP ${res.status}: ${await res.text()}`);
-    const body = await res.json();
-    if (body.error)
-        throw new Error(`bitcoind RPC error: ${JSON.stringify(body.error)}`);
-    return body.result;
-}
-const getBlockCount = () => btcRpc("getblockcount");
-const getBlockHash = (height) => btcRpc("getblockhash", [height]);
-const getBlockVerbose = (hash) => btcRpc("getblock", [hash, 1]);
-const getRawTransactionHex = (txid, blockhash) => btcRpc("getrawtransaction", [txid, 0, blockhash]);
+const getBlockCount = () => btc.call("getblockcount");
+const getBlockHash = (height) => btc.call("getblockhash", [height]);
+const getBlockVerbose = (hash) => btc.call("getblock", [hash, 1]);
+const getRawTransactionHex = (txid, blockhash) => btc.call("getrawtransaction", [txid, 0, blockhash]);
 // ---------------------------------------------------------------------------
 // Transaction parsing: strip the segwit witness to get the serialization the
 // txid (and so the Merkle tree) commits to.
@@ -345,7 +335,7 @@ function sleep(ms) {
 }
 async function main() {
     log(`chunk-uploader starting (stateless, up to ${CHUNK_SIZE} txids per chunk${DRY_RUN ? ", DRY RUN" : ""})`);
-    log(`  bitcoind = ${BTC_RPC_HOST}:${BTC_RPC_PORT}`);
+    log(`  bitcoind = ${btc.host}:${btc.port}`);
     log(`  canister = ${CANISTER_ID} via ${IC_URL}`);
     installSignalHandlers();
     const actor = await makeActor();
