@@ -1287,10 +1287,16 @@ actor BlockExplorer {
   //   script    a script's unspent count and sum and a page of its UTXOs
   //             (Query.utxos), `max` of them (default and most 1,000).
   //
-  // The reply always holds the tip's height, hash and time. The parts are
-  // read in this order: the fixed ones, then the script's UTXOs, the
-  // transactions, and the block's page last, which ends early where the
-  // budget (Query.Budget: reply bytes and instructions) runs out.
+  // The reply always holds the tip's height, hash and time, and the time
+  // of the state it was read from (`state_time`: the replica's block time,
+  // in ns since the epoch; inside a query `Time.now()` is the time of the
+  // state the replica answers from). Replicas at one state agree on it, and
+  // it grows with every round, so a client can tell a reply from a replica
+  // that is behind: its state time is older than one it already has.
+  //
+  // The parts are read in this order: the fixed ones, then the script's
+  // UTXOs, the transactions, and the block's page last, which ends early
+  // where the budget (Query.Budget: reply bytes and instructions) runs out.
   // ---------------------------------------------------------------------
 
   public type QueryRequest = {
@@ -1308,6 +1314,7 @@ actor BlockExplorer {
     total_blocks : Nat;
     forks : [Chain.Fork];
     txids : TxidStatus;
+    txid_tip : Chain.TxidTip; // as `txid_tip`, from the same state
   };
 
   public type SyncInfo = {
@@ -1327,6 +1334,7 @@ actor BlockExplorer {
   };
 
   public type QueryResponse = {
+    state_time : Nat64;
     tip : { height : Nat; hash : Blob; time : Nat32 };
     chain : ?ChainInfo;
     sync : ?SyncInfo;
@@ -1350,6 +1358,7 @@ actor BlockExplorer {
         total_blocks = chain.size();
         forks = chain.forks();
         txids = txidStatus();
+        txid_tip = chain.txidTip();
       };
     };
     let syncInfo = do ? {
@@ -1401,6 +1410,7 @@ actor BlockExplorer {
       };
     };
     {
+      state_time = Prim.time();
       tip = { height = tipBlock.height; hash = tipBlock.hash; time = HeaderValue.timeOf(tipBlock.value) };
       chain = chainInfo;
       sync = syncInfo;

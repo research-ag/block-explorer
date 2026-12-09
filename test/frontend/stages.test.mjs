@@ -1,15 +1,28 @@
 // The "Near the tip" bars' stages (frontend/stages.js): what share of a
 // block's txids, wtxids and raw transactions the canister has, from what
-// the uploads report.
+// the uploads report; the poll's pace; the order of the typed query's
+// replies.
 //
 //   node test/frontend/stages.test.mjs
 
 import assert from "node:assert/strict";
-import { AHEAD, BUSY_GRACE_MS, MAX_BLOCK_TXS, POLL_BUSY_MS, POLL_IDLE_MS, blockStages, pollDelay } from "../../frontend/stages.js";
+import {
+  AHEAD,
+  BUSY_GRACE_MS,
+  MAX_BLOCK_TXS,
+  NO_ORDER,
+  POLL_BUSY_MS,
+  POLL_IDLE_MS,
+  STALE_RETRIES,
+  askFresh,
+  blockStages,
+  isOlder,
+  pollDelay,
+} from "../../frontend/stages.js";
 
 let passed = 0;
-function test(name, f) {
-  f();
+async function test(name, f) {
+  await f();
   passed += 1;
   console.log("ok  " + name);
 }
@@ -31,16 +44,16 @@ function ctx(over = {}) {
 const block = (height, txCount = 4000n) => ({ height, txCount });
 const fs = (st) => [st.txids.f, st.wtxids.f, st.raw.f];
 
-test("a stored block is complete", () => {
+await test("a stored block is complete", () => {
   assert.deepEqual(fs(blockStages(block(100n), ctx())), [1, 1, 1]);
   assert.deepEqual(fs(blockStages(block(90n), ctx())), [1, 1, 1]);
 });
 
-test("a header alone: empty", () => {
+await test("a header alone: empty", () => {
   assert.deepEqual(fs(blockStages(block(104n, null), ctx())), [0, 0, 0]);
 });
 
-test("txids partly in: a lower bound from the weight limit", () => {
+await test("txids partly in: a lower bound from the weight limit", () => {
   const st = blockStages(block(103n, null), ctx({ txidTip: { height: 103n, offset: 10_000n } }));
   assert.equal(st.txids.low, true);
   assert.equal(st.txids.offset, 10_000n);
@@ -48,7 +61,7 @@ test("txids partly in: a lower bound from the weight limit", () => {
   assert.deepEqual([st.wtxids.f, st.raw.f], [0, 0]);
 });
 
-test("txids partly in: a tighter bound from the tree's depth", () => {
+await test("txids partly in: a tighter bound from the tree's depth", () => {
   const st = blockStages(block(103n, null), ctx({ txidTip: { height: 103n, offset: 8_000n, depth: 13 } }));
   assert.equal(st.txids.f, 8_000 / 8_192);
   // The weight limit stays the bound when 2^d is above it.
@@ -56,14 +69,14 @@ test("txids partly in: a tighter bound from the tree's depth", () => {
   assert.equal(deep.txids.f, 10_000 / Number(MAX_BLOCK_TXS));
 });
 
-test("a bound that reaches 1 is still a bound: no wtxids yet", () => {
+await test("a bound that reaches 1 is still a bound: no wtxids yet", () => {
   const st = blockStages(block(103n, null), ctx({ txidTip: { height: 103n, offset: 17_000n }, wtxids: { kind: "waiting", reason: "ahead" } }));
   assert.equal(st.txids.f, 1);
   assert.equal(st.txids.low, true);
   assert.equal(st.wtxids.f, 0);
 });
 
-test("wtxids under way: exact, from the transaction count", () => {
+await test("wtxids under way: exact, from the transaction count", () => {
   const c = ctx({ wtxids: { kind: "wtxids", hashHex: "h102", offset: 1000n } });
   assert.deepEqual(fs(blockStages(block(101n), c)), [1, 1, 0]);
   const st = blockStages(block(102n), c);
@@ -72,26 +85,26 @@ test("wtxids under way: exact, from the transaction count", () => {
   assert.deepEqual(fs(blockStages(block(103n, null), c)), [0, 0, 0]);
 });
 
-test("wtxids at a block below those shown: none of them done", () => {
+await test("wtxids at a block below those shown: none of them done", () => {
   const c = ctx({ wtxids: { kind: "wtxids", hashHex: "h90", offset: 0n } });
   assert.equal(blockStages(block(101n), c).wtxids.f, 0);
 });
 
-test("the wtxid upload waiting for txids: the blocks with txids are done", () => {
+await test("the wtxid upload waiting for txids: the blocks with txids are done", () => {
   const c = ctx();
   assert.equal(blockStages(block(101n), c).wtxids.f, 1);
   assert.equal(blockStages(block(102n), c).wtxids.f, 1);
   assert.equal(blockStages(block(103n, null), c).wtxids.f, 0);
 });
 
-test("the wtxid upload AHEAD blocks ahead: done up to there, not while undoing", () => {
+await test("the wtxid upload AHEAD blocks ahead: done up to there, not while undoing", () => {
   const c = ctx({ txidHeight: 110n, wtxids: { kind: "waiting", reason: "ahead" } });
   assert.equal(blockStages(block(100n + AHEAD), c).wtxids.f, 1);
   assert.equal(blockStages(block(101n + AHEAD), c).wtxids.f, 0);
   assert.equal(blockStages(block(101n), { ...c, undoing: true }).wtxids.f, 0);
 });
 
-test("the raw upload under way: exact", () => {
+await test("the raw upload under way: exact", () => {
   const c = ctx({ raw: { height: 101n, pos: 1000n, txCount: 4000n }, wtxids: { kind: "wtxids", hashHex: "h102", offset: 0n } });
   const st = blockStages(block(101n), c);
   assert.deepEqual(fs(st), [1, 1, 0.25]);
@@ -99,18 +112,56 @@ test("the raw upload under way: exact", () => {
   assert.equal(blockStages(block(102n), c).raw.f, 0);
 });
 
-test("the wtxid upload loading or halted: nothing past the stored blocks", () => {
+await test("the wtxid upload loading or halted: nothing past the stored blocks", () => {
   assert.equal(blockStages(block(101n), ctx({ wtxids: { kind: "halted" } })).wtxids.f, 0);
   assert.equal(blockStages(block(101n), ctx({ newest: null })).raw.f, 0);
 });
 
-test("the poll's pace: fast while a block moves, 2 s between blocks and once it stalls", () => {
+await test("the poll's pace: fast while a block moves, 2 s between blocks and once it stalls", () => {
   assert.equal(pollDelay(true, 0), POLL_BUSY_MS);
   assert.equal(pollDelay(true, BUSY_GRACE_MS - 1), POLL_BUSY_MS);
   assert.equal(pollDelay(true, BUSY_GRACE_MS), POLL_IDLE_MS);
   assert.equal(pollDelay(false, 0), POLL_IDLE_MS);
   assert.equal(POLL_IDLE_MS, 2000);
   assert.ok(POLL_BUSY_MS < POLL_IDLE_MS);
+});
+
+await test("replies in order: the state's time first, then when they were sent", () => {
+  assert.ok(isOlder({ time: 5n, seq: 9 }, { time: 6n, seq: 1 }));
+  assert.ok(!isOlder({ time: 6n, seq: 1 }, { time: 5n, seq: 9 }));
+  assert.ok(isOlder({ time: 6n, seq: 1 }, { time: 6n, seq: 2 }));
+  assert.ok(!isOlder({ time: 6n, seq: 2 }, { time: 6n, seq: 2 }));
+  // A canister without state times: the send order alone.
+  assert.ok(isOlder({ time: 0n, seq: 1 }, { time: 0n, seq: 2 }));
+  assert.ok(isOlder(NO_ORDER, { time: 0n, seq: 1 }));
+});
+
+// A fake query: answers with the state times in `times`, one per call.
+function replies(times) {
+  let calls = 0;
+  const send = async () => ({ t: times[Math.min(calls++, times.length - 1)] });
+  return { send, calls: () => calls };
+}
+
+await test("a reply from an older state is asked again, a newer or equal one is kept", async () => {
+  const q = replies([7n, 9n]);
+  assert.deepEqual(await askFresh(q.send, (r) => r.t, () => 8n), { r: { t: 9n }, time: 9n });
+  assert.equal(q.calls(), 2);
+  const eq = replies([8n]);
+  assert.equal((await askFresh(eq.send, (r) => r.t, () => 8n)).time, 8n);
+  assert.equal(eq.calls(), 1);
+});
+
+await test("a replica that stays behind: STALE_RETRIES more, then its reply", async () => {
+  const q = replies([7n]);
+  assert.equal((await askFresh(q.send, (r) => r.t, () => 8n)).time, 7n);
+  assert.equal(q.calls(), 1 + STALE_RETRIES);
+});
+
+await test("a canister without state times: one call", async () => {
+  const q = replies([0n]);
+  assert.equal((await askFresh(q.send, (r) => r.t, () => 0n)).time, 0n);
+  assert.equal(q.calls(), 1);
 });
 
 console.log(`${passed} tests passed`);

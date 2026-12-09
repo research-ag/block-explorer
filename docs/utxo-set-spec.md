@@ -2611,7 +2611,7 @@ stay the public API; `get_view` and the other queries stay as they are.
 
   | Field | Asks for | Answers |
   |---|---|---|
-  | `chain : ?()` | the header chain | the tip's `BlockInfo`, the block count, the forks, `txid_status` |
+  | `chain : ?()` | the header chain | the tip's `BlockInfo`, the block count, the forks, `txid_status`, `txid_tip` |
   | `sync : ?()` | the uploads and the set | `status`, what the uploads wait for (`expected_next`'s answer), the cycle balance, `spent_index_from` (the deletion index's coverage: the lowest height whose transactions have prevouts), `rates_from` (the lowest whose fee fields are served) |
   | `uploaders : ?Nat` | the top uploaders | `uploader_leaderboard(top)` |
   | `blocks : ?{ from; count }` | canonical blocks from a height (null: the tip) down | each one's height, hash, time, tx count, size, weight and fees (the total and Core's seven rates, in milli-sat/vB); at most 100 |
@@ -2619,7 +2619,15 @@ stay the public API; `get_view` and the other queries stay as they are.
   | `txs : ?[Blob]` | transactions by txid | each with where it is and what can be read of it; at most 100 txids, each of 32 bytes (else the part is `#invalid`) |
   | `script : ?{ script; after; max }` | a script's UTXOs | its unspent count and balance, and a page of its UTXOs newest first (at most 1,000), with the cursor for the next |
 
-  The reply always holds the tip's height, hash and time.
+  The reply always holds the tip's height, hash and time, and
+  `state_time`: the time of the state it was read from (inside a query
+  `Time.now()` is the replica's block time, in ns). The boundary node
+  sends each query to any replica of the subnet, and one a round or
+  more behind has older state, where an upload's position goes back.
+  Replicas at one state agree on its time and it grows with every
+  round, so the frontend asks again when a reply's state is older than
+  the newest it has seen (up to 3 times), and renders the parts views
+  share from the newest reply only (2026-12-09).
 - **Raw data:** scripts, amounts, scriptSigs and witnesses as bytes,
   hashes in internal byte order. No hex, addresses, script names or
   disassembly: the browser derives them.
