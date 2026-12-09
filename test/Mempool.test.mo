@@ -477,6 +477,11 @@ suite(
         ignore s.w.upload(e1, 10, 10_000_000);
         ignore s.w.upload(e2, 10, 10_000_000);
         s.w.notHalted();
+        // The filter, as the precheck: with A back first in the batch, a
+        // child of the last descendant would have 25 ancestors.
+        let y = pay([prev], 1_000);
+        let items = s.pool.filter(base(s.w), SHA, [a.full, y.full], true, func() = false);
+        assert (switch (items[0].outcome, items[1].outcome) { case (#ok _, #rejected r) r.contains(#text "too many unconfirmed ancestors"); case _ false });
         // A back: 24 descendants, the last with 24 ancestors.
         expectOutcomes(upload(s, [a.full]), ["admitted"]);
         switch (s.pool.family(a.txid)) {

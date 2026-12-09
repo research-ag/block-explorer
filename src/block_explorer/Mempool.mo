@@ -380,18 +380,26 @@ module {
 
   // The ancestors of the mempool's or the batch's transaction `txid`,
   // itself not included, or null when there are more than MAX_ANCESTORS.
+  // A mempool transaction's include those the batch's earlier
+  // transactions gave it (`credit`).
   func ancestorsOf(self : State, batch : Batch, txid : Blob) : ?[Blob] {
     switch (batch.passed.get(Blob.compare, txid)) {
       case (?ok) return if (ok.ancestors.size() > MAX_ANCESTORS) null else ?ok.ancestors;
       case null {};
     };
-    switch (batch.ups.get(Blob.compare, txid)) {
-      case (?up) return up;
-      case null {};
+    let up = switch (batch.ups.get(Blob.compare, txid)) {
+      case (?up) up;
+      case null {
+        let up = storeAncestors(self, txid, MAX_ANCESTORS);
+        batch.ups.add(Blob.compare, txid, up);
+        up;
+      };
     };
-    let up = storeAncestors(self, txid, MAX_ANCESTORS);
-    batch.ups.add(Blob.compare, txid, up);
-    up;
+    let more = listed(batch.inherited, txid);
+    if (more.size() == 0) return up;
+    let ?u = up else return null;
+    let all = union(u, more);
+    if (all.size() > MAX_ANCESTORS) null else ?all;
   };
 
   func storeAncestors(self : State, txid : Blob, limit : Nat) : ?[Blob] {
@@ -603,7 +611,7 @@ module {
     // included, stays within the limit.
     for (c in below.values()) {
       let ?up = ancestorsOf(self, batch, c) else return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
-      let all = union(union(up, listed(batch.inherited, c)), [txid].concat(ancestors.toArray()));
+      let all = union(up, [txid].concat(ancestors.toArray()));
       if (all.size() + 1 > MAX_ANCESTORS) return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
     };
     #ok((ancestors.toArray(), below, gains.toArray()));
