@@ -950,72 +950,103 @@ PocketIC first (see "To measure first" below).
     block. The raw upload keeps the blocks stored above it in order, with
     their buffer entries, and the one being stored. The wtxids stay until
     a block is applied, as now (step 2c's `wtxidAt` reads them).
-- **Applying by a chain of self-calls,** not by the uploader.
-  - **A step:** a private async function, which Motoko sends to the
-    canister itself as a message. It does, in this order, what
-    `continue_raw()` does today: undo steps of a marked block, pending
+- **Applying by one chain of self-calls,** not by the uploader.
+  - **The chain** is one private async function, a loop:
+
+    ```motoko
+    try {
+      while (workPending()) { step(); await async {} };
+    } catch e { lastError := ?(Error.message e, Time.now()) }
+    finally { chain := null };
+    ```
+
+    Each pass does one step, then awaits an empty self-call, so the next
+    step runs in a message of its own, with its own instruction counter.
+  - **A step** does the first of these that applies, in the order
+    `continue_raw()` uses today: undo steps of a marked block, pending
     frees, then the stored transactions not yet applied, in block order.
     It stops at a budget by the instruction counter (`budget()`, 0.5B to
-    1B, settled by the measurements), or when nothing stored is left.
-  - **Then it sends the next step,** without awaiting it, while work is
-    left. Not awaiting keeps call contexts from nesting: each closes when
-    the next step answers, at that step's end.
+    1B, settled by the measurements), or when that work is done.
+  - **Work is pending** while any of these is left:
+    - a block to undo: the newest applied block, or the block being
+      applied, is no longer canonical, or failed a check (the mark);
+    - frees queued by logs that left the window;
+    - stored transactions not yet applied.
+
+    None is left while the set loads the snapshot, or once it is halted
+    (a reorg displaced the snapshot's block or went below the window):
+    then nothing can be applied or undone.
+  - **Why a loop:** every call gets a response, and a call context stays
+    open until its calls have answered. A step that awaited the next one
+    would answer only after it, so the contexts would stay open until the
+    chain ends, each holding a reserved slot in a queue of about 500. A
+    step that didn't await would answer at once, but then nothing would
+    run when a self-call fails. The loop has both: the chain's context
+    and one self-call are open at a time, and its `catch` and `finally`
+    run whatever ends it.
   - **Several steps fit in a round.** The scheduler starts a canister's
     messages until it has used about 2B in the round
     (`MAX_INSTRUCTIONS_PER_ROUND` 4B less the 2B slice, plus 1), and a
-    self-call is inducted between the round's inner iterations. So a
-    round holds about 2.5B of 0.5B steps, 3B of 1B steps or 3.6B of 1.8B
-    steps. Outside calls (header pushes, `push_raw`, the txid and wtxid
-    uploads) take their turn in between: a canister's input queues are
-    served in turn, so a push waits for at most one step, or for the next
-    round once the canister's 2B are used.
+    self-call and its response are inducted between the round's inner
+    iterations. So a round holds about 2.5B of 0.5B steps, 3B of 1B
+    steps or 3.6B of 1.8B steps. Outside calls (header pushes,
+    `push_raw`, the txid and wtxid uploads) take their turn in between:
+    a canister's input queues are served in turn, so a push waits for at
+    most one step, or for the next round once the canister's 2B are
+    used.
   - **Applying starts with a block's first chunk.** It doesn't wait for
     the whole block. Block-level work stays at the block's end: the
     coinbase check (`finishBlock`), `seal` of the deletion index, the
     log's trim and its frees, the record.
-  - **Undo after a reorg and the log's frees run in the same chain.** A
-    header push that displaces an applied block starts it. Uploads are no
-    longer rejected while frees are pending; only an undo holds the raw
-    upload (`#undo`), since the new branch's blocks build on the fork
-    point.
+  - **One chain does all of it,** whatever the work. A reorg's undo and
+    the log's frees run in the same chain as applying: a running chain's
+    next step finds the mark and undoes first. Uploads are no longer
+    rejected while frees are pending; only an undo holds the raw upload
+    (`#undo`), since the new branch's blocks build on the fork point.
   - **`continue_raw` goes.** The uploader no longer calls it, and
     `expected_next` no longer says `#continue` (`#continue_` in Motoko).
     `#undo { hash }` stays, meaning "wait".
   - **No step relies on DTS:** a step of at most 1.8B ends within one
     slice, so "One round per call" holds, and a checkpoint aborts
     nothing.
-  - **Failures:** a step answers no one. A failed check flags the block
-    and sets the mark (see Stage 1's "Checks that come free"), as today;
-    blocks stored above it are dropped with it, as they build on it. A
-    second check that fails in `push_raw` flags its block there, and
-    applying goes on below it. The mempool's sync (step 2c, the engine's
-    `onApply`) runs inside applying, so it moves into the steps
+  - **Failures:** the chain answers no one. A failed check flags the
+    block and sets the mark (see Stage 1's "Checks that come free"), as
+    today; blocks stored above it are dropped with it, as they build on
+    it. A second check that fails in `push_raw` flags its block there,
+    and applying goes on below it. The mempool's sync (step 2c, the
+    engine's `onApply`) runs inside applying, so it moves into the steps
     unchanged.
-- **Restarting the chain.**
-  - **A transient time, `sent`:** when the chain last sent a step that
-    hasn't run yet. Each step clears it when it starts; it's null while
-    no step is outstanding, and after an upgrade.
-  - **What starts a step:** any push (`push_raw`, `push_wtxids`,
-    `push_header`, `push_headers` and the rest), or a public, idempotent
-    `resume()`, sends one when work is pending and either no step is
-    outstanding or the outstanding one was sent more than about 30 s
-    ago. `resume` is open to anyone: nothing is admin-gated in this
-    project. `inspect` accepts it only when it would send a step.
-  - **Why the time of the outstanding step, not of the last one run:**
-    the chain ends whenever applying catches up with the bytes. The next
-    chunk must start it again at once; a rule on the last step run would
-    hold it back for up to 30 s at every block.
-  - **The 30 s are the fallback** for a step that was sent and never ran
-    (its send failed, or it was rejected): the chain then ends, and the
-    next push or `resume` starts it again.
-  - **At every start,** the actor's body sets a 0-second timer that
-    starts the chain, since the start itself can't make calls.
-  - **Two chains at once are harmless:** messages run one at a time, and
-    each step takes only pending work. The second ends when it finds
-    none.
+- **Starting the chain.**
+  - **One flag, `chain`:** transient, null or the time the running chain
+    started. It is set by whoever starts the chain and cleared only by
+    the chain's `finally`, and it is null after an upgrade. So at most
+    one chain runs.
+  - **What starts it,** each only when the flag is null and work is
+    pending:
+    - `push_raw`, at its end;
+    - a header push (`push_header`, `push_header_hex`, `push_headers`)
+      that displaces the newest applied block or the block being
+      applied;
+    - the 0-second timer that the actor's body sets at every start,
+      since the start itself can't make calls;
+    - `resume()`, public, since nothing is admin-gated in this project.
+      `inspect` accepts it only when it would start a chain.
+
+    The starter sets the flag and sends the chain without awaiting it.
+    If the send fails, it clears the flag again.
+  - **These are the calls that make work:** new bytes, a reorg, an
+    upgrade with work left. All other work (a block's frees, the undo of
+    a block that failed a check) arises inside a running chain.
+  - **No fallbacks:** self-calls are taken as reliable. Each either runs
+    or comes back rejected, and then the chain's `catch` and `finally`
+    run. If a chain stops anyway, `status` shows it (the flag, the time
+    of the last step, the last error), and we call `resume()`, or
+    upgrade for a flag a bug left set. Work-arounds wait until such a
+    problem has been seen.
   - **Stopping must end the chain:** a stopping canister rejects the
-    self-call, so the call context closes and the canister stops. If
-    stopping hangs instead, the design must change (measured below).
+    self-call, the chain's `catch` and `finally` run, its context and its
+    starter's close, and the canister stops. If stopping hangs instead,
+    the design must change (measured below).
 - **Racing uploaders:** a duplicate byte chunk fails the update's
   position check before any hashing, and costs only its ingress, about
   2B cycles for 1 MB, and its decoding. Applying no longer races at all.
@@ -1032,11 +1063,11 @@ PocketIC first (see "To measure first" below).
     at 1.7 s and applying's 3 to 5 rounds take about as long.
   - **What it's for:** catching up after downtime. A day's 144 blocks
     take about 53 minutes today, about 12 at 5 s.
-  - **Cycles:** about the same. Each step is a message, about 5.3M
-    cycles in fees (execution and the call), 10 to 24 a block: about
-    0.02T a day. The 10 ingress calls a block it saves pay for about half
-    of that. The pages each step touches again (measured below) come on
-    top.
+  - **Cycles:** about the same. Each step is two messages, the
+    self-call and its response, about 10M cycles in fees, and a block
+    takes 10 to 24 steps: about 0.015T to 0.035T a day. The 10 ingress
+    calls a block it saves pay for a quarter to a half of that. The pages
+    each step touches again (measured below) come on top.
 - **The frontend:** the per-block strip in `frontend/app.js` (`stripRow`,
   `stagesOf`, `stageLine`) and `frontend/stages.js` (`blockStages`) shows
   three segments today: txids, wtxids, raw. Raw splits into two, so four
@@ -1050,8 +1081,9 @@ PocketIC first (see "To measure first" below).
   and `status.set.in_progress`) and the newest applied block
   (`status.newest`), but not the newest fully stored one, which can now
   be above it. `status` gains `stored : ?{ hash; height }` for it,
-  and `set` gains the time the chain last ran a step, so that a stalled
-  chain shows. Both are new record fields: older clients decode the
+  and `set` gains the chain's flag, the time of its last step and its
+  last error, so that a stopped chain shows. These are new record
+  fields: older clients decode the
   reply as before. `#waiting #applying` is a new variant case, so the
   uploader and the frontend's `expected_next` types must learn it first.
 - **What changes elsewhere if this is decided:** "Verification in
@@ -1063,7 +1095,9 @@ PocketIC first (see "To measure first" below).
 - **To measure first,** on PocketIC with the snapshot load's
   `pocketic-rounds` tool and the existing harnesses:
   1. **An upgrade while the chain runs:** stopping the canister must end
-     the chain, and the timer must start it again after the upgrade.
+     the chain, and the timer must start it again after the upgrade. A
+     step that traps must run the chain's `finally`, so the flag is
+     cleared.
   2. **The heap-delta rate limit,** 75 MiB a canister and round on an
      application subnet: a canister whose debit is at or above it is
      skipped for the round, and the debit drops by 75 MiB each round. How
