@@ -279,7 +279,7 @@ module {
     // that weren't the ancestor's already.
     parents : [Blob];
     ancestors : [Blob];
-    down : Nat;
+    below : [Blob];
     gains : [Nat];
     cost : Nat; // the update's estimate (`costOf`)
   };
@@ -308,6 +308,13 @@ module {
     var bytes : Nat;
     ups : Map.Map<Blob, ?[Blob]>;
     downs : Map.Map<Blob, Nat>;
+    // What the batch's earlier transactions, parents back after an undo,
+    // gave the mempool's transactions below them, which the mempool's
+    // links don't show while they're only in the batch: to each of their
+    // ancestors, those descendants (`credited`); to each of those, their
+    // ancestors (`inherited`).
+    credited : Map.Map<Blob, [Blob]>;
+    inherited : Map.Map<Blob, [Blob]>;
   };
 
   func emptyBatch() : Batch = {
@@ -317,6 +324,30 @@ module {
     var bytes = 0;
     ups = Map.empty();
     downs = Map.empty();
+    credited = Map.empty();
+    inherited = Map.empty();
+  };
+
+  func listed(m : Map.Map<Blob, [Blob]>, k : Blob) : [Blob] = switch (m.get(Blob.compare, k)) {
+    case (?l) l;
+    case null [];
+  };
+
+  func isIn(l : [Blob], x : Blob) : Bool = l.find(func(y : Blob) : Bool = y == x) != null;
+
+  func union(a : [Blob], b : [Blob]) : [Blob] {
+    let out = List.fromArray<Blob>(a);
+    for (x in b.values()) if (out.find(func(y : Blob) : Bool = y == x) == null) out.add(x);
+    out.toArray();
+  };
+
+  // The filter accepted `txid`: what it gives the mempool's transactions
+  // below it, for the batch's later transactions (`limits`).
+  func credit(batch : Batch, txid : Blob, ok : Ok) {
+    if (ok.below.size() == 0) return;
+    for (a in ok.ancestors.values()) batch.credited.add(Blob.compare, a, union(listed(batch.credited, a), ok.below));
+    let up = [txid].concat(ok.ancestors);
+    for (c in ok.below.values()) batch.inherited.add(Blob.compare, c, union(listed(batch.inherited, c), up));
   };
 
   // The coin an input spends: its output, and its height and whether it
@@ -518,7 +549,7 @@ module {
     if (fee < Policy.feeAt(MIN_RELAY_FEE, vsize)) return #rejected "min relay fee not met";
     if (full and not Policy.sequenceLocks(tx, coins.toArray(), b.next, b.mtp)) return #rejected "non-BIP68-final";
     // Ancestors: each parent and its ancestors.
-    let (ancestors, down, gains) = switch (limits(self, batch, txid, parents.toArray())) {
+    let (ancestors, below, gains) = switch (limits(self, batch, txid, parents.toArray())) {
       case (#ok l) l;
       case (#err e) return #rejected e;
     };
@@ -530,7 +561,7 @@ module {
       vsize;
       parents = parents.toArray();
       ancestors;
-      down;
+      below;
       gains;
       cost = costOf(tx, spentArr);
     };
@@ -540,8 +571,10 @@ module {
   // `parents`: its ancestors, its descendants already in the mempool (a
   // parent back after an undo has its children again) and what each
   // ancestor gains, or the reason it's over. Each count is with the
-  // transaction itself, and counts a transaction once.
-  func limits(self : State, batch : Batch, txid : Blob, parents : [Blob]) : Result.Result<([Blob], Nat, [Nat]), Text> {
+  // transaction itself, and counts a transaction once, whether it's
+  // reached through the mempool or through the batch's earlier
+  // transactions (`credit`).
+  func limits(self : State, batch : Batch, txid : Blob, parents : [Blob]) : Result.Result<([Blob], [Blob], [Nat]), Text> {
     let ancestors = List.empty<Blob>();
     for (p in parents.values()) {
       let ?up = ancestorsOf(self, batch, p) else return #err "too-long-mempool-chain: too many unconfirmed ancestors";
@@ -560,7 +593,8 @@ module {
       var gain = 1;
       if (down > 0) {
         let mine = descendantsIn(self, a, MAX_DESCENDANTS);
-        for (c in below.values()) if (mine.find(func(x : Blob) : Bool = x == c) == null) gain += 1;
+        let got = listed(batch.credited, a);
+        for (c in below.values()) if (not isIn(mine, c) and not isIn(got, c)) gain += 1;
       };
       if (descendantsOf(self, batch, a) + 1 + gain > MAX_DESCENDANTS) return #err "too-long-mempool-chain: too many descendants of an ancestor";
       gains.add(gain);
@@ -569,11 +603,10 @@ module {
     // included, stays within the limit.
     for (c in below.values()) {
       let ?up = ancestorsOf(self, batch, c) else return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
-      var n = up.size() + 1;
-      for (a in ([txid].concat(ancestors.toArray())).values()) if (up.find(func(x : Blob) : Bool = x == a) == null) n += 1;
-      if (n > MAX_ANCESTORS) return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
+      let all = union(union(up, listed(batch.inherited, c)), [txid].concat(ancestors.toArray()));
+      if (all.size() + 1 > MAX_ANCESTORS) return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
     };
-    #ok((ancestors.toArray(), down, gains.toArray()));
+    #ok((ancestors.toArray(), below, gains.toArray()));
   };
 
   // Why inspect stopped its filter: no room left for its sample. Why the
@@ -603,6 +636,7 @@ module {
               let a = ok.ancestors[k];
               batch.gains.add(Blob.compare, a, ok.gains[k] + (switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 }));
             };
+            credit(batch, txid, ok);
             batch.bytes += raw.size();
           };
           case _ {};
@@ -824,7 +858,7 @@ module {
     };
     for (p in ok.parents.values()) if (not self.txs.containsKey(Blob.compare, p)) return #rejected "bad-txns-inputs-missingorspent";
     switch (limits(self, batch, txid, ok.parents)) {
-      case (#ok((ancestors, down, gains))) #ok { ok with ancestors; down; gains };
+      case (#ok((ancestors, below, gains))) #ok { ok with ancestors; below; gains };
       case (#err e) #rejected e;
     };
   };
@@ -880,7 +914,7 @@ module {
                   case (?n) memo.downs.add(Blob.compare, now_.ancestors[k], n + now_.gains[k]);
                   case null {};
                 };
-                if (now_.down > 0) memo.ups.clear();
+                if (now_.below.size() > 0) memo.ups.clear();
                 { txid = it.txid; outcome = #admitted };
               };
             };
