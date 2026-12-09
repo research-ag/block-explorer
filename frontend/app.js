@@ -15,7 +15,7 @@ import { Actor, HttpAgent } from "https://esm.sh/@icp-sdk/core@6.1.4/agent";
 import { safeGetCanisterEnv } from "https://esm.sh/@icp-sdk/core@6.1.4/agent/canister-env";
 import { Principal } from "https://esm.sh/@icp-sdk/core@6.1.4/principal";
 import { addressToScript, classifyScript, hashToHex, hexToHash, printable, toHex } from "./bitcoin.js";
-import { POLL_IDLE_MS, blockStages, pollDelay } from "./stages.js";
+import { NO_ORDER, POLL_IDLE_MS, askFresh, blockStages, isOlder, pollDelay } from "./stages.js";
 
 // ---------------------------------------------------------------------------
 // The API host the agent sends its queries to.
@@ -231,11 +231,17 @@ const idlFactory = ({ IDL }) => {
   });
   const Expected = IDL.Record({ wtxids: WtxidsNext, raw: RawNext });
 
+  // Where the next txid upload goes: the block at `height`, from
+  // transaction `offset` (0 unless a chunked upload is under way).
+  const TxidTip = IDL.Record({ height: IDL.Nat, offset: IDL.Nat });
+  // `txid_tip` and the reply's `state_time` are optional here: a canister
+  // from before them leaves them out (null).
   const ChainInfo = IDL.Record({
     tip: BlockInfo,
     total_blocks: IDL.Nat,
     forks: IDL.Vec(Fork),
     txids: TxidStatus,
+    txid_tip: IDL.Opt(TxidTip),
   });
   const SyncInfo = IDL.Record({
     status: Status,
@@ -263,6 +269,7 @@ const idlFactory = ({ IDL }) => {
     script: IDL.Opt(IDL.Record({ script: Blob, after: IDL.Opt(Outpoint), max: IDL.Opt(IDL.Nat) })),
   });
   const QueryResponse = IDL.Record({
+    state_time: IDL.Opt(IDL.Nat64),
     tip: IDL.Record({ height: IDL.Nat, hash: Blob, time: IDL.Nat32 }),
     chain: IDL.Opt(ChainInfo),
     sync: IDL.Opt(SyncInfo),
@@ -278,9 +285,6 @@ const idlFactory = ({ IDL }) => {
     txid_at_index: IDL.Func([IDL.Nat], [IDL.Opt(IDL.Text)], ["query"]),
     block_txids: IDL.Func([IDL.Text, IDL.Nat, IDL.Nat], [IDL.Vec(IDL.Text)], ["query"]),
     blocks_by_uploader: IDL.Func([IDL.Principal, IDL.Nat, IDL.Nat], [IDL.Vec(BlockInfo)], ["query"]),
-    // Where the next txid upload goes: the block at `height`, from
-    // transaction `offset` (0 unless a chunked upload is under way).
-    txid_tip: IDL.Func([], [IDL.Record({ height: IDL.Nat, offset: IDL.Nat })], ["query"]),
   });
 };
 
@@ -336,16 +340,25 @@ function natOpt(x) {
   return x === undefined || x === null ? [] : [BigInt(x)];
 }
 
-// Each query is numbered when it is sent (`askOrder`): a view's load and
-// the poll overlap, and the parts both render (the tip, the header chain,
-// the sync status, home's list) are rendered from the newest one sent.
+// A view's load and the poll overlap, and each query may be answered by a
+// replica behind the one that answered the last. So a reply from an older
+// state than the newest seen (`newestState`) is asked again (askFresh in
+// stages.js), and each reply keeps its place (`orderOf`: its state's time,
+// then the order sent): the parts both render (the tip, the header chain,
+// the sync status, home's list) are rendered from the newest.
 let askSeq = 0;
+let newestState = 0n;
 const askOrder = new WeakMap();
-const seqOf = (r) => askOrder.get(r) ?? 0;
+const orderOf = (r) => askOrder.get(r) ?? NO_ORDER;
 async function ask(parts) {
   const seq = ++askSeq;
-  const r = await askGet(parts);
-  askOrder.set(r, seq);
+  const { r, time } = await askFresh(
+    () => askGet(parts),
+    (r) => opt(r.state_time) ?? 0n,
+    () => newestState,
+  );
+  if (time > newestState) newestState = time;
+  askOrder.set(r, { time, seq });
   return r;
 }
 function askGet(parts) {
@@ -702,13 +715,13 @@ let tipTimeSecs = null;
 let txidTipTimeSecs = null;
 let sync = null; // the last SyncInfo
 
-// Returns whether it rendered `r`: not when a reply to a later query
+// Returns whether it rendered `r`: not when a newer reply (orderOf)
 // already did.
-let commonSeq = 0;
+let commonOrder = NO_ORDER;
 function renderCommon(r) {
-  const seq = seqOf(r);
-  if (seq < commonSeq) return false;
-  commonSeq = seq;
+  const o = orderOf(r);
+  if (isOlder(o, commonOrder)) return false;
+  commonOrder = o;
   tipHeight = r.tip.height;
   const tipLink = $("tip-height");
   tipLink.textContent = fmtNat(r.tip.height);
@@ -1025,9 +1038,9 @@ async function loadHome() {
   });
   if (!r) return null;
   renderCommon(r);
-  showRecent(opt(r.blocks) ?? [], seqOf(r));
+  showRecent(opt(r.blocks) ?? [], orderOf(r));
   const [k, d] = variant(opt(r.block));
-  if (k === "ok") renderBlock(d);
+  if (k === "ok") renderBlock(d, r.tip.height);
   show("home");
   setUrl("");
   setStatus($("search-status"), "");
@@ -1035,17 +1048,18 @@ async function loadHome() {
 }
 
 // Home's list from its newest page, as loadHome and the poll get it, from
-// reply `seq` (askOrder): one older than the list's (Refresh answered
-// after a poll sent later) leaves it. `recentSig` is what the rows show,
-// so the poll rebuilds them only when that changed: a new block, a
-// block's txids, raw transactions or fees arriving, an age's text.
-let recentSeq = 0;
+// a reply at `order` (orderOf): one older than the list's (Refresh
+// answered after a poll sent later, or by a replica behind) leaves it.
+// `recentSig` is what the rows show, so the poll rebuilds them only when
+// that changed: a new block, a block's txids, raw transactions or fees
+// arriving, an age's text.
+let recentOrder = NO_ORDER;
 let recentSig = null;
 const recentSigOf = (blocks) =>
   blocks.map((b) => [hashToHex(b.hash), opt(b.tx_count), opt(b.size), opt(b.fees)?.total, fmtAgo(b.time)].join()).join("|");
-function showRecent(blocks, seq) {
-  if (seq < recentSeq) return;
-  recentSeq = seq;
+function showRecent(blocks, order) {
+  if (isOlder(order, recentOrder)) return;
+  recentOrder = order;
   recentList++;
   $("recent-body").replaceChildren();
   recentLowest = null;
@@ -1146,7 +1160,7 @@ async function loadBlock(id, txStart = 0, push = false, home = false) {
     setStatus($("search-status"), `Block ${errorText(d)}`, "error");
     return false;
   }
-  renderBlock(d, txStart);
+  renderBlock(d, r.tip.height, txStart);
   if (home && d.info.is_canonical) {
     show("home");
     setUrl("");
@@ -1159,7 +1173,10 @@ async function loadBlock(id, txStart = 0, push = false, home = false) {
   return true;
 }
 
-function renderBlock(d, txStart = 0) {
+// `tip`: the tip's height in the reply `d` came from. A view's reply can
+// be older than the tip shown above it (renderCommon keeps the newest):
+// its confirmations count from its own.
+function renderBlock(d, tip, txStart = 0) {
   const bi = d.info;
   const sum = d.summary;
   currentHeight = bi.height;
@@ -1171,7 +1188,7 @@ function renderBlock(d, txStart = 0) {
   setCell("bi-time", fmtTime(bi.time), el("span", { class: "sub" }, fmtAgo(bi.time)));
   $("bi-time").title = `unix ${bi.time}`;
   $("bi-mediantime").textContent = fmtTime(d.mediantime);
-  setCell("bi-confirmations", bi.is_canonical ? fmtNat(tipHeight - bi.height + 1n) : missing("not in the best chain"));
+  setCell("bi-confirmations", bi.is_canonical ? fmtNat(tip - bi.height + 1n) : missing("not in the best chain"));
   $("bi-version").textContent = "0x" + Number(bi.version).toString(16);
   $("bi-bits").textContent = fmtBits(bi.bits);
   $("bi-difficulty").textContent = fmtDifficulty(bi.difficulty_x1e8);
@@ -1492,7 +1509,7 @@ async function loadTx(txidHex) {
     setStatus($("search-status"), `Transaction ${errorText(v)}`, "error");
     return false;
   }
-  renderTx(v[0]);
+  renderTx(v[0], r.tip.height);
   show("tx");
   setUrl(`#tx=${txidHex}`);
   setStatus($("search-status"), "");
@@ -1507,14 +1524,15 @@ function txBlockCell(b) {
   return [heightLink(b.height), `, position ${fmtNat(b.position)}, `, fmtTime(b.time), " UTC — ", blockLink(b.hash)];
 }
 
-function renderTx(tx) {
+// `tip` as renderBlock's.
+function renderTx(tx, tip) {
   const card = $("tx-view-card");
   $("tx-view-id").textContent = hashToHex(tx.txid);
   const block = opt(tx.block);
   const [bk, body] = variant(tx.body);
 
   if (block) {
-    setCell("tx-view-status-cell", el("span", { class: "ok" }, `${plural(tipHeight - block.height + 1n, "confirmation")}`));
+    setCell("tx-view-status-cell", el("span", { class: "ok" }, `${plural(tip - block.height + 1n, "confirmation")}`));
     setCell("tx-view-block", heightLink(block.height), el("span", { class: "sub" }, `transaction ${fmtNat(block.position)}, ${fmtAgo(block.time)}`));
     setCell("tx-view-block-hash", blockLink(block.hash));
   } else {
@@ -1732,7 +1750,7 @@ async function loadAddress(text, page = 0, after = null) {
         el("td", {}, txLink(u.txid, `${hashToHex(u.txid)}:${u.vout}`)),
         el("td", {}, fmtBtc(u.value)),
         el("td", {}, heightLink(u.height)),
-        el("td", {}, fmtNat(tipHeight - u.height + 1n)),
+        el("td", {}, fmtNat(r.tip.height - u.height + 1n)),
       ),
     ),
   );
@@ -1780,7 +1798,7 @@ async function search(text) {
     renderCommon(r);
     const [bk, b] = variant(opt(r.block));
     if (bk === "ok") {
-      renderBlock(b);
+      renderBlock(b, r.tip.height);
       show("block");
       setUrl(b.info.is_canonical ? `#h=${b.info.height}` : `#hash=${hex}`, true);
       setStatus($("search-status"), "");
@@ -1790,7 +1808,7 @@ async function search(text) {
     const [tk, ts] = variant(opt(r.txs));
     const tx = tk === "ok" ? ts[0] : null;
     if (tx && (opt(tx.block) || tx.forks.length)) {
-      renderTx(tx);
+      renderTx(tx, r.tip.height);
       show("tx");
       setUrl(`#tx=${hex}`, true);
       setStatus($("search-status"), "");
@@ -2162,7 +2180,7 @@ function stripRow(b) {
   return row;
 }
 
-function renderStrip(r, txidTip) {
+function renderStrip(r) {
   const blocks = (opt(r.blocks) ?? []).slice(0, STRIP_BLOCKS);
   const s = opt(r.sync);
   const chain = opt(r.chain);
@@ -2177,7 +2195,7 @@ function renderStrip(r, txidTip) {
   const ctx = {
     newest: newest && !st.halted ? newest.height : null,
     txidHeight: opt(chain.txids.txid_height),
-    txidTip,
+    txidTip: opt(chain.txid_tip),
     wtxids:
       wk === "wtxids"
         ? { kind: wk, hashHex: hashToHex(wv.hash), offset: wv.offset }
@@ -2241,14 +2259,16 @@ function renderStrip(r, txidTip) {
     note.textContent = `the raw upload is at ${fmtNat(ctx.newest)}, ${plural(r.tip.height - ctx.newest, "block")} behind`;
     note.className = "warn";
   } else {
-    note.textContent = `updated ${new Date().toISOString().slice(11, 19)} UTC`;
+    // The time of the state shown (the browser's clock without it).
+    const t = opt(r.state_time);
+    const at = t !== null ? new Date(Number(t / 1_000_000n)) : new Date();
+    note.textContent = `updated ${at.toISOString().slice(11, 19)} UTC`;
     note.className = "muted";
   }
 }
 
-// The poll: the header chain, the uploads and the newest blocks while the
-// page is visible, with the txid upload's position (a query of its own):
-// every 2 s between blocks, every second while one near the tip uploads
+// The poll: the header chain (with the txid upload's position), the
+// uploads and the newest blocks while the page is visible: every 2 s between blocks, every second while one near the tip uploads
 // (pollDelay). The Canister page's panels are rendered from it too, and
 // home's list of the newest blocks.
 let pollTimer = null;
@@ -2263,16 +2283,17 @@ async function poll() {
   if (shownKind === "status") parts.uploaders = LEADERBOARD_TOP;
   let failed = false;
   try {
-    const [r, tt] = await Promise.all([ask(parts), actor.txid_tip().catch(() => null)]);
-    // A view's load sent after this poll and answered first (Refresh, a
-    // link) has rendered newer state: this reply is dropped.
+    const r = await ask(parts);
+    // A newer reply already rendered (a view's load sent after this poll
+    // and answered first, or this one from a replica behind even after
+    // askFresh's retries): this reply is dropped.
     if (renderCommon(r)) {
-      renderStrip(r, tt);
+      renderStrip(r);
       const blocks = opt(r.blocks) ?? [];
       if (list && recentLive() && blocks.length) {
         // The rows are this reply's either way: unchanged, they stay.
-        if (recentSigOf(blocks) !== recentSig) showRecent(blocks, seqOf(r));
-        else recentSeq = Math.max(recentSeq, seqOf(r));
+        if (recentSigOf(blocks) !== recentSig) showRecent(blocks, orderOf(r));
+        else if (isOlder(recentOrder, orderOf(r))) recentOrder = orderOf(r);
       }
     }
   } catch (e) {
