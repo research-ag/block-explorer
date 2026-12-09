@@ -1,5 +1,6 @@
 // Vanilla-JS Internet Computer client for the BlockExplorer canister.
-// Uses @dfinity/agent loaded from esm.sh — no build step required.
+// Uses @icp-sdk/core (the agent, formerly @dfinity/agent) loaded from
+// esm.sh — no build step required.
 //
 // Every view is one call of the canister's typed query, `get(req)`: the
 // request's optional fields name the parts the view needs (the header
@@ -10,27 +11,15 @@
 // bytes; bitcoin.js derives addresses, script types and hashes as shown.
 // See docs/utxo-set-spec.md, "After Stage 1: the typed query".
 
-import { Actor, HttpAgent } from "https://esm.sh/@dfinity/agent@2.4.1";
-import { Principal } from "https://esm.sh/@dfinity/principal@2.4.1";
+import { Actor, HttpAgent } from "https://esm.sh/@icp-sdk/core@6.1.4/agent";
+import { safeGetCanisterEnv } from "https://esm.sh/@icp-sdk/core@6.1.4/agent/canister-env";
+import { Principal } from "https://esm.sh/@icp-sdk/core@6.1.4/principal";
 import { addressToScript, classifyScript, hashToHex, hexToHash, printable, toHex } from "./bitcoin.js";
 import { POLL_IDLE_MS, blockStages, pollDelay } from "./stages.js";
 
 // ---------------------------------------------------------------------------
-// Read canister IDs / root key from the `ic_env` cookie set by the asset
-// canister (Wasm >= 0.30.2). Format is a URL-encoded query string:
-//   PUBLIC_CANISTER_ID:block_explorer=<id>&ic_root_key=<hex>&...
+// The API host the agent sends its queries to.
 // ---------------------------------------------------------------------------
-
-function readIcEnv() {
-  const m = document.cookie.match(/(?:^|;\s*)ic_env=([^;]+)/);
-  if (!m) return {};
-  const out = {};
-  for (const part of decodeURIComponent(m[1]).split("&")) {
-    const eq = part.indexOf("=");
-    if (eq > 0) out[part.slice(0, eq)] = part.slice(eq + 1);
-  }
-  return out;
-}
 
 function deriveHost() {
   const { protocol, hostname, port } = window.location;
@@ -299,7 +288,10 @@ const idlFactory = ({ IDL }) => {
 // Bootstrap actor.
 // ---------------------------------------------------------------------------
 
-const env = readIcEnv();
+// The canister id and the network's root key, from the `ic_env` cookie the
+// asset canister sets (PUBLIC_CANISTER_ID:block_explorer=<id>&
+// ic_root_key=<hex>&...): undefined without it, or without the root key.
+const env = safeGetCanisterEnv() ?? {};
 const canisterId = env["PUBLIC_CANISTER_ID:block_explorer"];
 if (!canisterId) {
   document.body.innerHTML =
@@ -310,12 +302,11 @@ if (!canisterId) {
   throw new Error("missing canister id");
 }
 
-const host = deriveHost();
-const isLocal = /localhost|127\.0\.0\.1/.test(host);
-
+// The root key comes with the cookie, the mainnet's on the IC and a local
+// network's locally, so the agent needn't fetch one.
 const agent = await HttpAgent.create({
-  host,
-  shouldFetchRootKey: isLocal,
+  host: deriveHost(),
+  rootKey: env.IC_ROOT_KEY,
 });
 
 const actor = Actor.createActor(idlFactory, { agent, canisterId });
