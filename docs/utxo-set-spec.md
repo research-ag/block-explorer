@@ -2925,7 +2925,14 @@ the frontend follow each step.
   explorer's inter-canister call runs it replicated.
 - **The explorer gains a query** that returns a transaction's checks and
   its instruction count, for a transaction whose prevouts it serves (the
-  rule in "Spent outputs of recent transactions").
+  rule in "Spent outputs of recent transactions"). It stays after 2b
+  (decided 2026-12-09), not as a test aid only:
+  - it is the free mainnet regression check for any later change to
+    the interpreter, such as the standardness flags or a future soft
+    fork;
+  - from 2c on, it shows which checks a rejected upload produced;
+  - it reuses the interpreter 2c needs and changes no state.
+  The verifier's query serves 2c's mempool either way.
 - **The check:** a script runs every transaction whose prevouts the
   explorer serves through both queries, and every check must pass. That
   is the last 100 applied blocks once the deletion index covers them,
