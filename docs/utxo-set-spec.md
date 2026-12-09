@@ -2794,8 +2794,9 @@ the frontend follow each step.
     instead of verifying it, taking an empty signature as a failed check
     (see "Collecting the checks");
   - ECDSA and Schnorr verification in Motoko, for `inspect`'s sample;
-  - **which of Core's standardness rules it applies** beyond NULLFAIL is
-    open (a proposal is under "Done" below).
+  - **which of Core's standardness rules it applies** beyond NULLFAIL:
+    decided on 2026-12-09, after 2a, and not built yet, except a cap on
+    a transaction's verifications, which is open (see "Done" below).
 - **The Rust verifier:** C libsecp256k1 as measured in
   `experiments/ecdsa-rust`, with BIP340 Schnorr added; up to about 1,000
   checks a call; multisig matched in order.
@@ -2871,10 +2872,11 @@ the frontend follow each step.
     fit it, so it comes alone and its update takes several rounds
     (decided 2026-12-09, see "Size limit");
   - a standard transaction can need more checks than a verifier call's
-    1,000: about 1,700 P2TR key-path inputs fit in 100,000 vbytes.
-- **Still open: Core's standardness rules beyond NULLFAIL.** The
-  interpreter takes Core's script flags as a parameter, and nothing
-  else of Core's policy is built in. Proposed, not decided:
+    1,000: about 1,700 P2TR key-path inputs fit in 100,000 vbytes, and
+    such transactions are mined every day (below).
+- **Core's standardness rules beyond NULLFAIL (decided 2026-12-09).**
+  The interpreter takes Core's script flags as a parameter, and nothing
+  else of Core's policy is built in yet. The mempool applies:
   - **Core's standard flags,** all of them. NULLFAIL is needed anyway.
     The DISCOURAGE flags keep out what a future soft fork may give a
     meaning (OP_SUCCESS, unknown witness or leaf versions, unknown
@@ -2889,9 +2891,25 @@ the frontend follow each step.
     witness of at most 100 items of 80 bytes and a script of 3,600;
     tapscript items of 80 bytes; no annex; scriptSigs push-only and at
     most 1,650 bytes; versions 1 to 3.
+  - **A cap on a transaction's verifications: open.** A cap of 1,000,
+    counted as the verifier counts them (a CHECKMULTISIG unit counts
+    all its keys), would make a transaction's checks fit one verifier
+    call. It was chosen on 2026-12-09 and reopened the same day, after a
+    scan of the 1,008 mainnet blocks to 979,405 (3.54M transactions):
+    182 of them needed more, about 26 a day and 1.45% of the block
+    weight. All were consolidations: 51 of P2TR key-path inputs (1,029
+    to 1,736 verifications), 64 of P2WPKH inputs (1,002 to 1,469) and 67
+    of P2WSH multisig inputs (61 of them 500 inputs of 3 keys, 1,500).
+    None needed more than 2,000. The alternative is no cap beyond Core's
+    limits, with a transaction's checks split over verifier calls of at
+    most 1,000 each.
   - **Not here:** the rules on outputs and fees (dust, OP_RETURN size,
     bare multisig, the minimum fee rate) go with the fee rules in 2c and
     2d.
+  - **Why it may be strict:** a transaction the mempool refuses still
+    enters the explorer when it is mined, through the block path, which
+    doesn't run scripts. It is only missing from the mempool, with its
+    unconfirmed children.
 
 **2b. Script checks, stateless.** No new stable state.
 - **The verifier** is deployed on the explorer's subnet, where 2c calls
