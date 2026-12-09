@@ -145,8 +145,25 @@ module {
   // (step 1g): three stable values, paired for each call. `ratesFrom`:
   // the lowest height whose record's fee rates follow Core's rule (see
   // `feeRate`), so are served; the blocks begun before the rule have
-  // others (main.mo).
-  public type Engine = { state : State; log : UndoLog.State; index : DeletionIndex.State; ratesFrom : Nat };
+  // others (main.mo). `onApply`: what the engine does, for the mempool's
+  // sync (step 2c, Mempool.applied); see `Apply`.
+  public type Engine = {
+    state : State;
+    log : UndoLog.State;
+    index : DeletionIndex.State;
+    ratesFrom : Nat;
+    onApply : Apply -> ();
+  };
+
+  // `#spend(f, txid, vout)`: the transaction at F `f` spends output `vout`
+  // of `txid`, as `applyTx` spends it. `#finish`: the block in progress is
+  // applied whole (`finishBlock`), so its spends stand. `#undo`: an undo
+  // step begins (`undoStep`); the block in progress, if any, is the first
+  // to be undone, so its spends so far don't stand.
+  public type Apply = { #spend : (Nat, Blob, Nat); #finish; #undo };
+
+  // An `onApply` that does nothing.
+  public func noApply(_ : Apply) {};
 
   public func new(config : UtxoSet.Config, pin : Snapshot.Pin) : State = {
     set = UtxoSet.new(config);
@@ -387,6 +404,7 @@ module {
             case null {};
           };
         };
+        self.onApply(#spend(f, txid, vout));
         c := { c with input = c.input + 1; inSum = c.inSum + spent.amount };
         st.inputs += 1;
       };
@@ -441,6 +459,7 @@ module {
     self.state.blocks += 1;
     self.index.seal(b.hash, b.height);
     self.log.trim();
+    self.onApply(#finish);
     #ok { fees = b.fees; rates = ratesOf(b) };
   };
 
@@ -487,6 +506,7 @@ module {
       case null Runtime.trap("BlockEngine: an undo without a log");
     };
     if (log.undoing != ?l.hash) Runtime.trap("BlockEngine: the mark isn't on the newest log");
+    self.onApply(#undo);
     // The transaction of the last record: the end only moves down, so the
     // search goes on from where the last one stopped (not from `begun`
     // each time, which is quadratic in the block's transactions).

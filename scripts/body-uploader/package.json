@@ -9,6 +9,7 @@
     "start": "node dist/index.js",
     "start:chunks": "node dist/chunk-uploader.js",
     "start:raw": "node dist/raw-uploader.js",
+    "start:mempool": "node dist/mempool-uploader.js",
     "selftest": "node dist/chunk-proof.selftest.js",
     "selftest:raw": "node dist/raw-upload.selftest.js",
     "dev": "tsc -p . && node dist/index.js",
