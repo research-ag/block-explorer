@@ -273,11 +273,14 @@ module {
     fee : Nat;
     sigops : Nat;
     vsize : Nat;
-    // In-mempool or in-batch parents and ancestors, and its descendants
-    // already in the mempool (a parent back after an undo).
+    // In-mempool or in-batch parents and ancestors, its descendants
+    // already in the mempool (a parent back after an undo), and what each
+    // ancestor gains in descendants: itself, and those of its descendants
+    // that weren't the ancestor's already.
     parents : [Blob];
     ancestors : [Blob];
     down : Nat;
+    gains : [Nat];
     cost : Nat; // the update's estimate (`costOf`)
   };
 
@@ -515,7 +518,7 @@ module {
     if (fee < Policy.feeAt(MIN_RELAY_FEE, vsize)) return #rejected "min relay fee not met";
     if (full and not Policy.sequenceLocks(tx, coins.toArray(), b.next, b.mtp)) return #rejected "non-BIP68-final";
     // Ancestors: each parent and its ancestors.
-    let (ancestors, down) = switch (limits(self, batch, txid, parents.toArray())) {
+    let (ancestors, down, gains) = switch (limits(self, batch, txid, parents.toArray())) {
       case (#ok l) l;
       case (#err e) return #rejected e;
     };
@@ -528,15 +531,17 @@ module {
       parents = parents.toArray();
       ancestors;
       down;
+      gains;
       cost = costOf(tx, spentArr);
     };
   };
 
   // Core's ancestor and descendant limits for `txid`, spending outputs of
-  // `parents`: its ancestors, and its descendants already in the mempool
-  // (a parent back after an undo has its children again), or the reason
-  // it's over. Each count is with the transaction itself.
-  func limits(self : State, batch : Batch, txid : Blob, parents : [Blob]) : Result.Result<([Blob], Nat), Text> {
+  // `parents`: its ancestors, its descendants already in the mempool (a
+  // parent back after an undo has its children again) and what each
+  // ancestor gains, or the reason it's over. Each count is with the
+  // transaction itself, and counts a transaction once.
+  func limits(self : State, batch : Batch, txid : Blob, parents : [Blob]) : Result.Result<([Blob], Nat, [Nat]), Text> {
     let ancestors = List.empty<Blob>();
     for (p in parents.values()) {
       let ?up = ancestorsOf(self, batch, p) else return #err "too-long-mempool-chain: too many unconfirmed ancestors";
@@ -548,8 +553,17 @@ module {
     let below = descendantsIn(self, txid, MAX_DESCENDANTS);
     let down = below.size();
     if (down + 1 > MAX_DESCENDANTS) return #err "too-long-mempool-chain: too many descendants";
+    let gains = List.empty<Nat>();
     for (a in ancestors.values()) {
-      if (descendantsOf(self, batch, a) + 2 + down > MAX_DESCENDANTS) return #err "too-long-mempool-chain: too many descendants of an ancestor";
+      // Its descendants in the mempool may be the ancestor's already: a
+      // descendant can spend an output of each.
+      var gain = 1;
+      if (down > 0) {
+        let mine = descendantsIn(self, a, MAX_DESCENDANTS);
+        for (c in below.values()) if (mine.find(func(x : Blob) : Bool = x == c) == null) gain += 1;
+      };
+      if (descendantsOf(self, batch, a) + 1 + gain > MAX_DESCENDANTS) return #err "too-long-mempool-chain: too many descendants of an ancestor";
+      gains.add(gain);
     };
     // Its descendants gain it and its ancestors: each one's count, itself
     // included, stays within the limit.
@@ -559,7 +573,7 @@ module {
       for (a in ([txid].concat(ancestors.toArray())).values()) if (up.find(func(x : Blob) : Bool = x == a) == null) n += 1;
       if (n > MAX_ANCESTORS) return #err "too-long-mempool-chain: too many unconfirmed ancestors of a descendant";
     };
-    #ok((ancestors.toArray(), down));
+    #ok((ancestors.toArray(), down, gains.toArray()));
   };
 
   // Why inspect stopped its filter: no room left for its sample. Why the
@@ -585,7 +599,10 @@ module {
           case (#ok ok) {
             batch.passed.add(Blob.compare, txid, ok);
             for (input in tx.inputs.values()) batch.spends.add(Blob.compare, Policy.outpoint(input.prevTxid, input.prevVout), ());
-            for (a in ok.ancestors.values()) batch.gains.add(Blob.compare, a, 1 + ok.down + (switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 }));
+            for (k in ok.ancestors.keys()) {
+              let a = ok.ancestors[k];
+              batch.gains.add(Blob.compare, a, ok.gains[k] + (switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 }));
+            };
             batch.bytes += raw.size();
           };
           case _ {};
@@ -807,7 +824,7 @@ module {
     };
     for (p in ok.parents.values()) if (not self.txs.containsKey(Blob.compare, p)) return #rejected "bad-txns-inputs-missingorspent";
     switch (limits(self, batch, txid, ok.parents)) {
-      case (#ok((ancestors, down))) #ok { ok with ancestors; down };
+      case (#ok((ancestors, down, gains))) #ok { ok with ancestors; down; gains };
       case (#err e) #rejected e;
     };
   };
@@ -859,8 +876,8 @@ module {
                 insert(self, d, it.raw, it.txid, now_, now);
                 // Its ancestors gain it and its descendants; a returning
                 // parent gives its descendants new ancestors.
-                for (a in now_.ancestors.values()) switch (memo.downs.get(Blob.compare, a)) {
-                  case (?n) memo.downs.add(Blob.compare, a, n + 1 + now_.down);
+                for (k in now_.ancestors.keys()) switch (memo.downs.get(Blob.compare, now_.ancestors[k])) {
+                  case (?n) memo.downs.add(Blob.compare, now_.ancestors[k], n + now_.gains[k]);
                   case null {};
                 };
                 if (now_.down > 0) memo.ups.clear();
