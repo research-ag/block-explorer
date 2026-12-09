@@ -1127,6 +1127,33 @@ mempool sync, or a single one through `POST /api/tx`.
     comes as a single upload, and its update runs over several rounds
     with deterministic time slicing.
 - **Order:** a child comes after its parent.
+- **Measured in 2c: 300 don't fit `inspect` (proposed: about 20, open).**
+  - **The filter** (parsing, the lookups, the policy) takes about 0.5M
+    instructions a transaction on 2c's bench, for two or three P2WPKH
+    inputs. On mainnet each input's lookup also reads stable pages, so
+    about 1M or more is likely.
+  - **The sample's 3 checks** take about 156M. Of `inspect`'s 200M, that
+    leaves about 35M for the filter.
+  - **So:** a batch of 300 needs about 300M on the bench, and 100 about
+    200M; neither fits. 50 pass at 183M and 25 at 173M (Appendix A,
+    "Calibration, step 2c"). On mainnet about 20 fit, an estimate until
+    measured.
+  - **The proposal:** keep the sample at 3 and send batches of about 20.
+    The uploader halves a batch that `inspect` refuses, which costs
+    nothing. The per-call fees (about 16.5M cycles: ingress, the update's
+    base fee, the verifier's two message executions, the call fee) are
+    then shared by 20 transactions instead of 300: about 0.8M cycles a
+    transaction instead of under 0.1M, or about 0.4T cycles a day more at
+    500k transactions.
+  - **The alternative:** a sample of 2 leaves about 80M for the filter,
+    50 to 80 transactions on mainnet. A batch with a share f of bad
+    signatures then passes with a chance of (1 − f)² instead of
+    (1 − f)³.
+  - **As built,** `inspect`'s filter stops, and rejects, once the
+    instructions left couldn't take the sample. It leaves the header
+    reads (a coinbase's maturity, BIP68's time locks) to the update. The
+    update and the precheck query take up to 1,000 transactions and
+    1.8B, so only the uploader's batch size depends on this decision.
 
 **`inspect` (Motoko) is the spam filter.**
 - **What it checks:**
@@ -3082,6 +3109,114 @@ upload to admission, with a simpler store.
     fee and we don't yet, so replacements are the expected difference;
   - the cost per transaction, measured against "Cost".
 
+**Done (2026-12-09), not deployed yet.** Built and tested; the deploy,
+the uploader on the DAppNode and the mainnet check wait for the user's
+word.
+- **The methods** (main.mo), open to anyone:
+  - `push_mempool : (vec blob) -> (Result<vec Verdict, text>)`, a batch
+    of raw transactions, parents first. Each gets `#admitted`, `#known`
+    (in the mempool already) or `#rejected` with Core's reason. `#err`
+    for the whole batch: no set to read, over 1,000 transactions or
+    1.8B, or a verifier call that failed (nothing admitted).
+  - `mempool_precheck`, a query: the update's filter without the
+    scripts, each transaction's outcome, `#ok` with its cost estimate.
+    The uploader sends only what passes it.
+  - `mempool_txids(start, max)`, a query: the mempool's txids in txid
+    order, in pages of up to 10,000.
+  - `status` gains `mempool`: count, bytes, vsize, fees, the cap, and
+    what was admitted, rejected, removed, dropped, and the verifier calls
+    in flight. The metrics gain `mempool_txs`, `mempool_bytes`,
+    `mempool_admitted`, `_rejected`, `_removed` and `_dropped`.
+- **The filter** ([Mempool.mo](../src/block_explorer/Mempool.mo),
+  [Policy.mo](../src/block_explorer/Policy.mo)), per transaction, with
+  Core's reasons: it parses; isn't in the mempool or a block already;
+  CheckTransaction; IsStandardTx (version, weight, scriptSig size and
+  push-only, output types, bare multisig up to 3 keys, OP_RETURN data,
+  dust at 3,000 sat/kvB); IsFinalTx; every input in the UTXO set, the
+  mempool or earlier in the batch, and not spent in either (first seen);
+  a coinbase's maturity; inputs at least the outputs; AreInputsStandard
+  and IsWitnessStandard; the sigop limit; the fee over the min relay fee
+  (100 sat/kvB, v31.3's default of 0.1 sat/vB, on the sigop-adjusted
+  vsize; the DAppNode's Core 26.2 relays from 1 sat/vB);
+  BIP68; Core's ancestor and descendant limits (25, by count); the
+  global cap. Core v31.3's policy, as far as it doesn't need the
+  mempool's package rules.
+- **`inspect`:** the argument up to 1.9 MB; the filter as above, without
+  the header reads, stopped (a rejection) once the instructions left
+  couldn't take the sample; every transaction passing, at least one new,
+  the batch within 1,000 and 1.8B; then the sample: inputs at random,
+  seeded from the node's time, run by the interpreter under the
+  admission flags, their checks verified in Motoko while their worst
+  case stays at 3 (each budgeted at 55M), or a single transaction's
+  first inputs, at least one. A script error or a failed check rejects.
+- **Admission:** the checks go to the verifier in groups of up to 2,500
+  verifications (Check.cost), the calls all sent before the first
+  await. In the callback, while the set has applied and undone nothing
+  since the filter (its counts of inputs and outputs applied, and the
+  undo log's), only what the mempool decides is checked again: known,
+  first seen, the parents still there, the cap, the ancestor limits.
+  Otherwise each transaction gets the whole filter again. Then, in batch
+  order, a transaction with a failed check is rejected
+  (`mandatory-script-verify-flag-failed (a signature check failed)`),
+  and so is a child of a rejected parent.
+- **The script flags:** Core's standard flags (`Mempool.FLAGS`, one
+  line). Which ones admission applies is open: 2b's window had one mined
+  input that only CONST_SCRIPTCODE and CLEANSTACK reject.
+- **The store:** on the heap, `transient`, so an upgrade drops it. Per
+  transaction: its raw bytes, outputs, prevouts' scripts, fee, weight and
+  vsize, first-seen time, parents and children, and its count of
+  descendants. A spent-by map, outpoint → (txid, vin), and the 10 newest
+  for `/mempool/recent`.
+- **The global cap:** 100 MB of raw transactions (`Mempool.CAP_BYTES`),
+  open. Full, its heap (a few times the raw bytes) costs under 0.01T
+  cycles a day in storage, at 318K cycles a GiB a second.
+- **The sync:**
+  - **Confirmed** isn't a stored mark: a mempool transaction whose txid
+    the chain's txid index has is confirmed, and the routes answer it
+    from the chain. A reorg that displaces its block undoes that by
+    itself. It stays in the store, its outputs available to its
+    children, until the raw upload applies it.
+  - **The witness** is compared on demand (`witnessOf`), once the
+    block's wtxids are complete (`RawBlocks.wtxidAt`).
+  - **Applied:** the block engine reports every outpoint a raw
+    transaction spends (`BlockEngine.Engine.onSpend`). When the
+    mempool's spender of it is that transaction, it is removed;
+    otherwise the spender is dropped with its descendants.
+  - **After an undo,** a transaction applied and removed comes back
+    only through the uploader, once the node takes it back. A mempool
+    child of it waits for it, its input in neither the set nor the
+    mempool until then.
+- **The routes** (Esplora's `handleWith`, with the mempool as a `Pool`):
+  `/tx/:txid`, `/status`, `/hex`, `/raw` for mempool transactions,
+  unconfirmed; the outspends of a mempool transaction's outputs, and a
+  confirmed output's mempool spender, `{spent:true, txid, vin,
+  status:{confirmed:false}}`; `/mempool/txids` and `/mempool/recent`.
+  The typed query `get` doesn't know the mempool yet.
+- **The uploader:**
+  [mempool-uploader.ts](../scripts/body-uploader/src/mempool-uploader.ts).
+  Each pass reads the node's `getrawmempool` and the canister's
+  `mempool_txids`, and sends what only the node has, parents first: so
+  it sends the whole mempool at its start and after an upgrade that
+  dropped it, without a restart. Batches of 20 (BATCH_SIZE), prechecked;
+  a batch `inspect` refuses goes again once, then in halves. A rejection
+  for a failing script is final; any other is asked about again after 10
+  minutes. `--compare` is the check against `getrawmempool`.
+- **Tests:** test/Policy.test.mo (Core's rules and reasons) and
+  test/Mempool.test.mo, on worlds whose coins are spent by transactions
+  signed for real (test/support/Sign.mo): admission, first seen, a bad
+  signature and its child, the fee and policy reasons, the cap, the
+  ancestor limit, `inspect`, the sync, the routes.
+- **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
+  2c". `inspect` takes batches of 50 on the bench, not 300: see "Uploads
+  come in batches".
+- **Limits:**
+  - **A large single transaction** can't pass `inspect` once its filter
+    takes more than about 135M: some hundreds of inputs on mainnet.
+    `POST /api/tx` (2g) and the uploader can't send it.
+  - **The sample skips inputs whose worst case is over 3 checks** (bare
+    or P2SH multisig of more than 3 keys). A batch of only such inputs
+    passes `inspect` unverified, and the update verifies it in full.
+
 **2d. Conflicts kept.** "Conflicts are kept" in full.
 - **Spent-by sets and conflict groups:**
   - each entry has its first-seen time, its links and a status (pending,
@@ -3791,6 +3926,40 @@ average, 775K at the median, 16.0M at p99, and 3.87B at most.
     have cost about 6.8B.
   - **Idle:** the verifier burns about 2.2M cycles per 20 seconds,
     about 9B a day.
+
+### Calibration, step 2c (2026-12-09)
+
+Bench (`bench/mempool.bench.mo`, PocketIC 15.0.0): a synthetic world
+whose coins are P2WPKH outputs of one key, and 300 transactions signed
+for real, 4 in 5 with two inputs and 1 in 5 with three (2.2 on
+average), of two outputs each. The work only: the world's stable memory
+is a few pages, where a mainnet lookup reads several. Each row from a
+fresh call; "collect" includes the filter, and "admit" both.
+
+| Batch | Filter | `inspect`'s filter | `inspect` | Collect | Admit |
+|---|---|---|---|---|---|
+| 300 | 149.4M | 145.8M | 25.2M, rejected | 491.2M | 566.8M |
+| 100 | 48.0M | 46.8M | 25.1M, rejected | 162.0M | 185.5M |
+| 50 | 23.5M | 22.9M | 182.5M, passes | 80.5M | 91.9M |
+| 25 | 11.5M | 11.2M | 171.4M, passes | 40.0M | 45.5M |
+
+A single transaction of two inputs: `inspect` 106.4M, of which its 2
+checks take about 104M.
+
+- **Per transaction:** the filter 0.50M (`inspect`'s, without the
+  header reads, 0.49M); the interpreter 1.14M (collect, its 2.2 inputs);
+  admission 0.25M, with the set unchanged since the filter. The
+  estimate (`costOf`, the cost a batch is limited by) is about 6.2M,
+  three times what the three take.
+- **`inspect`:** with the sample at 3, it stops its filter at about 25M
+  (190M less 3 times 55M) and rejects, so 300 and 100 are rejected
+  there, at no cost. 50 and 25 pass, with 3 checks of about 52M each.
+- **The update's own work, against "Cost":** 1.89M instructions a
+  transaction, about 3.8M cycles at 2 cycles an instruction, against
+  the 2.2M + 1M modeled. On mainnet the filter's lookups add their
+  stable pages.
+- **The heap,** what a batch of 300 allocates: the filter 8.0 MiB, the
+  checks collected 30.5 MiB, admission 3.4 MiB more.
 
 ## Appendix B: access paths and page counts
 

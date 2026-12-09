@@ -145,8 +145,19 @@ module {
   // (step 1g): three stable values, paired for each call. `ratesFrom`:
   // the lowest height whose record's fee rates follow Core's rule (see
   // `feeRate`), so are served; the blocks begun before the rule have
-  // others (main.mo).
-  public type Engine = { state : State; log : UndoLog.State; index : DeletionIndex.State; ratesFrom : Nat };
+  // others (main.mo). `onSpend(f, txid, vout)`: the transaction at F `f`
+  // spends output `vout` of `txid`, called as `applyTx` spends it (step
+  // 2c: the mempool's sync, Mempool.spent).
+  public type Engine = {
+    state : State;
+    log : UndoLog.State;
+    index : DeletionIndex.State;
+    ratesFrom : Nat;
+    onSpend : (Nat, Blob, Nat) -> ();
+  };
+
+  // An `onSpend` that does nothing.
+  public func noSpend(_ : Nat, _ : Blob, _ : Nat) {};
 
   public func new(config : UtxoSet.Config, pin : Snapshot.Pin) : State = {
     set = UtxoSet.new(config);
@@ -387,6 +398,7 @@ module {
             case null {};
           };
         };
+        self.onSpend(f, txid, vout);
         c := { c with input = c.input + 1; inSum = c.inSum + spent.amount };
         st.inputs += 1;
       };

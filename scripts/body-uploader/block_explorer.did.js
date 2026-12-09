@@ -104,11 +104,84 @@ export const idlFactory = ({ IDL }) => {
     'occurrences' : IDL.Vec(TxOccurrence),
     'canonical_index' : IDL.Opt(IDL.Nat),
   });
-  const BodyInfo = IDL.Record({
+  const Outpoint = IDL.Record({
+    'txid' : IDL.Vec(IDL.Nat8),
+    'vout' : IDL.Nat32,
+  });
+  const BlockId = IDL.Variant({
+    'tip' : IDL.Null,
     'height' : IDL.Nat,
-    'canonical_indexed' : IDL.Bool,
-    'tx_count' : IDL.Nat,
-    'first_tx_index' : IDL.Nat,
+    'hash' : IDL.Vec(IDL.Nat8),
+  });
+  const QueryRequest = IDL.Record({
+    'txs' : IDL.Opt(IDL.Vec(IDL.Vec(IDL.Nat8))),
+    'chain' : IDL.Opt(IDL.Null),
+    'script' : IDL.Opt(
+      IDL.Record({
+        'max' : IDL.Opt(IDL.Nat),
+        'after' : IDL.Opt(Outpoint),
+        'script' : IDL.Vec(IDL.Nat8),
+      })
+    ),
+    'sync' : IDL.Opt(IDL.Null),
+    'uploaders' : IDL.Opt(IDL.Nat),
+    'blocks' : IDL.Opt(
+      IDL.Record({ 'from' : IDL.Opt(IDL.Nat), 'count' : IDL.Nat })
+    ),
+    'block' : IDL.Opt(
+      IDL.Record({
+        'id' : BlockId,
+        'txs' : IDL.Opt(IDL.Record({ 'max' : IDL.Nat, 'start' : IDL.Nat })),
+      })
+    ),
+  });
+  const TxBlock = IDL.Record({
+    'height' : IDL.Nat,
+    'hash' : IDL.Vec(IDL.Nat8),
+    'time' : IDL.Nat32,
+    'position' : IDL.Nat,
+  });
+  const Error = IDL.Variant({
+    'internal' : IDL.Text,
+    'invalid' : IDL.Text,
+    'not_found' : IDL.Text,
+    'too_large' : IDL.Text,
+    'unavailable' : IDL.Text,
+  });
+  const TxOut = IDL.Record({
+    'value' : IDL.Nat64,
+    'script' : IDL.Vec(IDL.Nat8),
+  });
+  const Input__1 = IDL.Record({
+    'prevout' : IDL.Opt(TxOut),
+    'script_sig' : IDL.Vec(IDL.Nat8),
+    'prev_txid' : IDL.Vec(IDL.Nat8),
+    'prev_vout' : IDL.Nat32,
+    'witness' : IDL.Vec(IDL.Vec(IDL.Nat8)),
+    'sequence' : IDL.Nat32,
+  });
+  const Output = IDL.Record({
+    'value' : IDL.Nat64,
+    'script' : IDL.Vec(IDL.Nat8),
+    'spent' : IDL.Opt(IDL.Bool),
+  });
+  const TxBody = IDL.Record({
+    'weight' : IDL.Nat,
+    'size' : IDL.Nat,
+    'version' : IDL.Nat32,
+    'inputs' : IDL.Vec(Input__1),
+    'locktime' : IDL.Nat32,
+    'outputs' : IDL.Vec(Output),
+  });
+  const Tx = IDL.Record({
+    'fee' : IDL.Opt(IDL.Nat),
+    'forks' : IDL.Vec(TxBlock),
+    'prevouts_missing' : IDL.Opt(Error),
+    'body' : IDL.Variant({ 'ok' : TxBody, 'err' : Error }),
+    'txid' : IDL.Vec(IDL.Nat8),
+    'spent_missing' : IDL.Opt(Error),
+    'block' : IDL.Opt(TxBlock),
+    'index' : IDL.Opt(IDL.Nat),
   });
   const Fork = IDL.Record({
     'branch_hash_be_hex' : IDL.Text,
@@ -116,6 +189,167 @@ export const idlFactory = ({ IDL }) => {
     'tip_hash_be_hex' : IDL.Text,
     'length' : IDL.Nat,
     'branch_height' : IDL.Nat,
+  });
+  const TxidStatus = IDL.Record({
+    'txid_tip_time' : IDL.Opt(IDL.Nat32),
+    'total_txids' : IDL.Nat,
+    'txid_height' : IDL.Opt(IDL.Nat),
+  });
+  const TxidTip = IDL.Record({ 'height' : IDL.Nat, 'offset' : IDL.Nat });
+  const ChainInfo = IDL.Record({
+    'tip' : BlockInfo,
+    'forks' : IDL.Vec(Fork),
+    'txids' : TxidStatus,
+    'txid_tip' : TxidTip,
+    'total_blocks' : IDL.Nat,
+  });
+  const Utxo = IDL.Record({
+    'height' : IDL.Nat,
+    'value' : IDL.Nat64,
+    'txid' : IDL.Vec(IDL.Nat8),
+    'vout' : IDL.Nat32,
+  });
+  const ScriptUtxos = IDL.Record({
+    'height' : IDL.Nat,
+    'balance' : IDL.Nat,
+    'in_progress' : IDL.Opt(IDL.Nat),
+    'next' : IDL.Opt(Outpoint),
+    'count' : IDL.Nat,
+    'utxos' : IDL.Vec(Utxo),
+  });
+  const Status__3 = IDL.Record({
+    'floor' : IDL.Nat,
+    'window_bytes' : IDL.Nat,
+    'window' : IDL.Nat,
+    'blocks_undone' : IDL.Nat,
+    'blocks_dropped' : IDL.Nat,
+    'pending_frees' : IDL.Nat,
+    'undoing' : IDL.Opt(IDL.Vec(IDL.Nat8)),
+  });
+  const Pin = IDL.Record({
+    'height' : IDL.Nat,
+    'hash' : IDL.Vec(IDL.Nat8),
+    'count' : IDL.Nat,
+    'root' : IDL.Vec(IDL.Nat8),
+  });
+  const Stats = IDL.Record({
+    'high' : IDL.Nat,
+    'large' : IDL.Nat,
+    'addressesOther' : IDL.Nat,
+    'utxos' : IDL.Nat,
+    'addresses20' : IDL.Nat,
+    'allocPages' : IDL.Nat,
+  });
+  const Status__2 = IDL.Record({
+    'lag' : IDL.Nat,
+    'log' : Status__3,
+    'pin' : Pin,
+    'set' : Stats,
+    'loading' : IDL.Opt(IDL.Record({ 'next' : IDL.Nat, 'count' : IDL.Nat })),
+    'outputs_applied' : IDL.Nat,
+    'in_progress' : IDL.Opt(
+      IDL.Record({
+        'height' : IDL.Nat,
+        'output' : IDL.Opt(IDL.Nat),
+        'hash' : IDL.Vec(IDL.Nat8),
+        'applied' : IDL.Nat,
+        'tx_count' : IDL.Nat,
+        'input' : IDL.Opt(IDL.Nat),
+      })
+    ),
+    'halted' : IDL.Opt(IDL.Text),
+    'inputs_applied' : IDL.Nat,
+    'blocks_applied' : IDL.Nat,
+    'loaded_coins' : IDL.Nat,
+  });
+  const Status__1 = IDL.Record({
+    'cap' : IDL.Nat,
+    'dropped' : IDL.Nat,
+    'vsize' : IDL.Nat,
+    'calls' : IDL.Nat,
+    'admitted' : IDL.Nat,
+    'fees' : IDL.Nat,
+    'count' : IDL.Nat,
+    'rejected' : IDL.Nat,
+    'bytes' : IDL.Nat,
+    'removed' : IDL.Nat,
+  });
+  const Status = IDL.Record({
+    'set' : IDL.Opt(Status__2),
+    'wtxid_blocks' : IDL.Nat,
+    'start_height' : IDL.Nat,
+    'buffered_blocks' : IDL.Nat,
+    'mempool' : Status__1,
+    'records' : IDL.Nat,
+    'in_progress' : IDL.Opt(
+      IDL.Record({
+        'pos' : IDL.Nat,
+        'height' : IDL.Nat,
+        'hash' : IDL.Vec(IDL.Nat8),
+        'tx_count' : IDL.Nat,
+        'piece' : IDL.Opt(IDL.Nat),
+      })
+    ),
+    'newest' : IDL.Opt(
+      IDL.Record({ 'height' : IDL.Nat, 'hash' : IDL.Vec(IDL.Nat8) })
+    ),
+    'invalid_block' : IDL.Opt(IDL.Vec(IDL.Nat8)),
+    'halted' : IDL.Bool,
+    'ring_position' : IDL.Nat64,
+  });
+  const SyncInfo = IDL.Record({
+    'status' : Status,
+    'expected' : Expected,
+    'spent_index_from' : IDL.Opt(IDL.Nat),
+    'cycles' : IDL.Nat,
+    'rates_from' : IDL.Opt(IDL.Nat),
+  });
+  const UploaderEntry = IDL.Record({
+    'count' : IDL.Nat,
+    'uploader' : IDL.Principal,
+  });
+  const Fees = IDL.Record({ 'total' : IDL.Nat, 'rates' : IDL.Vec(IDL.Nat) });
+  const BlockSummary = IDL.Record({
+    'weight' : IDL.Opt(IDL.Nat),
+    'height' : IDL.Nat,
+    'fees' : IDL.Opt(Fees),
+    'hash' : IDL.Vec(IDL.Nat8),
+    'size' : IDL.Opt(IDL.Nat),
+    'time' : IDL.Nat32,
+    'tx_count' : IDL.Opt(IDL.Nat),
+  });
+  const TxPage = IDL.Record({
+    'txs' : IDL.Vec(Tx),
+    'next' : IDL.Opt(IDL.Nat),
+    'start' : IDL.Nat,
+  });
+  const BlockDetail = IDL.Record({
+    'txs' : IDL.Opt(IDL.Variant({ 'ok' : TxPage, 'err' : Error })),
+    'info' : BlockInfo,
+    'siblings' : IDL.Vec(BlockInfo),
+    'summary' : BlockSummary,
+    'mediantime' : IDL.Nat32,
+  });
+  const QueryResponse = IDL.Record({
+    'tip' : IDL.Record({
+      'height' : IDL.Nat,
+      'hash' : IDL.Vec(IDL.Nat8),
+      'time' : IDL.Nat32,
+    }),
+    'txs' : IDL.Opt(IDL.Variant({ 'ok' : IDL.Vec(Tx), 'err' : Error })),
+    'chain' : IDL.Opt(ChainInfo),
+    'script' : IDL.Opt(IDL.Variant({ 'ok' : ScriptUtxos, 'err' : Error })),
+    'sync' : IDL.Opt(SyncInfo),
+    'uploaders' : IDL.Opt(IDL.Vec(UploaderEntry)),
+    'blocks' : IDL.Opt(IDL.Vec(BlockSummary)),
+    'block' : IDL.Opt(IDL.Variant({ 'ok' : BlockDetail, 'err' : Error })),
+    'state_time' : IDL.Nat64,
+  });
+  const BodyInfo = IDL.Record({
+    'height' : IDL.Nat,
+    'canonical_indexed' : IDL.Bool,
+    'tx_count' : IDL.Nat,
+    'first_tx_index' : IDL.Nat,
   });
   const ChainView = IDL.Record({
     'tip' : BlockInfo,
@@ -129,7 +363,7 @@ export const idlFactory = ({ IDL }) => {
     'node_count' : IDL.Nat,
     'leaf_count' : IDL.Nat,
   });
-  const Request = IDL.Record({
+  const Request__1 = IDL.Record({
     'url' : IDL.Text,
     'method' : IDL.Text,
     'body' : IDL.Vec(IDL.Nat8),
@@ -164,17 +398,27 @@ export const idlFactory = ({ IDL }) => {
     'count' : IDL.Nat,
     'complete' : IDL.Bool,
   });
-  const Result_10 = IDL.Variant({ 'ok' : LoadOk, 'err' : IDL.Text });
+  const Result_11 = IDL.Variant({ 'ok' : LoadOk, 'err' : IDL.Text });
   const TxLocation = IDL.Record({
     'canonical_height' : IDL.Opt(IDL.Nat),
     'fork_block_hashes_be' : IDL.Vec(IDL.Text),
   });
+  const Verdict = IDL.Record({
+    'txid' : IDL.Vec(IDL.Nat8),
+    'outcome' : IDL.Variant({
+      'ok' : IDL.Nat,
+      'admitted' : IDL.Null,
+      'rejected' : IDL.Text,
+      'known' : IDL.Null,
+    }),
+  });
+  const Result_2 = IDL.Variant({ 'ok' : IDL.Vec(Verdict), 'err' : IDL.Text });
   const BodyBatchResult = IDL.Record({
     'last_error' : IDL.Opt(IDL.Text),
     'duplicate' : IDL.Nat,
     'accepted' : IDL.Nat,
   });
-  const Result_9 = IDL.Variant({ 'ok' : BodyBatchResult, 'err' : IDL.Text });
+  const Result_10 = IDL.Variant({ 'ok' : BodyBatchResult, 'err' : IDL.Text });
   const PushBodyOk = IDL.Record({
     'height' : IDL.Nat,
     'canonical_indexed' : IDL.Bool,
@@ -182,7 +426,7 @@ export const idlFactory = ({ IDL }) => {
     'tx_count' : IDL.Nat,
     'first_tx_index' : IDL.Nat,
   });
-  const Result_8 = IDL.Variant({ 'ok' : PushBodyOk, 'err' : IDL.Text });
+  const Result_9 = IDL.Variant({ 'ok' : PushBodyOk, 'err' : IDL.Text });
   const ChunkStart = IDL.Variant({
     'offset' : IDL.Nat,
     'coinbase_tx' : IDL.Vec(IDL.Nat8),
@@ -193,32 +437,32 @@ export const idlFactory = ({ IDL }) => {
     'complete' : IDL.Bool,
     'first_tx_index' : IDL.Nat,
   });
-  const Result_7 = IDL.Variant({ 'ok' : BodyChunkOk, 'err' : IDL.Text });
-  const Result_6 = IDL.Variant({
+  const Result_8 = IDL.Variant({ 'ok' : BodyChunkOk, 'err' : IDL.Text });
+  const Result_7 = IDL.Variant({
     'ok' : IDL.Record({ 'accepted' : IDL.Nat }),
     'err' : IDL.Text,
   });
-  const Result_5 = IDL.Variant({ 'ok' : IDL.Null, 'err' : IDL.Text });
+  const Result_6 = IDL.Variant({ 'ok' : IDL.Null, 'err' : IDL.Text });
   const PushOk = IDL.Record({
     'height' : IDL.Nat,
     'hash' : IDL.Vec(IDL.Nat8),
     'is_canonical' : IDL.Bool,
     'reorg_depth' : IDL.Nat,
   });
-  const Result_4 = IDL.Variant({ 'ok' : PushOk, 'err' : IDL.Text });
+  const Result_5 = IDL.Variant({ 'ok' : PushOk, 'err' : IDL.Text });
   const PushOkHex = IDL.Record({
     'height' : IDL.Nat,
     'hash_be_hex' : IDL.Text,
     'is_canonical' : IDL.Bool,
     'reorg_depth' : IDL.Nat,
   });
-  const Result_3 = IDL.Variant({ 'ok' : PushOkHex, 'err' : IDL.Text });
+  const Result_4 = IDL.Variant({ 'ok' : PushOkHex, 'err' : IDL.Text });
   const BatchPushResult = IDL.Record({
     'last_error' : IDL.Opt(IDL.Text),
     'tip_height' : IDL.Nat,
     'accepted' : IDL.Nat,
   });
-  const Result_2 = IDL.Variant({ 'ok' : BatchPushResult, 'err' : IDL.Text });
+  const Result_3 = IDL.Variant({ 'ok' : BatchPushResult, 'err' : IDL.Text });
   const Entry = IDL.Variant({
     'head' : IDL.Vec(IDL.Nat8),
     'middle' : IDL.Record({
@@ -255,83 +499,69 @@ export const idlFactory = ({ IDL }) => {
     'new_tip_hash_be_hex' : IDL.Text,
     'displaced' : IDL.Nat,
   });
-  const Status__2 = IDL.Record({
-    'floor' : IDL.Nat,
-    'window_bytes' : IDL.Nat,
-    'window' : IDL.Nat,
-    'blocks_undone' : IDL.Nat,
-    'blocks_dropped' : IDL.Nat,
-    'pending_frees' : IDL.Nat,
-    'undoing' : IDL.Opt(IDL.Vec(IDL.Nat8)),
+  const Request = IDL.Record({
+    'tx' : IDL.Variant({
+      'txid' : IDL.Vec(IDL.Nat8),
+      'block' : IDL.Record({
+        'id' : BlockId,
+        'max' : IDL.Nat,
+        'position' : IDL.Nat,
+      }),
+    }),
+    'flags' : IDL.Opt(IDL.Nat32),
+    'input' : IDL.Nat,
   });
-  const Pin = IDL.Record({
+  const Signed = IDL.Record({
+    'sig' : IDL.Vec(IDL.Nat8),
+    'sighash' : IDL.Vec(IDL.Nat8),
+  });
+  const Check = IDL.Variant({
+    'ecdsa' : IDL.Record({
+      'key' : IDL.Vec(IDL.Nat8),
+      'sig' : IDL.Vec(IDL.Nat8),
+      'sighash' : IDL.Vec(IDL.Nat8),
+    }),
+    'schnorr' : IDL.Record({
+      'key' : IDL.Vec(IDL.Nat8),
+      'sig' : IDL.Vec(IDL.Nat8),
+      'sighash' : IDL.Vec(IDL.Nat8),
+    }),
+    'taptweak' : IDL.Record({
+      'odd' : IDL.Bool,
+      'output' : IDL.Vec(IDL.Nat8),
+      'tweak' : IDL.Vec(IDL.Nat8),
+      'internal' : IDL.Vec(IDL.Nat8),
+    }),
+    'multisig' : IDL.Record({
+      'keys' : IDL.Vec(IDL.Vec(IDL.Nat8)),
+      'sigs' : IDL.Vec(Signed),
+    }),
+  });
+  const Input = IDL.Record({
+    'result' : IDL.Variant({ 'ok' : IDL.Vec(Check), 'err' : IDL.Text }),
+    'kind' : IDL.Text,
+    'instructions' : IDL.Nat64,
+  });
+  const TxChecks = IDL.Record({
+    'weight' : IDL.Nat,
+    'input_count' : IDL.Nat,
+    'context' : IDL.Nat64,
+    'read' : IDL.Nat64,
+    'size' : IDL.Nat,
+    'txid' : IDL.Vec(IDL.Nat8),
+    'start' : IDL.Nat,
+    'inputs' : IDL.Vec(Input),
+    'position' : IDL.Nat,
+  });
+  const Cursor = IDL.Record({ 'input' : IDL.Nat, 'position' : IDL.Nat });
+  const Reply = IDL.Record({
+    'txs' : IDL.Vec(TxChecks),
     'height' : IDL.Nat,
+    'flags' : IDL.Nat32,
     'hash' : IDL.Vec(IDL.Nat8),
-    'count' : IDL.Nat,
-    'root' : IDL.Vec(IDL.Nat8),
+    'next' : IDL.Opt(Cursor),
   });
-  const Stats = IDL.Record({
-    'high' : IDL.Nat,
-    'large' : IDL.Nat,
-    'addressesOther' : IDL.Nat,
-    'utxos' : IDL.Nat,
-    'addresses20' : IDL.Nat,
-    'allocPages' : IDL.Nat,
-  });
-  const Status__1 = IDL.Record({
-    'lag' : IDL.Nat,
-    'log' : Status__2,
-    'pin' : Pin,
-    'set' : Stats,
-    'loading' : IDL.Opt(IDL.Record({ 'next' : IDL.Nat, 'count' : IDL.Nat })),
-    'outputs_applied' : IDL.Nat,
-    'in_progress' : IDL.Opt(
-      IDL.Record({
-        'height' : IDL.Nat,
-        'output' : IDL.Opt(IDL.Nat),
-        'hash' : IDL.Vec(IDL.Nat8),
-        'applied' : IDL.Nat,
-        'tx_count' : IDL.Nat,
-        'input' : IDL.Opt(IDL.Nat),
-      })
-    ),
-    'halted' : IDL.Opt(IDL.Text),
-    'inputs_applied' : IDL.Nat,
-    'blocks_applied' : IDL.Nat,
-    'loaded_coins' : IDL.Nat,
-  });
-  const Status = IDL.Record({
-    'set' : IDL.Opt(Status__1),
-    'wtxid_blocks' : IDL.Nat,
-    'start_height' : IDL.Nat,
-    'buffered_blocks' : IDL.Nat,
-    'records' : IDL.Nat,
-    'in_progress' : IDL.Opt(
-      IDL.Record({
-        'pos' : IDL.Nat,
-        'height' : IDL.Nat,
-        'hash' : IDL.Vec(IDL.Nat8),
-        'tx_count' : IDL.Nat,
-        'piece' : IDL.Opt(IDL.Nat),
-      })
-    ),
-    'newest' : IDL.Opt(
-      IDL.Record({ 'height' : IDL.Nat, 'hash' : IDL.Vec(IDL.Nat8) })
-    ),
-    'invalid_block' : IDL.Opt(IDL.Vec(IDL.Nat8)),
-    'halted' : IDL.Bool,
-    'ring_position' : IDL.Nat64,
-  });
-  const TxidStatus = IDL.Record({
-    'txid_tip_time' : IDL.Opt(IDL.Nat32),
-    'total_txids' : IDL.Nat,
-    'txid_height' : IDL.Opt(IDL.Nat),
-  });
-  const TxidTip = IDL.Record({ 'height' : IDL.Nat, 'offset' : IDL.Nat });
-  const UploaderEntry = IDL.Record({
-    'count' : IDL.Nat,
-    'uploader' : IDL.Principal,
-  });
+  const Response = IDL.Variant({ 'ok' : Reply, 'err' : Error });
   return IDL.Service({
     'block_txids' : IDL.Func(
         [IDL.Text, IDL.Nat, IDL.Nat],
@@ -374,6 +604,7 @@ export const idlFactory = ({ IDL }) => {
       ),
     'expected_next' : IDL.Func([], [Expected], ['query']),
     'find_tx' : IDL.Func([IDL.Text], [IDL.Opt(TxView)], ['query']),
+    'get' : IDL.Func([QueryRequest], [QueryResponse], ['query']),
     'get_body' : IDL.Func([IDL.Nat], [IDL.Opt(BodyInfo)], ['query']),
     'get_by_hash' : IDL.Func([IDL.Text], [IDL.Opt(BlockInfo)], ['query']),
     'get_coinbase' : IDL.Func(
@@ -393,7 +624,7 @@ export const idlFactory = ({ IDL }) => {
         ['query'],
       ),
     'header_db_memory_stats' : IDL.Func([], [StableTrieStats], ['query']),
-    'http_request' : IDL.Func([Request], [HttpResponse], ['query']),
+    'http_request' : IDL.Func([Request__1], [HttpResponse], ['query']),
     'http_request_streaming_callback' : IDL.Func(
         [Token],
         [StreamingCallbackResponse],
@@ -401,10 +632,25 @@ export const idlFactory = ({ IDL }) => {
       ),
     'load_chunk' : IDL.Func(
         [IDL.Nat, IDL.Vec(IDL.Nat8), IDL.Vec(IDL.Vec(IDL.Nat8))],
-        [Result_10],
+        [Result_11],
         [],
       ),
     'lookup_txid' : IDL.Func([IDL.Vec(IDL.Nat8)], [TxLocation], ['query']),
+    'mempool_precheck' : IDL.Func(
+        [IDL.Vec(IDL.Vec(IDL.Nat8))],
+        [Result_2],
+        ['query'],
+      ),
+    'mempool_txids' : IDL.Func(
+        [IDL.Opt(IDL.Vec(IDL.Nat8)), IDL.Nat],
+        [
+          IDL.Record({
+            'txids' : IDL.Vec(IDL.Vec(IDL.Nat8)),
+            'next' : IDL.Opt(IDL.Vec(IDL.Nat8)),
+          }),
+        ],
+        ['query'],
+      ),
     'push_bodies' : IDL.Func(
         [
           IDL.Vec(
@@ -415,12 +661,12 @@ export const idlFactory = ({ IDL }) => {
             )
           ),
         ],
-        [Result_9],
+        [Result_10],
         [],
       ),
     'push_body' : IDL.Func(
         [IDL.Vec(IDL.Nat8), IDL.Vec(IDL.Vec(IDL.Nat8)), IDL.Vec(IDL.Nat8)],
-        [Result_8],
+        [Result_9],
         [],
       ),
     'push_body_chunk' : IDL.Func(
@@ -430,22 +676,23 @@ export const idlFactory = ({ IDL }) => {
           IDL.Vec(IDL.Vec(IDL.Nat8)),
           IDL.Vec(IDL.Vec(IDL.Nat8)),
         ],
-        [Result_7],
+        [Result_8],
         [],
       ),
     'push_coinbases_backfill' : IDL.Func(
         [IDL.Nat, IDL.Vec(IDL.Vec(IDL.Nat8))],
-        [Result_6],
+        [Result_7],
         [],
       ),
     'push_fork_coinbase' : IDL.Func(
         [IDL.Vec(IDL.Nat8), IDL.Vec(IDL.Nat8)],
-        [Result_5],
+        [Result_6],
         [],
       ),
-    'push_header' : IDL.Func([IDL.Vec(IDL.Nat8)], [Result_4], []),
-    'push_header_hex' : IDL.Func([IDL.Text], [Result_3], []),
-    'push_headers' : IDL.Func([IDL.Vec(IDL.Vec(IDL.Nat8))], [Result_2], []),
+    'push_header' : IDL.Func([IDL.Vec(IDL.Nat8)], [Result_5], []),
+    'push_header_hex' : IDL.Func([IDL.Text], [Result_4], []),
+    'push_headers' : IDL.Func([IDL.Vec(IDL.Vec(IDL.Nat8))], [Result_3], []),
+    'push_mempool' : IDL.Func([IDL.Vec(IDL.Vec(IDL.Nat8))], [Result_2], []),
     'push_raw' : IDL.Func(
         [IDL.Vec(IDL.Nat8), IDL.Nat, IDL.Vec(Entry)],
         [Result_1],
@@ -471,6 +718,7 @@ export const idlFactory = ({ IDL }) => {
         [IDL.Vec(ReorgEvent)],
         ['query'],
       ),
+    'script_checks' : IDL.Func([Request], [Response], ['query']),
     'status' : IDL.Func([], [Status], ['query']),
     'total_indexed_txids' : IDL.Func([], [IDL.Nat], ['query']),
     'tx_count_of' : IDL.Func([IDL.Nat], [IDL.Opt(IDL.Nat)], ['query']),

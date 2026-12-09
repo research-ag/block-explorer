@@ -1,0 +1,353 @@
+// @testmode wasi
+// Tests for the mempool (Mempool.mo, step 2c) on synthetic worlds
+// (support/World) whose coins are P2WPKH outputs of one key, spent by
+// transactions signed for real (support/Sign), so that the checks the
+// interpreter collects pass or fail as a verifier would say (Check.verify,
+// the Motoko verification, stands in for the verifier canister):
+//   - admission: parents first, first seen, known, a bad signature and its
+//     child, the policy's and the fee's reasons, the cap, the ancestor
+//     limit;
+//   - inspect: a good batch passes; bad signatures, a missing input, a
+//     batch of known transactions, a budget too small, don't;
+//   - the sync: a transaction in a block whose txids are complete is
+//     confirmed and leaves the routes' view; applied by the raw upload it
+//     is removed, its child stays; a block spending an outpoint of a
+//     mempool transaction drops it with its descendants;
+//   - the routes: /tx/:txid, /hex, /raw, outspends, /mempool/txids,
+//     /mempool/recent.
+
+import { test; suite } "mo:test";
+import Array "mo:core/Array";
+import List "mo:core/List";
+import Nat "mo:core/Nat";
+import Nat16 "mo:core/Nat16";
+import Runtime "mo:core/Runtime";
+import Text "mo:core/Text";
+
+import Sha256 "mo:sha2/Sha256";
+
+import Check "mo:bitcoin-primitives/Check";
+import Header "mo:bitcoin-primitives/Header";
+import BitcoinTx "mo:bitcoin-primitives/Tx";
+
+import Esplora "../src/block_explorer/Esplora";
+import RawBlocks "../src/block_explorer/RawBlocks";
+import Mempool "../src/block_explorer/Mempool";
+import B "support/Blocks";
+import Sign "support/Sign";
+import W "support/World";
+
+// --- Harness -------------------------------------------------------------
+
+let SHA = Sha256.new(#sha256);
+let KEY = 0x5eed_1234_5678;
+let SCRIPT = Sign.p2wpkh(KEY);
+let AMOUNT = 1_000_000;
+
+type Setup = { w : W.World; pool : Mempool.State; coins : [W.Coin] };
+
+// A world with `n` coins of AMOUNT paid to SCRIPT (not a coinbase's), and
+// an empty mempool that the raw upload's spends reach.
+func setup(n : Nat) : Setup {
+  let w = W.World(12, 0);
+  ignore w.fund(W.p2wpkh(1));
+  let seed = w.take(0);
+  let fan = w.pay([seed], Array.tabulate<B.Out>(n, func(_) = (AMOUNT, SCRIPT)), null, 0);
+  ignore w.upload(w.blockOf([fan], W.p2wpkh(3), false), 10, 10_000_000);
+  w.notHalted();
+  let coins = w.takeWhere(func(c) = c.txid == fan.0.txid, n);
+  let pool = Mempool.new();
+  w.onSpend := func(f, t, v) = pool.spent(w.chain, f, t, v);
+  { w; pool; coins };
+};
+
+func inOf(c : W.Coin) : (Blob, Nat, Nat) = (c.txid, c.vout, c.amount);
+
+// A transaction spending `ins` to SCRIPT, `fee` left over.
+func pay(ins : [(Blob, Nat, Nat)], fee : Nat) : B.Tx {
+  var sum = 0;
+  for ((_, _, a) in ins.values()) sum += a;
+  Sign.spendP2wpkh(SHA, KEY, ins, [(sum - fee : Nat, SCRIPT)]);
+};
+
+// Output 0 of `t`, which pays `amount`.
+func out0(t : B.Tx, amount : Nat) : (Blob, Nat, Nat) = (t.txid, 0, amount);
+
+func base(w : W.World) : Mempool.Base = switch (Mempool.base(w.chain, w.raw, ?w.eng())) {
+  case (#ok b) b;
+  case (#err e) Runtime.trap("base: " # e);
+};
+
+// The update's path, the verifier played by Check.verify.
+func upload(s : Setup, raws : [Blob]) : [Mempool.Verdict] {
+  let b = base(s.w);
+  let items = s.pool.filter(b, SHA, raws, true, func() = false);
+  let col = Mempool.collect(items);
+  let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
+  s.pool.admit(b, base(s.w), SHA, items, col, verdicts, 0);
+};
+
+func outcomes(vs : [Mempool.Verdict]) : Text = debug_show (vs.map<Mempool.Verdict, { #ok : Nat; #admitted; #known; #rejected : Text }>(func v = v.outcome));
+
+func expectOutcomes(vs : [Mempool.Verdict], expected : [Text]) {
+  if (vs.size() != expected.size()) Runtime.trap(outcomes(vs));
+  for (i in vs.keys()) {
+    let ok = switch (vs[i].outcome, expected[i]) {
+      case (#admitted, "admitted") true;
+      case (#known, "known") true;
+      case (#rejected r, e) e != "admitted" and e != "known" and r.contains(#text e);
+      case _ false;
+    };
+    if (not ok) Runtime.trap("transaction " # i.toText() # ": " # outcomes(vs) # ", expected " # debug_show expected);
+  };
+};
+
+func has(s : Setup, txid : Blob) : Bool = switch (s.pool.get(txid)) { case (?_) true; case null false };
+
+func inspect(s : Setup, raws : [Blob]) : Bool = s.pool.inspect(base(s.w), SHA, raws, 7, func() = 0);
+
+func hex(txid : Blob) : Text = Header.bytesToHex(Header.reverse32(txid));
+
+func route(s : Setup, url : Text) : (Nat16, Text) {
+  let set = ?s.w.eng();
+  let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, set), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
+  (r.status_code, switch (r.body.decodeUtf8()) { case (?t) t; case null "<bytes>" });
+};
+
+func expectRoute(s : Setup, url : Text, status : Nat16, part : Text) {
+  let (code, body) = route(s, url);
+  if (code != status or not body.contains(#text part)) Runtime.trap(url # ": " # code.toText() # " " # body);
+};
+
+// --- Admission -----------------------------------------------------------
+
+suite(
+  "admission",
+  func() {
+    test(
+      "a parent and its child, in batch order",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0]), inOf(s.coins[1])], 1_000);
+        let b = pay([out0(a, 2 * AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
+        let st = s.pool.status();
+        assert st.count == 2 and st.bytes == a.full.size() + b.full.size() and st.fees == 2_000;
+        assert s.pool.spender(a.txid, 0) == ?(b.txid, 0);
+        assert s.pool.spender(s.coins[1].txid, s.coins[1].vout) == ?(a.txid, 1);
+        switch (s.pool.get(a.txid), s.pool.get(b.txid)) {
+          case (?ea, ?eb) assert ea.descendants == 1 and ea.children == [b.txid] and eb.parents == [a.txid] and ea.wtxid == a.wtxid;
+          case _ assert false;
+        };
+        // Uploaded again: known.
+        expectOutcomes(upload(s, [a.full]), ["known"]);
+      },
+    );
+    test(
+      "a child before its parent is missing its input",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [b.full, a.full]), ["bad-txns-inputs-missingorspent", "admitted"]);
+      },
+    );
+    test(
+      "first seen: a conflicting transaction is rejected, in the mempool or the batch",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let a2 = pay([inOf(s.coins[0])], 2_000);
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        expectOutcomes(upload(s, [a2.full]), ["txn-mempool-conflict"]);
+        let c = pay([inOf(s.coins[1])], 1_000);
+        let c2 = pay([inOf(s.coins[1])], 2_000);
+        expectOutcomes(upload(s, [c.full, c2.full]), ["admitted", "txn-mempool-conflict"]);
+      },
+    );
+    test(
+      "a failing signature is rejected, and so is its child",
+      func() {
+        let s = setup(2);
+        let bad = Sign.spendP2wpkhBadSig(SHA, KEY, [inOf(s.coins[0])], [(AMOUNT - 1_000 : Nat, SCRIPT)]);
+        let child = pay([out0(bad, AMOUNT - 1_000)], 1_000);
+        let good = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(upload(s, [bad.full, child.full, good.full]), ["a signature check failed", "bad-txns-inputs-missingorspent", "admitted"]);
+        assert s.pool.status().rejected == 2;
+      },
+    );
+    test(
+      "the fee rules, the policy, a block's transaction, a garbled one",
+      func() {
+        let s = setup(4);
+        let free = pay([inOf(s.coins[0])], 0);
+        let over = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[1])], [(AMOUNT + 1, SCRIPT)]);
+        let dust = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[2])], [(AMOUNT - 2_000 : Nat, SCRIPT), (100, SCRIPT)]);
+        let garbled = B.join([pay([inOf(s.coins[3])], 1_000).full, "\00"]);
+        expectOutcomes(
+          upload(s, [free.full, over.full, dust.full, garbled, s.coins[0].txid]),
+          ["min relay fee not met", "bad-txns-in-belowout", "dust", "TX decode failed", "TX decode failed"],
+        );
+        // The funding transaction is in a block.
+        let fan = s.w.raw.txBytes(s.w.tip, 1);
+        switch fan {
+          case (?raw) expectOutcomes(upload(s, [raw]), ["txn-already-known"]);
+          case null Runtime.trap("no bytes of the funding transaction");
+        };
+      },
+    );
+    test(
+      "the cap",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([inOf(s.coins[1])], 1_000);
+        s.pool.cap := a.full.size() + b.full.size() - 1;
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "mempool full"]);
+      },
+    );
+    test(
+      "the ancestor limit: a chain of 25, not 26",
+      func() {
+        let s = setup(1);
+        let chain = List.empty<B.Tx>();
+        var prev = inOf(s.coins[0]);
+        for (i in Nat.range(0, 26)) {
+          let t = pay([prev], 1_000);
+          chain.add(t);
+          prev := out0(t, prev.2 - 1_000);
+        };
+        let raws = chain.toArray().map<B.Tx, Blob>(func t = t.full);
+        let vs = upload(s, raws.sliceToArray(0, 25));
+        for (v in vs.values()) assert v.outcome == #admitted;
+        expectOutcomes(upload(s, [raws[25]]), ["too-long-mempool-chain"]);
+        switch (s.pool.get(chain.at(0).txid)) {
+          case (?e) assert e.descendants == 24;
+          case null assert false;
+        };
+      },
+    );
+  },
+);
+
+// --- inspect -------------------------------------------------------------
+
+suite(
+  "inspect",
+  func() {
+    test(
+      "a good batch and a single transaction pass",
+      func() {
+        let s = setup(4);
+        let ts = Array.tabulate<B.Tx>(3, func(i) = pay([inOf(s.coins[i])], 1_000));
+        assert inspect(s, ts.map<B.Tx, Blob>(func t = t.full));
+        assert inspect(s, [ts[0].full]);
+      },
+    );
+    test(
+      "bad signatures, a missing input, known transactions, a short budget",
+      func() {
+        let s = setup(4);
+        let bads = Array.tabulate<B.Tx>(3, func(i) = Sign.spendP2wpkhBadSig(SHA, KEY, [inOf(s.coins[i])], [(AMOUNT - 1_000 : Nat, SCRIPT)]));
+        assert not inspect(s, bads.map<B.Tx, Blob>(func t = t.full));
+        assert not inspect(s, [bads[0].full]);
+        let good = pay([inOf(s.coins[3])], 1_000);
+        let orphan = pay([out0(bads[0], AMOUNT - 1_000)], 1_000);
+        assert not inspect(s, [good.full, orphan.full]);
+        expectOutcomes(upload(s, [good.full]), ["admitted"]);
+        assert not inspect(s, [good.full]);
+        // No room left for the sample.
+        let fresh = setup(1);
+        let t = pay([inOf(fresh.coins[0])], 1_000);
+        assert not fresh.pool.inspect(base(fresh.w), SHA, [t.full], 7, func() = 150_000_000);
+        assert fresh.pool.inspect(base(fresh.w), SHA, [t.full], 7, func() = 10_000_000);
+      },
+    );
+  },
+);
+
+// --- The sync -------------------------------------------------------------
+
+suite(
+  "the sync",
+  func() {
+    test(
+      "confirmed with the block's txids, removed when applied; the child stays",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
+        let blk = s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(40), true);
+        // Its txids are complete: confirmed, out of the routes' view.
+        switch (s.pool.witnessOf(s.w.chain, s.w.raw, a.txid)) {
+          case (?#confirmed c) assert c.height == blk.height;
+          case _ assert false;
+        };
+        assert s.pool.witnessOf(s.w.chain, s.w.raw, b.txid) == ? #pending;
+        assert s.pool.pool(s.w.chain, ?s.w.eng()).raw(a.txid) == null;
+        // Applied: removed; its outputs are the set's, the child's input.
+        ignore s.w.upload(blk, 10, 10_000_000);
+        s.w.notHalted();
+        assert not has(s, a.txid) and has(s, b.txid);
+        let st = s.pool.status();
+        assert st.count == 1 and st.removed == 1 and st.dropped == 0 and st.bytes == b.full.size();
+        assert s.pool.spender(s.coins[0].txid, s.coins[0].vout) == null;
+        // The child is still admissible as it stands: its input is in the
+        // set now.
+        assert s.pool.prevoutsOf(s.w.chain, s.w.eng(), switch (BitcoinTx.parse(b.full)) { case (#ok t) t; case (#err e) Runtime.trap(e) }) == [?{ value = AMOUNT - 1_000; script = SCRIPT }];
+      },
+    );
+    test(
+      "a block spending a mempool transaction's outpoint drops it with its descendants",
+      func() {
+        let s = setup(2);
+        let c = pay([inOf(s.coins[0])], 1_000);
+        let d = pay([out0(c, AMOUNT - 1_000)], 1_000);
+        let e = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(upload(s, [c.full, d.full, e.full]), ["admitted", "admitted", "admitted"]);
+        let c2 = pay([inOf(s.coins[0])], 5_000);
+        ignore s.w.upload(s.w.blockOf([(c2, [(AMOUNT - 5_000 : Nat, SCRIPT)], 5_000)], W.p2wpkh(41), true), 10, 10_000_000);
+        s.w.notHalted();
+        assert not has(s, c.txid) and not has(s, d.txid) and has(s, e.txid);
+        let st = s.pool.status();
+        assert st.count == 1 and st.dropped == 2 and st.removed == 0 and st.bytes == e.full.size();
+      },
+    );
+  },
+);
+
+// --- Routes ---------------------------------------------------------------
+
+suite(
+  "routes",
+  func() {
+    test(
+      "a mempool transaction, its outspends, the mempool's txids and recent",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
+        expectRoute(s, "/api/tx/" # hex(a.txid), 200, "\"status\":{\"confirmed\":false}");
+        expectRoute(s, "/api/tx/" # hex(a.txid), 200, "\"fee\":1000");
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/hex", 200, Header.bytesToHex(a.full));
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/status", 200, "{\"confirmed\":false}");
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/outspend/0", 200, "\"txid\":\"" # hex(b.txid) # "\",\"vin\":0,\"status\":{\"confirmed\":false}");
+        expectRoute(s, "/api/tx/" # hex(b.txid) # "/outspends", 200, "[{\"spent\":false}]");
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/outspend/1", 404, "output not found");
+        // The funding transaction's output, spent in the mempool.
+        expectRoute(s, "/api/tx/" # hex(s.coins[0].txid) # "/outspend/" # s.coins[0].vout.toText(), 200, "\"txid\":\"" # hex(a.txid) # "\"");
+        expectRoute(s, "/api/mempool/txids", 200, hex(a.txid));
+        expectRoute(s, "/api/mempool/txids", 200, hex(b.txid));
+        expectRoute(s, "/api/mempool/recent", 200, "[{\"txid\":\"" # hex(b.txid) # "\",\"fee\":1000,");
+        let page = s.pool.txids(null, 1);
+        assert page.txids.size() == 1 and page.next != null;
+        switch (page.next) {
+          case (?n) assert s.pool.txids(?n, 10).txids.size() == 1 and s.pool.txids(?n, 10).next == null;
+          case null {};
+        };
+      },
+    );
+  },
+);

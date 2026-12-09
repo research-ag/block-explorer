@@ -15,6 +15,7 @@
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Cycles "mo:core/Cycles";
+import Error "mo:core/Error";
 import Int "mo:core/Int";
 import List "mo:core/List";
 import Nat "mo:core/Nat";
@@ -41,6 +42,7 @@ import Chain "Chain";
 import Checks "Checks";
 import Coinbases "Coinbases";
 import Esplora "Esplora";
+import Mempool "Mempool";
 import Query "Query";
 import RawBlocks "RawBlocks";
 import SnapshotPin "SnapshotPin";
@@ -276,10 +278,26 @@ actor BlockExplorer {
     case _ {};
   };
 
+  // Step 2c: the mempool (Mempool.mo), first-seen. On the heap and
+  // transient: an upgrade drops it (allowed through step 2e), and the
+  // mempool uploader sends the node's whole mempool again at its start.
+  transient let mempool = Mempool.new();
+
+  // The verifier canister (verifier/, step 2b) on the explorer's subnet:
+  // `verify` answers whether each check passes. The explorer takes its
+  // verdicts only as replies to its own calls. A constant: every method is
+  // open, so no call may change it.
+  transient let VERIFIER = "74vyd-jyaaa-aaaag-azlmq-cai";
+  transient let verifier = actor (VERIFIER) : actor { verify : query [Checks.Check] -> async [Bool] };
+
+  // The raw upload's spends, for the mempool's sync (Mempool.spent).
+  func mempoolSpent(f : Nat, txid : Blob, vout : Nat) = mempool.spent(chain, f, txid, vout);
+
   // The engine with its undo log and its deletion index, for the raw
-  // upload (step 1e) and the routes (1f, 1g).
+  // upload (step 1e) and the routes (1f, 1g); and the mempool's hook on
+  // what the raw upload spends (2c).
   func live() : ?BlockEngine.Engine = switch (engine, undoLog, spentIndex, ratesFrom) {
-    case (?state, ?log, ?index, ?from) ?{ state; log; index; ratesFrom = from };
+    case (?state, ?log, ?index, ?from) ?{ state; log; index; ratesFrom = from; onSpend = mempoolSpent };
     case _ null;
   };
 
@@ -310,6 +328,14 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("set_utxos", [], engineValue(func(e) = e.set.utxos.size() + e.set.utxosHigh.size())));
   renderer.addValue(PT.newValue("set_blocks_applied", [], engineValue(func(e) = e.blocks)));
   renderer.addValue(PT.newValue("set_halted", [], engineValue(func(e) = if (e.halted == null) 0 else 1)));
+  // The mempool (step 2c): its transactions and bytes, and what came and
+  // went since the last upgrade.
+  renderer.addValue(PT.newValue("mempool_txs", [], func() = mempool.status().count));
+  renderer.addValue(PT.newValue("mempool_bytes", [], func() = mempool.bytes));
+  renderer.addValue(PT.newValue("mempool_admitted", [], func() = mempool.admitted));
+  renderer.addValue(PT.newValue("mempool_rejected", [], func() = mempool.rejected));
+  renderer.addValue(PT.newValue("mempool_removed", [], func() = mempool.removed));
+  renderer.addValue(PT.newValue("mempool_dropped", [], func() = mempool.dropped));
   // The undo log (step 1e): the floor, the logs in the window and their
   // bytes, whether a block is being undone, the pending frees, and the
   // blocks undone and dropped, ever.
@@ -868,7 +894,7 @@ actor BlockExplorer {
   // the pending frees, and the block being undone, if any (`undoing`: the
   // set is in transition). With the set, the newest stored block is the
   // newest applied one, in transition or not.
-  public type Status = RawBlocks.Status and { set : ?BlockEngine.Status };
+  public type Status = RawBlocks.Status and { set : ?BlockEngine.Status; mempool : Mempool.Status };
 
   public query func status() : async Status = statusNow();
 
@@ -878,7 +904,8 @@ actor BlockExplorer {
       raw.statusSet(chain, en) with set = switch en {
         case (?x) ?BlockEngine.status(x);
         case null null;
-      }
+      };
+      mempool = mempool.status()
     };
   };
 
@@ -1033,6 +1060,9 @@ actor BlockExplorer {
       #push_headers : () -> (headers : [Blob]);
       #push_raw : () -> (block_hash_internal : Blob, pos : Nat, entries : [RawBlocks.Entry]);
       #push_wtxids : () -> (block_hash_internal : Blob, start : RawBlocks.WtxidStart, wtxids : [Blob], proof : [Blob]);
+      #push_mempool : () -> (txs : [Blob]);
+      #mempool_precheck : () -> (txs : [Blob]);
+      #mempool_txids : () -> (start : ?Blob, max : Nat);
       #get : () -> (req : QueryRequest);
       #rehash : () -> (start : Nat, n : Nat);
       #reorg_log : () -> (offset : Nat, limit : Nat);
@@ -1047,7 +1077,6 @@ actor BlockExplorer {
       #uploader_leaderboard : () -> (top : Nat);
     };
   }) : Bool {
-    ignore arg;
     let now = nowSecs();
     switch (msg) {
       case (#push_header fetch) {
@@ -1094,6 +1123,16 @@ actor BlockExplorer {
         case _ false;
       };
       case (#load_chunk _) true;
+      // Step 2c: the mempool's filter and its sample of signatures
+      // (Mempool.inspect), seeded from this node's time.
+      case (#push_mempool fetch) {
+        if (arg.size() > MEMPOOL_ARG_LIMIT) return false;
+        let txs = fetch();
+        switch (Mempool.base(chain, raw, live())) {
+          case (#ok b) mempool.inspect(b, sha, txs, Nat64.fromIntWrap(Time.now()), func() = Prim.performanceCounter(0));
+          case (#err _) false;
+        };
+      };
       case (#push_coinbases_backfill fetch) {
         let (start_height, coinbases) = fetch();
         if (coinbases.size() == 0) return false;
@@ -1442,6 +1481,82 @@ actor BlockExplorer {
   };
 
   // ---------------------------------------------------------------------
+  // The mempool (step 2c, Mempool.mo): uploads, their precheck, the txids.
+  // ---------------------------------------------------------------------
+
+  // An upload's argument, at most: a batch of about 300 transactions, or a
+  // single one of up to 400,000 weight units.
+  transient let MEMPOOL_ARG_LIMIT : Nat = 1_900_000;
+
+  // A batch of raw transactions, parents first, or a single one; each
+  // one's outcome in order: #admitted, #known (in the mempool already) or
+  // #rejected with Core's reason where it has one. `inspect` rejects a
+  // batch in which any transaction fails the filter (`mempool_precheck`
+  // says which), or whose sample of signatures fails. The update repeats
+  // the filter, transaction by transaction, collects every input's checks
+  // (the interpreter, under Mempool.FLAGS), has the verifier verify them,
+  // at most Mempool.MAX_VERIFICATIONS a call, and admits in the callback,
+  // in batch order, each transaction whose checks all pass and whose
+  // inputs are still there. #err: nothing was admitted (the set can't be
+  // read, the batch is over its limit, or the verifier call failed).
+  public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
+    let b = switch (Mempool.base(chain, raw, live())) {
+      case (#ok b) b;
+      case (#err e) return #err e;
+    };
+    let items = mempool.filter(b, sha, txs, true, func() = false);
+    switch (Mempool.sizeError(items)) { case (?e) return #err e; case null {} };
+    let col = Mempool.collect(items);
+    let groups = Mempool.groups(col.checks);
+    let verdicts = List.empty<Bool>();
+    if (groups.size() > 0) {
+      mempool.calls += groups.size();
+      let calls = List.empty<async [Bool]>();
+      for (g in groups.values()) calls.add(verifier.verify(g));
+      var answered = 0;
+      try {
+        for (i in groups.keys()) {
+          let r = await calls.at(i);
+          answered += 1;
+          if (r.size() != groups[i].size()) {
+            mempool.calls -= groups.size() - i : Nat;
+            return #err("the verifier answered " # r.size().toText() # " verdicts for " # groups[i].size().toText() # " checks");
+          };
+          for (v in r.values()) verdicts.add(v);
+          mempool.calls -= 1;
+        };
+      } catch (e) {
+        mempool.calls -= groups.size() - answered : Nat;
+        return #err("the verifier call failed: " # e.message());
+      };
+    };
+    let b2 = switch (Mempool.base(chain, raw, live())) {
+      case (#ok b) b;
+      case (#err e) return #err("after the verifier call: " # e);
+    };
+    #ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now()));
+  };
+
+  // What `push_mempool` would make of a batch now, without the signatures:
+  // each transaction's outcome by the filter, #ok with its estimated cost
+  // in the update. The uploader sends what passes, in batches whose costs
+  // sum to at most Mempool.BATCH_LIMIT. #err: the set can't be read.
+  public query func mempool_precheck(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
+    let b = switch (Mempool.base(chain, raw, live())) {
+      case (#ok b) b;
+      case (#err e) return #err e;
+    };
+    #ok(Mempool.verdicts(mempool.filter(b, sha, txs, true, func() = false)));
+  };
+
+  // The mempool's txids (internal byte order) in txid order, from `start`
+  // or the first, at most `max` (up to 10,000), and where the next page
+  // starts.
+  public query func mempool_txids(start : ?Blob, max : Nat) : async { txids : [Blob]; next : ?Blob } {
+    mempool.txids(start, Nat.min(max, 10_000));
+  };
+
+  // ---------------------------------------------------------------------
   // Cycles.
   // ---------------------------------------------------------------------
 
@@ -1459,7 +1574,8 @@ actor BlockExplorer {
     // first, as in status(): it sets the mark (or a halt) that the next
     // update would store, so the routes that read the set (step 1f) and the
     // metrics see it. In a query: kept for this response only.
-    let r = Esplora.handle(chain, raw, live(), sha, renderer.renderExposition, req);
+    let set = live();
+    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, set), sha, renderer.renderExposition, req);
     // With the instructions so far (`x-instructions`), and for a body over
     // a reply the callback below.
     Esplora.toHttp(r, BlockExplorer.http_request_streaming_callback, Prim.performanceCounter(0));

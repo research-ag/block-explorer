@@ -58,7 +58,11 @@ module {
     public var ratesFrom = 0;
 
     // The engine with its log and index, as the raw upload takes it.
-    public func eng() : BlockEngine.Engine = { state = engine; log; index; ratesFrom };
+    // What the raw upload spends goes to `onSpend` (the mempool's sync,
+    // in its tests).
+    public var onSpend : (Nat, Blob, Nat) -> () = BlockEngine.noSpend;
+
+    public func eng() : BlockEngine.Engine = { state = engine; log; index; ratesFrom; onSpend };
 
     // A new engine, its log's floor at `height` and `hash` (the snapshot's
     // block), with the window and ring of the log before.

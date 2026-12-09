@@ -133,7 +133,7 @@
 //     count, `funded_txo_sum` = the balance, `spent_txo_count` =
 //     `spent_txo_sum` = 0 and `tx_count` null; funded - spent is the
 //     balance, as with electrs. An address with no UTXOs answers zeros.
-//     `mempool_stats` is zeros (no mempool yet). The scripthash is the
+//     `mempool_stats` is zeros (the mempool isn't by address). The scripthash is the
 //     script's plain SHA-256, not reversed (as Esplora's).
 //   - UTXO lists, our own paging (electrs has none and refuses over 500):
 //     newest first, `limit` of them (UTXO_LIMIT, the default and the
@@ -153,10 +153,27 @@
 //     after its cursor) is a 503. An unknown txid is unspent for
 //     `/outspend` and a 404 for `/outspends`, as electrs.
 //
-// Not implemented (would require full tx / mempool / address history):
+// The mempool (step 2c, Mempool.mo; `handleWith` takes it as a `Pool`):
+// transactions admitted first-seen and not yet in a block whose txids the
+// explorer has (those are confirmed: the routes answer them from the
+// chain):
+//   GET /api/tx/:txid                     -> json, status {confirmed:false}
+//   GET /api/tx/:txid/status              -> json {confirmed:false}
+//   GET /api/tx/:txid/hex, /raw           -> text, bytes
+//   GET /api/tx/:txid/outspend/:vout      -> json; a mempool transaction's
+//   GET /api/tx/:txid/outspends              outputs, and a confirmed
+//                                            output's mempool spender, as
+//                                            {spent:true, txid, vin,
+//                                            status:{confirmed:false}}
+//   GET /api/mempool/txids                -> json [txid, ...] (a 404 when
+//                                            over the reply's limit)
+//   GET /api/mempool/recent               -> json [{txid, fee, vsize,
+//                                            value}, ...], the 10 newest
+//
+// Not implemented (would require full tx / address history):
 //   /tx/:txid and /block/:hash/txs below the undo log's window (but
 //   coinbases), /address/:address/txs[/...], /scripthash/:hash/txs[/...],
-//   /mempool*, /fee-estimates, /asset/...
+//   /mempool (the summary), POST /tx, /fee-estimates, /asset/...
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -534,6 +551,53 @@ module {
     case (#internal why) internalError(why);
   };
 
+  // ------------------------------------------------------------------
+  // The mempool (step 2c, Mempool.mo).
+  // ------------------------------------------------------------------
+
+  // What the routes read of the mempool: its transactions that no block
+  // whose txids are complete holds (`raw`, `tx`, `outputs`: their bytes,
+  // their record with each input's spent output and the fee, their output
+  // count), the spender of an outpoint in the mempool and its input, all
+  // txids, and the last admitted.
+  public type Pool = {
+    raw : (txid : Blob) -> ?Blob;
+    tx : (txid : Blob) -> ?PoolTx;
+    outputs : (txid : Blob) -> ?Nat;
+    spender : (txid : Blob, vout : Nat) -> ?(Blob, Nat);
+    txids : () -> [Blob];
+    recent : () -> [PoolRecent];
+  };
+
+  public type PoolTx = { tx : BitcoinTx.Tx; prevouts : [?Types.TxOut]; fee : Nat };
+
+  // An item of `/mempool/recent`: Esplora's {txid, fee, vsize, value},
+  // the value being what the outputs pay.
+  public type PoolRecent = { txid : Blob; fee : Nat; vsize : Nat; value : Nat };
+
+  // `/mempool/recent`'s JSON.
+  func recentJson(rs : [PoolRecent]) : Text {
+    var out = "[";
+    for (i in rs.keys()) {
+      let r = rs[i];
+      if (i > 0) out #= ",";
+      out #= "{\"txid\":\"" # hashHex(r.txid) # "\",\"fee\":" # r.fee.toText() # ",\"vsize\":" # r.vsize.toText() # ",\"value\":" # r.value.toText() # "}";
+    };
+    out # "]";
+  };
+
+  // An output's outspend with the mempool: an output unspent in the set
+  // but spent in the mempool names its spender, unconfirmed.
+  func withPool(pool : ?Pool, txid : Blob, vout : Nat, o : Types.Outspend) : Types.Outspend {
+    switch (o, pool) {
+      case (#unspent, ?p) switch (p.spender(txid, vout)) {
+        case (?(s, vin)) #spent(?{ txid = s; vin; status = #unconfirmed });
+        case null #unspent;
+      };
+      case _ o;
+    };
+  };
+
   func isCanonical(chain : Chain.State, hash : Blob) : Bool = switch (chain.byHashInternal(hash)) {
     case (?b) b.isCanonical;
     case null false;
@@ -777,7 +841,7 @@ module {
 
   // `/api/tx/:txid/outspend/:vout` and `/api/tx/:txid/outspends` (p: the
   // path after /api).
-  func outspendRoute(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, p : [Text]) : Response {
+  func outspendRoute(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, pool : ?Pool, p : [Text]) : Response {
     let one = p.size() == 4;
     let txid = switch (Parse.hash(p[1])) {
       case (?t) t;
@@ -793,9 +857,32 @@ module {
     };
     // An unknown txid: electrs answers that its outputs are unspent, and
     // has no outspends for it.
-    let l = switch (chain.indexedTxLocation(txid)) {
-      case (?l) l;
-      case null return if (one) json(200, Json.outspend(#unspent)) else error(#txNotFound);
+    let l = switch (chain.indexedTxLocation(txid), pool) {
+      case (?l, _) l;
+      // A mempool transaction: its outputs are spent in the mempool or
+      // not at all.
+      case (null, ?pl) switch (pl.outputs(txid)) {
+        case (?n) {
+          if (one) {
+            if (vout >= n) return notFound("Transaction output not found");
+            return json(200, Json.outspend(withPool(pool, txid, vout, #unspent)));
+          };
+          var v = 0;
+          return json(
+            200,
+            Json.outspends({
+              next = func() : ?Types.Outspend {
+                if (v >= n) return null;
+                let o = withPool(pool, txid, v, #unspent);
+                v += 1;
+                ?o;
+              };
+            }),
+          );
+        };
+        case null return if (one) json(200, Json.outspend(#unspent)) else error(#txNotFound);
+      };
+      case (null, null) return if (one) json(200, Json.outspend(#unspent)) else error(#txNotFound);
     };
     if (not isApplied(raw, en, l)) return answer(notApplied(raw, l));
     let b = switch (chain.canonicalAt(l.height)) {
@@ -812,7 +899,7 @@ module {
         // Not stored: the set alone (see "The UTXO set" above).
         case null outspendInSet(en, l.index, vout);
       };
-      return json(200, Json.outspend(o));
+      return json(200, Json.outspend(withPool(pool, txid, vout, o)));
     };
     let s = switch scripts {
       case (?s) s;
@@ -825,7 +912,7 @@ module {
       Json.outspends({
         next = func() : ?Types.Outspend {
           if (v >= s.size()) return null;
-          let o = outspendOf(en, l.index, v, s[v]);
+          let o = withPool(pool, txid, v, outspendOf(en, l.index, v, s[v]));
           v += 1;
           ?o;
         };
@@ -1037,6 +1124,20 @@ module {
     sha : Sha256.Digest,
     metricsBody : () -> Text,
     req : Request,
+  ) : Response = handleWith(chain, raw, set, null, sha, metricsBody, req);
+
+  // The routes with the mempool (step 2c): `/tx/:txid`, its `/hex` and
+  // `/raw` for a mempool transaction no block whose txids are complete
+  // holds, unconfirmed; outspends naming a spender in the mempool;
+  // `/mempool/txids` and `/mempool/recent`.
+  public func handleWith(
+    chain : Chain.State,
+    raw : RawBlocks.State,
+    set : ?BlockEngine.Engine,
+    pool : ?Pool,
+    sha : Sha256.Digest,
+    metricsBody : () -> Text,
+    req : Request,
   ) : Response {
     if (req.method == "OPTIONS") return plain(204, "");
     if (req.method != "GET") return badRequest("method not allowed");
@@ -1154,9 +1255,18 @@ module {
       return notFound("not found");
     };
 
+    // /api/mempool/txids, /api/mempool/recent (step 2c)
+    if (p[0] == "mempool" and p.size() == 2 and (p[1] == "txids" or p[1] == "recent")) {
+      let ?pl = pool else return notFound("not found");
+      if (p[1] == "recent") return json(200, recentJson(pl.recent()));
+      let ids = pl.txids();
+      if (67 * ids.size() > MAX_BODY) return tooLarge("The mempool's txids", 67 * ids.size());
+      return bytes(200, "application/json", Json.txids(ids));
+    };
+
     // /api/tx/:txid/outspend/:vout, /api/tx/:txid/outspends
     if (p[0] == "tx" and ((p.size() == 4 and p[2] == "outspend") or (p.size() == 3 and p[2] == "outspends"))) {
-      return outspendRoute(chain, raw, set, p);
+      return outspendRoute(chain, raw, set, pool, p);
     };
 
     // /api/tx/:txid: a coinbase's JSON, or a window transaction's with
@@ -1166,9 +1276,17 @@ module {
         case (?t) t;
         case null return error(#invalidHex);
       };
-      let l = switch (chain.indexedTxLocation(txid)) {
-        case (?l) l;
-        case null return error(#txNotFound);
+      let l = switch (chain.indexedTxLocation(txid), pool) {
+        case (?l, _) l;
+        case (null, ?pl) switch (pl.tx(txid)) {
+          case (?m) {
+            let body = Json.tx(Address.MAINNET, { txid; tx = m.tx; prevouts = m.prevouts; fee = m.fee; status = #unconfirmed });
+            if (body.size() > MAX_BODY) return tooLarge("Transaction JSON", body.size());
+            return json(200, body);
+          };
+          case null return error(#txNotFound);
+        };
+        case (null, null) return error(#txNotFound);
       };
       let b = switch (chain.canonicalAt(l.height)) {
         case (?b) b;
@@ -1207,7 +1325,16 @@ module {
 
       let l = switch (loc) {
         case (?l) l;
-        case null return error(if (route == "hex" or route == "raw") #txNotFound else #txNotFoundOrUnconfirmed);
+        case null {
+          if (route == "hex" or route == "raw") switch (pool) {
+            case (?pl) switch (pl.raw(txid)) {
+              case (?tx) return if (route == "hex") plain(200, Header.bytesToHex(tx)) else bytes(200, "application/octet-stream", tx);
+              case null {};
+            };
+            case null {};
+          };
+          return error(if (route == "hex" or route == "raw") #txNotFound else #txNotFoundOrUnconfirmed);
+        };
       };
       let b = switch (chain.canonicalAt(l.height)) {
         case (?b) b;
