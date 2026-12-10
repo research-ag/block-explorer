@@ -1,0 +1,363 @@
+/**
+ * The mempool uploader's stream (step 2c of docs/utxo-set-spec.md): each
+ * transaction a Bitcoin Core node accepts into its mempool goes to the
+ * canister as soon as it arrives (ZMQ `rawtx`, zmq-sub.ts), with up to
+ * `maxInFlight` calls at once. No batching window: what arrives while every
+ * call is out goes together in the next.
+ *
+ * - **Arrivals:** `rawtx` also announces each transaction of a block the
+ *   node connects. A coinbase is skipped, and so is a txid the stream has
+ *   seen. Any other is asked about in the node's mempool (`getmempoolentry`,
+ *   many at once): one the mempool doesn't hold is a block's (or gone
+ *   already) and is skipped too. One it holds comes with its parents there
+ *   (`depends`).
+ * - **Parents first:** a transaction goes once each parent is in the
+ *   canister (admitted, known, or in its last list) or goes before it in the
+ *   same call. While a parent's call is out, it waits. A parent rejected,
+ *   unsent or not known to the stream leaves the child to the full pass,
+ *   which sends the node's mempool parents first.
+ * - **The full pass** (mempool-uploader.ts, every minute) reads the node's
+ *   mempool and the canister's, and sends what only the node has. Its reads
+ *   keep the stream's view current (`endRead`), and the stream waits for the
+ *   first (`ready`). A transaction the pass is sending counts as a call out
+ *   (`track`, `settle`).
+ */
+import { createHash } from "node:crypto";
+function varint(b, o) {
+    need(b, o + 1);
+    const b0 = b[o];
+    if (b0 < 0xfd)
+        return [b0, 1];
+    if (b0 === 0xfd) {
+        need(b, o + 3);
+        return [b[o + 1] | (b[o + 2] << 8), 3];
+    }
+    if (b0 === 0xfe) {
+        need(b, o + 5);
+        return [(b[o + 1] | (b[o + 2] << 8) | (b[o + 3] << 16)) + b[o + 4] * 0x1000000, 5];
+    }
+    throw new Error(`a varint over 32 bits at ${o}`);
+}
+function need(b, end) {
+    if (end > b.length)
+        throw new Error(`truncated at ${b.length} bytes`);
+}
+const hexOf = (b) => Buffer.from(b).reverse().toString("hex");
+// Txids in display order (as the node's RPC has them).
+export function parseTx(raw) {
+    need(raw, 10);
+    let p = 4;
+    const segwit = raw[p] === 0x00 && raw[p + 1] === 0x01;
+    if (segwit)
+        p += 2;
+    const vinStart = p;
+    const [nIn, l1] = varint(raw, p);
+    p += l1;
+    const parents = new Set();
+    let coinbase = false;
+    for (let i = 0; i < nIn; i++) {
+        need(raw, p + 36);
+        const prev = raw.subarray(p, p + 32);
+        const vout = (raw[p + 32] | (raw[p + 33] << 8) | (raw[p + 34] << 16) | (raw[p + 35] << 24)) >>> 0;
+        if (nIn === 1 && vout === 0xffffffff && prev.every((x) => x === 0))
+            coinbase = true;
+        else
+            parents.add(hexOf(prev));
+        p += 36;
+        const [sl, sll] = varint(raw, p);
+        p += sll + sl + 4;
+    }
+    const [nOut, l2] = varint(raw, p);
+    p += l2;
+    for (let i = 0; i < nOut; i++) {
+        p += 8;
+        const [sl, sll] = varint(raw, p);
+        p += sll + sl;
+    }
+    const outsEnd = p;
+    if (segwit) {
+        for (let i = 0; i < nIn; i++) {
+            const [n, l] = varint(raw, p);
+            p += l;
+            for (let j = 0; j < n; j++) {
+                const [il, ill] = varint(raw, p);
+                p += ill + il;
+            }
+        }
+    }
+    if (p + 4 !== raw.length)
+        throw new Error(`${raw.length} bytes, the transaction ends at ${p + 4}`);
+    const stripped = segwit
+        ? Buffer.concat([raw.subarray(0, 4), raw.subarray(vinStart, outsEnd), raw.subarray(p, p + 4)])
+        : raw;
+    const h = createHash("sha256").update(createHash("sha256").update(stripped).digest()).digest();
+    return { txid: hexOf(h), parents: [...parents], coinbase };
+}
+// ---------------------------------------------------------------------------
+// The stream
+// ---------------------------------------------------------------------------
+// Parents before their children, among `ps` (Kahn's order; otherwise as
+// they came). ZMQ announces them so; a poll's new txids come in any order.
+function parentsFirst(ps) {
+    const here = new Set(ps.map((p) => p.txid));
+    const done = new Set();
+    const out = [];
+    let left = ps;
+    while (left.length > 0) {
+        const next = [];
+        for (const p of left) {
+            if (p.parents.every((q) => !here.has(q) || done.has(q)))
+                out.push(p);
+            else
+                next.push(p);
+        }
+        // A cycle can't be; if the input had one, what's left goes as it is.
+        if (next.length === left.length)
+            return [...out, ...next];
+        for (const p of out)
+            done.add(p.txid);
+        left = next;
+    }
+    return out;
+}
+export class StreamStats {
+    arrived = 0;
+    coinbase = 0;
+    duplicate = 0;
+    notInMempool = 0;
+    orphaned = 0;
+    sends = 0;
+    calls = 0;
+    sent = 0;
+    admitted = 0;
+    known = 0;
+    rejected = 0;
+    unsent = 0;
+    mostInFlight = 0;
+    delays = []; // ms from arrival to the call's return, for each admitted
+}
+function percentile(sorted, q) {
+    return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+}
+export class Stream {
+    deps;
+    maxInFlight;
+    maxBatch;
+    maxBytes;
+    // The canister's transactions as the last pass read them, with what calls
+    // admitted (or found known) since that read began.
+    inCanister = new Set();
+    sinceRead = new Set();
+    // Txids the stream has handled, so that a block's announcement of one
+    // isn't asked about again. Pruned at each pass to the node's mempool.
+    seen = new Set();
+    arrivals = [];
+    checking = false;
+    queue = [];
+    inFlight = new Set();
+    flying = 0;
+    ready = false;
+    stats = new StreamStats();
+    constructor(deps, maxInFlight, maxBatch, maxBytes) {
+        this.deps = deps;
+        this.maxInFlight = maxInFlight;
+        this.maxBatch = maxBatch;
+        this.maxBytes = maxBytes;
+    }
+    // A raw transaction from the node.
+    arrive(raw) {
+        let p;
+        try {
+            p = parseTx(raw);
+        }
+        catch (e) {
+            this.deps.log(`stream: a transaction that doesn't parse (${e instanceof Error ? e.message : e})`);
+            return;
+        }
+        this.stats.arrived++;
+        if (p.coinbase) {
+            this.stats.coinbase++;
+            return;
+        }
+        if (this.seen.has(p.txid)) {
+            this.stats.duplicate++;
+            return;
+        }
+        this.seen.add(p.txid);
+        this.arrivals.push({ txid: p.txid, raw, at: this.deps.now() });
+        // Those that arrive in the same turn (a poll's) are asked about
+        // together, and sorted parents first.
+        if (!this.checking) {
+            this.checking = true;
+            setImmediate(() => void this.check());
+        }
+    }
+    // The arrivals, asked about together: those that came during the last
+    // question go in the next.
+    async check() {
+        try {
+            while (this.arrivals.length > 0) {
+                const batch = this.arrivals;
+                this.arrivals = [];
+                let parents;
+                try {
+                    parents = await this.deps.inMempool(batch.map((a) => a.txid));
+                }
+                catch (e) {
+                    this.deps.log(`stream: the node's mempool didn't answer (${e instanceof Error ? e.message : e}); ${batch.length} left to the pass`);
+                    for (const a of batch)
+                        this.seen.delete(a.txid);
+                    continue;
+                }
+                const held = [];
+                batch.forEach((a, i) => {
+                    const ps = parents[i];
+                    if (ps === null)
+                        this.stats.notInMempool++;
+                    else
+                        held.push({ ...a, parents: ps });
+                });
+                this.queue.push(...parentsFirst(held));
+                this.pump();
+            }
+        }
+        finally {
+            this.checking = false;
+        }
+    }
+    // Calls out while there's room and something can go.
+    pump() {
+        if (!this.ready)
+            return;
+        while (this.flying < this.maxInFlight && this.queue.length > 0) {
+            const batch = this.take();
+            if (batch.length === 0)
+                return;
+            this.fly(batch);
+        }
+    }
+    // The queue's transactions that can go now, in order, up to maxBatch and
+    // maxBytes: each whose parents are in the canister or before it in this
+    // call. One whose parent is out (or waits) waits; one whose parent the
+    // stream doesn't have is left to the pass.
+    take() {
+        const batch = [];
+        const inBatch = new Set();
+        const waiting = new Set();
+        const queued = new Set([...this.queue.map((p) => p.txid), ...this.arrivals.map((a) => a.txid)]);
+        const keep = [];
+        let bytes = 0;
+        for (const p of this.queue) {
+            let state = "go";
+            for (const q of p.parents) {
+                if (this.inCanister.has(q) || inBatch.has(q))
+                    continue;
+                if (this.inFlight.has(q) || waiting.has(q) || queued.has(q)) {
+                    state = "wait";
+                    continue;
+                }
+                state = "drop";
+                break;
+            }
+            if (state === "drop") {
+                this.stats.orphaned++;
+                this.seen.delete(p.txid);
+                continue;
+            }
+            const full = batch.length >= this.maxBatch || (batch.length > 0 && bytes + p.raw.length > this.maxBytes);
+            if (state === "wait" || full) {
+                keep.push(p);
+                waiting.add(p.txid);
+                continue;
+            }
+            batch.push(p);
+            inBatch.add(p.txid);
+            bytes += p.raw.length;
+        }
+        this.queue = keep;
+        return batch;
+    }
+    fly(batch) {
+        this.flying++;
+        this.stats.mostInFlight = Math.max(this.stats.mostInFlight, this.flying);
+        this.stats.sends++;
+        this.stats.sent += batch.length;
+        for (const p of batch)
+            this.inFlight.add(p.txid);
+        this.deps.send(batch.map((p) => ({ txid: p.txid, raw: p.raw }))).then((r) => { this.stats.calls += r.calls; this.landed(batch, r.outcomes); }, (e) => {
+            this.deps.log(`stream: a call failed (${e instanceof Error ? e.message.split("\n")[0] : e}); ${batch.length} left to the pass`);
+            this.landed(batch, new Map());
+        });
+    }
+    landed(batch, outcomes) {
+        this.flying--;
+        const now = this.deps.now();
+        for (const p of batch) {
+            const o = outcomes.get(p.txid) ?? "unsent";
+            this.stats[o]++;
+            if (o === "admitted")
+                this.stats.delays.push(now - p.at);
+            if (o === "unsent")
+                this.seen.delete(p.txid);
+        }
+        this.settle(outcomes, batch.map((p) => p.txid));
+    }
+    // Calls of the pass's: out while they are, and what they found.
+    track(txids) {
+        for (const t of txids)
+            this.inFlight.add(t);
+    }
+    settle(outcomes, txids = [...outcomes.keys()]) {
+        for (const t of txids) {
+            this.inFlight.delete(t);
+            const o = outcomes.get(t);
+            if (o === "admitted" || o === "known") {
+                this.inCanister.add(t);
+                this.sinceRead.add(t);
+            }
+        }
+        this.pump();
+    }
+    // What the stream has queued or out (the pass's own out too): the pass
+    // leaves it.
+    busy() {
+        return new Set([...this.inFlight, ...this.queue.map((p) => p.txid), ...this.arrivals.map((a) => a.txid)]);
+    }
+    // The pass reads the node's mempool and the canister's, then claims what
+    // it sends (`track`), then lets the stream go.
+    beginRead() {
+        this.sinceRead = new Set();
+    }
+    endRead(node, canister) {
+        this.inCanister = new Set([...canister, ...this.sinceRead]);
+        for (const t of node)
+            this.seen.add(t);
+        const busy = this.busy();
+        for (const t of this.seen)
+            if (!node.has(t) && !busy.has(t))
+                this.seen.delete(t);
+    }
+    go() {
+        this.ready = true;
+        this.pump();
+    }
+    get queued() {
+        return this.queue.length + this.arrivals.length;
+    }
+    get out() {
+        return this.flying;
+    }
+    // What happened since the last summary, and a fresh count.
+    summary() {
+        const s = this.stats;
+        this.stats = new StreamStats();
+        const d = [...s.delays].sort((a, b) => a - b);
+        const delay = d.length > 0
+            ? `; arrival to admitted: median ${(percentile(d, 0.5) / 1000).toFixed(1)} s, 95% ${(percentile(d, 0.95) / 1000).toFixed(1)} s`
+            : "";
+        return (`stream: arrived ${s.arrived} (${s.duplicate} seen, ${s.coinbase} coinbase, ${s.notInMempool} not in the node's mempool, ` +
+            `${s.orphaned} left to the pass), sent ${s.sent} in ${s.sends} sends, ${s.calls} calls (at most ${s.mostInFlight} out at once), ` +
+            `admitted ${s.admitted}, known ${s.known}, rejected ${s.rejected}, unsent ${s.unsent}; queued ${this.queued}, out ${this.flying}` +
+            delay);
+    }
+}

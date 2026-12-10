@@ -3280,22 +3280,52 @@ word.
   - **Home** lists the last 10 in the mempool, with the count.
 - **The uploader:**
   [mempool-uploader.ts](../scripts/body-uploader/src/mempool-uploader.ts).
-  Each pass reads the node's `getrawmempool` and the canister's
-  `mempool_txids`, and sends what only the node has, parents first: so
-  it sends the whole mempool at its start and after an upgrade that
-  dropped it, without a restart. Batches of 100 (BATCH_SIZE), prechecked;
-  a batch `inspect` refuses goes again once, then in halves. A batch the
-  update finds over 1.8B, its estimate plus its filter's instructions
-  (which `inspect` doesn't count), goes in halves at once. A rejection
-  for a failing script is final; any other is asked about again after 10
-  minutes. `--compare` is the check against `getrawmempool`. The RPC
-  password goes in clear text, so a host other than a loopback address
-  needs BTC_RPC_REMOTE=1.
+  A stream for speed and a pass for completeness.
+  - **The stream**
+    ([mempool-stream.ts](../scripts/body-uploader/src/mempool-stream.ts))
+    sends each transaction the node accepts as soon as it arrives. There
+    is no batching window: up to MAX_IN_FLIGHT calls are out at once
+    (default 2), and what arrives while all are out goes together in
+    the next call.
+    - **Arrivals:** Core's ZMQ `rawtx`, through a ZMTP 3.0 subscriber
+      of our own ([zmq-sub.ts](../scripts/body-uploader/src/zmq-sub.ts);
+      libzmq isn't on the uploader's machine). `rawtx` also announces a
+      connected block's transactions, so each new txid is asked about
+      with `getmempoolentry`. One the mempool doesn't hold is skipped;
+      one it holds comes with its parents there (`depends`). While ZMQ
+      is down or unset, `getrawmempool` every second takes its place.
+    - **Parents first:** a child goes in its parent's call, after it,
+      or once the parent's call came back with it in. A rejected parent
+      leaves its children to the pass.
+    - **No precheck:** it would cost a round trip, and fresh
+      transactions pass it.
+  - **The pass,** every minute (every 10 s without the stream), reads
+    the node's `getrawmempool` and the canister's `mempool_txids`, and
+    sends what only the node has, parents first. It leaves what the
+    stream has queued or out, and the stream's children of the pass's
+    transactions wait for them. So it sends the whole mempool at its
+    start and after an upgrade that dropped it, without a restart, and
+    what the stream missed (a ZMQ gap, a failed call). The stream starts
+    after the first pass's reads.
+  - **Batches** of 100 (BATCH_SIZE), prechecked in the pass. A batch
+    `inspect` refuses goes again once, then in halves. A batch the update
+    finds over 1.8B, its estimate plus its filter's instructions (which
+    `inspect` doesn't count), goes in halves at once.
+  - **Rejections:** one for a failing script is final. Any other is
+    asked about again after 10 minutes.
+  - **Checks:** `--compare` is the check against `getrawmempool`.
+    `--delay` times a transaction from the node's ZMQ to the canister's
+    first seen and to a query's answer.
+  - **The RPC password** goes in clear text, so a host other than a
+    loopback address needs BTC_RPC_REMOTE=1.
 - **Tests:** test/Policy.test.mo (Core's rules and reasons) and
   test/Mempool.test.mo, on worlds whose coins are spent by transactions
   signed for real (test/support/Sign.mo): admission, first seen, a bad
   signature and its child, the fee and policy reasons, the cap, the
-  ancestor limit, `inspect`, the sync, the routes.
+  ancestor limit, `inspect`, the sync, the routes. The uploader's stream:
+  `mempool-stream.selftest.ts`, offline (the parser, ZMTP against a
+  publisher in the process, the stream's rules against a fake node and
+  canister).
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
   2c". Without the sample, `inspect` takes a batch of 300 on the bench
   at 157M.

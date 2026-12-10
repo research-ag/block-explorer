@@ -1,0 +1,344 @@
+/**
+ * Offline self-test of the mempool uploader's stream (mempool-stream.ts)
+ * and its ZMQ subscriber (zmq-sub.ts): the transaction parser on known
+ * transactions, the ZMTP 3.0 handshake and frames against a publisher in
+ * this process (and a reconnection), and the stream's rules against a
+ * fake node and canister.
+ */
+
+import * as net from "node:net";
+
+import { Stream, parseTx } from "./mempool-stream.js";
+import type { Outcome, StreamDeps } from "./mempool-stream.js";
+import { FLAGS, ZmqSub, frame, greeting, readFrame, readyBody } from "./zmq-sub.js";
+
+let failures = 0;
+let passed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (ok) passed++;
+  else {
+    failures++;
+    console.error(`FAIL ${name}${detail ? `: ${detail}` : ""}`);
+  }
+}
+const eq = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+// parseTx (test/fixtures/Txs.mo's ESPLORA entries)
+// ---------------------------------------------------------------------------
+
+{
+  const genesis = Buffer.from(
+    "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000",
+    "hex",
+  );
+  const g = parseTx(genesis);
+  check("genesis txid", g.txid === "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b", g.txid);
+  check("genesis is a coinbase", g.coinbase && g.parents.length === 0);
+
+  const first = Buffer.from(
+    "0100000001c997a5e56e104102fa209c6a852dd90660a20b2d9c352423edce25857fcd3704000000004847304402204e45e16932b8af514961a1d3a1a25fdf3f4f7732e9d624c6c61548ab5fb8cd410220181522ec8eca07de4860a4acdd12909d831cc56cbbac4622082221a8768d1d0901ffffffff0200ca9a3b00000000434104ae1a62fe09c5f51b13905f07f06b99a2f7159b2225f374cd378d71302fa28414e7aab37397f554a7df5f142c21c1b7303b8a0626f1baded5c72a704f7e6cd84cac00286bee0000000043410411db93e1dcdb8a016b49840f8c53bc1eb68a382e97b1482ecad7b148a6909a5cb2e0eaddfb84ccf9744464f82e160bfa9b8b64f9d4c03f999b8643f656b412a3ac00000000",
+    "hex",
+  );
+  const f = parseTx(first);
+  check("block 170 txid", f.txid === "f4184fc596403b9d638783cf57adfe4c75c605f6356fbc91338530e9831e9e16", f.txid);
+  check("block 170 parent", eq(f.parents, ["0437cd7f8525ceed2324359c2d0ba26006d92d856a9c20fa0241106ee5a597c9"]), String(f.parents));
+  check("block 170 not a coinbase", !f.coinbase);
+
+  // A segwit transaction (from Core's tx_valid.json): its txid is of the
+  // bytes without the witness.
+  const segwit = Buffer.from(
+    "0100000000010100010000000000000000000000000000000000000000000000000000000000000000000000ffffffff01e8030000000000001976a9144c9c3dfac4207d5d8cb89df5722cb3d712385e3f88ac02483045022100cfb07164b36ba64c1b1e8c7720a56ad64d96f6ef332d3d37f9cb3c96477dc44502200a464cd7a9cf94cd70f66ce4f4f0625ef650052c7afcfe29d7d7e01830ff91ed012103596d3451025c19dbbdeb932d6bf8bfb4ad499b95b6f88db8899efac102e5fc7100000000",
+    "hex",
+  );
+  const s = parseTx(segwit);
+  check("segwit txid", s.txid === "b2ce556154e5ab22bec0a2f990b2b843f4f4085486c0d2cd82873685c0012004", s.txid);
+
+  let threw = false;
+  try { parseTx(first.subarray(0, first.length - 1)); } catch { threw = true; }
+  check("a truncated transaction throws", threw);
+  threw = false;
+  try { parseTx(Buffer.concat([first, Buffer.from([0])])); } catch { threw = true; }
+  check("trailing bytes throw", threw);
+}
+
+// ---------------------------------------------------------------------------
+// ZMTP frames, and a publisher in this process
+// ---------------------------------------------------------------------------
+
+{
+  const short = frame(Buffer.from("abc"), FLAGS.MORE);
+  check("short frame", eq([...short], [1, 3, 97, 98, 99]));
+  const body = Buffer.alloc(300, 7);
+  const long = frame(body, 0);
+  check("long frame head", long[0] === FLAGS.LONG && long.readBigUInt64BE(1) === 300n && long.length === 309);
+  const r = readFrame(Buffer.concat([long, short]));
+  check("readFrame long", r !== null && r.body.length === 300 && r.length === 309);
+  check("readFrame partial", readFrame(long.subarray(0, 100)) === null);
+}
+
+// A publisher: greets as ZMTP 3.0 NULL, sends READY (PUB), takes the
+// subscriptions, then publishes `msgs` (each a multipart message) to a
+// subscriber of "rawtx".
+function publisher(onSubscribed: (sock: net.Socket, topics: string[]) => void): Promise<net.Server> {
+  return new Promise((resolve) => {
+    const server = net.createServer((sock) => {
+      let buf = Buffer.alloc(0);
+      let greeted = false;
+      const topics: string[] = [];
+      sock.write(greeting());
+      sock.on("data", (d: Buffer) => {
+        buf = Buffer.concat([buf, d]);
+        if (!greeted) {
+          if (buf.length < 64) return;
+          buf = buf.subarray(64);
+          greeted = true;
+          sock.write(frame(readyBody("PUB"), FLAGS.COMMAND));
+        }
+        for (;;) {
+          const f = readFrame(buf);
+          if (!f) return;
+          buf = buf.subarray(f.length);
+          if (f.flags & FLAGS.COMMAND) continue; // READY
+          if (f.body[0] === 1) {
+            topics.push(f.body.subarray(1).toString("latin1"));
+            onSubscribed(sock, topics);
+          }
+        }
+      });
+      sock.on("error", () => {});
+    });
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+function publish(sock: net.Socket, parts: Buffer[]): void {
+  parts.forEach((p, i) => sock.write(frame(p, i < parts.length - 1 ? FLAGS.MORE : 0)));
+}
+
+const seqLE = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+
+{
+  const got: Buffer[][] = [];
+  const statuses: string[] = [];
+  let conns = 0;
+  const server = await publisher((sock, topics) => {
+    conns++;
+    check("subscribed to rawtx", eq(topics, ["rawtx"]), String(topics));
+    // A long body, split across writes by size.
+    publish(sock, [Buffer.from("rawtx"), Buffer.alloc(1000, conns), seqLE(conns)]);
+    publish(sock, [Buffer.from("rawtx"), Buffer.from([9, 9]), seqLE(conns + 1)]);
+    if (conns === 1) setTimeout(() => sock.destroy(), 50); // then reconnect
+  });
+  const port = (server.address() as net.AddressInfo).port;
+  let resolves = 0;
+  const sub = new ZmqSub(
+    `tcp://127.0.0.1:${port}`,
+    ["rawtx"],
+    { message: (parts) => got.push(parts), status: (m) => statuses.push(m) },
+    async () => { resolves++; return `tcp://127.0.0.1:${port}`; },
+    50,
+  );
+  sub.start();
+  for (let i = 0; i < 60 && got.length < 4; i++) await sleep(25);
+  sub.stop();
+  server.close();
+  check("four messages over two connections", got.length === 4, String(got.length));
+  check("multipart: topic, body, sequence", got[0]?.length === 3 && got[0][0].toString() === "rawtx" && got[0][1].length === 1000 && got[0][2].readUInt32LE(0) === 1);
+  check("second message", got[1]?.[1] !== undefined && eq([...got[1][1]], [9, 9]));
+  check("after reconnecting", got[2]?.[1]?.[0] === 2 && conns === 2, `conns ${conns}`);
+  check("resolved before each connection", resolves === 2, String(resolves));
+  check("connected twice", statuses.filter((m) => m.includes("subscribed")).length === 2, statuses.join(" | "));
+}
+
+// ---------------------------------------------------------------------------
+// The stream, against a fake node and canister
+// ---------------------------------------------------------------------------
+
+// A transaction spending `parents` (output 0 of each), or a confirmed
+// output if none (no inputs would read as segwit's marker), made unique by
+// `salt`, and its txid. The stream takes parents from the node, not these.
+function tx(parents: string[], salt: number): { raw: Uint8Array; txid: string } {
+  const spends = parents.length > 0 ? parents : [Buffer.alloc(32, salt).toString("hex")];
+  const parts: Buffer[] = [Buffer.from([1, 0, 0, 0]), Buffer.from([spends.length])];
+  for (const p of spends) parts.push(Buffer.from(p, "hex").reverse(), Buffer.alloc(4), Buffer.from([0]), Buffer.from([0xff, 0xff, 0xff, 0xff]));
+  const value = Buffer.alloc(8);
+  value.writeUInt32LE(salt);
+  parts.push(Buffer.from([1]), value, Buffer.from([0]), Buffer.alloc(4));
+  const raw = Buffer.concat(parts);
+  return { raw, txid: parseTx(raw).txid };
+}
+
+type Call = { txids: string[]; land: (o: Record<string, Outcome>) => void };
+
+// A fake node (its mempool: txid → its parents there) and canister (each
+// call held until the test lands it).
+function harness(maxInFlight: number, maxBatch = 100) {
+  const mempool = new Map<string, string[]>();
+  const calls: Call[] = [];
+  const logs: string[] = [];
+  const deps: StreamDeps = {
+    inMempool: async (txids) => txids.map((t) => mempool.get(t) ?? null),
+    send: (batch) =>
+      new Promise((resolve) => {
+        calls.push({
+          txids: batch.map((b) => b.txid),
+          land: (o) => resolve({ outcomes: new Map(Object.entries(o)), calls: 1 }),
+        });
+      }),
+    now: () => Date.now(),
+    log: (m) => logs.push(m),
+  };
+  const stream = new Stream(deps, maxInFlight, maxBatch, 1_000_000);
+  return { stream, mempool, calls, logs };
+}
+const tick = () => sleep(5);
+const admitted = (txids: string[]) => Object.fromEntries(txids.map((t) => [t, "admitted" as Outcome]));
+
+{
+  // Nothing goes before the first pass's read; then parents and children
+  // go in one call; a child of a parent the stream doesn't have is left to
+  // the pass; one not in the node's mempool (a block's) is skipped, and so
+  // is a coinbase and a repeat.
+  const h = harness(2);
+  const a = tx([], 1);
+  const b = tx([a.txid], 2);
+  const x = tx([], 3); // in the node's mempool, but not announced
+  const c = tx([x.txid], 4);
+  const blockTx = tx([], 5);
+  h.mempool.set(a.txid, []).set(b.txid, [a.txid]).set(c.txid, [x.txid]);
+  for (const t of [a, b, c, blockTx, a]) h.stream.arrive(t.raw);
+  await tick();
+  check("waits for the first pass", h.calls.length === 0);
+  h.stream.endRead(new Set([a.txid, b.txid, x.txid, c.txid]), new Set());
+  h.stream.go();
+  await tick();
+  check("parent and child in one call", h.calls.length === 1 && eq(h.calls[0].txids, [a.txid, b.txid]), JSON.stringify(h.calls.map((c) => c.txids)));
+  h.calls[0].land(admitted([a.txid, b.txid]));
+  await tick();
+  const s = h.stream.summary();
+  check("summary counts", /arrived 5 \(1 seen, 0 coinbase, 1 not in the node's mempool, 1 left to the pass\)/.test(s) && /admitted 2/.test(s), s);
+  check("in the canister after", h.stream.inCanister.has(a.txid) && h.stream.inCanister.has(b.txid));
+}
+
+{
+  // A child whose parent's call is out waits for it, then goes.
+  const h = harness(2);
+  h.stream.endRead(new Set(), new Set());
+  h.stream.go();
+  const a = tx([], 11);
+  const b = tx([a.txid], 12);
+  h.mempool.set(a.txid, []).set(b.txid, [a.txid]);
+  h.stream.arrive(a.raw);
+  await tick();
+  h.stream.arrive(b.raw);
+  await tick();
+  check("a child waits for its parent's call", h.calls.length === 1 && eq(h.calls[0].txids, [a.txid]));
+  h.calls[0].land(admitted([a.txid]));
+  await tick();
+  check("then goes", h.calls.length === 2 && eq(h.calls[1].txids, [b.txid]));
+  h.calls[1].land(admitted([b.txid]));
+  await tick();
+}
+
+{
+  // A rejected parent takes its waiting child along.
+  const h = harness(2);
+  h.stream.endRead(new Set(), new Set());
+  h.stream.go();
+  const a = tx([], 21);
+  const b = tx([a.txid], 22);
+  h.mempool.set(a.txid, []).set(b.txid, [a.txid]);
+  h.stream.arrive(a.raw);
+  await tick();
+  h.stream.arrive(b.raw);
+  await tick();
+  h.calls[0].land({ [a.txid]: "rejected" });
+  await tick();
+  check("a rejected parent's child isn't sent", h.calls.length === 1);
+  const s = h.stream.summary();
+  check("left to the pass", /1 left to the pass/.test(s) && /rejected 1/.test(s) && /queued 0/.test(s), s);
+}
+
+{
+  // With every call out, what arrives goes together in the next.
+  const h = harness(1);
+  h.stream.endRead(new Set(), new Set());
+  h.stream.go();
+  const ts = [31, 32, 33, 34].map((i) => tx([], i));
+  for (const t of ts) h.mempool.set(t.txid, []);
+  h.stream.arrive(ts[0].raw);
+  await tick();
+  for (const t of ts.slice(1)) h.stream.arrive(t.raw);
+  await tick();
+  check("one call out at most", h.calls.length === 1);
+  h.calls[0].land(admitted([ts[0].txid]));
+  await tick();
+  check("the rest in one call", h.calls.length === 2 && eq(h.calls[1].txids, ts.slice(1).map((t) => t.txid)));
+  // A call that fails (no outcomes): left to the pass, and asked about
+  // again if announced again.
+  h.calls[1].land({});
+  await tick();
+  const s = h.stream.summary();
+  check("unsent counted", /unsent 3/.test(s), s);
+  h.stream.arrive(ts[1].raw);
+  await tick();
+  check("an unsent one can come again", h.calls.length === 3 && eq(h.calls[2].txids, [ts[1].txid]));
+}
+
+{
+  // The batch limit, and a parent announced after its child (a poll's
+  // order) goes first.
+  const h = harness(4, 2);
+  h.stream.endRead(new Set(), new Set());
+  h.stream.go();
+  const a = tx([], 41);
+  const b = tx([a.txid], 42);
+  const c = tx([], 43);
+  h.mempool.set(a.txid, []).set(b.txid, [a.txid]).set(c.txid, []);
+  // In one turn: one check for all three, sorted parents first (a and c,
+  // then b). Two fill the call; b then waits for a's.
+  h.stream.arrive(b.raw);
+  h.stream.arrive(a.raw);
+  h.stream.arrive(c.raw);
+  await tick();
+  check("parents first, batches of 2", eq(h.calls.map((c) => c.txids), [[a.txid, c.txid]]), JSON.stringify(h.calls.map((c) => c.txids)));
+  h.calls[0].land(admitted([a.txid, c.txid]));
+  await tick();
+  check("the child after", h.calls.length === 2 && eq(h.calls[1].txids, [b.txid]));
+}
+
+{
+  // The pass's own calls: a stream child of a transaction the pass is
+  // sending waits for it; the pass leaves what the stream has.
+  const h = harness(2);
+  const p = tx([], 51);
+  const c = tx([p.txid], 52);
+  const q = tx([], 53);
+  h.mempool.set(p.txid, []).set(c.txid, [p.txid]).set(q.txid, []);
+  h.stream.arrive(q.raw);
+  await tick();
+  h.stream.beginRead();
+  h.stream.endRead(new Set([p.txid, q.txid]), new Set());
+  check("the pass leaves what the stream has queued", h.stream.busy().has(q.txid) && !h.stream.busy().has(p.txid));
+  h.stream.track([p.txid]);
+  h.stream.go();
+  await tick();
+  h.stream.arrive(c.raw);
+  await tick();
+  check("the stream sends its own", h.calls.length === 1 && eq(h.calls[0].txids, [q.txid]));
+  h.stream.settle(new Map([[p.txid, "admitted" as Outcome]]));
+  await tick();
+  check("a child of the pass's goes once the pass's call is back", h.calls.length === 2 && eq(h.calls[1].txids, [c.txid]));
+  // Admitted during a read: in the canister after it, though the read
+  // didn't have it.
+  h.stream.beginRead();
+  h.calls[0].land(admitted([q.txid]));
+  await tick();
+  h.stream.endRead(new Set([p.txid, q.txid, c.txid]), new Set([p.txid]));
+  check("admitted during the read counts", h.stream.inCanister.has(q.txid) && h.stream.inCanister.has(p.txid));
+}
+
+console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
+process.exit(failures ? 1 : 0);

@@ -97,6 +97,27 @@ export function parseTx(raw: Uint8Array): Parsed {
 // The stream
 // ---------------------------------------------------------------------------
 
+// Parents before their children, among `ps` (Kahn's order; otherwise as
+// they came). ZMQ announces them so; a poll's new txids come in any order.
+function parentsFirst<T extends { txid: string; parents: string[] }>(ps: T[]): T[] {
+  const here = new Set(ps.map((p) => p.txid));
+  const done = new Set<string>();
+  const out: T[] = [];
+  let left = ps;
+  while (left.length > 0) {
+    const next: T[] = [];
+    for (const p of left) {
+      if (p.parents.every((q) => !here.has(q) || done.has(q))) out.push(p);
+      else next.push(p);
+    }
+    // A cycle can't be; if the input had one, what's left goes as it is.
+    if (next.length === left.length) return [...out, ...next];
+    for (const p of out) done.add(p.txid);
+    left = next;
+  }
+  return out;
+}
+
 export type Outcome = "admitted" | "known" | "rejected" | "unsent";
 
 export type StreamDeps = {
@@ -170,13 +191,17 @@ export class Stream {
     if (this.seen.has(p.txid)) { this.stats.duplicate++; return; }
     this.seen.add(p.txid);
     this.arrivals.push({ txid: p.txid, raw, at: this.deps.now() });
-    if (!this.checking) void this.check();
+    // Those that arrive in the same turn (a poll's) are asked about
+    // together, and sorted parents first.
+    if (!this.checking) {
+      this.checking = true;
+      setImmediate(() => void this.check());
+    }
   }
 
   // The arrivals, asked about together: those that came during the last
   // question go in the next.
   private async check(): Promise<void> {
-    this.checking = true;
     try {
       while (this.arrivals.length > 0) {
         const batch = this.arrivals;
@@ -189,11 +214,13 @@ export class Stream {
           for (const a of batch) this.seen.delete(a.txid);
           continue;
         }
+        const held: Pending[] = [];
         batch.forEach((a, i) => {
           const ps = parents[i];
           if (ps === null) this.stats.notInMempool++;
-          else this.queue.push({ ...a, parents: ps });
+          else held.push({ ...a, parents: ps });
         });
+        this.queue.push(...parentsFirst(held));
         this.pump();
       }
     } finally {
@@ -219,13 +246,14 @@ export class Stream {
     const batch: Pending[] = [];
     const inBatch = new Set<string>();
     const waiting = new Set<string>();
+    const queued = new Set([...this.queue.map((p) => p.txid), ...this.arrivals.map((a) => a.txid)]);
     const keep: Pending[] = [];
     let bytes = 0;
     for (const p of this.queue) {
       let state: "go" | "wait" | "drop" = "go";
       for (const q of p.parents) {
         if (this.inCanister.has(q) || inBatch.has(q)) continue;
-        if (this.inFlight.has(q) || waiting.has(q)) { state = "wait"; continue; }
+        if (this.inFlight.has(q) || waiting.has(q) || queued.has(q)) { state = "wait"; continue; }
         state = "drop";
         break;
       }
@@ -291,20 +319,24 @@ export class Stream {
     this.pump();
   }
 
-  // Whether the stream has `txid` queued or out: the pass leaves it.
-  busy(txid: string): boolean {
-    return this.inFlight.has(txid) || this.queue.some((p) => p.txid === txid) || this.arrivals.some((a) => a.txid === txid);
+  // What the stream has queued or out (the pass's own out too): the pass
+  // leaves it.
+  busy(): Set<string> {
+    return new Set([...this.inFlight, ...this.queue.map((p) => p.txid), ...this.arrivals.map((a) => a.txid)]);
   }
 
-  // The pass reads the node's mempool and the canister's.
+  // The pass reads the node's mempool and the canister's, then claims what
+  // it sends (`track`), then lets the stream go.
   beginRead(): void {
     this.sinceRead = new Set();
   }
   endRead(node: Set<string>, canister: Set<string>): void {
     this.inCanister = new Set([...canister, ...this.sinceRead]);
     for (const t of node) this.seen.add(t);
-    const queued = new Set([...this.queue.map((p) => p.txid), ...this.arrivals.map((a) => a.txid)]);
-    for (const t of this.seen) if (!node.has(t) && !queued.has(t) && !this.inFlight.has(t)) this.seen.delete(t);
+    const busy = this.busy();
+    for (const t of this.seen) if (!node.has(t) && !busy.has(t)) this.seen.delete(t);
+  }
+  go(): void {
     this.ready = true;
     this.pump();
   }

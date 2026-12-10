@@ -6,7 +6,9 @@
  * No dependency: libzmq isn't installed where the uploaders run.
  *
  * It connects again after a close or an error, waiting 1 s, then twice as
- * long each time up to 30 s. Before each connection it asks `resolve` for
+ * long each time up to 30 s. A publisher that doesn't finish the handshake
+ * within 10 s counts as an error, and TCP keepalive finds one that's gone
+ * without a word. Before each connection it asks `resolve` for
  * the address, if there is one (a container's address can change when it
  * restarts). A publisher drops what a slow subscriber doesn't take past its
  * high-water mark, and nothing is replayed after a reconnection: what's
@@ -79,7 +81,16 @@ export class ZmqSub {
     this.subscribed = false;
     this.parts = [];
     s.setNoDelay(true);
-    s.on("connect", () => s.write(greeting()));
+    s.setKeepAlive(true, 30_000);
+    s.on("connect", () => {
+      s.write(greeting());
+      setTimeout(() => {
+        if (this.sock === s && !this.connected) {
+          this.on.status(`zmq ${this.url}: no handshake in 10 s`);
+          s.destroy();
+        }
+      }, 10_000).unref();
+    });
     s.on("data", (d: Buffer) => this.data(s, d));
     s.on("error", (e) => this.on.status(`zmq ${this.url}: ${e.message}`));
     s.on("close", () => {
