@@ -423,12 +423,11 @@ canonical blocks made:
   - **Drops are budgeted:** a free is one page write, about 160K
     instructions. A block that empties many bare-multisig addresses
     (Stamps and Counterparty use them heavily) can leave up to about 24K
-    frees, about 3.8B. So frees run from a cursor:
-    - the call that completes a block does as many as fit under 1.8B, by
-      the instruction counter, not by an estimate;
-    - while any are left, uploads are rejected and "expected next" is
-      `#continue`; `continue_raw()` calls do the rest (see "Calls that
-      bring no bytes"). Normally there are few frees and none are left.
+    frees, about 3.8B. So frees run from a cursor, in the steps of the
+    chain that applies (see "Storing apart from applying" under "Block
+    uploads"): after the undo steps, before applying, as many as fit the
+    step's 1.8B, by the instruction counter, not by an estimate. The
+    uploads don't wait for them. Normally there are few frees.
 
     Header pushes never drop logs.
   - **As built (1e):** the log keeps `floor` and its block's hash
@@ -436,8 +435,7 @@ canonical blocks made:
     and a queue of the frees of dropped logs with a cursor into it. The
     block in progress has a log too, the newest. When a block completes,
     the logs beyond 100 are dropped, so with a block in progress there
-    are 101. A `continue_raw()` that completes a block does frees after
-    it, as `push_raw` does.
+    are 101. The step that completes a block does frees after it.
 - **Per-block counters** (fees, sizes) are stored per block and are simply
   dropped on undo.
 - **Spent outputs of recent transactions.** `/tx/:txid` and
@@ -529,10 +527,10 @@ canonical blocks made:
     log is gone (c is at `floor`), the call sets `halted` (see below).
   - **Undo runs in steps:** undoing a block touches about 150K pages
     (Appendix B), several messages' worth. It runs from a cursor inside
-    the log, in `continue_raw()` calls (see "Calls that bring no
-    bytes" under "Block uploads"). A step ends only between two inputs or
-    outputs, never between an Address deleted record and its Removed
-    record.
+    the log, in the steps of the chain that applies (see "Storing apart
+    from applying" under "Block uploads"), started by the header push
+    that sets the mark. A step ends only between two inputs or outputs,
+    never between an Address deleted record and its Removed record.
   - **In transition** means: the mark is set, or the newest applied
     block's hash isn't canonical. Then every route that reads the UTXO
     set, the address maps, the per-block records or the undo log answers
@@ -740,7 +738,8 @@ kept, except implicitly in the raw buffer for 100 blocks.
     transactions dearer: what fits is about 1.03 MB of 521-byte
     transactions, 0.80 MB of 223-byte ones or 0.47 MB of 82-byte ones.
     (First assumed: 1.4 MB of hashed bytes.)
-  - **Counting stops early (decided 2026-12-06).** `inspect` counts
+  - **Counting stops early (decided 2026-12-06; gone since "Storing
+    apart from applying", which counts nothing).** `inspect` counted
     inputs and outputs only up to the end of the outputs
     (`Tx.scanHead`). It stops counting a transaction once that
     transaction's own estimate is over the chunk limit, since such a
@@ -750,8 +749,10 @@ kept, except implicitly in the raw buffer for 100 blocks.
     111,000.
   - **The pieces of a big transaction** are 1 MiB each (see "Big
     transactions" below). A middle piece or a tail costs 142.5M.
-  - **Ordinary chunks** stay far below the limit: applying limits them
-    to about 180 KB (see "One round per call" below).
+  - **Ordinary chunks** stayed far below the limit while applying
+    limited them to about 180 KB (see "One round per call" below). Since
+    "Storing apart from applying" they fill it: about 0.84 MB at the
+    uploader's 150M.
   - **Open:** reusing one `Digest` for all entries would cut the
     per-entry cost and let more small transactions fit.
 - **The uploads stay separate, and the txid upload may run ahead.**
@@ -821,6 +822,11 @@ instructions, and chunks are sized for 1.8B, leaving 10% headroom.
   inputs and 7,500 outputs (Appendix A, "Address churn"), takes about 10
   calls, so about 1,400 calls a day. Step 1c's replay took 12.7 calls a
   block, for blocks of about 8,400 inputs and 10,900 outputs.
+- **History since "Storing apart from applying" (2026-12-10):** this
+  item and the next three. `push_raw` applies nothing, so a chunk is
+  limited by `inspect`'s hashing alone, and the chain's steps apply by
+  the instruction counter: a transaction over 1.8B from a cursor inside
+  it, across steps.
 - **The chunk limit is an estimated cost:** at most 1.8B, at
   - 1.42M per input;
   - 0.8M per output;
@@ -908,6 +914,276 @@ instructions, and chunks are sized for 1.8B, leaving 10% headroom.
   - **The catch-up:** about 490T, plus about 45T of ingress.
   - **Together:** about 820T, about $1,100, once.
   - **After that:** about 5.6T a day, about $8.
+
+**Storing apart from applying (decided 2026-12-10, built in #76).**
+Before it, `push_raw` stored a chunk and applied it in the same call, so
+the estimate of applying limited a chunk to about 300 transactions, and
+a block took about 13 calls in sequence. Now `push_raw` only stores, and
+the canister applies what's stored by itself, in a chain of short
+self-calls. What it rests on was measured on PocketIC on 2026-12-09
+(see "Measured" below, and Appendix A, "Calibration, storing apart from
+applying"). How it was built is under "As built" at the end of this
+part; where a passage below says "today", it means before it.
+- **`push_raw` only stores.**
+  - **The checks stay:** each transaction is checked against its stored
+    wtxid (or txid) and written to the raw buffer, and the update makes
+    the second checks (the txid, the parse) as now. Nothing is applied in
+    the call.
+  - **A chunk is limited by `inspect`'s hashing alone:**
+    `RawBlocks.INSPECT_LIMIT`, 190M by `chunkCost` (0.42M a message,
+    134 a byte, 21K an entry). That's about 1.06 MB, about 2,240 average
+    transactions of 475 bytes. The uploader's own bound is 150M
+    (`CHUNK_COST_TARGET`, after `inspect` overran its estimate on
+    2026-12-07), about 0.84 MB and 1,770 transactions, so 2 to 3 calls a
+    block. The update's own checks (the parse, the txid, the ring's
+    writes) took about 600 instructions a byte when measured, about 0.5B
+    for such a chunk: one round.
+  - **The estimate of applying goes:** `BlockEngine.APPLY_LIMIT` and the
+    `COST_PER_*` terms leave `push_raw`'s checks, and with them
+    `inspect`'s counting of inputs and outputs (`setCosts`, `countIO`)
+    and the rule that a transaction over the limit ends its chunk. A
+    transaction over 1 MiB still comes in pieces: that limit is the
+    message's, not applying's.
+  - **Bytes may run a block or two ahead of the applying,** bounded so
+    the ring can't fill with bytes not yet applied: the raw upload takes
+    block h only while h ≤ c + `RAW_AHEAD`, 2, where c is the newest
+    applied block. So at most the block being applied and the next one
+    wait in the ring, at most about 8 MB, inside its 137 MB of slack (see
+    "The raw-transaction buffer"). Past that, "expected next" says
+    `#waiting #applying`.
+  - **The parity rule holds:** `inspect` still rejects any bad chunk for
+    free (a wrong block or position, a chunk over the limit, a failed
+    hash, a block beyond `RAW_AHEAD`), and the update rejects the same
+    chunks.
+  - **What's kept per block:** the records are still written when a block
+    is applied, with its fee fields, so `newest` stays the newest applied
+    block. The raw upload keeps the blocks stored above it in order, with
+    their buffer entries, and the one being stored. The wtxids stay until
+    a block is applied, as now (step 2c's `wtxidAt` reads them).
+- **Applying by one chain of self-calls,** not by the uploader.
+  - **The chain** is one private async function, a loop:
+
+    ```motoko
+    try {
+      while (workPending()) { await async { step() } };
+    } catch e { lastError := ?(Error.message e, Time.now()) }
+    finally { chain := null };
+    ```
+
+    - **Each step is a self-call** that the loop awaits, so it runs in a
+      message of its own, with its own instruction counter. The loop's
+      own messages only check for work and send the next step.
+    - **The `try` wraps the whole loop.** A step that traps comes back
+      rejected, with the trap's message, and its changes rolled back; the
+      `catch` keeps the message, and the chain ends. Caught in each pass
+      instead, the loop would send the same step again at once, and trap
+      again, for good.
+  - **A step** does the first of these that applies, in the order
+    `continue_raw()` uses today: undo steps of a marked block, pending
+    frees, then the stored transactions not yet applied, in block order.
+    It stops at a budget by the instruction counter (`budget()`, 1.8B:
+    `APPLY_LIMIT` stays, as the step's budget; see "Measured"), or when
+    that work is done.
+  - **Work is pending** while any of these is left:
+    - a block to undo: the newest applied block, or the block being
+      applied, is no longer canonical, or failed a check (the mark);
+    - frees queued by logs that left the window;
+    - stored transactions not yet applied.
+
+    None is left while the set loads the snapshot, or once it is halted
+    (a reorg displaced the snapshot's block or went below the window):
+    then nothing can be applied or undone.
+  - **Why a loop:** every call gets a response, and a call context stays
+    open until its calls have answered. A step that awaited the next one
+    would answer only after it, so the contexts would stay open until the
+    chain ends, each holding a reserved slot in a queue of about 500. A
+    step that didn't await would answer at once, but then nothing would
+    run when a self-call fails. The loop has both: the chain's context
+    and one step are open at a time, and its `catch` and `finally` run
+    whatever ends it.
+  - **About 2B of steps a round.** The scheduler starts a canister's
+    messages only while it has used less than about 2B in the round
+    (`MAX_INSTRUCTIONS_PER_ROUND` 4B less the 2B slice), and a self-call
+    and its response are inducted between the round's inner iterations.
+    Measured: four 0.5B steps a round, two 1B steps, one 1.8B step (two
+    in a chain's first round). Outside calls (header pushes, `push_raw`,
+    the txid and wtxid uploads) take their turn in between: an update
+    sent while the chain ran was answered in the round that inducted it,
+    at every step size.
+  - **Applying starts with a block's first chunk.** It doesn't wait for
+    the whole block. Block-level work stays at the block's end: the
+    coinbase check (`finishBlock`), `seal` of the deletion index, the
+    log's trim and its frees, the record.
+  - **One chain does all of it,** whatever the work. A reorg's undo and
+    the log's frees run in the same chain as applying: a running chain's
+    next step finds the mark and undoes first. Uploads are no longer
+    rejected while frees are pending; only an undo holds the raw upload
+    (`#undo`), since the new branch's blocks build on the fork point.
+  - **`continue_raw` goes.** The uploader no longer calls it, and
+    `expected_next` no longer says `#continue` (`#continue_` in Motoko).
+    `#undo { hash }` stays, meaning "wait".
+  - **No step relies on DTS:** a step of at most 1.8B ends within one
+    slice (measured: every step ended within 1M of its budget), so "One
+    round per call" holds, and a checkpoint aborts nothing.
+  - **Failures:** the chain answers no one. A failed check flags the
+    block and sets the mark (see Stage 1's "Checks that come free"), as
+    today; blocks stored above it are dropped with it, as they build on
+    it. A second check that fails in `push_raw` flags its block there,
+    and applying goes on below it. The mempool's sync (step 2c, the
+    engine's `onApply`) runs inside applying, so it moves into the steps
+    unchanged.
+- **Starting the chain.**
+  - **One flag, `chain`:** transient, null or the time the running chain
+    started. It is set by whoever starts the chain and cleared only by
+    the chain's `finally`, and it is null after an upgrade. So at most
+    one chain runs.
+  - **What starts it,** each only when the flag is null and work is
+    pending:
+    - `push_raw`, at its end;
+    - a header push (`push_header`, `push_header_hex`, `push_headers`)
+      that displaces the newest applied block or the block being
+      applied;
+    - the 0-second timer that the actor's body sets at every start,
+      since the start itself can't make calls;
+    - `resume()`, public, since nothing is admin-gated in this project.
+      `inspect` accepts it only when it would start a chain.
+
+    The starter sets the flag and sends the chain without awaiting it.
+    If the send fails, it clears the flag again.
+  - **These are the calls that make work:** new bytes, a reorg, an
+    upgrade with work left. All other work (a block's frees, the undo of
+    a block that failed a check) arises inside a running chain.
+  - **No fallbacks:** self-calls are taken as reliable. Each either runs
+    or comes back rejected, and then the chain's `catch` and `finally`
+    run. If a chain stops anyway, `status` shows it (the flag, the time
+    of the last step, the last error), and we call `resume()`, or
+    upgrade for a flag a bug left set. Work-arounds wait until such a
+    problem has been seen.
+  - **Stopping ends the chain:** a stopping canister rejects the
+    self-call, the chain's `catch` and `finally` run, its context and its
+    starter's close, and the canister stops. Measured: stopped in 3
+    rounds, and the timer started the chain again after the upgrade.
+- **Racing uploaders:** a duplicate byte chunk fails the update's
+  position check before any hashing, and costs only its ingress, about
+  2B cycles for 1 MB, and its decoding. Applying no longer races at all.
+- **Throughput:**
+  - **Today:** about 13 one-round calls a block at about 1.7 s each,
+    about 22 s a block. The estimate is about 2.5 times the real work:
+    mainnet's `push_raw_insns` showed 733M on average and 1.13B at most
+    over 1,305 calls, against the 1.8B limit. (The 71 calls since the
+    deploy of 2026-12-09 14:01 UTC, blocks 979,436 to 979,441: 1.04B on
+    average, at most 1.11B.)
+  - **Proposed:** 2 to 3 byte calls a block, and about 9.4B of applying
+    a block in 1.8B steps, about 1.75B a round: about 5 to 6 rounds,
+    overlapping the byte calls. Scaled from the harness by mainnet's
+    instructions a block (about 1.7 times the harness's; see "Measured").
+    The heap-delta rate limit doesn't bind at one step a round, and
+    costs a round after a round of two.
+  - **What it's for:** catching up after downtime. A day's 144 blocks
+    take about 53 minutes today, and about 860 rounds then, about 15
+    minutes at a round a second.
+  - **Cycles:** a little less. On the harness, storing and then applying
+    in 1.8B steps took 9% fewer instructions than today's calls, since
+    each message pays again for the pages its operations share. About
+    0.3T a day at mainnet's 12.3B a block (the 71 calls above). Each
+    step's two messages, the self-call and its response, cost about 10M
+    cycles in fees, about 6 a block: about 0.01T a day, which the 9
+    ingress calls a block it saves pay for.
+- **The frontend:** the per-block strip in `frontend/app.js` (`stripRow`,
+  `stagesOf`, `stageLine`) and `frontend/stages.js` (`blockStages`) shows
+  three segments today: txids, wtxids, raw. Raw splits into two, so four
+  segments of a quarter each:
+  - **raw stored:** `status.in_progress`'s `pos` of `tx_count`, and full
+    for every block up to the newest stored one;
+  - **raw applied:** `status.set.in_progress`'s `applied` of `tx_count`,
+    and full up to `newest`.
+
+  `get`'s `sync` already holds both blocks in progress (`status.in_progress`
+  and `status.set.in_progress`) and the newest applied block
+  (`status.newest`), but not the newest fully stored one, which can now
+  be above it. `status` gains `stored : ?{ hash; height }` for it,
+  and `set` gains the chain's flag, the time of its last step and its
+  last error, so that a stopped chain shows. These are new record
+  fields: older clients decode the
+  reply as before. `#waiting #applying` is a new variant case, so the
+  uploader and the frontend's `expected_next` types must learn it first.
+- **What changed elsewhere:** "Verification in `inspect`" (ordinary
+  chunks no longer stay far below its limit), "The chunk limit is an
+  estimated cost", "A transaction over the limit", "Per call" (all three
+  now history: the chain's steps apply), "Calls that bring no bytes"
+  (there are none), "What's expected next", the undo log's "Drops are
+  budgeted" and "Undo runs in steps", and the raw uploader of steps 1d
+  and 1e.
+- **Measured** (2026-12-09, PocketIC on Linux, so with mainnet's 4 KiB
+  pages; Appendix A, "Calibration, storing apart from applying"):
+  1. **An upgrade while the chain runs:** `stop_canister` ended the chain
+     in 3 rounds: the step was rejected ("is stopping"), the `catch` kept
+     that message and the `finally` cleared the flag. After the upgrade
+     the timer started the chain, and it went on from where it stopped.
+     A step that traps comes back rejected with the trap's message, its
+     changes rolled back, and the chain ends with the flag cleared.
+     3,001 steps in one chain ran without error. The design stands.
+  2. **The heap-delta rate limit,** 75 MiB a canister and round: a
+     written page counts 4 KiB toward it, though its instructions are
+     charged by the 64 KiB Wasm page, and a canister runs messages in a
+     round while its debit is under the limit. Each message counts the
+     pages it wrote, even if an earlier message of the round wrote them,
+     so a larger step writes less in all. Applying dirtied about
+     40 MiB per 1B on the harness, about 230 MiB a block. On mainnet the
+     same pages are written over about 1.7 times the instructions, about
+     25 MiB per 1B. So a round of one 1.8B step stays under the limit,
+     and a round of two costs the next round.
+  3. **Instructions at 0.5B, 1B and 1.8B steps:** ten mainnet blocks,
+     979,449 to 979,458, on a snapshot of 389,055 coins:
+
+     | | Today's calls | 0.5B steps | 1B | 1.8B |
+     |---|---|---|---|---|
+     | Rounds of applying | one a call, 98 | 33 | 31 | 28 |
+     | Storing and applying | 64.2B | 67.3B | 62.2B | 58.4B |
+
+     A step's first operations take about 1M each and its 1,000th about
+     350K: each message pays again for the pages its operations share,
+     about 60M to 80M. So larger steps cost less and take fewer rounds,
+     and the step's budget is 1.8B, not 0.5B to 1B.
+
+- **As built (2026-12-10, #76):**
+  - **`RawBlocks`:** `pushRawSet` stores and checks, with no budget;
+    `step` does a step (undo, frees, applying, block after block, while
+    `budget()` allows) and returns the reason of a check that failed in
+    it; `workPending` says whether one is due. `RAW_AHEAD` is 2.
+    `RawOk.complete` now means "stored whole".
+  - **What's stored where:** `progress` stays c + 1, the block being
+    applied, which may still be being stored. The blocks stored above it
+    are the engine's `ahead`, a new top-level stable value (`rawAhead` in
+    `main.mo`, a list of `RawProgress.Progress`) that `live()` pairs into
+    `BlockEngine.Engine` with the other three. A field of
+    `RawBlocks.State` would have needed a migration; this needs none, so
+    the upgrade starts with `ahead` empty and `progress` as it was. When
+    `progress` completes, the lowest block of `ahead` takes its place.
+    The types moved to `RawProgress.mo`, unchanged.
+  - **Dropping:** a sync keeps the part of `ahead` that chains above
+    `progress` and is canonical. A reorg that displaces `progress`, or a
+    check that fails while applying, drops all of `ahead` with it. A
+    second check that fails in `push_raw` for a block stored ahead drops
+    that block and those above it and flags it; applying goes on below.
+  - **`main.mo`:** the flag is `chainStarted`; `resume()` is new and
+    `continue_raw()` is gone; `status` gains `stored` (the newest block
+    stored whole; `in_progress` is the block being stored) and
+    `set.applying` (`running_since`, `work_pending`, `steps`,
+    `last_step`, `last_error`, `last_failed_check`). The metrics `set_apply_chain_running` and
+    `set_apply_steps` are new; the gauge `apply_step_insns` replaces
+    `continue_raw_insns`.
+  - **The uploader** never calls the canister for applying: on `#undo`
+    and `#waiting #applying` it asks again every 2 s while the chain
+    runs. A chain that doesn't run while `work_pending` says work is left
+    is an error in its log, whatever `expected_next` waits for, with the
+    chain's last error, until someone calls `resume()`; `--until-idle`
+    then exits 1.
+  - **The frontend** shows four segments, the applied one only with the
+    set, and the chain in the Canister page's set table.
+  - **The e2e harness** (`test/e2e/SetHarness.mo`) runs the same chain,
+    with a `hold` switch so that set-e2e's reorg run can see the mark
+    before the undo.
 
 **Big transactions, uploaded back to front.** Consensus allows a single
 transaction of nearly 4 MB, and one has been mined: the "Taproot Wizards"
@@ -1012,18 +1288,18 @@ call of its own.
   applied is undone from its partial log (see "Reorgs" under the undo
   log).
 
-**Calls that bring no bytes.** Some of the raw upload's work needs no
-bytes:
+**Calls that bring no bytes** (history: gone since "Storing apart from
+applying", whose chain of self-calls does this work). Some of the raw
+upload's work needs no bytes:
 - undo steps after a reorg, or of a block that failed a check;
 - pending long-script frees of logs leaving the window;
 - the rest of a transaction over the apply limit, whose bytes are
   already in the raw buffer.
 
-A `continue_raw()` update does them, in that order, up to 1.8B by the
-instruction counter. It's accepted only when such work is pending. While
-any is pending, raw chunks are rejected, and "expected next" says
-`#undo` or `#continue`. Anyone can call it, since it only does work the
-state already demands.
+A `continue_raw()` update did them, in that order, up to 1.8B by the
+instruction counter. It was accepted only when such work was pending.
+While any was pending, raw chunks were rejected, and "expected next"
+said `#undo` or `#continue`.
 
 **What's expected next.** A query answers with a record of two fields,
 because the wtxid upload may run up to 6 blocks ahead of the raw upload
@@ -1032,15 +1308,17 @@ and both can have work at once:
 | `wtxids` | Meaning |
 |---|---|
 | `#wtxids { hash; offset }` | block `hash`, from wtxid `offset` |
-| `#waiting { reason }` | `#txids`: the next block's txids aren't complete; `#coinbase`: its coinbase isn't stored yet; `#ahead`: 6 blocks ahead of the raw upload, or the raw upload is undoing a block (1e: the newest stored block moves down to the fork point, and the uploads above it wait) |
+| `#waiting { reason }` | `#txids`: the next block's txids aren't complete; `#coinbase`: its coinbase isn't stored yet; `#ahead`: 6 blocks ahead of the newest applied block, or the set is undoing a block (1e: the newest applied block moves down to the fork point, and the uploads above it wait) |
 | `#loading`, `#halted` | as for `raw` |
 
 | `raw` | Meaning |
 |---|---|
 | `#raw { hash; pos; piece : ?Nat }` | block `hash`: transaction `pos`, whole, or piece number `piece` of it |
-| `#continue` | a `continue_raw()` call: frees, or the rest of a transaction (`#continue_` in Motoko, where `continue` is a keyword; `continue` in Candid) |
-| `#undo { hash }` | a `continue_raw()` call: block `hash` is being undone |
-| `#waiting { reason }` | `#txids` or `#wtxids`: the next block's txids or wtxids aren't complete |
+| `#undo { hash }` | wait: the chain that applies undoes block `hash` |
+| `#waiting { reason }` | `#txids` or `#wtxids`: the next block's txids or wtxids aren't complete; `#applying`: `RAW_AHEAD` blocks are stored above the newest applied one |
+
+Until "Storing apart from applying", `#continue` (`#continue_` in
+Motoko) asked for a `continue_raw()` call, and so did `#undo`.
 | `#invalidBlock { hash }` | the raw upload stands before block `hash`, which failed a check (see Stage 1's "Checks that come free") |
 | `#loading { chunk; count }` | the snapshot load expects chunk number `chunk` of `count` |
 | `#halted` | a reorg went below the window (see the undo log) |
@@ -2688,6 +2966,8 @@ stay the public API; `get_view` and the other queries stay as they are.
   | `txs : ?[Blob]` | transactions by txid | each with where it is and what can be read of it, a mempool transaction too (step 2c); at most 100 txids, each of 32 bytes (else the part is `#invalid`) |
   | `script : ?{ script; after; max }` | a script's UTXOs | its unspent count and balance, and a page of its UTXOs newest first (at most 1,000), with the cursor for the next |
   | `mempool : ?()` | the mempool (step 2c) | its transaction count, and the last 10 it admitted that no block whose txids are complete holds, as `/mempool/recent`, with when each was first seen |
+  | `mempool_summary : ?()` | the mempool as a whole (step 2c) | its transaction count, raw bytes, vsize and fees, the oldest's first-seen time, each fee-rate band's count and vsize, and what it admitted per minute over the last 30 |
+  | `mempool_page : ?{ sort; descending; offset; limit }` | a page of the mempool's transactions (step 2c) | sorted by first seen, fee rate or vsize, either way, from `offset`, `limit` of them (at most 100): each one's txid, first-seen time, fee, vsize and value, and the block holding it once one whose txids are complete does; and the mempool's size |
 
   The reply always holds the tip's height, hash and time, and
   `state_time`: the time of the state it was read from (inside a query
@@ -3208,6 +3488,18 @@ word.
   transaction's parents are its inputs' txids in the mempool, its
   children the spenders of its outputs in the spent-by map, so they hold
   in whatever order transactions come and go.
+- **What the Mempool page reads,** kept where a transaction enters the
+  store and where it leaves (`add`, `removeAll`):
+  - **Three ordered maps** to its txid, by admission (first seen), by
+    its own fee rate (sat/kvB) and by vsize, ties in admission order.
+    An entry keeps its admission's number, so one an undo puts back is
+    in its place again. 2e can re-key the fee-rate map by package rate.
+  - **The fee-rate bands** (`Mempool.BANDS`): each one's count and
+    vsize. The bands are mempool.space's, 1 to 2,000 sat/vB; below
+    1 sat/vB, the same steps a tenth as large, down to the min relay
+    fee. A transaction is in its own fee rate's band.
+  - **The admissions per minute,** a ring of 30 minute slots
+    (`INCOMING_MINUTES`). An undo's restore isn't an admission.
 - **The global cap:** 100 MB of raw transactions (`Mempool.CAP_BYTES`),
   open. Full, its heap (a few times the raw bytes) costs under 0.01T
   cycles a day in storage, at 318K cycles a GiB a second.
@@ -3270,14 +3562,45 @@ word.
     asked for by txid has its spent flags left out (`spent_missing`).
   - **The `mempool` part:** the transaction count, and the last 10
     admitted, as `/mempool/recent`, with when each was first seen.
-  - **Not here:** the fee rates, packages, and the address's
-    `mempool_stats`. Those are 2e's.
+  - **`mempool_summary`:** the mempool as a whole, from what admission
+    and removal keep: the count, raw bytes, vsize and fees, the oldest's
+    first-seen time, each band's count and vsize, and the minutes of
+    the last 30 that admitted any (the current one, partial, last). Like
+    `count`, it's the store's: a block whose txids are complete may hold
+    some until it's applied.
+  - **`mempool_page`:** the store's transactions by first seen, fee rate
+    or vsize, either way, from `offset`, at most 100 (`PAGE_LIMIT`).
+    Each row has the txid, when it was first seen, the fee, the vsize,
+    what the outputs pay, and the block holding it once a block whose
+    txids are complete does. Such a transaction stays until that block
+    is applied, so a page doesn't change with the txid index. A page
+    costs the rows it skips and a lookup in the txid index per row. Like
+    the other fixed parts, the budget doesn't count it.
+  - **Not here:** package fee rates, fee advice, the Esplora `/mempool`
+    route and the address's `mempool_stats`. Those are 2e's.
 - **The frontend:**
   - **A transaction page** shows a mempool transaction as unconfirmed,
     with when it was first seen.
   - **An output spent in the mempool** names its spender, unconfirmed or
     in a block not applied yet.
-  - **Home** lists the last 10 in the mempool, with the count.
+  - **Home** lists the last 10 in the mempool, with the count, and links
+    to the Mempool page.
+  - **The Mempool page** (`#mempool`, in the nav), after mempool.space
+    and blockstream.info. Each fee rate is the transaction's own.
+    - **Tiles:** the count, the vsize (and how many blocks of 1 MvB it
+      fills), the fees and their average rate, the oldest, and the
+      incoming (vB/s and transactions a minute over the last 5 minutes,
+      and a bar per minute for 30). Incoming is what the canister
+      admitted, so after an upgrade the whole mempool arrives at once.
+    - **A histogram** of the vsize per fee-rate band, from the lowest
+      band that holds a transaction to the highest. Both charts have
+      their values as a table under them, collapsed.
+    - **A live list of the whole mempool,** 50 rows a page, newest first
+      or by fee rate or vsize, either way. On the first page of the
+      newest, new rows slide in at the top. A pause holds the list still
+      while the rest goes on. A row a block holds names it.
+    - **Polled every second** while it's shown (elsewhere every 2 s
+      between blocks): a query, so it costs no cycles.
 - **The uploader:**
   [mempool-uploader.ts](../scripts/body-uploader/src/mempool-uploader.ts).
   A stream for speed and a pass for completeness.
@@ -3322,10 +3645,11 @@ word.
   test/Mempool.test.mo, on worlds whose coins are spent by transactions
   signed for real (test/support/Sign.mo): admission, first seen, a bad
   signature and its child, the fee and policy reasons, the cap, the
-  ancestor limit, `inspect`, the sync, the routes. The uploader's stream:
-  `mempool-stream.selftest.ts`, offline (the parser, ZMTP against a
-  publisher in the process, the stream's rules against a fake node and
-  canister).
+  ancestor limit, `inspect`, the sync, the routes, and the Mempool
+  page's summary and pages, as admission, an applied block and an undo
+  leave them. The uploader's stream: `mempool-stream.selftest.ts`,
+  offline (the parser, ZMTP against a publisher in the process, the
+  stream's rules against a fake node and canister).
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
   2c". Without the sample, `inspect` takes a batch of 300 on the bench
   at 157M.
@@ -4097,6 +4421,144 @@ checks take about 104M.
   the parent's family is looked up once, its 2,000 outputs not at all.
   Before, each child looked up the spender of each of the parent's
   outputs again.
+- **The Mempool page's indexes** (2026-12-10): admission keeps three
+  ordered maps, the fee-rate bands and the minute ring as well. That
+  adds about 25K instructions a transaction, 1% of the update and the
+  callback. On the same bench, with and without them:
+  - a batch of 300 took 594.6M to admit, against 586.9M;
+  - a batch of 100 took 194.5M, against 192.1M;
+  - collect, which the indexes don't touch, stayed at 501.5M.
+
+### Calibration, storing apart from applying (2026-12-09)
+
+The measurements that "Storing apart from applying" waited for.
+PocketIC 16.1.0's Linux arm64 build, in a container: 4 KiB pages, so the
+page charges and the heap delta are mainnet's. One application subnet
+with the production configuration; moc 2.2.8. Two canisters, neither
+kept:
+- **a probe:** the proposed loop and flag (`chain`, `resume`, the start
+  timer), its steps synthetic work of a set number of instructions and
+  written pages;
+- **SetHarness with a step chain,** on main at 19897c0: `push_raw`
+  stores only (its chunks still cut by the apply estimate), and
+  `run_chain` applies a stored block by the loop, its step
+  `continue_raw`'s work under a budget of 0.5B, 1B or 1.8B. Step 1c's
+  `set-e2e` on new data from the node: a snapshot at 979,448 (389,055
+  coins: every 485th height, and the coins the next ten blocks spend),
+  then blocks 979,449 to 979,458 (26,696 transactions, 70,806 inputs,
+  71,267 outputs; 979,451 holds only its coinbase). Each block's chain
+  is counted in rounds, ticked by hand (`pocketic-rounds`). Every run
+  ended with the set equal to the node's `dumptxoutset` at 979,458.
+
+**1. Stopping, upgrading, a step that traps (the probe):**
+
+| Case | What happened |
+|---|---|
+| `stop_canister` while the chain runs | Stopped after 3 rounds. The next step was rejected ("Canister … is stopping"); the `catch` kept that message and the `finally` cleared the flag. |
+| `start_canister` after that | The chain stays stopped: no timer runs on a start. `resume()` starts it. |
+| Stop, upgrade, start | The timer that the actor's body sets started the chain in the first round after the start. It went on from where it stopped. |
+| A step that traps | Its changes were rolled back. The loop got the reject with the trap's message (IC0503) and ended; the flag was cleared. `resume()` with the cause still there traps again in the same step; once it's fixed, the chain goes on. |
+| 3,001 steps in one chain | 62 rounds, no error: call contexts don't pile up. |
+| An update from outside while the chain runs | Answered in the round that inducted it, 8 times of 8 at each step size. |
+
+So stopping ends the chain, and the design stands as proposed.
+
+**2. Steps a round (the probe, instructions only):**
+
+| Step | Steps a round | Instructions a round |
+|---|---|---|
+| 0.5B | 4 | 2.0B |
+| 1B | 1 and 2 in turn | 1.5B on average |
+| 1.8B | 1 | 1.8B |
+| 20M | about 48 | about 1B |
+
+A canister's round ends once it has used about 2B, not at the 2.5B to
+3.6B that the proposal first estimated.
+
+**3. The heap delta (the probe):**
+- **A written page counts 4 KiB toward the limit,** though its
+  instructions are charged by the 64 KiB Wasm page. 1,000 pages written
+  a step, each in its own Wasm page (161M a step), ran 11 steps a round,
+  43 MiB, and no round was skipped. At 64 KiB a page that would have
+  been 688 MiB a round.
+- **The limit acts as modeled:** 25,000 pages a step written in
+  sequence (97.7 MiB) ran one step a round, and every fourth round was
+  skipped; 10,000 (39 MiB) ran two steps a round, and none was skipped.
+  A canister runs messages in a round while its debit is under 75 MiB,
+  and the debit drops by 75 MiB a round.
+- **Each message counts its own pages,** even those an earlier message
+  of the same round wrote. Steps that wrote the same 10,000 pages each
+  ran two a round, as steps of 10,000 new pages did; 5,000, four a
+  round either way. So what every step writes (the log's and the
+  leaves' last pages, the maps' busy pages) counts once a step, like
+  its instructions.
+- **Random writes alone can't reach it:** a page written at random
+  costs at least 160K instructions, so a round's 2B writes at most
+  12,500 of them, 49 MiB. Writes in sequence can: the heap's
+  allocations, the raw ring, the undo log, new leaves.
+
+**4. Applying blocks (SetHarness):** the ten blocks, applied four ways.
+Today's `push_raw` stores and applies in one call. The other three
+store first (98 calls, 9.55B in all: about 600 instructions a byte, at
+most 385M a call) and then apply by the chain.
+
+| | Today's calls | 0.5B steps | 1B | 1.8B |
+|---|---|---|---|---|
+| Calls or steps | 98 | 120 | 58 | 31 |
+| Rounds of applying | one a call | 33 | 31 | 28 |
+| Rounds a block, but 979,451 | — | 2–5 | 2–4 | 2–4 |
+| Steps a round | — | 4 | 2 | 2 in a chain's first round, then 1 |
+| Rounds that ran no step | — | 0 | 0 | 6 |
+| Applying | — | 57.75B | 52.63B | 48.80B |
+| Storing and applying | 64.22B | 67.30B | 62.18B | 58.35B |
+| Against today | — | +5% | −3% | −9% |
+| Instructions a transaction | 2.41M | 2.52M | 2.33M | 2.19M |
+
+- **Every step ended within 1M of its budget,** so a 1.8B step never
+  needs DTS.
+- **A step pays to warm up.** The 1B run again, with the counter read
+  at a step's 1st, 2nd, 4th, … input or output: the first check came
+  at 1.8M, the first 8 operations took about 1M each, the first 128
+  about 550K each, and from about the 1,000th each took about 350K. The
+  pages that the operations share (the block's txids, the leaves and the
+  log appended to, the maps' busy pages) are paid again in each
+  message: about 60M to 80M a step. Today's calls pay it too: the
+  least-squares fit of their 98 gives a base of 108M a call. So a step
+  costs less the larger it is.
+- **The rounds that ran no step** each followed a round of two 1.8B
+  steps: about 3.6B of applying dirties more than the limit allows
+  (see 5).
+
+**5. The heap delta of applying:** the 1B run again, each step also
+writing 75 MiB of padding in sequence (19,200 pages of 4 KiB) after its
+work. So every step meets the limit: one step a round, and the skipped
+rounds tell the step's own heap delta, D = 75 MiB × (rounds ÷ steps − 1).
+
+| Steps | Rounds | D, a 1B step | A block (5.85B of applying, on average) |
+|---|---|---|---|
+| 57 | 87 | about 40 MiB | about 230 MiB, about 59,000 pages of 4 KiB |
+
+- **About 15 KiB an input or output,** close to Appendix B's upper
+  estimate for the linked layout (a third to a half of about 120K pages
+  written, 40K to 60K).
+- **So the harness applies at about the limit:** 2B of applying a round
+  dirties about 80 MiB.
+
+**What it means for mainnet:**
+- **Instructions:** mainnet's blocks take about 12.3B today (the 71
+  calls of 2026-12-09, blocks 979,436 to 979,441: 1.04B a call, about 12
+  a block), about 1.7 times the harness's 7.1B a block (98 calls for
+  nine blocks). The dense set's pages cost more to read; the work is
+  otherwise the same. At that ratio, applying a block in 1.8B steps
+  takes about 9.4B, about 5 to 6 rounds, and storing about 1B in 2 to 3
+  calls.
+- **The heap delta:** mainnet writes about the pages the harness writes,
+  over about 1.7 times the instructions: about 25 MiB per 1B, 45 MiB a
+  1.8B step. A round of one step stays under the limit; a round of two
+  costs the next round.
+- **The step:** 1.8B, `APPLY_LIMIT` kept as the step's budget. It takes
+  the fewest rounds and the fewest instructions, needs no DTS, and
+  delays no outside call.
 
 ## Appendix B: access paths and page counts
 

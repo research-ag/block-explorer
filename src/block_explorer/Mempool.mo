@@ -48,10 +48,12 @@
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
+import Int "mo:core/Int";
 import Iter "mo:core/Iter";
 import List "mo:core/List";
 import Map "mo:core/Map";
 import Nat "mo:core/Nat";
+import Order "mo:core/Order";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
 import Result "mo:core/Result";
@@ -116,6 +118,29 @@ module {
   // `/mempool/recent`: the last admitted.
   public let RECENT : Nat = 10;
 
+  // The summary's fee-rate bands (`Summary.bands`), each from its lower
+  // bound, in sat/kvB: mempool.space's, 1 to 2,000 sat/vB, and below
+  // 1 sat/vB the same steps a tenth as large, down to Core's min relay fee
+  // (0.1 sat/vB). A transaction's band is its own fee rate's, fee over
+  // vsize (`rateOf`); the first band also holds anything under 0.2 sat/vB,
+  // the last everything from 2,000.
+  public let BANDS : [Nat] = [
+    100, 200, 300, 400, 500, 600, 800,
+    1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 8_000, 10_000, 12_000, 15_000,
+    20_000, 30_000, 40_000, 50_000, 60_000, 70_000, 80_000, 90_000, 100_000,
+    125_000, 150_000, 175_000, 200_000, 250_000, 300_000, 350_000, 400_000,
+    500_000, 600_000, 700_000, 800_000, 900_000, 1_000_000,
+    1_200_000, 1_400_000, 1_600_000, 1_800_000, 2_000_000,
+  ];
+
+  // The summary's admissions per minute (`Summary.incoming`): the last 30
+  // minutes, the current one with them.
+  public let INCOMING_MINUTES : Nat = 30;
+  let MINUTE : Int = 60_000_000_000;
+
+  // A page of the store (`page`): at most this many rows.
+  public let PAGE_LIMIT : Nat = 100;
+
   // `/mempool/txids` checks each transaction against the txid index (a
   // stable lookup), so it answers up to this many.
   public let LIST_LIMIT : Nat = 10_000;
@@ -146,6 +171,9 @@ module {
     // Core's virtual size, with the sigops (Policy.sigopVsize).
     vsize : Nat;
     time : Int; // first seen, nanoseconds
+    // Its admission's number: the store's admissions in order, so first
+    // seen too. One put back after an undo keeps its own.
+    seq : Nat;
   };
 
   public type State = {
@@ -173,6 +201,20 @@ module {
     // The journal's transactions by txid: the limits count them as in the
     // mempool, since an undo puts them back (`linked`).
     journaled : Map.Map<Blob, Entry>;
+    // The page indexes (`page`), each key to its txid: by admission (first
+    // seen), by fee rate (`rateOf`) and by vsize, ties in admission order.
+    // 2e's package rates can re-key the fee-rate index: a transaction's key
+    // is then its package's rate, taken out and put back as that changes.
+    byTime : Map.Map<Nat, Blob>;
+    byRate : Map.Map<(Nat, Nat), Blob>;
+    bySize : Map.Map<(Nat, Nat), Blob>;
+    // The summary's bands (BANDS): each one's count and vsize.
+    bandCount : [var Nat];
+    bandVsize : [var Nat];
+    // Admissions per minute, a ring of INCOMING_MINUTES slots: each the
+    // minute's number (time / MINUTE), its admissions and their vsize.
+    incoming : [var (Int, Nat, Nat)];
+    var seq : Nat; // the next admission's number
   };
 
   public func new() : State = {
@@ -193,6 +235,13 @@ module {
     journal = List.empty();
     var journalBytes = 0;
     journaled = Map.empty();
+    byTime = Map.empty();
+    byRate = Map.empty();
+    bySize = Map.empty();
+    bandCount = Array.repeat<Nat>(0, BANDS.size()).toVarArray();
+    bandVsize = Array.repeat<Nat>(0, BANDS.size()).toVarArray();
+    incoming = Array.repeat<(Int, Nat, Nat)>((-1, 0, 0), INCOMING_MINUTES).toVarArray();
+    var seq = 0;
   };
 
   public type Status = {
@@ -219,6 +268,108 @@ module {
     removed = self.removed;
     dropped = self.dropped;
     calls = self.calls;
+  };
+
+  // ------------------------------------------------------------------
+  // The Mempool page (the typed query's `mempool_summary` and
+  // `mempool_page`), read from what admission and removal keep.
+  // ------------------------------------------------------------------
+
+  // A fee-rate band: its lower bound (sat/kvB), its transactions and their
+  // vsize.
+  public type Band = { rate : Nat; count : Nat; vsize : Nat };
+
+  // A minute's admissions: its start (ns since the epoch), how many and
+  // their vsize.
+  public type Minute = { start : Int; count : Nat; vsize : Nat };
+
+  // The store as a whole: its transactions (`count`; a block whose txids
+  // are complete may hold some until it's applied), their raw bytes, vsize
+  // and fees; the oldest's first-seen time; the vsize per fee-rate band,
+  // every band, the lowest first; and the admissions of the last
+  // INCOMING_MINUTES minutes that had any, the oldest first, the current
+  // minute (partial) last.
+  public type Summary = {
+    count : Nat;
+    bytes : Nat;
+    vsize : Nat;
+    fees : Nat;
+    oldest : ?Int;
+    bands : [Band];
+    incoming : [Minute];
+  };
+
+  public func summary(self : State, now : Int) : Summary {
+    let m = now / MINUTE;
+    let minutes = List.empty<Minute>();
+    var i = 0;
+    while (i < INCOMING_MINUTES) {
+      let at = m - INCOMING_MINUTES + 1 + i;
+      let (slotAt, count, vsize) = self.incoming[Int.abs(at) % INCOMING_MINUTES];
+      if (slotAt == at and count > 0) minutes.add({ start = at * MINUTE; count; vsize });
+      i += 1;
+    };
+    {
+      count = self.txs.size();
+      bytes = self.bytes;
+      vsize = self.vsize;
+      fees = self.fees;
+      oldest = do ? {
+        let (_, txid) = self.byTime.minEntry()!;
+        self.txs.get(Blob.compare, txid)!.time;
+      };
+      bands = Array.tabulate<Band>(BANDS.size(), func b = { rate = BANDS[b]; count = self.bandCount[b]; vsize = self.bandVsize[b] });
+      incoming = minutes.toArray();
+    };
+  };
+
+  // How a page is sorted: by first seen, by the transaction's own fee rate
+  // (`rateOf`), or by vsize; ties in admission order.
+  public type Sort = { #first_seen; #fee_rate; #vsize };
+
+  // A row: what the outputs pay (`value`), and the height of the block
+  // holding the transaction once a block whose txids are complete does
+  // (it leaves the store when that block is applied).
+  public type Row = { txid : Blob; first_seen : Int; fee : Nat; vsize : Nat; value : Nat; block : ?Nat };
+
+  // A page: the store's size, and the rows from `offset`.
+  public type Page = { total : Nat; offset : Nat; rows : [Row] };
+
+  // The rows from `offset` in `sort` order (`descending`: the newest, the
+  // highest fee rate or the largest first), at most `limit` (PAGE_LIMIT).
+  // Its cost is the rows it skips and a lookup in the txid index per row.
+  public func page(self : State, chain : Chain.State, sort : Sort, descending : Bool, offset : Nat, limit : Nat) : Page {
+    let n = Nat.min(limit, PAGE_LIMIT);
+    func rows<K>(it : Iter.Iter<(K, Blob)>) : [Row] {
+      let out = List.empty<Row>();
+      var i = 0;
+      label scan for ((_, txid) in it) {
+        if (out.size() >= n) break scan;
+        if (i >= offset) switch (self.txs.get(Blob.compare, txid)) {
+          case (?e) {
+            var value = 0;
+            for (o in e.outputs.values()) value += o.value.toNat();
+            let block = do ? { chain.indexedTxLocation(txid)!.height };
+            out.add({ txid; first_seen = e.time; fee = e.fee; vsize = e.vsize; value; block });
+          };
+          case null {};
+        };
+        i += 1;
+      };
+      out.toArray();
+    };
+    {
+      total = self.txs.size();
+      offset;
+      rows = switch (sort, descending) {
+        case (#first_seen, true) rows(self.byTime.reverseEntries());
+        case (#first_seen, false) rows(self.byTime.entries());
+        case (#fee_rate, true) rows(self.byRate.reverseEntries());
+        case (#fee_rate, false) rows(self.byRate.entries());
+        case (#vsize, true) rows(self.bySize.reverseEntries());
+        case (#vsize, false) rows(self.bySize.entries());
+      };
+    };
   };
 
   // What the checks read: the chain, the set (ready to read), and the next
@@ -918,9 +1069,15 @@ module {
       weight = ok.tx.weight;
       vsize = ok.vsize;
       time = now;
+      seq = self.seq;
     };
+    self.seq += 1;
     add(self, e);
     self.admitted += 1;
+    let m = now / MINUTE;
+    let slot = Int.abs(m) % INCOMING_MINUTES;
+    let (at, count, vsize) = self.incoming[slot];
+    self.incoming[slot] := if (at == m) (m, count + 1, vsize + e.vsize) else (m, 1, e.vsize);
     self.recent.add(txid);
     if (self.recent.size() > 2 * RECENT) {
       let keep = self.recent.toArray().sliceToArray(self.recent.size() - RECENT : Nat, self.recent.size());
@@ -936,6 +1093,39 @@ module {
     self.bytes += e.raw.size();
     self.vsize += e.vsize;
     self.fees += e.fee;
+    let rate = rateOf(e.fee, e.vsize);
+    self.byTime.add(Nat.compare, e.seq, e.txid);
+    self.byRate.add(comparePair, (rate, e.seq), e.txid);
+    self.bySize.add(comparePair, (e.vsize, e.seq), e.txid);
+    let b = bandOf(rate);
+    self.bandCount[b] += 1;
+    self.bandVsize[b] += e.vsize;
+  };
+
+  // `add`'s page indexes and band, `e` taken out of them.
+  func unindex(self : State, e : Entry) {
+    let rate = rateOf(e.fee, e.vsize);
+    self.byTime.remove(Nat.compare, e.seq);
+    self.byRate.remove(comparePair, (rate, e.seq));
+    self.bySize.remove(comparePair, (e.vsize, e.seq));
+    let b = bandOf(rate);
+    self.bandCount[b] -= Nat.min(1, self.bandCount[b]);
+    self.bandVsize[b] -= Nat.min(e.vsize, self.bandVsize[b]);
+  };
+
+  // A transaction's own fee rate, in sat/kvB.
+  public func rateOf(fee : Nat, vsize : Nat) : Nat = if (vsize == 0) 0 else fee * 1000 / vsize;
+
+  // The band (BANDS) of a fee rate in sat/kvB.
+  public func bandOf(rate : Nat) : Nat {
+    var b = BANDS.size() - 1 : Nat;
+    while (b > 0 and BANDS[b] > rate) b -= 1;
+    b;
+  };
+
+  func comparePair(a : (Nat, Nat), b : (Nat, Nat)) : Order.Order = switch (Nat.compare(a.0, b.0)) {
+    case (#equal) Nat.compare(a.1, b.1);
+    case o o;
   };
 
   // ------------------------------------------------------------------
@@ -1051,6 +1241,7 @@ module {
       self.bytes -= Nat.min(e.raw.size(), self.bytes);
       self.vsize -= Nat.min(e.vsize, self.vsize);
       self.fees -= Nat.min(e.fee, self.fees);
+      unindex(self, e);
     };
   };
 

@@ -9,16 +9,18 @@
 //      above it, headers unchecked and bodies as push_body takes them;
 //   2. the snapshot at the root's height, pinned (`pin`) and loaded chunk
 //      by chunk with proofs (`load_chunk`), on the set with mainnet roots;
-//   3. the blocks above it replayed through the wtxid and raw uploads, the
-//      engine applying them, `continue_raw` where a call's budget ends;
+//   3. the blocks above it replayed through the wtxid and raw uploads:
+//      push_raw stores, and a chain of self-calls applies, one step of
+//      BlockEngine.APPLY_LIMIT a message, as block_explorer's ("Storing
+//      apart from applying");
 //   4. each replayed block's fee fields (`record_at`) compared with the
 //      node's; the set read out (`dump_page`) and compared with the node's
 //      dumptxoutset at the tip, by outpoint, amount and script.
 //
 // With step 1e's undo log (floor at the pin, block_explorer's window and
 // ring), set-e2e's reorg run (REORG=1) pushes competing headers over
-// applied blocks: the set undoes them through `continue_raw` (#undo) and
-// applies the winning branch again.
+// applied blocks: the chain's steps undo them (#undo), started by the
+// header push that sets the mark, and apply the winning branch again.
 //
 // inspect checks the uploads and the loader as block_explorer's would
 // (full = false). Each update records its instructions, for the cost model.
@@ -33,6 +35,7 @@ import List "mo:core/List";
 import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
+import Error "mo:core/Error";
 import Principal "mo:core/Principal";
 import Result "mo:core/Result";
 import Time "mo:core/Time";
@@ -44,6 +47,7 @@ import DeletionIndex "../../src/block_explorer/DeletionIndex";
 import Chain "../../src/block_explorer/Chain";
 import Headers "../../src/block_explorer/Headers";
 import RawBlocks "../../src/block_explorer/RawBlocks";
+import RawProgress "../../src/block_explorer/RawProgress";
 import UndoLog "../../src/block_explorer/UndoLog";
 import UtxoSet "../../src/block_explorer/UtxoSet";
 
@@ -66,6 +70,7 @@ actor SetHarness {
   transient var engine : ?BlockEngine.State = null;
   transient var log : ?UndoLog.State = null; // step 1e: the engine's undo log
   transient var index : ?DeletionIndex.State = null; // step 1g: the deletion index
+  transient let ahead = List.empty<RawProgress.Progress>(); // the blocks stored ahead
   transient let costs = List.empty<Cost>();
 
   func now() : Nat = Prim.performanceCounter(0).toNat();
@@ -79,13 +84,8 @@ actor SetHarness {
 
   // The engine with its log and index, as block_explorer's live().
   func live() : ?BlockEngine.Engine = switch (engine, log, index) {
-    case (?state, ?log, ?index) ?{ state; log; index; ratesFrom = 0; onApply = BlockEngine.noApply };
+    case (?state, ?log, ?index) ?{ state; log; index; ratesFrom = 0; onApply = BlockEngine.noApply; ahead };
     case _ null;
-  };
-
-  func theLive() : BlockEngine.Engine = switch (live()) {
-    case (?en) en;
-    case null Prim.trap("not pinned");
   };
 
   public func reset() : async () { resetAt(Headers.KEY_SIZE) };
@@ -102,6 +102,8 @@ actor SetHarness {
     engine := null;
     log := null;
     index := null;
+    ahead.clear();
+    held := false;
     costs.clear();
   };
 
@@ -137,9 +139,11 @@ actor SetHarness {
   // a push that reorgs rolls back every displaced block's txids in the
   // message (reorg-depth.ts measures how deep it can go).
   public shared ({ caller }) func push_header(raw_header : Blob) : async Result.Result<Nat, Text> {
+    let was = marked();
     let r = chain.pushUnchecked(sha, raw_header, Time.now() / 1_000_000_000, caller).mapOk(func(ok) = ok.height);
     raw.syncSet(chain, live());
     costs.add({ method = "push_header"; instructions = now(); inputs = 0; outputs = 0; bytes = raw_header.size(); coins = 0 });
+    if (not was and marked()) ignore await* startChain();
     r;
   };
 
@@ -191,14 +195,80 @@ actor SetHarness {
       case (#tail t) t.bytes.size();
       case (#middle m) m.bytes.size();
     };
-    record("push_raw", bytes, func() { r := raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, live(), budget) });
+    record("push_raw", bytes, func() { r := raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, live()) });
+    ignore await* startChain();
     r;
   };
 
-  public func continue_raw() : async Result.Result<RawBlocks.RawOk, Text> {
-    var r : Result.Result<RawBlocks.RawOk, Text> = #err("");
-    record("continue_raw", 0, func() { r := raw.continueRaw(chain, sha, theLive(), budget) });
-    r;
+  // The chain that applies, as block_explorer's (main.mo): one flag, the
+  // loop awaiting one self-call per step, the `try` around the loop. Each
+  // step is recorded as "step". `held` (set-e2e's reorg run, to see the
+  // mark before the undo): no chain starts, and a running one ends after
+  // its step.
+  transient var held = false;
+  transient var chainStarted : ?Int = null;
+  transient var chainSteps : Nat = 0;
+  transient var lastError : ?Text = null;
+  transient var lastFailedCheck : ?Text = null;
+
+  func workPending() : Bool = switch (live()) {
+    case (?en) raw.workPending(chain, en);
+    case null false;
+  };
+
+  func applyStep() {
+    let ?en = live() else return;
+    record("step", 0, func() {
+      switch (raw.step(chain, sha, en, budget)) {
+        case (?why) lastFailedCheck := ?why;
+        case null {};
+      };
+    });
+    chainSteps += 1;
+  };
+
+  func runChain() : async () {
+    try {
+      while (not held and workPending()) { await async { applyStep() } };
+    } catch e {
+      lastError := ?e.message();
+    } finally {
+      chainStarted := null;
+    };
+  };
+
+  func startChain() : async* Bool {
+    if (held or chainStarted != null or not workPending()) return false;
+    chainStarted := ?Time.now();
+    try {
+      ignore runChain();
+      true;
+    } catch e {
+      chainStarted := null;
+      lastError := ?("the chain's send failed: " # e.message());
+      false;
+    };
+  };
+
+  func marked() : Bool = switch log {
+    case (?l) l.undoing != null;
+    case null false;
+  };
+
+  public func resume() : async Bool { await* startChain() };
+
+  public func hold(h : Bool) : async () { held := h };
+
+  // Where the chain stands: whether it runs, whether work is pending, the
+  // steps so far, and the last trap or failed check.
+  public query func applying() : async { running : Bool; pending : Bool; steps : Nat; last_error : ?Text; last_failed_check : ?Text } {
+    {
+      running = chainStarted != null;
+      pending = workPending();
+      steps = chainSteps;
+      last_error = lastError;
+      last_failed_check = lastFailedCheck;
+    };
   };
 
   public query func expected_next() : async RawBlocks.Expected = raw.expectedSet(chain, live());
@@ -266,12 +336,13 @@ actor SetHarness {
     arg : Blob;
     msg : {
       #check_page : () -> (Bool, Nat, Nat, ?UtxoSet.Walk);
+      #applying : () -> ();
       #check_totals : () -> (Nat, Nat);
-      #continue_raw : () -> ();
       #costs_from : () -> Nat;
       #dump_page : () -> (Bool, Nat, Nat);
       #expected_next : () -> ();
       #fill_placeholders : () -> (Nat, Nat);
+      #hold : () -> Bool;
       #init_root : () -> (Blob, Nat);
       #load_check_cost : () -> (Nat, Blob, [Blob]);
       #load_chunk : () -> (Nat, Blob, [Blob]);
@@ -282,6 +353,7 @@ actor SetHarness {
       #push_wtxids : () -> (Blob, RawBlocks.WtxidStart, [Blob], [Blob]);
       #record_at : () -> Nat;
       #reset : () -> ();
+      #resume : () -> ();
       #reset_any_work : () -> ();
       #seed_txids : () -> [(Blob, Nat32)];
       #set_stats : () -> ();
@@ -298,12 +370,9 @@ actor SetHarness {
       };
       case (#push_raw fetch) {
         let (hash, pos, entries) = fetch();
-        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, live(), func() = true));
+        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, live()));
       };
-      case (#continue_raw _) switch (raw.expectedSet(chain, live()).raw) {
-        case (#continue_ or #undo _) true;
-        case _ false;
-      };
+      case (#resume _) not held and chainStarted == null and workPending();
       case (#load_chunk _) true;
       case _ true;
     };

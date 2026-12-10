@@ -15,7 +15,10 @@
 //     is removed, its child stays; a block spending an outpoint of a
 //     mempool transaction drops it with its descendants;
 //   - the routes: /tx/:txid, /hex, /raw, outspends, /mempool/txids,
-//     /mempool/recent.
+//     /mempool/recent;
+//   - the Mempool page: the summary (count, vsize, fees, the oldest, the
+//     fee-rate bands, the admissions per minute) and the sorted pages, as
+//     admission, a block applied and an undo leave them.
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
@@ -81,14 +84,17 @@ func base(w : W.World) : Mempool.Base = switch (Mempool.base(w.chain, w.raw, ?w.
   case (#err e) Runtime.trap("base: " # e);
 };
 
-// The update's path, the verifier played by Check.verify.
-func upload(s : Setup, raws : [Blob]) : [Mempool.Verdict] {
+// The update's path, the verifier played by Check.verify, admitting at
+// `now` (ns).
+func uploadAt(s : Setup, raws : [Blob], now : Int) : [Mempool.Verdict] {
   let b = base(s.w);
   let items = s.pool.filter(b, SHA, raws, true, func() = false);
   let col = Mempool.collect(items);
   let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
-  s.pool.admit(b, base(s.w), SHA, items, col, verdicts, 0, func() = false);
+  s.pool.admit(b, base(s.w), SHA, items, col, verdicts, now, func() = false);
 };
+
+func upload(s : Setup, raws : [Blob]) : [Mempool.Verdict] = uploadAt(s, raws, 0);
 
 func outcomes(vs : [Mempool.Verdict]) : Text = debug_show (vs.map<Mempool.Verdict, { #ok : Nat; #admitted; #known; #rejected : Text }>(func v = v.outcome));
 
@@ -393,6 +399,9 @@ suite(
         let d = pay([out0(c, 2 * AMOUNT - 1_000)], 1_000);
         expectOutcomes(upload(s, [a.full, c.full, d.full]), ["admitted", "admitted", "admitted"]);
         let st0 = s.pool.status();
+        let sum0 = s.pool.summary(0);
+        let byRate0 = s.pool.page(s.w.chain, #fee_rate, true, 0, 10);
+        let byTime0 = s.pool.page(s.w.chain, #first_seen, false, 0, 10);
         let parent = (s.w.tip, s.w.height);
         let c2 = pay([inOf(s.coins[1])], 5_000);
         // One more transaction, to pause in.
@@ -401,13 +410,18 @@ suite(
         B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), blk);
         // Stored; then the coinbase (2 outputs), A and C2 applied, and the
         // last transaction's input: paused before its output.
-        ignore B.get(B.pushBoth(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
-        ignore B.get(s.w.raw.continueRaw(s.w.chain, SHA, s.w.eng(), B.steps(7)));
+        ignore B.get(B.pushStep(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
+        assert s.w.raw.step(s.w.chain, SHA, s.w.eng(), B.steps(7)) == null;
         switch (BlockEngine.status(s.w.eng()).in_progress) {
           case (?p) assert p.applied == 3;
           case null Runtime.trap("nothing in progress");
         };
         assert not has(s, a.txid) and not has(s, c.txid) and not has(s, d.txid);
+        // Out of the summary and the pages too.
+        let sum1 = s.pool.summary(0);
+        assert sum1.count == 0 and sum1.vsize == 0 and sum1.oldest == null;
+        assert sum1.bands.all(func(b : Mempool.Band) : Bool = b.count == 0 and b.vsize == 0);
+        assert s.pool.page(s.w.chain, #vsize, true, 0, 10).rows.size() == 0;
         // C's other outpoint stays reserved for it while the block is in
         // progress: an upload spending it is a conflict.
         let z = pay([inOf(s.coins[3])], 9_000);
@@ -433,6 +447,11 @@ suite(
         assert has(s, a.txid) and has(s, c.txid) and has(s, d.txid);
         let st = s.pool.status();
         assert st.count == 3 and st.bytes == st0.bytes and st.fees == st0.fees and st.removed == 0 and st.dropped == 0;
+        // The summary and the pages as before, each in its place again: an
+        // entry put back keeps its admission's number.
+        assert s.pool.summary(0) == sum0;
+        assert s.pool.page(s.w.chain, #fee_rate, true, 0, 10) == byRate0;
+        assert s.pool.page(s.w.chain, #first_seen, false, 0, 10) == byTime0;
         assert s.pool.spender(c.txid, 0) == ?(d.txid, 0);
         assert s.pool.spender(s.coins[3].txid, s.coins[3].vout) == ?(c.txid, 1);
         switch (s.pool.family(c.txid)) {
@@ -460,8 +479,8 @@ suite(
           let fan = pay([inOf(s.coins[1])], 1_000);
           let blk = s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000), (fan, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(if finish 71 else 70), true);
           B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), blk);
-          ignore B.get(B.pushBoth(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
-          ignore B.get(s.w.raw.continueRaw(s.w.chain, SHA, s.w.eng(), B.steps(5)));
+          ignore B.get(B.pushStep(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
+          assert s.w.raw.step(s.w.chain, SHA, s.w.eng(), B.steps(5)) == null;
           switch (BlockEngine.status(s.w.eng()).in_progress) {
             case (?p) assert p.applied == 2;
             case null Runtime.trap("nothing in progress");
@@ -1002,6 +1021,124 @@ suite(
         assert tb.mempool != null and bodyOf(tb).inputs[0].prevout != null;
         let rec = recentOf(s);
         assert rec.size() == 1 and rec[0].txid == b.txid;
+      },
+    );
+  },
+);
+
+// --- The Mempool page ----------------------------------------------------
+
+let MIN : Int = 60_000_000_000;
+
+func entryOf(s : Setup, txid : Blob) : Mempool.Entry = switch (s.pool.get(txid)) {
+  case (?e) e;
+  case null Runtime.trap("not in the store");
+};
+
+func txidsOf(p : Mempool.Page) : [Blob] = p.rows.map<Mempool.Row, Blob>(func r = r.txid);
+
+suite(
+  "the Mempool page",
+  func() {
+    test(
+      "the summary: totals, the oldest, the fee-rate bands, the admissions per minute",
+      func() {
+        let s = setup(5);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([inOf(s.coins[1])], 300);
+        let c = pay([inOf(s.coins[2]), inOf(s.coins[3])], 20_000);
+        let d = pay([out0(a, AMOUNT - 1_000)], 50);
+        expectOutcomes(uploadAt(s, [a.full, b.full], 10 * MIN + 5_000_000_000), ["admitted", "admitted"]);
+        expectOutcomes(uploadAt(s, [c.full], 11 * MIN), ["admitted"]);
+        expectOutcomes(uploadAt(s, [d.full], 12 * MIN + 59_000_000_000), ["admitted"]);
+        let es = [a, b, c, d].map<B.Tx, Mempool.Entry>(func t = entryOf(s, t.txid));
+        let sum = s.pool.summary(12 * MIN + 59_999_999_999);
+        var vsize = 0;
+        var fees = 0;
+        for (e in es.values()) { vsize += e.vsize; fees += e.fee };
+        assert sum.count == 4 and sum.vsize == vsize and sum.fees == fees and sum.bytes == s.pool.status().bytes;
+        assert sum.oldest == ?(10 * MIN + 5_000_000_000);
+        // Each in its own fee rate's band: C over 100 sat/vB, A from 8, B
+        // from 2, D from 0.4.
+        assert sum.bands.size() == Mempool.BANDS.size();
+        let expected = Array.tabulate<Mempool.Band>(
+          Mempool.BANDS.size(),
+          func i {
+            var count = 0;
+            var v = 0;
+            for (e in es.values()) if (Mempool.bandOf(Mempool.rateOf(e.fee, e.vsize)) == i) { count += 1; v += e.vsize };
+            { rate = Mempool.BANDS[i]; count; vsize = v };
+          },
+        );
+        assert sum.bands == expected;
+        let bandAt = func(rate : Nat) : Mempool.Band = sum.bands[Mempool.bandOf(rate)];
+        assert bandAt(100_000).count == 1 and bandAt(8_000).count == 1 and bandAt(2_000).count == 1 and bandAt(400).count == 1;
+        assert Mempool.bandOf(0) == 0 and Mempool.bandOf(199) == 0 and Mempool.bandOf(200) == 1 and Mempool.bandOf(5_000_000) == Mempool.BANDS.size() - 1;
+        // Per minute, the oldest first, the current one last.
+        assert sum.incoming == [
+          { start = 10 * MIN; count = 2; vsize = es[0].vsize + es[1].vsize },
+          { start = 11 * MIN; count = 1; vsize = es[2].vsize },
+          { start = 12 * MIN; count = 1; vsize = es[3].vsize },
+        ];
+        // 30 minutes on, minute 10 has left the window, 12 is its first.
+        assert s.pool.summary(41 * MIN).incoming == [{ start = 12 * MIN; count = 1; vsize = es[3].vsize }];
+        // Minute 40 takes minute 10's slot, which starts over: its window
+        // is minutes 11 to 40.
+        let e = pay([inOf(s.coins[4])], 1_000);
+        expectOutcomes(uploadAt(s, [e.full], 40 * MIN), ["admitted"]);
+        assert s.pool.summary(40 * MIN).incoming == [
+          { start = 11 * MIN; count = 1; vsize = es[2].vsize },
+          { start = 12 * MIN; count = 1; vsize = es[3].vsize },
+          { start = 40 * MIN; count = 1; vsize = entryOf(s, e.txid).vsize },
+        ];
+        // The oldest is still A.
+        assert s.pool.summary(40 * MIN).oldest == ?(10 * MIN + 5_000_000_000);
+      },
+    );
+    test(
+      "the pages: by first seen, fee rate and vsize, both ways, from an offset",
+      func() {
+        let s = setup(4);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([inOf(s.coins[1])], 300);
+        let c = pay([inOf(s.coins[2]), inOf(s.coins[3])], 20_000);
+        let d = pay([out0(a, AMOUNT - 1_000)], 50);
+        expectOutcomes(uploadAt(s, [a.full, b.full], MIN), ["admitted", "admitted"]);
+        expectOutcomes(uploadAt(s, [c.full, d.full], 2 * MIN), ["admitted", "admitted"]);
+        let page = func(sort : Mempool.Sort, descending : Bool, offset : Nat, limit : Nat) : [Blob] = txidsOf(s.pool.page(s.w.chain, sort, descending, offset, limit));
+        // First seen: admission order, a batch's in its order.
+        assert page(#first_seen, true, 0, 10) == [d.txid, c.txid, b.txid, a.txid];
+        assert page(#first_seen, false, 0, 10) == [a.txid, b.txid, c.txid, d.txid];
+        // Fee rate: C, A, B, D.
+        assert page(#fee_rate, true, 0, 10) == [c.txid, a.txid, b.txid, d.txid];
+        assert page(#fee_rate, false, 0, 10) == [d.txid, b.txid, a.txid, c.txid];
+        // vsize: C's two inputs; the rest are alike, in admission order.
+        assert page(#vsize, true, 0, 10) == [c.txid, d.txid, b.txid, a.txid];
+        assert page(#vsize, false, 0, 10) == [a.txid, b.txid, d.txid, c.txid];
+        // From an offset, a limit; past the end, nothing.
+        let p = s.pool.page(s.w.chain, #first_seen, true, 1, 2);
+        assert p.total == 4 and p.offset == 1 and txidsOf(p) == [c.txid, b.txid];
+        assert page(#first_seen, true, 4, 10) == [] and page(#fee_rate, true, 0, 0) == [];
+        // A row's fields.
+        let ra = s.pool.page(s.w.chain, #first_seen, false, 0, 1).rows[0];
+        let ea = entryOf(s, a.txid);
+        assert ra == { txid = a.txid; first_seen = MIN; fee = 1_000; vsize = ea.vsize; value = AMOUNT - 1_000; block = null };
+        // A block holding A, its txids complete: A's row names it until
+        // it's applied, then A leaves the pages and the summary.
+        let blk = s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(50), true);
+        assert s.pool.page(s.w.chain, #first_seen, false, 0, 1).rows[0].block == ?blk.height;
+        ignore s.w.upload(blk, 10, 10_000_000);
+        s.w.notHalted();
+        assert page(#first_seen, true, 0, 10) == [d.txid, c.txid, b.txid];
+        assert page(#fee_rate, true, 0, 10) == [c.txid, b.txid, d.txid];
+        assert page(#vsize, false, 0, 10) == [b.txid, d.txid, c.txid];
+        let sum = s.pool.summary(2 * MIN);
+        assert sum.count == 3 and sum.oldest == ?MIN and sum.bands[Mempool.bandOf(Mempool.rateOf(1_000, ea.vsize))].count == 0;
+        var n = 0;
+        for (band in sum.bands.values()) n += band.count;
+        assert n == 3;
+        // The admissions per minute stay: they were admitted.
+        assert sum.incoming[0].count == 2;
       },
     );
   },

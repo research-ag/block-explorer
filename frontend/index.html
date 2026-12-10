@@ -11,6 +11,7 @@
       <a class="brand" href="#" title="Latest blocks">₿ Block Explorer</a>
       <nav>
         <a id="nav-explorer" href="#">Explorer</a>
+        <a id="nav-mempool" href="#mempool" title="The canister's mempool: its size, fee rates and incoming, and all of its transactions">Mempool</a>
         <a id="nav-status" href="#status" title="The canister's state: the UTXO set, the uploads, forks, uploaders">Canister</a>
       </nav>
       <div class="search">
@@ -33,7 +34,7 @@
         <h2>Near the tip</h2>
         <span class="legend">
           <span class="key txids"></span>txids <span class="key wtxids"></span>wtxids
-          <span class="key raw"></span>raw transactions
+          <span class="key raw"></span>raw transactions <span class="key applied"></span>applied
         </span>
         <span class="spacer"></span>
         <span id="strip-note" class="muted"></span>
@@ -80,6 +81,7 @@
         <span class="spacer"></span>
         <span id="mempool-count" class="muted"></span>
         <span class="muted" title="Unconfirmed transactions the mempool uploader sent from a Bitcoin node and the canister admitted, newest first. Value: what the outputs pay.">ⓘ</span>
+        <a class="linkish" href="#mempool" title="The Mempool page: all of the mempool, sorted by first seen, fee rate or size">all of it ›</a>
       </div>
       <div class="table-wrap">
         <table class="block-table">
@@ -376,6 +378,106 @@
     </section>
 
     <!-- The canister's state (#status): its database, not what was browsed. -->
+
+    <div id="mempool-page" style="display: none">
+      <section class="card">
+        <div class="card-head">
+          <h2>Mempool</h2>
+          <span class="spacer"></span>
+          <span id="mp-note" class="muted"></span>
+          <span
+            class="muted"
+            title="Unconfirmed transactions the mempool uploader sent from a Bitcoin node and the canister admitted. A transaction in a block whose transactions the canister hasn't applied yet stays until they are: it's counted here, and its row names the block. An upgrade empties the mempool, and the uploader sends it again."
+            >ⓘ</span
+          >
+        </div>
+        <div class="tiles">
+          <div class="tile"><span class="label">Transactions</span><span id="mp-count" class="value"></span></div>
+          <div class="tile" title="Their virtual size, and how many blocks of 1 MvB it would fill">
+            <span class="label">Virtual size</span><span id="mp-vsize" class="value"></span>
+          </div>
+          <div class="tile" title="What they pay in fees, and its rate over their virtual size">
+            <span class="label">Fees</span><span id="mp-fees" class="value"></span>
+          </div>
+          <div class="tile" title="When the canister first saw the transaction it has held the longest">
+            <span class="label">Oldest</span><span id="mp-oldest" class="value"></span>
+          </div>
+          <div
+            class="tile"
+            title="What the canister admitted over the last 5 minutes, and a bar per minute for the last 30 (the last one still going). After an upgrade the uploader sends the whole mempool again, all at once."
+          >
+            <span class="label">Incoming</span><span id="mp-incoming" class="value"></span>
+            <div id="mp-spark" class="spark"></div>
+          </div>
+        </div>
+        <details class="more">
+          <summary>Incoming per minute, as a table</summary>
+          <table class="block-table wide">
+            <thead>
+              <tr><th>Minute</th><th>Transactions</th><th>Virtual size</th></tr>
+            </thead>
+            <tbody id="mp-minutes"></tbody>
+          </table>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Fee rates</h2>
+          <span class="spacer"></span>
+          <span id="mp-hist-note" class="muted"></span>
+          <span
+            class="muted"
+            title="The virtual size of the transactions in each fee-rate band, in sat/vB: each transaction's own fee rate, its fee over its vsize. Rates counting a transaction's unconfirmed ancestors (packages), the next block's rate and fee advice come later (step 2e)."
+            >ⓘ</span
+          >
+        </div>
+        <div id="mp-hist" class="hist"></div>
+        <div id="mp-hist-empty" class="muted" style="display: none">No transactions yet.</div>
+        <details class="more">
+          <summary>Per band, as a table</summary>
+          <table class="block-table wide">
+            <thead>
+              <tr><th>Fee rate</th><th>Transactions</th><th>Virtual size</th></tr>
+            </thead>
+            <tbody id="mp-bands"></tbody>
+          </table>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Transactions</h2>
+          <span class="spacer"></span>
+          <span id="mp-shown" class="muted"></span>
+          <button id="mp-pause" class="secondary small" type="button" aria-pressed="false" title="Hold the list still while you read; the rest of the page goes on">
+            ⏸ pause
+          </button>
+        </div>
+        <div class="table-wrap">
+          <table class="block-table">
+            <thead>
+              <tr>
+                <th>Txid</th>
+                <th><button class="sort" type="button" data-sort="first_seen" title="Sort by when the canister first saw them">First seen</button></th>
+                <th>Value (BTC)</th>
+                <th>Fee</th>
+                <th><button class="sort" type="button" data-sort="vsize" title="Sort by virtual size">vsize</button></th>
+                <th><button class="sort" type="button" data-sort="fee_rate" title="Sort by the transaction's own fee rate">sat/vB</button></th>
+              </tr>
+            </thead>
+            <tbody id="mp-body"></tbody>
+          </table>
+        </div>
+        <div id="mp-empty" class="muted" style="display: none">No transactions here.</div>
+        <div class="button-row">
+          <button id="mp-first" class="secondary" type="button">« first</button>
+          <button id="mp-prev" class="secondary" type="button">‹ prev</button>
+          <button id="mp-next" class="secondary" type="button">next ›</button>
+          <span id="mp-range" class="muted"></span>
+        </div>
+      </section>
+    </div>
 
     <div id="status-page" style="display: none">
       <section class="card">

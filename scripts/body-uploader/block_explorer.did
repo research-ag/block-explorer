@@ -167,6 +167,16 @@ type SyncInfo =
    spent_index_from: opt nat;
    status: Status;
  };
+type Summary = 
+ record {
+   bands: vec Band;
+   bytes: nat;
+   count: nat;
+   fees: nat;
+   incoming: vec Minute;
+   oldest: opt int;
+   vsize: nat;
+ };
 type StreamingStrategy = variant {
                            Callback:
                             record {
@@ -180,7 +190,7 @@ type StreamingCallbackResponse =
    body: blob;
    token: opt Token;
  };
-type Status__3 = 
+type Status__2 = 
  record {
    blocks_dropped: nat;
    blocks_undone: nat;
@@ -189,32 +199,6 @@ type Status__3 =
    undoing: opt blob;
    window: nat;
    window_bytes: nat;
- };
-type Status__2 = 
- record {
-   blocks_applied: nat;
-   halted: opt text;
-   in_progress:
-    opt
-     record {
-       applied: nat;
-       hash: blob;
-       height: nat;
-       input: opt nat;
-       output: opt nat;
-       tx_count: nat;
-     };
-   inputs_applied: nat;
-   lag: nat;
-   loaded_coins: nat;
-   loading: opt record {
-                  count: nat;
-                  next: nat;
-                };
-   log: Status__3;
-   outputs_applied: nat;
-   pin: Pin;
-   set: Stats;
  };
 type Status__1 = 
  record {
@@ -250,8 +234,12 @@ type Status =
                };
    records: nat;
    ring_position: nat64;
-   set: opt Status__2;
+   set: opt SetStatus;
    start_height: nat;
+   stored: opt record {
+                 hash: blob;
+                 height: nat;
+               };
    wtxid_blocks: nat;
  };
 type Stats = 
@@ -275,10 +263,43 @@ type Spender =
    txid: blob;
    vin: nat;
  };
+type Sort = 
+ variant {
+   fee_rate;
+   first_seen;
+   vsize;
+ };
 type Signed = 
  record {
    sig: blob;
    sighash: blob;
+ };
+type SetStatus = 
+ record {
+   applying: Applying;
+   blocks_applied: nat;
+   halted: opt text;
+   in_progress:
+    opt
+     record {
+       applied: nat;
+       hash: blob;
+       height: nat;
+       input: opt nat;
+       output: opt nat;
+       tx_count: nat;
+     };
+   inputs_applied: nat;
+   lag: nat;
+   loaded_coins: nat;
+   loading: opt record {
+                  count: nat;
+                  next: nat;
+                };
+   log: Status__2;
+   outputs_applied: nat;
+   pin: Pin;
+   set: Stats;
  };
 type ScriptUtxos = 
  record {
@@ -288,6 +309,15 @@ type ScriptUtxos =
    in_progress: opt nat;
    next: opt Outpoint;
    utxos: vec Utxo;
+ };
+type Row = 
+ record {
+   block: opt nat;
+   fee: nat;
+   first_seen: int;
+   txid: blob;
+   value: nat;
+   vsize: nat;
  };
 type Result_9 = 
  variant {
@@ -414,7 +444,6 @@ type RawOk =
  };
 type RawNext = 
  variant {
-   continue;
    halted;
    invalidBlock: record {hash: blob;};
    loading: record {
@@ -427,13 +456,15 @@ type RawNext =
           pos: nat;
         };
    undo: record {hash: blob;};
-   waiting: record {reason: variant {
-                              coinbase;
-                              depth;
-                              start;
-                              txids;
-                              wtxids;
-                            };};
+   waiting:
+    record {reason: variant {
+                      applying;
+                      coinbase;
+                      depth;
+                      start;
+                      txids;
+                      wtxids;
+                    };};
  };
 type QueryResponse = 
  record {
@@ -444,6 +475,8 @@ type QueryResponse =
    blocks: opt vec BlockSummary;
    chain: opt ChainInfo;
    mempool: opt Mempool;
+   mempool_page: opt Page;
+   mempool_summary: opt Summary;
    script: opt variant {
                  err: Error;
                  ok: ScriptUtxos;
@@ -476,6 +509,14 @@ type QueryRequest =
                };
    chain: opt null;
    mempool: opt null;
+   mempool_page:
+    opt record {
+          descending: bool;
+          limit: nat;
+          offset: nat;
+          sort: Sort;
+        };
+   mempool_summary: opt null;
    script: opt record {
                  after: opt Outpoint;
                  max: opt nat;
@@ -514,6 +555,12 @@ type Pin =
    height: nat;
    root: blob;
  };
+type Page = 
+ record {
+   offset: nat;
+   rows: vec Row;
+   total: nat;
+ };
 type Output = 
  record {
    script: blob;
@@ -525,6 +572,12 @@ type Outpoint =
  record {
    txid: blob;
    vout: nat32;
+ };
+type Minute = 
+ record {
+   count: nat;
+   start: int;
+   vsize: nat;
  };
 type Mempool = 
  record {
@@ -778,6 +831,27 @@ type BatchPushResult =
    last_error: opt text;
    tip_height: nat;
  };
+type Band = 
+ record {
+   count: nat;
+   rate: nat;
+   vsize: nat;
+ };
+type Applying = 
+ record {
+   last_error: opt record {
+                     message: text;
+                     time: int;
+                   };
+   last_failed_check: opt record {
+                            message: text;
+                            time: int;
+                          };
+   last_step: opt int;
+   running_since: opt int;
+   steps: nat;
+   work_pending: bool;
+ };
 service : {
   block_txids: (block_hash_be_hex: text, offset: nat, limit: nat) ->
    (vec text) query;
@@ -788,7 +862,6 @@ service : {
    (CheckPage) query;
   check_totals: (listed: nat, flagged: nat) -> (vec text) query;
   coinbase_backfill_status: () -> (CoinbaseBackfillStatus) query;
-  continue_raw: () -> (Result_1);
   cycles_balance: () -> (nat) query;
   dump_page: (high: bool, from: nat, to: nat, max_bytes: nat) ->
    (record {
@@ -841,6 +914,7 @@ service : {
    vec blob, proof: vec blob) -> (Result);
   rehash: (start: nat, n: nat) -> (opt blob) query;
   reorg_log: (offset: nat, limit: nat) -> (vec ReorgEvent) query;
+  resume: () -> (bool);
   script_checks: (req: Request) -> (Response) query;
   status: () -> (Status) query;
   total_indexed_txids: () -> (nat) query;

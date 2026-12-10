@@ -15,7 +15,7 @@ import { Actor, HttpAgent } from "https://esm.sh/@icp-sdk/core@6.1.4/agent";
 import { safeGetCanisterEnv } from "https://esm.sh/@icp-sdk/core@6.1.4/agent/canister-env";
 import { Principal } from "https://esm.sh/@icp-sdk/core@6.1.4/principal";
 import { addressToScript, classifyScript, hashToHex, hexToHash, printable, toHex } from "./bitcoin.js";
-import { NO_ORDER, POLL_IDLE_MS, askFresh, blockStages, isOlder, pollDelay } from "./stages.js";
+import { NO_ORDER, POLL_BUSY_MS, POLL_IDLE_MS, askFresh, blockStages, isOlder, pollDelay } from "./stages.js";
 
 // ---------------------------------------------------------------------------
 // The API host the agent sends its queries to.
@@ -141,6 +141,27 @@ const idlFactory = ({ IDL }) => {
   });
   const Recent = IDL.Record({ txid: Blob, fee: IDL.Nat, vsize: IDL.Nat, value: IDL.Nat, first_seen: IDL.Int });
   const Mempool = IDL.Record({ count: IDL.Nat, recent: IDL.Vec(Recent) });
+  const Band = IDL.Record({ rate: IDL.Nat, count: IDL.Nat, vsize: IDL.Nat });
+  const Minute = IDL.Record({ start: IDL.Int, count: IDL.Nat, vsize: IDL.Nat });
+  const MempoolSummary = IDL.Record({
+    count: IDL.Nat,
+    bytes: IDL.Nat,
+    vsize: IDL.Nat,
+    fees: IDL.Nat,
+    oldest: IDL.Opt(IDL.Int),
+    bands: IDL.Vec(Band),
+    incoming: IDL.Vec(Minute),
+  });
+  const MempoolSort = IDL.Variant({ first_seen: IDL.Null, fee_rate: IDL.Null, vsize: IDL.Null });
+  const MempoolRow = IDL.Record({
+    txid: Blob,
+    first_seen: IDL.Int,
+    fee: IDL.Nat,
+    vsize: IDL.Nat,
+    value: IDL.Nat,
+    block: IDL.Opt(IDL.Nat),
+  });
+  const MempoolPage = IDL.Record({ total: IDL.Nat, offset: IDL.Nat, rows: IDL.Vec(MempoolRow) });
   const TxPage = IDL.Record({ start: IDL.Nat, txs: IDL.Vec(Tx), next: IDL.Opt(IDL.Nat) });
   const Utxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Nat });
   const ScriptUtxos = IDL.Record({
@@ -171,8 +192,20 @@ const idlFactory = ({ IDL }) => {
     addressesOther: IDL.Nat,
     allocPages: IDL.Nat,
   });
+  // The chain that applies (main.mo's Applying).
+  const Event = IDL.Record({ time: IDL.Int, message: IDL.Text });
+  const Applying = IDL.Record({
+    running_since: IDL.Opt(IDL.Int),
+    work_pending: IDL.Bool,
+    steps: IDL.Nat,
+    last_step: IDL.Opt(IDL.Int),
+    last_error: IDL.Opt(Event),
+    last_failed_check: IDL.Opt(Event),
+  });
+  // Optional here: a canister from before it leaves it out (null).
   const SetStatus = IDL.Record({
     pin: Pin,
+    applying: IDL.Opt(Applying),
     lag: IDL.Nat,
     log: LogStatus,
     loading: IDL.Opt(IDL.Record({ next: IDL.Nat, count: IDL.Nat })),
@@ -196,6 +229,7 @@ const idlFactory = ({ IDL }) => {
   const Status = IDL.Record({
     start_height: IDL.Nat,
     newest: IDL.Opt(IDL.Record({ hash: Blob, height: IDL.Nat })),
+    stored: IDL.Opt(IDL.Record({ hash: Blob, height: IDL.Nat })),
     in_progress: IDL.Opt(
       IDL.Record({ hash: Blob, height: IDL.Nat, pos: IDL.Nat, piece: IDL.Opt(IDL.Nat), tx_count: IDL.Nat }),
     ),
@@ -218,7 +252,6 @@ const idlFactory = ({ IDL }) => {
   });
   const RawNext = IDL.Variant({
     raw: IDL.Record({ hash: Blob, pos: IDL.Nat, piece: IDL.Opt(IDL.Nat) }),
-    continue: IDL.Null,
     undo: IDL.Record({ hash: Blob }),
     waiting: IDL.Record({
       reason: IDL.Variant({
@@ -227,6 +260,7 @@ const idlFactory = ({ IDL }) => {
         coinbase: IDL.Null,
         wtxids: IDL.Null,
         depth: IDL.Null,
+        applying: IDL.Null,
       }),
     }),
     invalidBlock: IDL.Record({ hash: Blob }),
@@ -272,6 +306,8 @@ const idlFactory = ({ IDL }) => {
     txs: IDL.Opt(IDL.Vec(Blob)),
     script: IDL.Opt(IDL.Record({ script: Blob, after: IDL.Opt(Outpoint), max: IDL.Opt(IDL.Nat) })),
     mempool: IDL.Opt(IDL.Null),
+    mempool_summary: IDL.Opt(IDL.Null),
+    mempool_page: IDL.Opt(IDL.Record({ sort: MempoolSort, descending: IDL.Bool, offset: IDL.Nat, limit: IDL.Nat })),
   });
   const QueryResponse = IDL.Record({
     state_time: IDL.Opt(IDL.Nat64),
@@ -284,6 +320,8 @@ const idlFactory = ({ IDL }) => {
     txs: IDL.Opt(IDL.Variant({ ok: IDL.Vec(Tx), err: Error })),
     script: IDL.Opt(IDL.Variant({ ok: ScriptUtxos, err: Error })),
     mempool: IDL.Opt(Mempool),
+    mempool_summary: IDL.Opt(MempoolSummary),
+    mempool_page: IDL.Opt(MempoolPage),
   });
 
   return IDL.Service({
@@ -387,6 +425,17 @@ function askGet(parts) {
       ? [{ script: parts.script.script, after: parts.script.after ? [parts.script.after] : [], max: natOpt(parts.script.max) }]
       : [],
     mempool: parts.mempool ? [null] : [],
+    mempool_summary: parts.mempool_summary ? [null] : [],
+    mempool_page: parts.mempool_page
+      ? [
+          {
+            sort: { [parts.mempool_page.sort]: null },
+            descending: parts.mempool_page.descending,
+            offset: BigInt(parts.mempool_page.offset),
+            limit: BigInt(parts.mempool_page.limit),
+          },
+        ]
+      : [],
   });
 }
 
@@ -628,7 +677,8 @@ document.addEventListener("click", (e) => {
 
 // ---------------------------------------------------------------------------
 // Navigation. Each view has a URL hash: "" (home: recent blocks and the
-// tip), #h=<height>, #hash=<block hash>, #tx=<txid>, #address=<address>.
+// tip), #h=<height>, #hash=<block hash>, #tx=<txid>, #address=<address>,
+// #mempool, #status.
 // Links set the hash; the hashchange handler loads the view.
 // ---------------------------------------------------------------------------
 
@@ -671,8 +721,10 @@ const addressLink = (address) => link(`#address=${address}`, "View address", add
 function show(kind) {
   shownKind = kind;
   $("status-page").style.display = kind === "status" ? "" : "none";
+  $("mempool-page").style.display = kind === "mempool" ? "" : "none";
   $("nav-status").classList.toggle("active", kind === "status");
-  $("nav-explorer").classList.toggle("active", kind !== "status");
+  $("nav-mempool").classList.toggle("active", kind === "mempool");
+  $("nav-explorer").classList.toggle("active", kind !== "status" && kind !== "mempool");
   $("recent-card").style.display = kind === "home" ? "" : "none";
   $("mempool-card").style.display = kind === "home" ? "" : "none";
   $("block-card").style.display = kind === "home" || kind === "block" ? "" : "none";
@@ -788,14 +840,16 @@ setupAgeTicker();
 
 // What the uploads wait for, in words, with the heights they wait on.
 // `ctx`: the header tip (`tip`), the txid height (`txidHeight`, null if
-// unknown), the raw upload's newest block (`newest`, null before the
-// start), its start height, the set's `lag` and whether a block is being
-// undone. The canister's `#waiting #txids` covers the idle state too: the
+// unknown), the newest applied block (`newest`, null before the start;
+// without the set, the newest stored), the newest stored whole
+// (`stored`), the raw upload's start height, the set's `lag` and whether
+// a block is being undone. The canister's `#waiting #txids` covers the idle state too: the
 // next block not mined yet. So the tip says which it is.
 
-// The wtxid upload runs up to this many blocks ahead of the raw upload
-// (RawBlocks.AHEAD).
+// The wtxid upload runs up to this many blocks ahead of the newest
+// applied block (RawBlocks.AHEAD), the raw upload up to RAW_AHEAD.
 const AHEAD = 6n;
+const RAW_AHEAD = 2n;
 
 // The set's check against Bitcoin Core (deployed/MANIFEST.md, the e66dd27
 // deploy): built from the snapshot pinned at `pin`, its coins were Core's
@@ -823,7 +877,7 @@ function waitStart(ctx) {
 
 function describeWtxids(w, ctx) {
   const [k, v] = variant(w);
-  // The wtxid upload's first block: above the raw upload's newest.
+  // The wtxid upload's first block: above the newest applied one.
   const next = ctx.newest !== null ? ctx.newest + 1n : ctx.startHeight + 1n;
   switch (k) {
     case "wtxids":
@@ -842,8 +896,8 @@ function describeWtxids(w, ctx) {
           return [`waiting for the coinbase of a block from ${fmtNat(next)} on (it's stored with the block's body), to read its witness commitment`];
         case "ahead":
           return ctx.undoing
-            ? ["waiting while the raw upload undoes a block (a reorg)"]
-            : [`waiting: ${AHEAD} blocks ahead of the raw upload (blocks ${fmtNat(next)} to ${fmtNat(next + AHEAD - 1n)} are done), which applies block ${fmtNat(next)} next`];
+            ? ["waiting while the set undoes a block (a reorg)"]
+            : [`waiting: ${AHEAD} blocks ahead of the set (blocks ${fmtNat(next)} to ${fmtNat(next + AHEAD - 1n)} are done), which applies block ${fmtNat(next)} next`];
         default:
           return ["waiting"];
       }
@@ -856,18 +910,22 @@ function describeWtxids(w, ctx) {
 
 function describeRaw(r, ctx) {
   const [k, v] = variant(r);
-  const next = ctx.newest !== null ? ctx.newest + 1n : ctx.startHeight + 1n;
+  // The raw upload's next block: above the newest stored whole.
+  const top = ctx.stored ?? ctx.newest;
+  const next = top !== null ? top + 1n : ctx.startHeight + 1n;
   switch (k) {
     case "raw": {
       const piece = opt(v.piece);
       return ["block ", blockLink(v.hash), `, transaction ${fmtNat(v.pos)}`, piece !== null ? `, piece ${fmtNat(piece)}` : ""];
     }
-    case "continue":
-      return ["a continue_raw() call: frees, or the rest of a transaction over the apply limit"];
     case "undo":
-      return ["a continue_raw() call: undoing block ", blockLink(v.hash)];
+      return ["waiting while the set undoes block ", blockLink(v.hash)];
     case "waiting":
       switch (variant(v.reason)[0]) {
+        case "applying": {
+          const a = ctx.newest !== null ? ctx.newest + 1n : ctx.startHeight + 1n;
+          return [`waiting: ${RAW_AHEAD} blocks stored ahead of the set (blocks ${fmtNat(a)} to ${fmtNat(next - 1n)}), which applies block ${fmtNat(a)} next`];
+        }
         case "start":
           return waitStart(ctx);
         case "txids":
@@ -893,6 +951,27 @@ function describeRaw(r, ctx) {
   }
 }
 
+// The chain of self-calls that applies what's stored (set.applying): it
+// runs, or it stopped, with the last trap and the last failed check.
+function describeChain(a) {
+  const since = opt(a.running_since);
+  const last = opt(a.last_step);
+  const err = opt(a.last_error);
+  const failed = opt(a.last_failed_check);
+  const at = (t) => fmtAgo(t / 1_000_000_000n);
+  return [
+    since !== null
+      ? `running, since ${at(since)}`
+      : a.work_pending
+        ? el("span", { class: "warn" }, "stopped with work left (resume() starts it again)")
+        : "not running (nothing to apply)",
+    `; ${plural(a.steps, "step")} since the canister started`,
+    last !== null ? `, the last ${at(last)}` : "",
+    err !== null ? ["; ", el("span", { class: "warn" }, `a chain stopped early ${at(err.time)}: ${err.message}`)] : "",
+    failed !== null ? ["; the last failed check ", at(failed.time), `: ${failed.message}`] : "",
+  ];
+}
+
 function kvTable(rows) {
   return el(
     "table",
@@ -909,10 +988,13 @@ function renderSync(s, tip, txidHeight) {
   const st = s.status;
   const set = opt(st.set);
   const newest = opt(st.newest);
+  // A canister from before `stored` stored and applied as one.
+  const stored = opt(st.stored) ?? newest;
   const waitCtx = {
     tip,
     txidHeight,
     newest: newest ? newest.height : null,
+    stored: stored ? stored.height : null,
     startHeight: st.start_height,
     lag: set ? set.lag : 0n,
     undoing: set ? opt(set.log.undoing) !== null : false,
@@ -964,6 +1046,7 @@ function renderSync(s, tip, txidHeight) {
             ? `, inside the next at input ${opt(applying.input) ?? "—"}, output ${opt(applying.output) ?? "—"}`
             : "",
         ],
+        opt(set.applying) && ["The chain that applies", ...describeChain(opt(set.applying))],
         set.lag > 0n && ["Lag", `a block is applied once ${fmtNat(set.lag)} headers are above it`],
       ]),
       el("h3", {}, "The undo log"),
@@ -983,7 +1066,8 @@ function renderSync(s, tip, txidHeight) {
     el("h3", {}, "Raw blocks"),
     kvTable([
       ["Start height", fmtNat(st.start_height), el("span", { class: "muted" }, " (raw blocks are uploaded from the next height on)")],
-      ["Newest stored", ...(newest ? [heightLink(newest.height), " ", blockLink(newest.hash)] : ["—"])],
+      ["Newest stored", ...(stored ? [heightLink(stored.height), " ", blockLink(stored.hash)] : ["—"])],
+      set && ["Newest applied", ...(newest ? [heightLink(newest.height), " ", blockLink(newest.hash)] : ["—"])],
       rawProgress && [
         "Uploading",
         "block ",
@@ -1182,6 +1266,277 @@ function renderMempool(m, order) {
   );
   $("mempool-empty").style.display = m.recent.length ? "none" : "";
 }
+
+// ---------------------------------------------------------------------------
+// The Mempool page (step 2c): the canister's mempool as a whole (its count,
+// vsize and fees, the oldest, what came in per minute, the vsize per
+// fee-rate band) and a live, paged list of all of it, sorted by first seen,
+// fee rate or vsize. The poll keeps it current while it's shown; paused,
+// the list holds still and the rest goes on. Each transaction's own fee
+// rate: package rates and fee advice are step 2e's.
+// ---------------------------------------------------------------------------
+
+const MP_PAGE = 50;
+const MINUTE_NS = 60_000_000_000n;
+const INCOMING_WINDOW = 5n; // minutes, the current one with them
+const INCOMING_MINUTES = 30n;
+const mp = { sort: "first_seen", descending: true, offset: 0, paused: false };
+const mpKey = () => `${mp.sort}:${mp.descending}:${mp.offset}`;
+const mpPart = () => ({ sort: mp.sort, descending: mp.descending, offset: mp.offset, limit: MP_PAGE });
+let mpSummaryOrder = NO_ORDER;
+let mpShown = null; // the list on screen: its key, the reply's order, its txids (null: none)
+
+async function loadMempool() {
+  const current = startNav();
+  setStatus($("search-status"), "Loading…");
+  const key = mpKey();
+  const r = await askView(current, { ...VIEW, mempool_summary: true, mempool_page: mpPart() });
+  if (!r) return null;
+  renderCommon(r);
+  renderMempoolSummary(opt(r.mempool_summary), r, orderOf(r));
+  // A load shows its rows as they are; the poll's new ones slide in.
+  renderMempoolList(opt(r.mempool_page), key, orderOf(r), false);
+  show("mempool");
+  setUrl("#mempool");
+  setStatus($("search-status"), "");
+  return true;
+}
+
+// Virtual bytes, short: "12.35 MvB", "512.0 kvB", "300 vB".
+function fmtVb(n) {
+  const x = Number(n);
+  return x >= 1e6 ? `${(x / 1e6).toFixed(2)} MvB` : x >= 1e3 ? `${(x / 1e3).toFixed(1)} kvB` : `${x} vB`;
+}
+
+// A fee rate's color, sat/vB: green at the min relay fee (0.1), through
+// yellow and red, to purple at 2,000.
+function rateColor(rate) {
+  const t = Math.min(1, Math.max(0, Math.log10(Math.max(rate, 0.1) / 0.1) / Math.log10(20_000)));
+  return `hsl(${Math.round((140 - 200 * t + 360) % 360)}, 70%, 55%)`;
+}
+
+const tileValue = (id, text, sub, title) =>
+  $(id).replaceChildren(el("span", { title }, text), sub ? el("span", { class: "sub" }, sub) : null);
+
+// The summary from a reply at `order` (orderOf); an older one leaves it.
+// A reply that asked for it and has none (a canister without the part)
+// clears it.
+function renderMempoolSummary(m, r, order) {
+  if (isOlder(order, mpSummaryOrder)) return;
+  mpSummaryOrder = order;
+  const tiles = ["mp-count", "mp-vsize", "mp-fees", "mp-oldest", "mp-incoming"];
+  if (!m) {
+    for (const id of tiles) $(id).textContent = "—";
+    $("mp-spark").replaceChildren();
+    $("mp-minutes").replaceChildren();
+    $("mp-bands").replaceChildren();
+    $("mp-hist").replaceChildren();
+    $("mp-hist-note").textContent = "";
+    $("mp-hist-empty").style.display = "none";
+    $("mp-note").textContent = "the canister didn't answer it";
+    return;
+  }
+  $("mp-note").textContent = "";
+  tileValue("mp-count", fmtNat(m.count), `${fmtBytesShort(m.bytes)} raw`);
+  tileValue("mp-vsize", fmtVb(m.vsize), `≈ ${(Number(m.vsize) / 1e6).toFixed(2)} blocks`);
+  tileValue(
+    "mp-fees",
+    `${fmtBtc(m.fees)} BTC`,
+    m.vsize > 0n ? `${(Number(m.fees) / Number(m.vsize)).toFixed(2)} sat/vB on average` : null,
+  );
+  const oldest = opt(m.oldest);
+  if (oldest === null) tileValue("mp-oldest", "—");
+  else tileValue("mp-oldest", fmtAgo(nsToSecs(oldest)), `${fmtTime(nsToSecs(oldest))} UTC`);
+  // Incoming: the last INCOMING_WINDOW minutes, from their start to the
+  // state's time; a bar per minute.
+  const now = opt(r.state_time) ?? BigInt(Date.now()) * 1_000_000n;
+  const minute = (now / MINUTE_NS) * MINUTE_NS;
+  const from = minute - (INCOMING_WINDOW - 1n) * MINUTE_NS;
+  let count = 0n;
+  let vsize = 0n;
+  for (const b of m.incoming)
+    if (b.start >= from) {
+      count += b.count;
+      vsize += b.vsize;
+    }
+  const secs = Number(now - from) / 1e9;
+  tileValue("mp-incoming", `${Math.round(Number(vsize) / secs)} vB/s`, `${(Number(count) / (secs / 60)).toFixed(1)} tx/min, last 5 min`);
+  const byStart = new Map(m.incoming.map((b) => [b.start, b]));
+  const bars = [];
+  let max = 0n;
+  for (let i = INCOMING_MINUTES - 1n; i >= 0n; i--) {
+    const b = byStart.get(minute - i * MINUTE_NS);
+    bars.push([minute - i * MINUTE_NS, b]);
+    if (b && b.vsize > max) max = b.vsize;
+  }
+  $("mp-spark").replaceChildren(
+    ...bars.map(([start, b]) =>
+      el("span", {
+        class: start === minute ? "now" : null,
+        style: `height: ${max > 0n && b ? Number((b.vsize * 1000n) / max) / 10 : 0}%`,
+        title: `${fmtTime(nsToSecs(start)).slice(11, 16)} UTC${start === minute ? " (so far)" : ""}: ${b ? `${plural(b.count, "transaction")}, ${fmtVb(b.vsize)}` : "none"}`,
+      }),
+    ),
+  );
+  // The same as a table, the newest minute first (the details under it).
+  $("mp-minutes").replaceChildren(
+    ...bars
+      .map(([start, b]) =>
+        el(
+          "tr",
+          {},
+          el("td", {}, `${fmtTime(nsToSecs(start)).slice(11, 16)} UTC${start === minute ? " (so far)" : ""}`),
+          el("td", {}, fmtNat(b ? b.count : 0n)),
+          el("td", {}, fmtVb(b ? b.vsize : 0n)),
+        ),
+      )
+      .reverse(),
+  );
+  renderHistogram(m.bands);
+}
+
+// The fee-rate bands, from the lowest that holds a transaction to the
+// highest; each column's height its vsize.
+function renderHistogram(bands) {
+  const used = bands.flatMap((b, i) => (b.count > 0n ? [i] : []));
+  $("mp-hist-empty").style.display = used.length ? "none" : "";
+  if (!used.length) {
+    $("mp-hist").replaceChildren();
+    $("mp-bands").replaceChildren();
+    $("mp-hist-note").textContent = "";
+    return;
+  }
+  const lo = used[0];
+  const hi = used[used.length - 1];
+  const shown = bands.slice(lo, hi + 1);
+  const max = shown.reduce((x, b) => (b.vsize > x ? b.vsize : x), 0n);
+  // A label every few columns, so that they don't overlap: about 30 px
+  // each.
+  const every = Math.max(1, Math.ceil((30 * shown.length) / Math.max(1, $("mp-hist").clientWidth)));
+  $("mp-hist-note").textContent = `the tallest ${fmtVb(max)}`;
+  const spanOf = (b, j) => {
+    const next = bands[lo + j + 1];
+    return next ? `${fmtRate(b.rate)}–${fmtRate(next.rate)} sat/vB` : `${fmtRate(b.rate)} sat/vB and more`;
+  };
+  // The same as a table, the highest rates first (the details under it).
+  $("mp-bands").replaceChildren(
+    ...shown
+      .map((b, j) => el("tr", {}, el("td", {}, spanOf(b, j)), el("td", {}, fmtNat(b.count)), el("td", {}, fmtVb(b.vsize))))
+      .reverse(),
+  );
+  $("mp-hist").replaceChildren(
+    ...shown.map((b, j) => {
+      const span = spanOf(b, j);
+      return el(
+        "div",
+        { class: "hist-col", title: `${span}: ${plural(b.count, "transaction")}, ${fmtVb(b.vsize)}` },
+        el(
+          "div",
+          { class: "plot" },
+          el("div", {
+            class: "fill",
+            style: `height: ${max > 0n ? Number((b.vsize * 1000n) / max) / 10 : 0}%; background: ${rateColor(Number(b.rate) / 1000)}`,
+          }),
+        ),
+        el("div", { class: "tick" }, j % every === 0 ? fmtRate(b.rate) : ""),
+      );
+    }),
+  );
+}
+
+// The list from a reply at `order` that asked for page `key` (mpKey): one
+// for another page (the sort or the offset changed since) is dropped, and
+// so is one older than the list's for the same page. With `animate`, on the
+// first page of the newest, rows the last render didn't have slide in (a
+// load shows its rows as they are).
+function renderMempoolList(p, key, order, animate = true) {
+  if (key !== mpKey()) return;
+  const same = mpShown !== null && mpShown.key === key;
+  if (same && isOlder(order, mpShown.order)) return;
+  for (const b of document.querySelectorAll("#mempool-page button.sort")) {
+    b.classList.toggle("active", b.dataset.sort === mp.sort);
+    b.classList.toggle("asc", b.dataset.sort === mp.sort && !mp.descending);
+  }
+  if (!p) {
+    mpShown = { key, order, txids: null };
+    $("mp-body").replaceChildren();
+    $("mp-empty").style.display = "none";
+    $("mp-range").textContent = "the canister didn't answer it";
+    for (const id of ["mp-first", "mp-prev", "mp-next"]) $(id).disabled = true;
+    return;
+  }
+  const live = mp.sort === "first_seen" && mp.descending && mp.offset === 0;
+  const before = animate && same && live ? mpShown.txids : null;
+  const hexes = p.rows.map((t) => hashToHex(t.txid));
+  $("mp-body").replaceChildren(
+    ...p.rows.map((t, i) => {
+      const seen = nsToSecs(t.first_seen);
+      const rate = Number(t.fee) / Number(t.vsize);
+      const block = opt(t.block);
+      return el(
+        "tr",
+        { class: before && !before.has(hexes[i]) ? "row-new" : null },
+        el(
+          "td",
+          {},
+          txLink(t.txid, shortHex(hexes[i])),
+          block !== null
+            ? link(`#h=${block}`, "In this block, whose transactions the canister hasn't applied yet", `in block ${fmtNat(block)}`, "badge inblock")
+            : null,
+        ),
+        el("td", { title: `${fmtTime(seen)} UTC` }, fmtAgo(seen)),
+        el("td", {}, fmtBtc(t.value)),
+        el("td", {}, fmtSats(t.fee)),
+        el("td", {}, `${fmtNat(t.vsize)} vB`),
+        el("td", { style: `color: ${rateColor(rate)}` }, rate.toFixed(2)),
+      );
+    }),
+  );
+  mpShown = { key, order, txids: new Set(hexes) };
+  const offset = Number(p.offset);
+  $("mp-empty").style.display = p.rows.length ? "none" : "";
+  $("mp-range").textContent = p.rows.length
+    ? `${range("row", offset + 1, offset + p.rows.length)} of ${fmtNat(p.total)}`
+    : `none from ${fmtNat(offset + 1)}, of ${fmtNat(p.total)}`;
+  $("mp-first").disabled = offset === 0;
+  $("mp-prev").disabled = offset === 0;
+  $("mp-next").disabled = offset + p.rows.length >= Number(p.total);
+}
+
+// The list's controls load its page at once (paused, too).
+function mpLoad() {
+  loadMempool().catch(queryFailed);
+}
+for (const b of document.querySelectorAll("#mempool-page button.sort"))
+  b.addEventListener("click", () => {
+    if (mp.sort === b.dataset.sort) mp.descending = !mp.descending;
+    else {
+      mp.sort = b.dataset.sort;
+      mp.descending = true;
+    }
+    mp.offset = 0;
+    mpLoad();
+  });
+$("mp-first").addEventListener("click", () => {
+  mp.offset = 0;
+  mpLoad();
+});
+$("mp-prev").addEventListener("click", () => {
+  mp.offset = Math.max(0, mp.offset - MP_PAGE);
+  mpLoad();
+});
+$("mp-next").addEventListener("click", () => {
+  mp.offset += MP_PAGE;
+  mpLoad();
+});
+$("mp-pause").addEventListener("click", () => {
+  mp.paused = !mp.paused;
+  const btn = $("mp-pause");
+  btn.textContent = mp.paused ? "▶ resume" : "⏸ pause";
+  btn.setAttribute("aria-pressed", String(mp.paused));
+  $("mp-shown").textContent = mp.paused ? "paused" : "";
+  if (!mp.paused) poll();
+});
 
 // ---------------------------------------------------------------------------
 // A block: its header fields, size, weight and fees, and a page of its
@@ -2193,16 +2548,18 @@ async function loadUploaderPage(principalText, panelTr) {
 
 // ---------------------------------------------------------------------------
 // Near the tip: the newest blocks, a bar each, filled by the three uploads
-// in turn, a third each: the txids, the wtxids, the raw transactions. The
-// bar is empty while the canister has only the header. Polled.
+// in turn and then by the set, a quarter each: the txids, the wtxids, the
+// raw transactions stored, the block applied (without the set, a third
+// each, the last segment hidden). The bar is empty while the canister has
+// only the header. Polled.
 // ---------------------------------------------------------------------------
 
 const STRIP_BLOCKS = 6;
 
 const pct = (f) => `${Math.floor(f * 100)}%`;
 
-// A block's three stages (stages.js), each with its text for the bar's
-// title. `ctx` is the poll's view of the uploads.
+// A block's stages (stages.js), each with its text for the bar's title.
+// `ctx` is the poll's view of the uploads.
 function stagesOf(b, ctx) {
   const n = opt(b.tx_count);
   const st = blockStages({ height: b.height, txCount: n }, ctx);
@@ -2210,16 +2567,20 @@ function stagesOf(b, ctx) {
   st.txids.text = text(st.txids, n !== null ? `all ${fmtNat(n)}` : "all", st.txids.low ? `${fmtNat(st.txids.offset ?? 0n)} so far, at least ${pct(st.txids.f)}` : "");
   st.wtxids.text = text(st.wtxids, "all", st.wtxids.offset !== undefined && n !== null ? `${fmtNat(st.wtxids.offset)} of ${fmtNat(n)}` : "");
   st.raw.text = text(st.raw, "all", st.raw.pos !== undefined ? `${fmtNat(st.raw.pos)} of ${fmtNat(st.raw.txCount)}` : "");
+  if (st.applied) st.applied.text = text(st.applied, "all", st.applied.applied !== undefined ? `${fmtNat(st.applied.applied)} of ${fmtNat(st.applied.txCount)}` : "");
   return { ...st, n, size: opt(b.size) };
 }
 
 // The bar's short line: the furthest stage under way. While a reorg is
 // undone, the wtxid upload waits (#waiting #ahead) until the undo is done.
 function stageLine(st, undoing) {
-  if (st.raw.f === 1) {
+  const last = st.applied ?? st.raw;
+  if (last.f === 1) {
     const parts = [st.n !== null ? plural(st.n, "tx", "txs") : null, st.size !== null ? fmtBytesShort(st.size) : null].filter(Boolean);
     return el("span", { class: "done" }, "✓ ", parts.join(", "));
   }
+  if (st.applied && st.applied.f > 0) return `applying: ${st.applied.text} transactions (${pct(st.applied.f)})`;
+  if (st.applied && st.raw.f === 1) return `stored; applied ${undoing ? "after the reorg's undo" : "next"}`;
   if (st.raw.f > 0) return `raw transactions ${st.raw.text} (${pct(st.raw.f)})`;
   if (st.wtxids.f === 1) return `wtxids done; raw transactions next`;
   if (st.wtxids.f > 0) return `wtxids ${st.wtxids.text} (${pct(st.wtxids.f)})`;
@@ -2248,11 +2609,13 @@ function stripRow(b) {
   const [s1, f1] = seg("txids");
   const [s2, f2] = seg("wtxids");
   const [s3, f3] = seg("raw");
-  const bar = el("a", { class: "bar", href: `#hash=${hex}` }, s1, s2, s3);
+  const [s4, f4] = seg("applied");
+  const bar = el("a", { class: "bar", href: `#hash=${hex}` }, s1, s2, s3, s4);
   row = {
     cells: [el("span", { class: "height" }, link(`#hash=${hex}`, "View block", fmtNat(b.height))), bar, el("span", { class: "what" }), el("span", { class: "age" })],
     bar,
-    fills: [f1, f2, f3],
+    fills: [f1, f2, f3, f4],
+    applied: s4,
   };
   stripRows.set(hex, row);
   return row;
@@ -2266,12 +2629,17 @@ function renderStrip(r) {
   const st = s.status;
   const set = opt(st.set);
   const newest = opt(st.newest);
+  const stored = opt(st.stored);
   const [wk, wv] = variant(s.expected.wtxids);
   const inProgress = opt(st.in_progress);
+  const applying = set ? opt(set.in_progress) : null;
   // A halted raw upload's records no longer follow the header chain: no
   // block counts as stored then (the note says why).
   const ctx = {
     newest: newest && !st.halted ? newest.height : null,
+    stored: stored && !st.halted ? stored.height : null,
+    hasSet: set !== null,
+    applying: applying && !st.halted ? { height: applying.height, applied: applying.applied, txCount: applying.tx_count } : null,
     txidHeight: opt(chain.txids.txid_height),
     txidTip: opt(chain.txid_tip),
     wtxids:
@@ -2292,15 +2660,18 @@ function renderStrip(r) {
     const row = stripRow(b);
     shown.add(hashToHex(b.hash));
     const stg = stagesOf(b, ctx);
-    sig.push(hashToHex(b.hash), stg.txids.f, stg.wtxids.f, stg.raw.f);
-    if (stg.raw.f < 1) incomplete = true;
-    [stg.txids, stg.wtxids, stg.raw].forEach((x, i) => {
+    const segs = [stg.txids, stg.wtxids, stg.raw, stg.applied ?? { f: 0 }];
+    sig.push(hashToHex(b.hash), ...segs.map((x) => x.f));
+    if ((stg.applied ?? stg.raw).f < 1) incomplete = true;
+    segs.forEach((x, i) => {
       row.fills[i].style.width = `${(x.f * 100).toFixed(1)}%`;
       row.fills[i].classList.toggle("partial", (x.f > 0 && x.f < 1) || Boolean(x.low));
     });
+    row.applied.hidden = stg.applied === null;
     row.bar.title =
       `Block ${fmtNat(b.height)} ${hashToHex(b.hash)}\n` +
-      `txids: ${stg.txids.text}\nwtxids: ${stg.wtxids.text}\nraw transactions: ${stg.raw.text}`;
+      `txids: ${stg.txids.text}\nwtxids: ${stg.wtxids.text}\nraw transactions: ${stg.raw.text}` +
+      (stg.applied ? `\napplied: ${stg.applied.text}` : "");
     row.cells[2].replaceChildren(stageLine(stg, ctx.undoing));
     row.cells[3].textContent = fmtAgo(b.time);
     cells.push(...row.cells);
@@ -2318,7 +2689,7 @@ function renderStrip(r) {
   // reorg's undo, `get` already rolls `newest` back to the fork point (the
   // records of the displaced blocks are left out), so the bars above are
   // the best chain's; the note names the block the set is taking off, one
-  // continue_raw() call after another.
+  // step of the chain that applies after another.
   const note = $("strip-note");
   const lowest = blocks.length ? blocks[blocks.length - 1].height : null;
   const undoing = set ? opt(set.log.undoing) : null;
@@ -2333,8 +2704,9 @@ function renderStrip(r) {
     // meanwhile: the note says what the set does, not where the block is.
     note.replaceChildren("reorg: the UTXO set is undoing block ", blockLink(undoing, shortHex(hashToHex(undoing))));
     note.className = "warn";
-  } else if (ctx.newest !== null && lowest !== null && ctx.newest + 1n < lowest) {
-    note.textContent = `the raw upload is at ${fmtNat(ctx.newest)}, ${plural(r.tip.height - ctx.newest, "block")} behind`;
+  } else if ((ctx.stored ?? ctx.newest) !== null && lowest !== null && (ctx.stored ?? ctx.newest) + 1n < lowest) {
+    const top = ctx.stored ?? ctx.newest;
+    note.textContent = `the raw upload is at ${fmtNat(top)}, ${plural(r.tip.height - top, "block")} behind`;
     note.className = "warn";
   } else {
     // The time of the state shown (the browser's clock without it).
@@ -2347,8 +2719,9 @@ function renderStrip(r) {
 
 // The poll: the header chain (with the txid upload's position), the
 // uploads and the newest blocks while the page is visible: every 2 s between blocks, every second while one near the tip uploads
-// (pollDelay). The Canister page's panels are rendered from it too, and
-// home's list of the newest blocks.
+// (pollDelay), and every second on the Mempool page (a query: no cycles).
+// The Canister page's panels are rendered from it too, and home's list of
+// the newest blocks.
 let pollTimer = null;
 let polling = false;
 async function poll() {
@@ -2360,6 +2733,10 @@ async function poll() {
   const parts = { ...VIEW, blocks: { count: list ? RECENT_BLOCKS : STRIP_BLOCKS } };
   if (shownKind === "status") parts.uploaders = LEADERBOARD_TOP;
   if (shownKind === "home") parts.mempool = true;
+  // The Mempool page: its summary, and its list unless paused.
+  if (shownKind === "mempool") parts.mempool_summary = true;
+  const listKey = shownKind === "mempool" && !mp.paused ? mpKey() : null;
+  if (listKey !== null) parts.mempool_page = mpPart();
   let failed = false;
   try {
     const r = await ask(parts);
@@ -2377,6 +2754,10 @@ async function poll() {
       // Only a reply that asked for it: one sent before home was shown
       // has no mempool part, which would clear the rows.
       if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), orderOf(r));
+      if (parts.mempool_summary && shownKind === "mempool") {
+        renderMempoolSummary(opt(r.mempool_summary), r, orderOf(r));
+        if (listKey !== null && !mp.paused) renderMempoolList(opt(r.mempool_page), listKey, orderOf(r));
+      }
     }
   } catch (e) {
     failed = true;
@@ -2385,7 +2766,11 @@ async function poll() {
     note.className = "warn";
   } finally {
     polling = false;
-    const delay = failed ? POLL_IDLE_MS : pollDelay(stripIncomplete, Date.now() - stripMovedAt);
+    const delay = failed
+      ? POLL_IDLE_MS
+      : shownKind === "mempool"
+        ? POLL_BUSY_MS
+        : pollDelay(stripIncomplete, Date.now() - stripMovedAt);
     if (document.visibilityState === "visible") pollTimer = setTimeout(poll, delay);
   }
 }
@@ -2417,6 +2802,7 @@ async function loadFromUrl() {
   if ((m = h.match(/^#tx=([0-9a-f]{64})$/i))) return loadTx(m[1].toLowerCase());
   if ((m = h.match(/^#address=(.+)$/))) return loadAddress(m[1]);
   if (h === "#status") return loadStatus();
+  if (h === "#mempool") return loadMempool();
   return loadHome();
 }
 
