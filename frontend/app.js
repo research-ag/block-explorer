@@ -1239,8 +1239,7 @@ const mp = { sort: "first_seen", descending: true, offset: 0, paused: false };
 const mpKey = () => `${mp.sort}:${mp.descending}:${mp.offset}`;
 const mpPart = () => ({ sort: mp.sort, descending: mp.descending, offset: mp.offset, limit: MP_PAGE });
 let mpSummaryOrder = NO_ORDER;
-let mpListOrder = NO_ORDER;
-let mpShown = null; // the list on screen: its key and txids
+let mpShown = null; // the list on screen: its key, the reply's order, its txids (null: none)
 
 async function loadMempool() {
   const current = startNav();
@@ -1251,8 +1250,7 @@ async function loadMempool() {
   renderCommon(r);
   renderMempoolSummary(opt(r.mempool_summary), r, orderOf(r));
   // A load shows its rows as they are; the poll's new ones slide in.
-  mpShown = null;
-  renderMempoolList(opt(r.mempool_page), key, orderOf(r));
+  renderMempoolList(opt(r.mempool_page), key, orderOf(r), false);
   show("mempool");
   setUrl("#mempool");
   setStatus($("search-status"), "");
@@ -1285,6 +1283,8 @@ function renderMempoolSummary(m, r, order) {
   if (!m) {
     for (const id of tiles) $(id).textContent = "—";
     $("mp-spark").replaceChildren();
+    $("mp-minutes").replaceChildren();
+    $("mp-bands").replaceChildren();
     $("mp-hist").replaceChildren();
     $("mp-hist-note").textContent = "";
     $("mp-hist-empty").style.display = "none";
@@ -1333,6 +1333,20 @@ function renderMempoolSummary(m, r, order) {
       }),
     ),
   );
+  $("mp-minutes").replaceChildren(
+    ...bars
+      .filter(([, b]) => b)
+      .reverse()
+      .map(([start, b]) =>
+        el(
+          "tr",
+          {},
+          el("td", {}, `${fmtTime(nsToSecs(start)).slice(11, 16)} UTC${start === minute ? " (so far)" : ""}`),
+          el("td", {}, fmtNat(b.count)),
+          el("td", {}, fmtVb(b.vsize)),
+        ),
+      ),
+  );
   renderHistogram(m.bands);
 }
 
@@ -1343,6 +1357,7 @@ function renderHistogram(bands) {
   $("mp-hist-empty").style.display = used.length ? "none" : "";
   if (!used.length) {
     $("mp-hist").replaceChildren();
+    $("mp-bands").replaceChildren();
     $("mp-hist-note").textContent = "";
     return;
   }
@@ -1354,10 +1369,19 @@ function renderHistogram(bands) {
   // each.
   const every = Math.max(1, Math.ceil((30 * shown.length) / Math.max(1, $("mp-hist").clientWidth)));
   $("mp-hist-note").textContent = `the tallest ${fmtVb(max)}`;
+  const spanOf = (b, j) => {
+    const next = bands[lo + j + 1];
+    return next ? `${fmtRate(b.rate)}–${fmtRate(next.rate)} sat/vB` : `${fmtRate(b.rate)} sat/vB and more`;
+  };
+  // The same as a table, the highest rates first (the details under it).
+  $("mp-bands").replaceChildren(
+    ...shown
+      .map((b, j) => el("tr", {}, el("td", {}, spanOf(b, j)), el("td", {}, fmtNat(b.count)), el("td", {}, fmtVb(b.vsize))))
+      .reverse(),
+  );
   $("mp-hist").replaceChildren(
     ...shown.map((b, j) => {
-      const next = bands[lo + j + 1];
-      const span = next ? `${fmtRate(b.rate)}–${fmtRate(next.rate)} sat/vB` : `${fmtRate(b.rate)} sat/vB and more`;
+      const span = spanOf(b, j);
       return el(
         "div",
         { class: "hist-col", title: `${span}: ${plural(b.count, "transaction")}, ${fmtVb(b.vsize)}` },
@@ -1377,19 +1401,19 @@ function renderHistogram(bands) {
 
 // The list from a reply at `order` that asked for page `key` (mpKey): one
 // for another page (the sort or the offset changed since) is dropped, and
-// so is one older than the list's for the same page. On the first page of
-// the newest, rows the last render didn't have slide in.
-function renderMempoolList(p, key, order) {
+// so is one older than the list's for the same page. With `animate`, on the
+// first page of the newest, rows the last render didn't have slide in (a
+// load shows its rows as they are).
+function renderMempoolList(p, key, order, animate = true) {
   if (key !== mpKey()) return;
   const same = mpShown !== null && mpShown.key === key;
-  if (same && isOlder(order, mpListOrder)) return;
-  mpListOrder = order;
+  if (same && isOlder(order, mpShown.order)) return;
   for (const b of document.querySelectorAll("#mempool-page button.sort")) {
     b.classList.toggle("active", b.dataset.sort === mp.sort);
     b.classList.toggle("asc", b.dataset.sort === mp.sort && !mp.descending);
   }
   if (!p) {
-    mpShown = null;
+    mpShown = { key, order, txids: null };
     $("mp-body").replaceChildren();
     $("mp-empty").style.display = "none";
     $("mp-range").textContent = "the canister didn't answer it";
@@ -1397,7 +1421,7 @@ function renderMempoolList(p, key, order) {
     return;
   }
   const live = mp.sort === "first_seen" && mp.descending && mp.offset === 0;
-  const before = same && live ? mpShown.txids : null;
+  const before = animate && same && live ? mpShown.txids : null;
   const hexes = p.rows.map((t) => hashToHex(t.txid));
   $("mp-body").replaceChildren(
     ...p.rows.map((t, i) => {
@@ -1423,7 +1447,7 @@ function renderMempoolList(p, key, order) {
       );
     }),
   );
-  mpShown = { key, txids: new Set(hexes) };
+  mpShown = { key, order, txids: new Set(hexes) };
   const offset = Number(p.offset);
   $("mp-empty").style.display = p.rows.length ? "none" : "";
   $("mp-range").textContent = p.rows.length

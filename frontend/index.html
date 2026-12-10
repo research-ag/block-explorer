@@ -410,6 +410,15 @@
             <div id="mp-spark" class="spark"></div>
           </div>
         </div>
+        <details class="more">
+          <summary>Incoming per minute, as a table</summary>
+          <table class="block-table wide">
+            <thead>
+              <tr><th>Minute</th><th>Transactions</th><th>Virtual size</th></tr>
+            </thead>
+            <tbody id="mp-minutes"></tbody>
+          </table>
+        </details>
       </section>
 
       <section class="card">
@@ -425,6 +434,15 @@
         </div>
         <div id="mp-hist" class="hist"></div>
         <div id="mp-hist-empty" class="muted" style="display: none">No transactions yet.</div>
+        <details class="more">
+          <summary>Per band, as a table</summary>
+          <table class="block-table wide">
+            <thead>
+              <tr><th>Fee rate</th><th>Transactions</th><th>Virtual size</th></tr>
+            </thead>
+            <tbody id="mp-bands"></tbody>
+          </table>
+        </details>
       </section>
 
       <section class="card">
