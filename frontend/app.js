@@ -15,7 +15,7 @@ import { Actor, HttpAgent } from "https://esm.sh/@icp-sdk/core@6.1.4/agent";
 import { safeGetCanisterEnv } from "https://esm.sh/@icp-sdk/core@6.1.4/agent/canister-env";
 import { Principal } from "https://esm.sh/@icp-sdk/core@6.1.4/principal";
 import { addressToScript, classifyScript, hashToHex, hexToHash, printable, toHex } from "./bitcoin.js";
-import { NO_ORDER, POLL_IDLE_MS, askFresh, blockStages, isOlder, pollDelay } from "./stages.js";
+import { NO_ORDER, POLL_BUSY_MS, POLL_IDLE_MS, askFresh, blockStages, isOlder, pollDelay } from "./stages.js";
 
 // ---------------------------------------------------------------------------
 // The API host the agent sends its queries to.
@@ -2650,8 +2650,9 @@ function renderStrip(r) {
 
 // The poll: the header chain (with the txid upload's position), the
 // uploads and the newest blocks while the page is visible: every 2 s between blocks, every second while one near the tip uploads
-// (pollDelay). The Canister page's panels are rendered from it too, and
-// home's list of the newest blocks.
+// (pollDelay), and every second on the Mempool page (a query: no cycles).
+// The Canister page's panels are rendered from it too, and home's list of
+// the newest blocks.
 let pollTimer = null;
 let polling = false;
 async function poll() {
@@ -2696,7 +2697,11 @@ async function poll() {
     note.className = "warn";
   } finally {
     polling = false;
-    const delay = failed ? POLL_IDLE_MS : pollDelay(stripIncomplete, Date.now() - stripMovedAt);
+    const delay = failed
+      ? POLL_IDLE_MS
+      : shownKind === "mempool"
+        ? POLL_BUSY_MS
+        : pollDelay(stripIncomplete, Date.now() - stripMovedAt);
     if (document.visibilityState === "visible") pollTimer = setTimeout(poll, delay);
   }
 }

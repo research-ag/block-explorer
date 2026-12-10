@@ -3315,11 +3315,14 @@ word.
       and a bar per minute for 30). Incoming is what the canister
       admitted, so after an upgrade the whole mempool arrives at once.
     - **A histogram** of the vsize per fee-rate band, from the lowest
-      band that holds a transaction to the highest.
+      band that holds a transaction to the highest. Both charts have
+      their values as a table under them, collapsed.
     - **A live list of the whole mempool,** 50 rows a page, newest first
       or by fee rate or vsize, either way. On the first page of the
       newest, new rows slide in at the top. A pause holds the list still
       while the rest goes on. A row a block holds names it.
+    - **Polled every second** while it's shown (elsewhere every 2 s
+      between blocks): a query, so it costs no cycles.
 - **The uploader:**
   [mempool-uploader.ts](../scripts/body-uploader/src/mempool-uploader.ts).
   Each pass reads the node's `getrawmempool` and the canister's
