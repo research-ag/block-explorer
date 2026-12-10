@@ -858,9 +858,9 @@ module {
     if (fee < Policy.feeAt(MIN_RELAY_FEE, vsize)) return #rejected "min relay fee not met";
     if (full and not Policy.sequenceLocks(tx, coins.toArray(), b.next, b.mtp)) return #rejected "non-BIP68-final";
     let prevouts = keys.toArray();
-    switch (conflictCheck(self, b.chain, txid, prevouts, conflicts.toArray(), fee, vsize)) {
-      case (?e) return #rejected e;
-      case null {};
+    let evicts = switch (conflictCheck(self, b.chain, txid, prevouts, conflicts.toArray(), fee, vsize)) {
+      case (#ok e) e;
+      case (#err e) return #rejected e;
     };
     // Ancestors: each parent and its ancestors.
     let (ancestors, below, gains) = switch (limits(self, batch, txid, parents.toArray())) {
@@ -868,6 +868,9 @@ module {
       case (#err e) return #rejected e;
     };
     if (conflicts.any(func(c : Blob) : Bool = isIn(ancestors, c))) return #rejected SPENDS_CONFLICTING;
+    // An evicted version takes its descendants: one of them would be an
+    // ancestor (the store's ancestors are closed upward).
+    if (evicts.any(func(e : Blob) : Bool = isIn(ancestors, e))) return #rejected EVICTS_ANCESTOR;
     #ok {
       tx;
       spent = spentArr;
@@ -892,6 +895,7 @@ module {
   public let CONFLICT_IN_BLOCK = "bad-txns-inputs-missingorspent: a transaction a block holds spends an input";
   public let GROUP_FULL = "txn-mempool-conflict: its conflict group keeps 25 versions, all at a higher fee rate";
   public let GROUP_TOO_LARGE = "too many potential replacements";
+  public let EVICTS_ANCESTOR = "txn-mempool-conflict: its conflict group's cap would evict one of its ancestors";
 
   // The spenders of outpoint `key`: the store's and the journal's.
   func spendersAt(self : State, key : Blob) : [(Blob, Nat)] = switch (self.spentBy.get(Blob.compare, key)) {
@@ -985,16 +989,28 @@ module {
 
   // A new version's conflicts, before it's admitted: none with a
   // transaction a block holds (Core: its input is spent), a group within
-  // GROUP_WALK, and a place among the GROUP_LIMIT that rank first.
-  func conflictCheck(self : State, chain : Chain.State, txid : Blob, prevouts : [Blob], conflicts : [Blob], fee : Nat, vsize : Nat) : ?Text {
-    if (conflicts.size() == 0) return null;
-    for (c in conflicts.values()) if (chain.txIndexOf(c) != null) return ?CONFLICT_IN_BLOCK;
-    let ?group = groupOf(self, txid, prevouts, GROUP_WALK) else return ?GROUP_TOO_LARGE;
-    if (group.size() + 1 <= GROUP_LIMIT) return null;
-    let me : Member = { txid; fee; vsize; seq = self.seq; prevouts; held = false };
+  // GROUP_WALK, and a place among the GROUP_LIMIT that rank first. What
+  // its admission would evict (`insert`): the versions ranked past
+  // GROUP_LIMIT, each with its descendants, so that none of them may be
+  // its ancestor (`EVICTS_ANCESTOR`, checked with the limits).
+  func conflictCheck(self : State, chain : Chain.State, txid : Blob, prevouts : [Blob], conflicts : [Blob], fee : Nat, vsize : Nat) : Result.Result<[Blob], Text> {
+    if (conflicts.size() == 0) return #ok([]);
+    for (c in conflicts.values()) if (chain.txIndexOf(c) != null) return #err CONFLICT_IN_BLOCK;
+    let ?group = groupOf(self, txid, prevouts, GROUP_WALK) else return #err GROUP_TOO_LARGE;
+    if (group.size() + 1 <= GROUP_LIMIT) return #ok([]);
+    let me : Member = { txid; fee; vsize; seq = seqFor(self, txid); prevouts; held = false };
+    let ranked = group.map<Entry, Member>(func e = memberOf(chain, e)).concat([me]).sort(rankOrder);
     var ahead = 0;
-    for (e in group.values()) if (rankOrder(memberOf(chain, e), me) == #less) ahead += 1;
-    if (ahead >= GROUP_LIMIT) ?GROUP_FULL else null;
+    while (ahead < ranked.size() and ranked[ahead].txid != txid) ahead += 1;
+    if (ahead >= GROUP_LIMIT) return #err GROUP_FULL;
+    #ok(ranked.sliceToArray(GROUP_LIMIT, ranked.size()).map<Member, Blob>(func m = m.txid));
+  };
+
+  // The admission number of `txid`: a kept version that comes again keeps
+  // its own, so that it stays in its first-seen place (`byTime`).
+  func seqFor(self : State, txid : Blob) : Nat = switch (self.gone.get(Blob.compare, txid)) {
+    case (?g) g.entry.seq;
+    case null self.seq;
   };
 
   // How `other` relates to `mine`, by what their outputs pay each script
@@ -1262,13 +1278,14 @@ module {
     for (p in ok.parents.values()) if (not self.txs.containsKey(Blob.compare, p)) return #rejected "bad-txns-inputs-missingorspent";
     let conflicts = List.empty<Blob>();
     for (k in ok.prevouts.values()) for (s in liveSpenders(self, k).values()) if (not isIn(conflicts.toArray(), s)) conflicts.add(s);
-    switch (conflictCheck(self, b.chain, txid, ok.prevouts, conflicts.toArray(), ok.fee, ok.vsize)) {
-      case (?e) return #rejected e;
-      case null {};
+    let evicts = switch (conflictCheck(self, b.chain, txid, ok.prevouts, conflicts.toArray(), ok.fee, ok.vsize)) {
+      case (#ok e) e;
+      case (#err e) return #rejected e;
     };
     switch (limits(self, batch, txid, ok.parents)) {
       case (#ok((ancestors, below, gains))) {
         if (conflicts.any(func(c : Blob) : Bool = isIn(ancestors, c))) return #rejected SPENDS_CONFLICTING;
+        if (evicts.any(func(e : Blob) : Bool = isIn(ancestors, e))) return #rejected EVICTS_ANCESTOR;
         #ok { ok with ancestors; below; gains; conflicts = conflicts.toArray() };
       };
       case (#err e) #rejected e;
@@ -1356,7 +1373,8 @@ module {
   // evicted.
   func insert(self : State, chain : Chain.State, d : Sha256.Digest, raw : Blob, txid : Blob, ok : Ok, now : Int) : Bool {
     let prevouts = ok.prevouts;
-    let me : Member = { txid; fee = ok.fee; vsize = ok.vsize; seq = self.seq; prevouts; held = false };
+    let seq = seqFor(self, txid);
+    let me : Member = { txid; fee = ok.fee; vsize = ok.vsize; seq; prevouts; held = false };
     var group : [Member] = [];
     var replaces : [Blob] = [];
     var refuses = false;
@@ -1381,7 +1399,8 @@ module {
       let after = counted(group.concat([me]).sort(rankOrder));
       if (after.containsKey(Blob.compare, txid)) replaces := displaced.toArray().map<Entry, Blob>(func e = e.txid);
     };
-    // A lost version that comes again keeps when it was first seen.
+    // A lost version that comes again keeps when it was first seen, and
+    // its admission's number (`seqFor`).
     let time = switch (self.gone.get(Blob.compare, txid)) {
       case (?g) { forget(self, txid); g.entry.time };
       case null now;
@@ -1397,13 +1416,13 @@ module {
       weight = ok.tx.weight;
       vsize = ok.vsize;
       time;
-      seq = self.seq;
+      seq;
       spent = ok.spent;
       rbf = ok.tx.inputs.any(func(i : BitcoinTx.Input) : Bool = i.sequence < 0xffff_fffe);
       replaces;
       coreRefuses = refuses;
     };
-    self.seq += 1;
+    if (seq == self.seq) self.seq += 1;
     add(self, e);
     self.admitted += 1;
     let m = now / MINUTE;
@@ -1417,24 +1436,59 @@ module {
       self.replacements.add(txid);
       if (self.replacements.size() > 2 * REPLACEMENTS) trim(self.replacements, REPLACEMENTS);
     };
-    // The per-group cap: those past GROUP_LIMIT go (not this one: it
-    // ranks within it, `conflictCheck`).
+    // The per-group cap: those past GROUP_LIMIT go, with their
+    // descendants (not this one: it ranks within it, and none of them is
+    // its ancestor, `conflictCheck`).
     var evicted = false;
     if (group.size() + 1 > GROUP_LIMIT) {
       let ranked = group.concat([me]).sort(rankOrder);
       var i = GROUP_LIMIT;
       while (i < ranked.size()) {
         if (ranked[i].txid != txid and self.txs.containsKey(Blob.compare, ranked[i].txid)) {
-          let gone = subtree(self, ranked[i].txid);
-          for (g in gone.values()) dropEntry(self, g);
-          self.evicted += gone.size();
-          evicted := true;
+          if (evict(self, ranked[i].txid, txid)) evicted := true;
         };
         i += 1;
       };
     };
     expire(self, now);
     evicted;
+  };
+
+  // `root` evicted for good with its descendants: the store's, and the
+  // journal's, which an undo would otherwise put back without their
+  // parent. Not if `keep` is among them (`conflictCheck` rules that out).
+  func evict(self : State, root : Blob, keep : Blob) : Bool {
+    let below = walkDown(self, root, GROUP_WALK, func c = self.txs.containsKey(Blob.compare, c) or self.journaled.containsKey(Blob.compare, c), func _ = []);
+    if (isIn(below, keep)) return false;
+    for (t in [root].concat(below).values()) {
+      switch (self.txs.get(Blob.compare, t)) {
+        case (?e) dropEntry(self, e);
+        case null switch (self.journaled.get(Blob.compare, t)) {
+          case (?e) unjournal(self, e);
+          case null {};
+        };
+      };
+      self.evicted += 1;
+    };
+    true;
+  };
+
+  // A journaled transaction out of the journal for good, its outpoints
+  // released, counted as evicted rather than removed or lost.
+  func unjournal(self : State, e : Entry) {
+    var fate : ?Fate = null;
+    let rest = self.journal.filter(func((x, f) : (Entry, Fate)) : Bool { if (x.txid == e.txid) { fate := ?f; false } else true });
+    self.journal.clear();
+    for (j in rest.values()) self.journal.add(j);
+    switch fate {
+      case (?#removed _) self.removed -= Nat.min(1, self.removed);
+      case (?#lost _) self.dropped -= Nat.min(1, self.dropped);
+      case null {};
+    };
+    self.journaled.remove(Blob.compare, e.txid);
+    self.journalBytes -= Nat.min(e.raw.size(), self.journalBytes);
+    for (k in e.prevouts.values()) removeSpender(self, k, e.txid);
+    self.replacedBy.remove(Blob.compare, e.txid);
   };
 
   // The newest `n` of `l`, oldest first.
@@ -1726,18 +1780,22 @@ module {
 
   // The mempool's spender of output `vout` of `txid`, and its input; not
   // a journaled transaction that only reserves it. Of several versions,
-  // the highest fee rate, then the first seen.
-  public func spender(self : State, txid : Blob, vout : Nat) : ?(Blob, Nat) {
+  // the first in the ranking (`rankOrder`): one a block holds, then the
+  // highest fee rate, then the first seen.
+  public func spender(self : State, chain : Chain.State, txid : Blob, vout : Nat) : ?(Blob, Nat) {
     if (vout >= 0x1_0000_0000) return null;
-    var best : ?(Entry, Nat) = null;
+    var best : ?(Member, Nat) = null;
     for ((s, vin) in spendersAt(self, Policy.outpoint(txid, vout.toNat32())).values()) switch (self.txs.get(Blob.compare, s)) {
-      case (?e) best := switch best {
-        case (?(b, _)) if (e.fee * b.vsize > b.fee * e.vsize or (e.fee * b.vsize == b.fee * e.vsize and e.seq < b.seq)) ?(e, vin) else best;
-        case null ?(e, vin);
+      case (?e) {
+        let m = memberOf(chain, e);
+        best := switch best {
+          case (?(b, _)) if (rankOrder(m, b) == #less) ?(m, vin) else best;
+          case null ?(m, vin);
+        };
       };
       case null {};
     };
-    do ? { let (e, vin) = best!; (e.txid, vin) };
+    do ? { let (m, vin) = best!; (m.txid, vin) };
   };
 
   // ------------------------------------------------------------------
@@ -1796,7 +1854,7 @@ module {
   public func conflicts(self : State, chain : Chain.State, txid : Blob) : ?Esplora.Conflicts {
     switch (self.txs.get(Blob.compare, txid)) {
       case (?e) liveConflicts(self, chain, e);
-      case null do ? { goneConflicts(self, self.gone.get(Blob.compare, txid)!) };
+      case null do ? { goneConflicts(self, chain, self.gone.get(Blob.compare, txid)!) };
     };
   };
 
@@ -1851,7 +1909,15 @@ module {
     };
   };
 
-  func goneConflicts(self : State, g : Gone) : Esplora.Conflicts {
+  // A kept mined version is confirmed while a block whose txids are
+  // complete holds it; after an undo of that block, it is pending again
+  // (it comes back through an upload).
+  func heldState(chain : Chain.State, txid : Blob) : { #confirmed : { height : Nat }; #pending } = switch (chain.indexedTxLocation(txid)) {
+    case (?l) #confirmed { height = l.height };
+    case null #pending;
+  };
+
+  func goneConflicts(self : State, chain : Chain.State, g : Gone) : Esplora.Conflicts {
     let e = g.entry;
     // The versions lost to `w`, not their descendants.
     func lostTo(w : Blob, except : Blob) : [Esplora.Version] {
@@ -1866,11 +1932,11 @@ module {
       out.toArray();
     };
     let (status, versions) = switch (g.fate) {
-      case (#mined h) (#confirmed { height = h }, lostTo(e.txid, e.txid));
+      case (#mined _) (heldState(chain, e.txid), lostTo(e.txid, e.txid));
       case (#lost l) {
         let winner = switch (self.gone.get(Blob.compare, l.by)) {
           case (?w) switch (w.fate) {
-            case (#mined h) [versionOf(e, w.entry, #confirmed { height = h })];
+            case (#mined _) [versionOf(e, w.entry, heldState(chain, l.by))];
             case (#lost _) [];
           };
           case null [];
@@ -1887,15 +1953,9 @@ module {
     };
   };
 
-  // Whether a block holds `txid`: one whose txids are complete, or it was
-  // applied and is kept (`gone`, #mined).
-  func mined(self : State, chain : Chain.State, txid : Blob) : Bool {
-    if (chain.indexedTxLocation(txid) != null) return true;
-    switch (self.gone.get(Blob.compare, txid)) {
-      case (?{ fate = #mined _ }) true;
-      case _ false;
-    };
-  };
+  // Whether a block whose txids are complete holds `txid` (a kept #mined
+  // record whose block was undone doesn't count).
+  func mined(chain : Chain.State, txid : Blob) : Bool = chain.indexedTxLocation(txid) != null;
 
   // A transaction's replacement tree (Esplora.Rbf), as mempool.space's:
   // from the latest version that replaced it, through `replacedBy`, each
@@ -1925,7 +1985,7 @@ module {
         value = valueOf(x);
         time = x.time;
         rbf = x.rbf;
-        mined = mined(self, chain, x.txid);
+        mined = mined(chain, x.txid);
         double_spend = switch by { case (?b) relation(x.outputs, b.outputs) == #double_spend; case null false };
         core_would_refuse = x.coreRefuses;
         replaces = below.toArray();
@@ -2050,7 +2110,7 @@ module {
         case (?e) ?e.outputs.size();
         case null null;
       };
-      spender = func(txid : Blob, vout : Nat) : ?(Blob, Nat) = spender(self, txid, vout);
+      spender = func(txid : Blob, vout : Nat) : ?(Blob, Nat) = spender(self, chain, txid, vout);
       txids = func() : ?[Blob] {
         if (self.txs.size() > LIST_LIMIT) return null;
         let out = List.empty<Blob>();

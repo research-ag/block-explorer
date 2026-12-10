@@ -2318,7 +2318,10 @@ function renderConflicts(c, ck, loss) {
   $("tx-view-conflicts").style.display = c ? "" : "none";
   if (!c) return;
   const notes = [];
-  if (ck === "replaced" || ck === "double_spent") {
+  // `loss` names a winner only for these two; for `confirmed` it holds the
+  // height alone.
+  const losing = ck === "replaced" || ck === "double_spent";
+  if (losing) {
     const h = opt(loss.height);
     const via = opt(loss.via);
     const how = ck === "replaced" ? "Replaced by " : "Double-spent by ";
@@ -2328,7 +2331,7 @@ function renderConflicts(c, ck, loss) {
   }
   const by = opt(c.replaced_by);
   const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-  if (by && !(loss && same(by, loss.by))) notes.push(el("div", {}, "Replaced, when it came, by ", txLink(by, shortHex(hashToHex(by))), "."));
+  if (by && !(losing && same(by, loss.by))) notes.push(el("div", {}, "Replaced, when it came, by ", txLink(by, shortHex(hashToHex(by))), "."));
   if (c.replaces.length)
     notes.push(el("div", {}, "Replaced ", ...c.replaces.flatMap((t, i) => [i ? ", " : null, txLink(t, shortHex(hashToHex(t)))]), " when it came."));
   if (c.core_would_refuse)

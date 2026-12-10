@@ -3742,8 +3742,9 @@ frontend's sync and the mainnet check wait for the user's word.
     version that shares an outpoint with it, told apart by its outputs
     against that one's; or counted itself, with an ancestor that isn't
     (`via` names the ancestor);
-  - **confirmed:** a block whose txids are complete holds it, or it was
-    applied and is kept with the versions it beat;
+  - **confirmed:** a block whose txids are complete holds it (a version
+    kept with the versions it beat too, while its block stays in the
+    chain; after an undo of that block it is pending again);
   - a lost version is replaced or double-spent by the applied one, at
     its height.
 - **Fee bump or double-spend** (`Mempool.relation`): what each script is
@@ -3764,7 +3765,11 @@ frontend's sync and the mainnet check wait for the user's word.
   - **a 26th version ranking below all 25** (`txn-mempool-conflict: its
     conflict group keeps 25 versions, all at a higher fee rate`);
   - **a version spending an output of one it conflicts with**
-    (`bad-txns-spends-conflicting-tx`, Core's).
+    (`bad-txns-spends-conflicting-tx`, Core's);
+  - **a version whose admission would evict one of its ancestors**
+    (`txn-mempool-conflict: its conflict group's cap would evict one of
+    its ancestors`): its group can reach, through another version, a
+    parent of its own ranked past 25.
 
   Otherwise it is admitted, and the callback checks the same again.
   - **It replaces** the counted versions it conflicts with, if the
@@ -3772,7 +3777,9 @@ frontend's sync and the mainnet check wait for the user's word.
     `replaced_by` it. The 50 latest replacements are listed.
   - **Its group keeps the 25 that rank first.** The rest are evicted
     with their descendants (`evicted` in `status`), their outpoints
-    released.
+    released: those in the store, and those in the journal of a block
+    in progress, which an undo would otherwise put back without their
+    parent.
   - **The ancestor and descendant limits** count every stored version,
     counted or not, as in 2c.
   - **The label** (`Mempool.coreRefuses`): Core v31.3 would refuse it
@@ -3793,7 +3800,8 @@ frontend's sync and the mainnet check wait for the user's word.
     count against admission. `status` gains `gone`, `gone_bytes` and
     `expired`.
   - **A lost version that comes again** (after an undo that freed its
-    inputs) is admitted with its first-seen time.
+    inputs) is admitted with its first-seen time and its admission's
+    number, so it keeps its place in the first-seen order.
   - **A block in progress undone** puts back what its spends took. An
     upload that spends a journaled version's outpoint meanwhile is
     admitted (2c rejected it), and the undo puts the journaled version
@@ -3821,6 +3829,9 @@ frontend's sync and the mainnet check wait for the user's word.
   - `/api/tx/:txid` 404s for a lost version: it was never mined, and
     isn't in the mempool. `/api/mempool/txids` and `mempool_txids` list
     the outranked versions too.
+  - **An output's mempool spender** (outspends, the typed query's
+    spenders) is the version ranked first: one a block holds, then the
+    highest fee rate, then the first seen.
 - **The typed query** (`get`): a transaction asked for by txid gains
   `conflicts`, as the route's, where its budget fits (5M instructions,
   200 bytes and 100 a version). A lost version is answered from the

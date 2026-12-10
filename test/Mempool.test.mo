@@ -170,8 +170,8 @@ suite(
         expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
         let st = s.pool.status();
         assert st.count == 2 and st.bytes == a.full.size() + b.full.size() and st.fees == 2_000;
-        assert s.pool.spender(a.txid, 0) == ?(b.txid, 0);
-        assert s.pool.spender(s.coins[1].txid, s.coins[1].vout) == ?(a.txid, 1);
+        assert s.pool.spender(s.w.chain, a.txid, 0) == ?(b.txid, 0);
+        assert s.pool.spender(s.w.chain, s.coins[1].txid, s.coins[1].vout) == ?(a.txid, 1);
         switch (s.pool.family(a.txid), s.pool.family(b.txid), s.pool.get(a.txid)) {
           case (?fa, ?fb, ?ea) assert fa.descendants == 1 and fa.children == [b.txid] and fb.parents == [a.txid] and ea.wtxid == a.wtxid;
           case _ assert false;
@@ -371,7 +371,7 @@ suite(
         assert not has(s, a.txid) and has(s, b.txid);
         let st = s.pool.status();
         assert st.count == 1 and st.removed == 1 and st.dropped == 0 and st.bytes == b.full.size();
-        assert s.pool.spender(s.coins[0].txid, s.coins[0].vout) == null;
+        assert s.pool.spender(s.w.chain, s.coins[0].txid, s.coins[0].vout) == null;
         // The child keeps its prevout as it was admitted: A's output, in
         // the set now.
         switch (s.pool.get(b.txid)) {
@@ -396,7 +396,7 @@ suite(
         assert st.count == 1 and st.dropped == 2 and st.removed == 0 and st.bytes == e.full.size();
         // The block applied whole: C's other coin is free again, and C2's
         // output is spendable.
-        assert s.pool.spender(s.coins[2].txid, s.coins[2].vout) == null;
+        assert s.pool.spender(s.w.chain, s.coins[2].txid, s.coins[2].vout) == null;
         expectOutcomes(upload(s, [pay([inOf(s.coins[2])], 2_000).full, pay([out0(c2, AMOUNT - 5_000)], 1_000).full]), ["admitted", "admitted"]);
       },
     );
@@ -436,7 +436,7 @@ suite(
         // C's other outpoint stays reserved for it while the block is in
         // progress: not the mempool's spender of it (an upload spending it
         // is its conflict, kept: "conflicts kept").
-        assert s.pool.spender(s.coins[3].txid, s.coins[3].vout) == null;
+        assert s.pool.spender(s.w.chain, s.coins[3].txid, s.coins[3].vout) == null;
         // An output of the block in progress (C2's) isn't spendable yet.
         expectOutcomes(upload(s, [pay([out0(c2, AMOUNT - 5_000)], 1_000).full]), ["bad-txns-inputs-missingorspent"]);
         // What the block removed and dropped still counts against the cap.
@@ -462,8 +462,8 @@ suite(
         assert s.pool.summary(0) == sum0;
         assert s.pool.page(s.w.chain, #fee_rate, true, 0, 10) == byRate0;
         assert s.pool.page(s.w.chain, #first_seen, false, 0, 10) == byTime0;
-        assert s.pool.spender(c.txid, 0) == ?(d.txid, 0);
-        assert s.pool.spender(s.coins[3].txid, s.coins[3].vout) == ?(c.txid, 1);
+        assert s.pool.spender(s.w.chain, c.txid, 0) == ?(d.txid, 0);
+        assert s.pool.spender(s.w.chain, s.coins[3].txid, s.coins[3].vout) == ?(c.txid, 1);
         switch (s.pool.family(c.txid)) {
           case (?f) assert f.children == [d.txid] and f.descendants == 1;
           case null assert false;
@@ -1219,7 +1219,7 @@ suite(
         expectOutcomes(uploadAt(s, [a2.full], 70 * SEC), ["admitted"]);
         assert has(s, a.txid) and has(s, a2.txid) and s.pool.status().count == 3;
         // The mempool's spender of the coin: the version ranked first.
-        assert s.pool.spender(s.coins[0].txid, s.coins[0].vout) == ?(a2.txid, 0);
+        assert s.pool.spender(s.w.chain, s.coins[0].txid, s.coins[0].vout) == ?(a2.txid, 0);
         let e2 = entryOf2(s, a2.txid);
         assert e2.replaces == [a.txid] and not e2.coreRefuses;
         let ea = entryOf2(s, a.txid);
@@ -1335,10 +1335,10 @@ suite(
         assert not has(s, vs[0].txid) and not has(s, child.txid) and has(s, vs[1].txid);
         let st = s.pool.status();
         assert st.count == 25 and st.evicted == 2;
-        assert s.pool.spender(s.coins[0].txid, s.coins[0].vout) == ?(high.txid, 0);
+        assert s.pool.spender(s.w.chain, s.coins[0].txid, s.coins[0].vout) == ?(high.txid, 0);
         // Evicted: out of every view, its outpoint released.
         assert conflictsOf(s, vs[0].txid) == null;
-        assert s.pool.spender(vs[0].txid, 0) == null;
+        assert s.pool.spender(s.w.chain, vs[0].txid, 0) == null;
         // The list keeps the 25 latest, newest first.
         let rs = s.pool.replacements();
         assert rs.size() == 25 and rs[0].txid == high.txid and rs[0].replaces == [vs[24].txid];
@@ -1419,9 +1419,9 @@ suite(
       },
     );
     test(
-      "a lost version comes again: admitted, its first-seen time kept",
+      "a lost version comes again: admitted in its first-seen place; its winner's block undone, pending",
       func() {
-        let s = setup(1);
+        let s = setup(2);
         let a = pay([inOf(s.coins[0])], 1_000);
         let a2 = pay([inOf(s.coins[0])], 2_000);
         expectOutcomes(uploadAt(s, [a.full], 5 * SEC), ["admitted"]);
@@ -1438,10 +1438,86 @@ suite(
         ignore s.w.upload(e1, 10, 10_000_000);
         ignore s.w.upload(e2, 10, 10_000_000);
         s.w.notHalted();
-        // Kept: A, lost, and A2, mined.
+        // Kept: A, lost, and A2, mined. A2's block left the chain: it's
+        // pending again, not confirmed, nor mined in A's tree.
         assert not has(s, a.txid) and s.pool.status().gone == 2;
+        assert statusOf(s, a2.txid) == ?#pending;
+        switch (conflictsOf(s, a.txid)) {
+          case (?c) assert c.versions.map<Esplora.Version, Esplora.VersionState>(func v = v.state) == [#pending];
+          case null assert false;
+        };
+        let (_, tree) = route(s, "/api/v1/tx/" # hex(a.txid) # "/rbf");
+        assert not tree.contains(#text "\"mined\":true");
+        // B, admitted meanwhile, then A again: A keeps its first-seen time
+        // and its place before B.
+        let b = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(uploadAt(s, [b.full], 7 * SEC), ["admitted"]);
         expectOutcomes(uploadAt(s, [a.full], 9 * SEC), ["admitted"]);
         assert entryOf2(s, a.txid).time == 5 * SEC and s.pool.status().gone == 1;
+        assert s.pool.summary(10 * SEC).oldest == ?(5 * SEC);
+        assert s.pool.page(s.w.chain, #first_seen, false, 0, 10).rows.map<Mempool.Row, Blob>(func r = r.txid) == [a.txid, b.txid];
+      },
+    );
+    test(
+      "the cap never evicts the version admitted: one whose ancestor it would evict is refused",
+      func() {
+        let s = setup(2);
+        let (x, y) = (inOf(s.coins[0]), inOf(s.coins[1]));
+        // L and 23 more spend X; the bridge B spends X and Y: 25 versions.
+        let l = pay([x], 1_000);
+        expectOutcomes(upload(s, [l.full]), ["admitted"]);
+        for (i in Nat.range(0, 23)) expectOutcomes(upload(s, [pay([x], 2_000 + 1_000 * i).full]), ["admitted"]);
+        let bridge = pay([x, y], 40_000);
+        expectOutcomes(upload(s, [bridge.full]), ["admitted"]);
+        assert s.pool.status().count == 25;
+        // N spends L's output and Y: it conflicts with B only, and its
+        // group reaches L through B. Ranked first, it would evict L, its
+        // parent, ranked 26th.
+        let n = pay([out0(l, AMOUNT - 1_000), y], 90_000);
+        assert not inspect(s, [n.full]);
+        expectOutcomes(upload(s, [n.full]), ["would evict one of its ancestors"]);
+        assert has(s, l.txid) and not has(s, n.txid) and s.pool.status().evicted == 0;
+      },
+    );
+    test(
+      "an evicted version takes its journaled descendants: an undo doesn't put them back",
+      func() {
+        let s = setup(3);
+        // A spends X; its child C spends A's output and Y. 24 more
+        // versions of X outrank A.
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let c = pay([out0(a, AMOUNT - 1_000), inOf(s.coins[1])], 1_000);
+        expectOutcomes(upload(s, [a.full, c.full]), ["admitted", "admitted"]);
+        for (i in Nat.range(0, 24)) expectOutcomes(upload(s, [pay([inOf(s.coins[0])], 2_000 + 1_000 * i).full]), ["admitted"]);
+        // A block in progress spends Y otherwise: C goes into the journal.
+        let parent = (s.w.tip, s.w.height);
+        let c2 = payOther([inOf(s.coins[1])], 5_000);
+        let fan = pay([inOf(s.coins[2])], 1_000);
+        ignore pauseIn(s, [(c2, [(AMOUNT - 5_000 : Nat, OTHER)], 5_000), (fan, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], 5, 2);
+        assert not has(s, c.txid) and has(s, a.txid);
+        // A 26th version evicts A, and C with it.
+        let high = pay([inOf(s.coins[0])], 30_000);
+        expectOutcomes(upload(s, [high.full]), ["admitted"]);
+        assert not has(s, a.txid) and s.pool.status().evicted == 2 and s.pool.status().dropped == 0;
+        // Undone: C stays out, its outpoints free.
+        undoBy(s, parent, 940);
+        assert not has(s, c.txid) and not has(s, a.txid) and s.pool.status().count == 25;
+        assert s.pool.spender(s.w.chain, s.coins[1].txid, s.coins[1].vout) == null;
+        assert s.pool.spender(s.w.chain, a.txid, 0) == null;
+      },
+    );
+    test(
+      "the spender of an outpoint is the version a block holds, before a higher fee rate",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let a2 = pay([inOf(s.coins[0])], 2_000);
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        expectOutcomes(upload(s, [a2.full]), ["admitted"]);
+        assert s.pool.spender(s.w.chain, s.coins[0].txid, s.coins[0].vout) == ?(a2.txid, 0);
+        ignore s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(68), true);
+        assert s.pool.spender(s.w.chain, s.coins[0].txid, s.coins[0].vout) == ?(a.txid, 0);
+        expectRoute(s, "/api/tx/" # hex(s.coins[0].txid) # "/outspend/" # s.coins[0].vout.toText(), 200, "\"txid\":\"" # hex(a.txid) # "\"");
       },
     );
     test(
@@ -1478,7 +1554,7 @@ suite(
           // Z spends coin 1, which C reserves: admitted.
           let z = pay([inOf(s.coins[1])], 9_000);
           expectOutcomes(upload(s, [z.full]), ["admitted"]);
-          assert s.pool.spender(s.coins[1].txid, s.coins[1].vout) == ?(z.txid, 0);
+          assert s.pool.spender(s.w.chain, s.coins[1].txid, s.coins[1].vout) == ?(z.txid, 0);
           if (finish) {
             // Applied whole: C is lost to C2, read from the raw buffer.
             ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
@@ -1491,8 +1567,8 @@ suite(
             undoBy(s, parent, 930);
             assert has(s, c.txid) and has(s, z.txid) and s.pool.status().count == 2;
             assert statusOf(s, c.txid) == ?#replaced { by = z.txid; height = null; via = null };
-            assert s.pool.spender(s.coins[0].txid, s.coins[0].vout) == ?(c.txid, 0);
-            assert s.pool.spender(s.coins[1].txid, s.coins[1].vout) == ?(z.txid, 0);
+            assert s.pool.spender(s.w.chain, s.coins[0].txid, s.coins[0].vout) == ?(c.txid, 0);
+            assert s.pool.spender(s.w.chain, s.coins[1].txid, s.coins[1].vout) == ?(z.txid, 0);
           };
         };
       },
