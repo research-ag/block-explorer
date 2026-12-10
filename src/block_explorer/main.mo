@@ -1132,7 +1132,7 @@ actor BlockExplorer {
         if (arg.size() > MEMPOOL_ARG_LIMIT) return false;
         let txs = fetch();
         switch (Mempool.base(chain, raw, live())) {
-          case (#ok b) mempool.inspect(b, sha, txs, func() = Prim.performanceCounter(0));
+          case (#ok b) mempool.inspect(b, sha, txs);
           case (#err _) false;
         };
       };

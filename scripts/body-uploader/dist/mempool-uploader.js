@@ -112,9 +112,9 @@ function errText(e) {
     const lines = (e instanceof Error ? e.message : String(e)).split("\n").map((l) => l.trim()).filter((l) => l !== "");
     return [lines[0], ...lines.filter((l) => /^(Reject text|Error code):/.test(l))].join(" ");
 }
-// inspect refuses a message by answering false, or by trapping: a large
-// transaction's checks after the filter's last stop can take it past its
-// 200M instructions (spec, "A large single transaction"). Both are free.
+// inspect refuses a message by answering false, or by trapping on its 200M
+// instructions: a batch too large for it, or a transaction too large even
+// alone (spec, "A large single transaction"). Both are free.
 function refusedInInspect(e) {
     const m = e instanceof Error ? e.message : String(e);
     return m.includes("canister_inspect_message explicitly refused") || m.includes(INSPECT_INSTRUCTION_LIMIT);

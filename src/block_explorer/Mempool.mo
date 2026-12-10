@@ -102,9 +102,6 @@ module {
   // counts its keys): 3.9B instructions in the verifier.
   public let MAX_VERIFICATIONS : Nat = 2_500;
 
-  // What `inspect` leaves unspent of its 200M instructions.
-  public let INSPECT_LIMIT : Nat = 190_000_000;
-
   // Where the update stops its filter, and the callback its admission:
   // the rest of the batch is rejected (OVER_UPDATE). The batch's estimate
   // (`sizeError`) counts the filter's instructions too.
@@ -542,8 +539,8 @@ module {
 
   // One transaction's checks against the mempool and the batch so far.
   // Without `full` (inspect), the two that read headers are left to the
-  // update: a coinbase's maturity and BIP68. `stop()` ends the checks
-  // when inspect's instructions run short.
+  // update: a coinbase's maturity and BIP68. `stop()` ends the update's
+  // checks at FILTER_LIMIT.
   func checkOne(self : State, b : Base, batch : Batch, raw : Blob, tx : BitcoinTx.Tx, txid : Blob, full : Bool, stop : () -> Bool) : Outcome {
     if (self.txs.containsKey(Blob.compare, txid)) return #known;
     if (batch.passed.containsKey(Blob.compare, txid)) return #rejected "duplicate in the batch";
@@ -557,7 +554,7 @@ module {
     let parents = List.empty<Blob>();
     var inSum = 0;
     for (input in tx.inputs.values()) {
-      if (stop()) return #rejected(if full OVER_UPDATE else OVER_INSPECT);
+      if (stop()) return #rejected OVER_UPDATE;
       let key = Policy.outpoint(input.prevTxid, input.prevVout);
       if (self.spentBy.containsKey(Blob.compare, key) or batch.spends.containsKey(Blob.compare, key)) return #rejected "txn-mempool-conflict";
       let ?c = coinOf(self, b, batch, input.prevTxid, input.prevVout, full) else return #rejected "bad-txns-inputs-missingorspent";
@@ -658,9 +655,7 @@ module {
     #ok((ancestors.toArray(), below, gains.toArray()));
   };
 
-  // Why inspect stopped its filter, the update its filter, or the callback
-  // its admission.
-  public let OVER_INSPECT = "over the instructions inspect can spend on a batch: send a smaller batch";
+  // Why the update stopped its filter, or the callback its admission.
   public let OVER_UPDATE = "over the instructions the update can spend on a batch: send a smaller batch";
 
   // The batch's transactions, each checked against the mempool and the
@@ -670,7 +665,7 @@ module {
     let batch = emptyBatch();
     raws.map<Blob, Item>(
       func raw {
-        if (stop()) return { raw; txid = ""; outcome = #rejected(if full OVER_UPDATE else OVER_INSPECT) };
+        if (stop()) return { raw; txid = ""; outcome = #rejected OVER_UPDATE };
         let tx = switch (BitcoinTx.parse(raw)) {
           case (#ok t) t;
           case (#err e) return { raw; txid = ""; outcome = #rejected("TX decode failed: " # e) };
@@ -746,10 +741,10 @@ module {
   // `inspect`'s filter: every transaction passes or is in the mempool, at
   // least one is new, the batch fits. No signature is verified: the update
   // verifies them all (spec, "`inspect` (Motoko) is the spam filter"). The
-  // filter stops, and the batch is rejected, where inspect's instructions
-  // (`counter`) pass INSPECT_LIMIT.
-  public func inspect(self : State, b : Base, d : Sha256.Digest, raws : [Blob], counter : () -> Nat64) : Bool {
-    let items = filter(self, b, d, raws, false, func() = counter().toNat() > INSPECT_LIMIT);
+  // filter runs to the IC's 200M instructions for `inspect`: past them the
+  // message traps, a refusal just the same.
+  public func inspect(self : State, b : Base, d : Sha256.Digest, raws : [Blob]) : Bool {
+    let items = filter(self, b, d, raws, false, func() = false);
     for (it in items.values()) switch (it.outcome) {
       case (#rejected _) return false;
       case _ {};
