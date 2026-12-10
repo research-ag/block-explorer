@@ -77,6 +77,7 @@ module {
     // Last: they add blocks to the world.
     rows.add("a block of 1 tx, an empty mempool");
     rows.add("a block mining 1 of 25 versions");
+    rows.add("a block double-spending 1 tx, kept");
     bench.rows(rows.toArray());
     bench.cols(["instructions"]);
 
@@ -89,7 +90,7 @@ module {
     let txs = 300;
     // 4 in 5 transactions spend two coins, 1 in 5 three.
     func inputsOf(i : Nat) : Nat = if (i % 5 == 4) 3 else 2;
-    var coins = 3; // the last three: a block's, the group's, the parent's
+    var coins = 4; // the last four: a double-spend's, a block's, the group's, the parent's
     for (i in Nat.range(0, txs + 1)) coins += inputsOf(i);
     let fan = w.pay([seed], Array.tabulate<B.Out>(coins, func(_) = (1_000_000, script)), null, 0);
     ignore w.upload(w.blockOf([fan], W.p2wpkh(3), false), 10, 10_000_000);
@@ -116,6 +117,11 @@ module {
     let vs = Array.tabulate<B.Tx>(26, func(i) = Sign.spendP2wpkh(d, KEY, [(gc.txid, gc.vout, gc.amount)], [(gc.amount - 1_000 * (i + 1) : Nat, script)]));
     let bc = cs[coins - 3 : Nat];
     let lone = Sign.spendP2wpkh(d, KEY, [(bc.txid, bc.vout, bc.amount)], [(bc.amount - 2_000 : Nat, script)]);
+    // A version in the mempool, and the one a block holds, which pays
+    // another script: a double-spend of it (step 2d.1).
+    let dc = cs[coins - 4 : Nat];
+    let dsLost = Sign.spendP2wpkh(d, KEY, [(dc.txid, dc.vout, dc.amount)], [(dc.amount - 2_000 : Nat, script)]);
+    let dsMined = Sign.spendP2wpkh(d, KEY, [(dc.txid, dc.vout, dc.amount)], [(dc.amount - 3_000 : Nat, W.p2wpkh(8))]);
     // The parent: 2,000 outputs of 450, from the last coin; its children.
     let pc = cs[coins - 1 : Nat];
     let parent = Sign.spendP2wpkh(d, KEY, [(pc.txid, pc.vout, pc.amount)], Array.tabulate<B.Out>(2_000, func(_) = (450, script)));
@@ -223,6 +229,8 @@ module {
       prepared(m, repl);
     };
     let full = prepared(group(), [vs[25].full]);
+    let dsPool = Mempool.new();
+    ignore admitAll(dsPool, [dsLost.full]);
 
     bench.runner(
       func(row, _col) {
@@ -270,6 +278,17 @@ module {
           w.notHalted();
           let st = grp.status();
           if (st.count != 0 or st.dropped != 24 or st.gone != 25) Runtime.trap(debug_show (st.count, st.dropped, st.gone));
+          return;
+        };
+        if (row == "a block double-spending 1 tx, kept") {
+          w.onApply := func(a) = dsPool.applied(w.chain, w.raw, a, 0);
+          let blk = w.blockOf([(dsMined, [(dc.amount - 3_000 : Nat, W.p2wpkh(8))], 3_000)], W.p2wpkh(6), true);
+          let start = Prim.performanceCounter(0);
+          ignore w.upload(blk, 10, 10_000_000);
+          Debug.print("a block double-spending 1: " # (Prim.performanceCounter(0) - start).toText());
+          w.notHalted();
+          let st = dsPool.status();
+          if (st.count != 0 or st.dropped != 1 or st.double_spends != 1) Runtime.trap(debug_show (st.count, st.dropped, st.double_spends));
           return;
         };
         if (row == "inspect, a single tx") return ignore pool.inspect(base, d, single);
