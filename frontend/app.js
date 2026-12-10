@@ -2367,7 +2367,9 @@ async function poll() {
         if (recentSigOf(blocks) !== recentSig) showRecent(blocks, orderOf(r));
         else if (isOlder(recentOrder, orderOf(r))) recentOrder = orderOf(r);
       }
-      if (shownKind === "home") renderMempool(opt(r.mempool), orderOf(r));
+      // Only a reply that asked for it: one sent before home was shown
+      // has no mempool part, which would clear the rows.
+      if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), orderOf(r));
     }
   } catch (e) {
     failed = true;
