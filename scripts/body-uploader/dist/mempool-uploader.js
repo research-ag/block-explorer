@@ -5,11 +5,25 @@
  * (push_mempool; step 2c of docs/utxo-set-spec.md, src/block_explorer/
  * Mempool.mo), and compares the two (--compare).
  *
- * Design: stateless towards the canister. Each pass reads the node's
- * mempool (`getrawmempool true`) and the canister's (`mempool_txids`), and
- * sends what the node has and the canister doesn't, parents first. So the
- * first pass sends the whole mempool, and so does the first pass after an
- * upgrade that dropped the canister's mempool: nothing needs restarting.
+ * Design: a stream for speed, and a pass for completeness.
+ *
+ * - **The stream** (mempool-stream.ts) sends each transaction the node
+ *   accepts as soon as it arrives, with up to MAX_IN_FLIGHT calls out at
+ *   once and no batching window: what arrives while all of them are out
+ *   goes together in the next. Arrivals come from the node's ZMQ `rawtx`
+ *   (zmq-sub.ts, at ZMQ_URL), or, while that's not connected or not set,
+ *   from a poll of `getrawmempool` every FAST_POLL_MS. A child goes in the
+ *   same call as its parent or after the parent's call returned with it
+ *   in; a parent rejected leaves its children to the pass. No precheck:
+ *   it would cost a round trip, and fresh transactions pass it.
+ * - **The pass,** every PASS_INTERVAL seconds, is stateless towards the
+ *   canister. It reads the node's mempool (`getrawmempool true`) and the
+ *   canister's (`mempool_txids`), and sends what the node has and the
+ *   canister doesn't, parents first, leaving what the stream has queued or
+ *   out. So the first pass sends the whole mempool, and so does the first
+ *   pass after an upgrade that dropped the canister's mempool: nothing
+ *   needs restarting. The stream starts after the first pass's reads. With
+ *   MAX_IN_FLIGHT=0 there's no stream, and passes come every 10 s.
  *
  * A pass cuts what it sends into batches of at most BATCH_SIZE
  * transactions (and MAX_BATCH_BYTES bytes), each asked about first with the
@@ -42,20 +56,36 @@
  *   CANISTER_ID=                          # required
  *   IDENTITY_JSON=                        # path; if unset, anonymous identity
  *   BATCH_SIZE=100                        # transactions per update, 1..1000
- *   POLL_INTERVAL=10                      # seconds between passes
+ *   MAX_IN_FLIGHT=2                       # the stream's calls out at once,
+ *                                         # 0..64; 0: no stream
+ *   ZMQ_URL=                              # tcp://host:port of the node's
+ *                                         # zmqpubrawtx; unset: the poll
+ *   ZMQ_URL_CMD=                          # a shell command that prints it,
+ *                                         # run before each connection
+ *   FAST_POLL_MS=1000                     # the poll while ZMQ isn't there
+ *   PASS_INTERVAL=60                      # seconds between passes (10
+ *                                         # without the stream)
  *   RETRY_AFTER=600                       # seconds before a stale rejection
  *                                         # is asked about again
+ *   DELAY_SECONDS=300                     # how long --delay watches
  *
  * Flags:
- *   --once         one pass, then exit
- *   --dry-run      precheck only, send nothing
+ *   --once         one pass, then exit (no stream)
+ *   --dry-run      precheck only, send nothing (no stream)
  *   --compare      the node's txids against the canister's, with the
  *                  precheck's reasons for what only the node has; exit
+ *   --delay        send nothing; for DELAY_SECONDS, take the node's ZMQ
+ *                  arrivals and poll `get`'s newest-10 every 250 ms: how
+ *                  long from the node's arrival to admission in the
+ *                  canister (its first_seen) and to a query's answer
  */
+import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import { HttpAgent, Actor, AnonymousIdentity } from "@icp-sdk/core/agent";
 import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 import { idlFactory } from "../block_explorer.did.js";
+import { Stream, parseTx, passTodo, secondHalf } from "./mempool-stream.js";
+import { ZmqSub } from "./zmq-sub.js";
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -75,11 +105,19 @@ const MAX_BATCH_BYTES = 1_800_000;
 // mempool_txids answers at most this many txids a page.
 const TXIDS_PAGE = 10_000;
 const BATCH_SIZE = Number(process.env.BATCH_SIZE ?? 100);
-const POLL_INTERVAL_S = Number(process.env.POLL_INTERVAL ?? 10);
+const MAX_IN_FLIGHT = Number(process.env.MAX_IN_FLIGHT ?? 2);
+const ZMQ_URL = process.env.ZMQ_URL ?? "";
+const ZMQ_URL_CMD = process.env.ZMQ_URL_CMD ?? "";
+const FAST_POLL_MS = Number(process.env.FAST_POLL_MS ?? 1000);
+const PASS_INTERVAL_S = Number(process.env.PASS_INTERVAL ?? (MAX_IN_FLIGHT > 0 ? 60 : 10));
+// The old name (before the stream), no longer read: said at startup.
+const OLD_POLL_INTERVAL = process.env.POLL_INTERVAL;
 const RETRY_AFTER_S = Number(process.env.RETRY_AFTER ?? 600);
+const DELAY_S = Number(process.env.DELAY_SECONDS ?? 300);
 const DRY_RUN = process.argv.includes("--dry-run");
 const ONCE = process.argv.includes("--once");
 const COMPARE = process.argv.includes("--compare");
+const DELAY = process.argv.includes("--delay");
 const LOOPBACK = /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\])$/;
 if (!LOOPBACK.test(BTC_RPC_HOST) && !BTC_RPC_REMOTE) {
     console.error(`BTC_RPC_HOST=${BTC_RPC_HOST} isn't a loopback address: the RPC password would cross the network in clear text. ` +
@@ -89,6 +127,16 @@ if (!LOOPBACK.test(BTC_RPC_HOST) && !BTC_RPC_REMOTE) {
 if (!Number.isInteger(BATCH_SIZE) || BATCH_SIZE < 1 || BATCH_SIZE > MAX_BATCH) {
     console.error(`BATCH_SIZE must be an integer in 1..${MAX_BATCH}, got ${process.env.BATCH_SIZE}`);
     process.exit(2);
+}
+if (!Number.isInteger(MAX_IN_FLIGHT) || MAX_IN_FLIGHT < 0 || MAX_IN_FLIGHT > 64) {
+    console.error(`MAX_IN_FLIGHT must be an integer in 0..64, got ${process.env.MAX_IN_FLIGHT}`);
+    process.exit(2);
+}
+for (const [name, v] of [["FAST_POLL_MS", FAST_POLL_MS], ["PASS_INTERVAL", PASS_INTERVAL_S], ["DELAY_SECONDS", DELAY_S]]) {
+    if (!(v > 0)) {
+        console.error(`${name} must be a positive number, got ${process.env[name]}`);
+        process.exit(2);
+    }
 }
 function required(name) {
     const v = process.env[name];
@@ -141,13 +189,15 @@ async function btcRpc(method, params = []) {
 }
 // One JSON-RPC batch: a result per call, null where the call failed (a
 // transaction that left the mempool in the meantime).
-async function btcRpcBatch(method, params) {
+// With `timeoutMs`, a node that doesn't answer in time is an error.
+async function btcRpcBatch(method, params, timeoutMs) {
     if (params.length === 0)
         return [];
     const res = await fetch(BTC_RPC_URL, {
         method: "POST",
         headers: { "content-type": "application/json", "authorization": BTC_RPC_AUTH },
         body: JSON.stringify(params.map((p, i) => ({ jsonrpc: "1.0", id: i, method, params: p }))),
+        signal: timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok)
         throw new Error(`bitcoind RPC batch ${method} HTTP ${res.status}: ${await res.text()}`);
@@ -158,6 +208,9 @@ async function btcRpcBatch(method, params) {
             out[r.id] = r.result;
     return out;
 }
+// How long the stream's question to the node may take: then its
+// transactions are the pass's.
+const LOOKUP_TIMEOUT_MS = 10_000;
 // The node's mempool, parents first (Kahn's order over `depends`; among
 // transactions free to go, the earlier seen first).
 async function nodeMempool() {
@@ -193,16 +246,23 @@ async function nodeMempool() {
     }
     return { order, entries };
 }
-// Raw transactions of the node's mempool, kept while it holds them.
-const rawCache = new Map();
-async function rawOf(txids) {
-    const missing = txids.filter((t) => !rawCache.has(t));
-    for (let i = 0; i < missing.length; i += 500) {
-        const part = missing.slice(i, i + 500);
+// Raw transactions from the node (those it still holds).
+async function fetchRaw(txids) {
+    const out = new Map();
+    for (let i = 0; i < txids.length; i += 500) {
+        const part = txids.slice(i, i + 500);
         const hexes = await btcRpcBatch("getrawtransaction", part.map((t) => [t, false]));
         part.forEach((t, k) => { const h = hexes[k]; if (h)
-            rawCache.set(t, Buffer.from(h, "hex")); });
+            out.set(t, Buffer.from(h, "hex")); });
     }
+    return out;
+}
+// The pass's: raw transactions of the node's mempool, kept while it holds
+// them (each pass prunes it to the node's mempool).
+const rawCache = new Map();
+async function rawOf(txids) {
+    for (const [t, r] of await fetchRaw(txids.filter((t) => !rawCache.has(t))))
+        rawCache.set(t, r);
     const out = new Map();
     for (const t of txids) {
         const r = rawCache.get(t);
@@ -290,19 +350,25 @@ function cutByCost(txs) {
         out.push(cur);
     return out;
 }
-function record(v, stats) {
+const newStats = () => ({ sent: 0, calls: 0, admitted: 0, known: 0, rejected: new Tally(), refused: 0 });
+function record(v, stats, outcomes) {
     const txid = displayHex(v.txid);
     const o = v.outcome;
-    if ("admitted" in o)
+    if ("admitted" in o) {
         stats.admitted++;
-    else if ("known" in o)
+        outcomes.set(txid, "admitted");
+    }
+    else if ("known" in o) {
         stats.known++;
+        outcomes.set(txid, "known");
+    }
     else if ("rejected" in o) {
         reject(txid, o.rejected);
         stats.rejected.add(o.rejected);
+        outcomes.set(txid, "rejected");
     }
 }
-async function push(actor, batch, stats) {
+async function push(actor, batch, stats, outcomes) {
     for (let attempt = 0;; attempt++) {
         try {
             stats.calls++;
@@ -314,13 +380,13 @@ async function push(actor, batch, stats) {
                 // admitted: its halves go instead. A single transaction is never
                 // over it.
                 if (batch.length > 1 && r.err.includes(OVER_BATCH_LIMIT)) {
-                    await halves(actor, batch, stats);
+                    await halves(actor, batch, stats, outcomes);
                     return;
                 }
                 throw new Error(`push_mempool: ${r.err}`);
             }
             for (const v of r.ok)
-                record(v, stats);
+                record(v, stats, outcomes);
             stats.sent += batch.length;
             return;
         }
@@ -334,23 +400,30 @@ async function push(actor, batch, stats) {
             if (batch.length === 1) {
                 stats.refused++;
                 reject(batch[0].txid, "refused in inspect");
+                outcomes.set(batch[0].txid, "rejected");
                 return;
             }
-            await halves(actor, batch, stats);
+            await halves(actor, batch, stats, outcomes);
             return;
         }
     }
 }
-// A batch's first half, then its second: parents still go first.
-async function halves(actor, batch, stats) {
+// A batch's first half, then its second: parents still go first. The
+// second half's children of what the first didn't get in aren't sent
+// (left unsent, to the pass).
+async function halves(actor, batch, stats, outcomes) {
     const half = Math.ceil(batch.length / 2);
-    await push(actor, batch.slice(0, half), stats);
-    await push(actor, batch.slice(half), stats);
+    const first = batch.slice(0, half);
+    await push(actor, first, stats, outcomes);
+    const rest = secondHalf(first, batch.slice(half), outcomes);
+    if (rest.length > 0)
+        await push(actor, rest, stats, outcomes);
 }
 // The update's #err for a batch over Mempool.BATCH_LIMIT (Mempool.sizeError).
 const OVER_BATCH_LIMIT = "over the batch limit";
 const RETRY_MS = 1_000;
-async function pass(actor) {
+async function pass(actor, stream) {
+    stream?.beginRead();
     const [{ order, entries }, have] = await Promise.all([nodeMempool(), canisterTxids(actor)]);
     for (const t of rawCache.keys())
         if (!(t in entries))
@@ -362,8 +435,29 @@ async function pass(actor) {
     for (const t of finalRejections.keys())
         if (!(t in entries))
             finalRejections.delete(t);
-    const todo = order.filter((t) => !have.has(t) && !finalRejections.has(t) && !staleAt.has(t));
-    const stats = { sent: 0, calls: 0, admitted: 0, known: 0, rejected: new Tally(), refused: 0 };
+    // What the stream has in the canister since the read began, or queued,
+    // or out, is the stream's. What it has only arrived or is asking about
+    // is the pass's to take (the stream then drops it).
+    let inCanister = have;
+    let busy = new Set();
+    if (stream) {
+        stream.endRead(new Set(order), have);
+        inCanister = stream.inCanister;
+        busy = stream.busy();
+    }
+    const todo = passTodo(order, (t) => entries[t]?.depends ?? [], inCanister, busy, (t) => finalRejections.has(t) || staleAt.has(t));
+    // The stream's children of these wait for them.
+    stream?.track(todo);
+    stream?.go();
+    try {
+        await send(actor, todo, stream, order.length, have.size);
+    }
+    finally {
+        stream?.settle(new Map(), todo);
+    }
+}
+async function send(actor, todo, stream, nodeCount, canisterCount) {
+    const stats = newStats();
     const raws = await rawOf(todo);
     const txs = todo.filter((t) => raws.has(t)).map((t) => ({ txid: t, raw: raws.get(t) }));
     let i = 0;
@@ -379,29 +473,196 @@ async function pass(actor) {
         if ("err" in pre)
             throw new Error(`mempool_precheck: ${pre.err}`);
         const ok = [];
+        const prechecked = new Map();
         pre.ok.forEach((v, k) => {
             const o = v.outcome;
             if ("ok" in o)
                 ok.push({ ...batch[k], cost: o.ok });
-            else if ("known" in o)
+            else if ("known" in o) {
                 stats.known++;
+                prechecked.set(batch[k].txid, "known");
+            }
             else if ("rejected" in o) {
                 reject(batch[k].txid, o.rejected);
                 stats.rejected.add(o.rejected);
+                prechecked.set(batch[k].txid, "rejected");
             }
         });
+        stream?.settle(prechecked);
         if (DRY_RUN) {
             stats.sent += ok.length;
             continue;
         }
-        for (const part of cutByCost(ok))
-            await push(actor, part, stats);
+        for (const part of cutByCost(ok)) {
+            const outcomes = new Map();
+            try {
+                await push(actor, part, stats, outcomes);
+            }
+            finally {
+                stream?.settle(outcomes, part.map((t) => t.txid));
+            }
+        }
     }
-    log(`node ${order.length}, canister ${have.size}, to send ${todo.length}: ` +
+    log(`pass: node ${nodeCount}, canister ${canisterCount}, to send ${todo.length}: ` +
         `${DRY_RUN ? "would send" : "sent"} ${stats.sent} in ${stats.calls} calls, admitted ${stats.admitted}, known ${stats.known}, ` +
         `refused in inspect ${stats.refused}, rejected ${[...stats.rejected.counts.values()].reduce((a, b) => a + b, 0)}` +
         (stats.rejected.counts.size > 0 ? ` (${stats.rejected})` : "") +
         `; waiting: ${staleAt.size} stale, ${finalRejections.size} final`);
+}
+// ---------------------------------------------------------------------------
+// The stream and its sources
+// ---------------------------------------------------------------------------
+function makeStream(actor) {
+    return new Stream({
+        // getmempoolentry's `depends` are its parents in the mempool, and
+        // its wtxid says which bytes the node holds.
+        inMempool: async (txids) => {
+            const es = await btcRpcBatch("getmempoolentry", txids.map((t) => [t]), LOOKUP_TIMEOUT_MS);
+            return es.map((e) => (e ? { depends: e.depends, wtxid: e.wtxid } : null));
+        },
+        // One call (its retries and halves), as the pass makes it. A failure
+        // leaves what it hadn't sent to the pass.
+        send: async (batch) => {
+            const stats = newStats();
+            const outcomes = new Map();
+            try {
+                await push(actor, batch, stats, outcomes);
+            }
+            catch (e) {
+                logErr(`stream: ${errText(e)}`);
+            }
+            return { outcomes, calls: stats.calls };
+        },
+        now: () => Date.now(),
+        log,
+    }, MAX_IN_FLIGHT, BATCH_SIZE, MAX_BATCH_BYTES);
+}
+// ZMQ_URL_CMD's output, the address to connect to.
+function resolver() {
+    if (!ZMQ_URL_CMD)
+        return null;
+    return () => new Promise((resolve, reject) => execFile("sh", ["-c", ZMQ_URL_CMD], { timeout: 10_000 }, (err, out) => (err ? reject(err) : resolve(out.trim()))));
+}
+// The node's `rawtx`: each transaction its mempool accepts, and each of a
+// block it connects. A gap in the topic's sequence is what the publisher
+// dropped (its high-water mark): the pass sends those.
+function startZmq(onRaw) {
+    if (!ZMQ_URL && !ZMQ_URL_CMD)
+        return null;
+    let last = -1;
+    const sub = new ZmqSub(ZMQ_URL, ["rawtx"], {
+        message: (parts) => {
+            if (parts.length < 2 || parts[0].toString("latin1") !== "rawtx")
+                return;
+            if (parts[2]?.length === 4) {
+                const seq = parts[2].readUInt32LE(0);
+                if (last >= 0 && seq !== ((last + 1) >>> 0))
+                    log(`zmq: ${((seq - last - 1) >>> 0)} messages missed`);
+                last = seq;
+            }
+            onRaw(new Uint8Array(parts[1]));
+        },
+        status: (msg) => { last = -1; log(msg); },
+    }, resolver());
+    sub.start();
+    return sub;
+}
+// While ZMQ isn't connected (or isn't set): the node's mempool every
+// FAST_POLL_MS, and what's new in it. Its first read after a gap only
+// marks what's there: the pass has that.
+async function pollWhileNoZmq(stream, zmq) {
+    let last = null;
+    while (!shuttingDown) {
+        if (zmq?.connected) {
+            last = null;
+        }
+        else {
+            try {
+                const r = await btcRpc("getrawmempool", [false, true]);
+                const fresh = last === null ? [] : r.txids.filter((t) => !last.has(t));
+                last = new Set(r.txids);
+                // Fetched in parts no larger than the stream's room, and not kept
+                // here: what doesn't fit is the pass's.
+                for (let i = 0; i < fresh.length;) {
+                    const n = Math.min(500, stream.room());
+                    if (n === 0)
+                        break;
+                    const part = fresh.slice(i, i + n);
+                    i += n;
+                    const raws = await fetchRaw(part);
+                    for (const t of part) {
+                        const raw = raws.get(t);
+                        if (raw)
+                            stream.arrive(raw);
+                    }
+                }
+            }
+            catch (e) {
+                logErr(`poll: ${errText(e)}`);
+                last = null;
+            }
+        }
+        await sleep(FAST_POLL_MS);
+    }
+}
+// ---------------------------------------------------------------------------
+// --delay: from the node's arrival to the canister and to a query.
+// ---------------------------------------------------------------------------
+const ms = (x) => `${(x / 1000).toFixed(2)} s`;
+function spread(xs) {
+    if (xs.length === 0)
+        return "none";
+    const d = [...xs].sort((a, b) => a - b);
+    const at = (q) => d[Math.min(d.length - 1, Math.floor(q * d.length))];
+    return `median ${ms(at(0.5))}, 10% ${ms(at(0.1))}, 90% ${ms(at(0.9))}, 95% ${ms(at(0.95))}, max ${ms(d[d.length - 1])} (${d.length})`;
+}
+async function measureDelay(actor) {
+    const arrived = new Map();
+    const zmq = startZmq((raw) => {
+        try {
+            const p = parseTx(raw);
+            if (!p.coinbase && !arrived.has(p.txid))
+                arrived.set(p.txid, Date.now());
+        }
+        catch { /* not a transaction */ }
+    });
+    if (!zmq)
+        throw new Error("--delay needs ZMQ_URL or ZMQ_URL_CMD");
+    const shown = new Map();
+    const end = Date.now() + DELAY_S * 1000;
+    let queries = 0;
+    while (Date.now() < end && !shuttingDown) {
+        const t0 = Date.now();
+        try {
+            const r = await actor.get({ txs: [], mempool: [null], chain: [], script: [], sync: [], uploaders: [], blocks: [], block: [], mempool_summary: [], mempool_page: [] });
+            queries++;
+            const at = Date.now();
+            for (const m of r.mempool)
+                for (const x of m.recent) {
+                    const t = displayHex(x.txid);
+                    if (!shown.has(t))
+                        shown.set(t, { at, firstSeen: Number(x.first_seen / 1000000n) });
+                }
+        }
+        catch (e) {
+            logErr(errText(e));
+        }
+        await sleep(Math.max(0, 250 - (Date.now() - t0)));
+    }
+    zmq.stop();
+    const toCanister = [];
+    const toQuery = [];
+    for (const [t, s] of shown) {
+        const a = arrived.get(t);
+        // In the canister before it arrived: its arrival was its block's.
+        if (a === undefined || s.at < a || s.firstSeen < a)
+            continue;
+        toCanister.push(s.firstSeen - a);
+        toQuery.push(s.at - a);
+    }
+    log(`delay: ${arrived.size} arrived over ZMQ in ${DELAY_S} s, ${queries} queries, ${toQuery.length} of them seen in the newest 10`);
+    log(`  node to the canister's first_seen: ${spread(toCanister)}`);
+    log(`  node to a query's answer (polled every 250 ms): ${spread(toQuery)}`);
 }
 // ---------------------------------------------------------------------------
 // --compare: the node's mempool against the canister's.
@@ -449,12 +710,18 @@ async function compare(actor) {
 // Main
 // ---------------------------------------------------------------------------
 let shuttingDown = false;
+// Run at the first signal (the stream stops starting calls).
+const onShutdown = [];
+// How long the calls out get at shutdown.
+const DRAIN_MS = 60_000;
 function installSignalHandlers() {
     const handle = (sig) => {
         if (shuttingDown)
             process.exit(1);
-        log(`${sig}: stopping after the current call`);
+        log(`${sig}: stopping after the calls out`);
         shuttingDown = true;
+        for (const f of onShutdown)
+            f();
     };
     process.on("SIGINT", handle);
     process.on("SIGTERM", handle);
@@ -468,28 +735,55 @@ function sleep(ms) {
     });
 }
 async function main() {
-    log(`mempool-uploader starting${DRY_RUN ? " (DRY RUN)" : ""}${COMPARE ? " (compare)" : ""}`);
+    log(`mempool-uploader starting${DRY_RUN ? " (DRY RUN)" : ""}${COMPARE ? " (compare)" : ""}${DELAY ? " (delay)" : ""}`);
     log(`  bitcoind = ${BTC_RPC_HOST}:${BTC_RPC_PORT}`);
     log(`  canister = ${CANISTER_ID} via ${IC_URL}`);
-    log(`  batches of ${BATCH_SIZE}, a pass every ${POLL_INTERVAL_S}s, stale rejections again after ${RETRY_AFTER_S}s`);
+    const streaming = MAX_IN_FLIGHT > 0 && !DRY_RUN && !ONCE;
+    log(`  batches of ${BATCH_SIZE}, a pass every ${PASS_INTERVAL_S}s, stale rejections again after ${RETRY_AFTER_S}s; ` +
+        (streaming
+            ? `the stream: ${MAX_IN_FLIGHT} calls out at most, from ${ZMQ_URL || ZMQ_URL_CMD ? `ZMQ (${ZMQ_URL || ZMQ_URL_CMD}), else ` : ""}a poll every ${FAST_POLL_MS} ms`
+            : "no stream"));
+    if (OLD_POLL_INTERVAL !== undefined && process.env.PASS_INTERVAL === undefined) {
+        log(`  POLL_INTERVAL=${OLD_POLL_INTERVAL} isn't read any more: the pass runs every ${PASS_INTERVAL_S}s; set PASS_INTERVAL to change it`);
+    }
     installSignalHandlers();
     const actor = await makeActor();
     if (COMPARE) {
         await compare(actor);
         return 0;
     }
+    if (DELAY) {
+        await measureDelay(actor);
+        return 0;
+    }
+    const stream = streaming ? makeStream(actor) : null;
+    const zmq = stream ? startZmq((raw) => stream.arrive(raw)) : null;
+    if (stream) {
+        onShutdown.push(() => { stream.stop(); zmq?.stop(); });
+        void pollWhileNoZmq(stream, zmq);
+    }
     while (!shuttingDown) {
         try {
-            await pass(actor);
+            await pass(actor, stream);
         }
         catch (e) {
             logErr(errText(e));
             if (ONCE)
                 return 1;
         }
+        if (stream)
+            log(stream.summary());
         if (ONCE)
             return 0;
-        await sleep(POLL_INTERVAL_S * 1000);
+        await sleep(PASS_INTERVAL_S * 1000);
+    }
+    if (stream) {
+        // The pass is done; the stream's calls out get DRAIN_MS. One still out
+        // after it: the next start's pass sends what it didn't admit.
+        const drained = await stream.drain(DRAIN_MS);
+        log(stream.summary());
+        if (!drained)
+            log(`stream: calls still out after ${DRAIN_MS / 1000} s; leaving them`);
     }
     return 0;
 }
