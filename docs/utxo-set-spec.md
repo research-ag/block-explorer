@@ -1140,8 +1140,14 @@ mempool sync, or a single one through `POST /api/tx`.
     batch of 300 fits (Appendix A, "Calibration, step 2c"). On mainnet
     each input's lookup also reads stable pages. The uploader sends
     batches of 100 (BATCH_SIZE) and halves one that `inspect` refuses,
-    which costs nothing; what fits on mainnet is measured after the
-    upgrade.
+    which costs nothing.
+  - **Measured on mainnet after the upgrade** (2026-12-10, one pushed
+    batch each, transactions without mempool parents): batches of 39 to
+    186 transactions with 72 to 421 inputs passed; 132 with 576 inputs
+    were refused. So about 450 to 550 inputs fit, about 0.4M an input,
+    and 100 transactions of mainnet's usual 2 to 3 inputs pass. A single
+    transaction of 400 inputs passed (its estimate 3.4B, so it went
+    alone); one of 683 didn't.
   - **The per-call fees** (about 16.5M cycles: ingress, the update's
     base fee, the verifier's two message executions, the call fee) are
     shared by the batch: under 0.2M cycles a transaction at 100.
@@ -3265,7 +3271,11 @@ word.
 - **Limits:**
   - **A large single transaction** can't pass `inspect` once its filter
     takes more than 190M: some hundreds of inputs on mainnet.
-    `POST /api/tx` (2g) and the uploader can't send it.
+    `POST /api/tx` (2g) and the uploader can't send it. Its checks after
+    the inputs' loop (`standardInputs`, the sigops, the estimate) go over
+    every input again, past the filter's last stop, so it can take
+    `inspect` past its 200M: a trap instead of a `false`, a refusal just
+    the same (683 inputs on mainnet).
   - **A call from another canister** skips `inspect`.
     The update checks the count and bytes first. After that, its work
     is bounded by the batch's 1.8B and the verifier's 2,500 checks a
