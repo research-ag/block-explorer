@@ -1889,7 +1889,10 @@ suite(
         s.pool.blockVsize := 2 * v;
         func rate(i : Nat) : Nat = kvb(10_000 - 1_000 * i, v);
         let p = poolOf(s);
+        // What the typed query's budget is asked for: nothing once read.
+        assert p.viewCost() > Mempool.COST_HELD;
         let bs = p.blocks();
+        assert p.viewCost() == 0;
         assert bs.size() == 3;
         for (k in Nat.range(0, 3)) {
           assert bs[k].count == 2 and bs[k].vsize == 2 * v and bs[k].full;
@@ -1989,6 +1992,84 @@ suite(
       },
     );
     test(
+      "the global cap keeps a transaction a block holds: its inputs stay taken",
+      func() {
+        let s = setup(3);
+        let a = pay([inOf(s.coins[0])], 200);
+        let b = pay([inOf(s.coins[1])], 300);
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
+        // A block whose txids are complete holds A, the lowest.
+        ignore s.w.blockOf([(a, [(AMOUNT - 200 : Nat, SCRIPT)], 200)], W.p2wpkh(90), true);
+        s.pool.cap := s.pool.status().bytes + 10;
+        let c = pay([inOf(s.coins[2])], 5_000);
+        assert inspect(s, [c.full]);
+        expectOutcomes(upload(s, [c.full]), ["admitted"]);
+        assert has(s, a.txid) and not has(s, b.txid) and has(s, c.txid);
+        expectOutcomes(upload(s, [pay([inOf(s.coins[0])], 9_000).full]), ["a transaction a block holds spends an input"]);
+      },
+    );
+    test(
+      "at the cap, a newcomer counts as its group would: a conflict that loses to another doesn't hold it back",
+      func() {
+        let s = setup(3);
+        // A spends X; B spends X and Y; C, the newcomer, Y. A > B > C by
+        // rate: A counts, B doesn't, so C does.
+        let a = pay([inOf(s.coins[0])], 5_000);
+        let b = pay([inOf(s.coins[0]), inOf(s.coins[1])], 4_000);
+        let l = pay([inOf(s.coins[2])], 200);
+        expectOutcomes(upload(s, [a.full, l.full]), ["admitted", "admitted"]);
+        expectOutcomes(upload(s, [b.full]), ["admitted"]);
+        assert not viewIn(poolOf(s), b.txid).counted;
+        s.pool.cap := s.pool.status().bytes + 10;
+        let c = pay([inOf(s.coins[1])], 1_500);
+        assert inspect(s, [c.full]);
+        expectOutcomes(upload(s, [c.full]), ["admitted"]);
+        // B, not counted, ranks lowest: it goes, not L.
+        assert has(s, a.txid) and not has(s, b.txid) and has(s, l.txid);
+        assert viewIn(poolOf(s), c.txid).counted;
+      },
+    );
+    test(
+      "the global cap in a batch: a parent whose child is in the batch stays, as admission keeps it",
+      func() {
+        let s = setup(3);
+        let pp = pay([inOf(s.coins[0])], 200);
+        let q = pay([inOf(s.coins[1])], 300);
+        expectOutcomes(upload(s, [pp.full, q.full]), ["admitted", "admitted"]);
+        s.pool.cap := s.pool.status().bytes + 10;
+        // C, P's child, pays for it: Q goes for C. H ranks above P alone
+        // and below C's package: C keeps P, in the filter as in admission.
+        let c = pay([out0(pp, AMOUNT - 200)], 20_000);
+        let h = pay([inOf(s.coins[2])], 5_000);
+        assert not inspect(s, [c.full, h.full]);
+        expectOutcomes(upload(s, [c.full, h.full]), ["admitted", "mempool full"]);
+        assert has(s, pp.txid) and has(s, c.txid) and not has(s, q.txid);
+      },
+    );
+    test(
+      "projected blocks: a package that waited goes on at its rate now, once a block took its parent",
+      func() {
+        let s = setup(7);
+        let x1 = pay([inOf(s.coins[0])], 10_000);
+        let x2 = pay([inOf(s.coins[1])], 9_000);
+        let a = pay([inOf(s.coins[2]), inOf(s.coins[3])], 2_700);
+        let d = pay([inOf(s.coins[4]), inOf(s.coins[5])], 2_150);
+        let pp = pay([inOf(s.coins[6])], 100);
+        let c = pay([out0(pp, AMOUNT - 100)], 2_000);
+        expectOutcomes(upload(s, [x1.full, x2.full, a.full, d.full, pp.full, c.full]), Array.tabulate<Text>(6, func _ = "admitted"));
+        let (va, vd, vp, vc) = (entryOf(s, a.txid).vsize, entryOf(s, d.txid).vsize, entryOf(s, pp.txid).vsize, entryOf(s, c.txid).vsize);
+        // C alone ranks above A, A above D, D above C's package (with P).
+        assert kvb(2_000, vc) > kvb(2_700, va) and kvb(2_700, va) > kvb(2_150, vd) and kvb(2_150, vd) > kvb(2_100, vp + vc);
+        // A and D fill a template. The first block takes X1 and X2; A, D
+        // and C's package don't fit, P alone does.
+        s.pool.template := 4 * (va + vd);
+        let p = poolOf(s);
+        assert p.blocks().size() == 3;
+        // The second takes C, alone now, then A; D waits again.
+        for ((t, n) in [(x1, 1), (x2, 1), (pp, 1), (c, 2), (a, 2), (d, 3)].values()) assert viewIn(p, t.txid).projected == ?n;
+      },
+    );
+    test(
       "a conflict group ranks by package rate: a low-fee parent holds its child's version back",
       func() {
         let s = setup(2);
@@ -2062,6 +2143,18 @@ suite(
         expectRoute(s, "/api/mempool", 200, "{\"count\":1,\"vsize\":" # vb.toText() # ",\"total_fee\":1000,");
         let h = scripthashHex(SCRIPT);
         expectRoute(s, "/api/scripthash/" # h, 200, "\"tx_count\":1}");
+      },
+    );
+    test(
+      "more than two blocks to apply: a transaction's place has no vsize ahead",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        assert viewIn(poolOf(s), a.txid).in_front == ?0;
+        for (i in Nat.range(0, 3)) ignore s.w.blockOf([], W.p2wpkh(91 + i), true);
+        let x = viewIn(poolOf(s), a.txid);
+        assert x.counted and x.in_front == null and x.projected == ?1;
       },
     );
     test(

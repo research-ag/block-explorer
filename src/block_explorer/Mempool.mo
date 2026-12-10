@@ -145,6 +145,17 @@ module {
   // by one (`heldOf`).
   public let HELD_BLOCKS : Nat = 2;
 
+  // What the view's reads cost at most, for the typed query's budget
+  // (bench/mempool-view.bench.mo with room; Appendix A, "Calibration, step
+  // 2e"): the projection, each transaction it takes and each it tries
+  // that doesn't fit (MAX_FAILURES a block at most); reading what the
+  // blocks hold (`heldOf`, two blocks' txids); a script's mempool, each of
+  // its entries.
+  public let COST_PROJECT_TX : Nat = 200_000;
+  public let COST_PROJECT_MISS : Nat = 50_000;
+  public let COST_HELD : Nat = 500_000_000;
+  public let COST_SCRIPT_ENTRY : Nat = 50_000;
+
   // The per-group cap (decided 2026-12-10): a conflict group keeps the
   // version with the highest fee rate plus up to CONFLICT_N more, the
   // next-highest. A new version that would rank below all of a full group
@@ -1005,7 +1016,7 @@ module {
     // ancestor (the store's ancestors are closed upward).
     if (evicts.any(func(e : Blob) : Bool = isIn(ancestors, e))) return #rejected EVICTS_ANCESTOR;
     // The global cap, last: it plans what the batch evicts.
-    let room = switch (roomCheck(self, batch, txid, raw.size(), pkgFee, pkgVsize, conflicts.toArray(), ancestors, below)) {
+    let room = switch (roomCheck(self, b.chain, batch, txid, raw.size(), pkgFee, pkgVsize, prevouts, conflicts.toArray(), ancestors, below)) {
       case (#ok r) r;
       case (#err e) return #rejected e;
     };
@@ -1066,18 +1077,19 @@ module {
   };
 
   // Where a transaction that isn't in the store yet would rank: counted
-  // unless an ancestor isn't, or a version it conflicts with outranks it.
-  func newcomerKey(self : State, txid : Blob, fee : Nat, vsize : Nat, conflicts : [Blob], ancestors : [Blob]) : Key {
+  // unless an ancestor isn't, or its conflict group with it doesn't count
+  // it (`counted`, by package, as `settle` ranks the group once it's in).
+  func newcomerKey(self : State, txid : Blob, fee : Nat, vsize : Nat, prevouts : [Blob], conflicts : [Blob], ancestors : [Blob]) : Key {
     let seq = seqFor(self, txid);
     var c = true;
     for (a in ancestors.values()) switch (self.txs.get(Blob.compare, a)) {
       case (?e) if (not e.view.counted) c := false;
       case null {};
     };
-    let me : Member = { txid; fee; vsize; seq; prevouts = []; held = false };
-    for (x in conflicts.values()) switch (self.txs.get(Blob.compare, x)) {
-      case (?e) if (rankOrder(memberNow(e), me) == #less) c := false;
-      case null {};
+    if (c and conflicts.size() > 0) {
+      let me : Member = { txid; fee; vsize; seq; prevouts; held = false };
+      let group = switch (groupOf(self, txid, prevouts, GROUP_WALK)) { case (?g) g; case null [] };
+      c := counted(group.map<Entry, Member>(memberNow).concat([me]).sort(rankOrder)).containsKey(Blob.compare, txid);
     };
     (if c 1 else 0, rateKey(fee, vsize), seq);
   };
@@ -1087,12 +1099,12 @@ module {
   // far; else what `roomFor` evicts, which the batch then counts as
   // freed; else MEMPOOL_FULL. Its ancestors and the descendants it has
   // already (a parent back after an undo) aren't evicted for it.
-  func roomCheck(self : State, batch : Batch, txid : Blob, size : Nat, fee : Nat, vsize : Nat, conflicts : [Blob], ancestors : [Blob], below : [Blob]) : Result.Result<[Blob], Text> {
+  func roomCheck(self : State, chain : Chain.State, batch : Batch, txid : Blob, size : Nat, fee : Nat, vsize : Nat, prevouts : [Blob], conflicts : [Blob], ancestors : [Blob], below : [Blob]) : Result.Result<[Blob], Text> {
     if (ancestors.any(func(a : Blob) : Bool = batch.victims.containsKey(Blob.compare, a))) return #err ROOM_TAKES_ANCESTOR;
     let used = self.bytes + self.journalBytes + batch.bytes + size;
     if (used <= self.cap + batch.freed) return #ok([]);
-    let key = newcomerKey(self, txid, fee, vsize, conflicts, ancestors);
-    switch (roomFor(self, batch.victims, used - self.cap - batch.freed : Nat, key, ancestors.concat(below))) {
+    let key = newcomerKey(self, txid, fee, vsize, prevouts, conflicts, ancestors);
+    switch (roomFor(self, chain, ?batch, batch.victims, used - self.cap - batch.freed : Nat, key, ancestors.concat(below))) {
       case (?(roots, freed, covered)) {
         for (t in covered.values()) batch.victims.add(Blob.compare, t, ());
         batch.freed += freed;
@@ -1109,7 +1121,11 @@ module {
   // Null if those below `key` (of the ROOM_WALK lowest) don't free
   // enough. So a parent with a child that pays for it (CPFP) goes only as
   // low as the child ranks. Uncounted versions rank lowest: they go first.
-  func roomFor(self : State, taken : Map.Map<Blob, ()>, needed : Nat, key : Key, protect : [Blob]) : ?([Blob], Nat, [Blob]) {
+  // Kept: one a block whose txids are complete holds, which keeps its
+  // inputs until the block is applied (CONFLICT_IN_BLOCK); and one with a
+  // descendant in the journal (an undo puts it back) or in the batch (it
+  // isn't ranked yet), so that the filter plans what admission does.
+  func roomFor(self : State, chain : Chain.State, batch : ?Batch, taken : Map.Map<Blob, ()>, needed : Nat, key : Key, protect : [Blob]) : ?([Blob], Nat, [Blob]) {
     let roots = List.empty<Blob>();
     let covered = Map.empty<Blob, ()>();
     var freed = 0;
@@ -1118,18 +1134,18 @@ module {
       if (compareKey(k, key) != #less or looked >= ROOM_WALK) break scan;
       looked += 1;
       if (covered.containsKey(Blob.compare, t) or taken.containsKey(Blob.compare, t) or isIn(protect, t)) continue scan;
-      let sub = [t].concat(descendantsIn(self, t, GROUP_WALK));
+      let sub = [t].concat(linkedDescendants(self, batch, t, GROUP_WALK));
       var bytes = 0;
       for (d in sub.values()) switch (self.txs.get(Blob.compare, d)) {
         case (?de) {
-          if (isIn(protect, d) or taken.containsKey(Blob.compare, d)) continue scan;
+          if (isIn(protect, d) or taken.containsKey(Blob.compare, d) or chain.indexedTxLocation(d) != null) continue scan;
           switch (de.view.key) {
             case (?dk) if (compareKey(dk, key) != #less) continue scan;
             case null {};
           };
           if (not covered.containsKey(Blob.compare, d)) bytes += de.raw.size();
         };
-        case null {};
+        case null continue scan;
       };
       roots.add(t);
       for (d in sub.values()) covered.add(Blob.compare, d, ());
@@ -1141,10 +1157,10 @@ module {
 
   // Over the cap after an undo put back what a block's spends took: the
   // lowest ranked go, each with its descendants.
-  func trimToCap(self : State) {
+  func trimToCap(self : State, chain : Chain.State) {
     let used = self.bytes + self.journalBytes;
     if (used <= self.cap) return;
-    switch (roomFor(self, Map.empty(), used - self.cap : Nat, (2, 0, 0), [])) {
+    switch (roomFor(self, chain, null, Map.empty(), used - self.cap : Nat, (2, 0, 0), [])) {
       case (?(roots, _, _)) for (r in roots.values()) if (self.txs.containsKey(Blob.compare, r)) ignore evict(self, r, null, true);
       case null {};
     };
@@ -1610,7 +1626,7 @@ module {
           case (#err e) return #rejected e;
         };
         if (evicts.any(func(e : Blob) : Bool = isIn(ancestors, e))) return #rejected EVICTS_ANCESTOR;
-        let room = switch (roomCheck(self, batch, txid, raw.size(), pkgFee, pkgVsize, conflicts.toArray(), ancestors, below)) {
+        let room = switch (roomCheck(self, b.chain, batch, txid, raw.size(), pkgFee, pkgVsize, ok.prevouts, conflicts.toArray(), ancestors, below)) {
           case (#ok r) r;
           case (#err e) return #rejected e;
         };
@@ -2115,29 +2131,24 @@ module {
   // index. Not an OP_RETURN output's, nor one over 10,000 bytes, which
   // can never be spent (the set keeps no address record for them).
   func scriptsOf(d : Sha256.Digest, outputs : [BitcoinTx.Output], spent : [BitcoinTx.Output]) : [(Blob, Touch)] {
-    let seen = List.empty<(Blob, Touch)>();
+    let seen = Map.empty<Blob, Touch>();
     func touch(script : Blob, value : Nat, paid : Bool) {
       if (script.size() > 10_000 or (script.size() > 0 and script[0] == 0x6a)) return;
-      var i = 0;
-      while (i < seen.size()) {
-        let (s, t) = seen.at(i);
-        if (s == script) {
-          seen.put(i, (s, bump(t, value, paid)));
-          return;
-        };
-        i += 1;
+      let t = switch (seen.get(Blob.compare, script)) {
+        case (?t) t;
+        case null ({ funded = 0; fundedSum = 0; spent = 0; spentSum = 0 });
       };
-      seen.add((script, bump({ funded = 0; fundedSum = 0; spent = 0; spentSum = 0 }, value, paid)));
+      seen.add(Blob.compare, script, bump(t, value, paid));
     };
     for (o in outputs.values()) touch(o.script, o.value.toNat(), true);
     for (o in spent.values()) touch(o.script, o.value.toNat(), false);
-    seen.toArray().map<(Blob, Touch), (Blob, Touch)>(
-      func((s, t)) {
-        d.reset();
-        d.writeBlob(s);
-        (d.sum(), t);
-      }
-    );
+    let out = List.empty<(Blob, Touch)>();
+    for ((s, t) in seen.entries()) {
+      d.reset();
+      d.writeBlob(s);
+      out.add((d.sum(), t));
+    };
+    out.toArray();
   };
 
   func bump(t : Touch, value : Nat, paid : Bool) : Touch = if (paid) ({
@@ -2217,7 +2228,7 @@ module {
         restore(self, chain);
         self.lastF := null;
         // What came back may be over the cap (step 2e).
-        trimToCap(self);
+        trimToCap(self, chain);
         settle(self);
       };
     };
@@ -2529,9 +2540,17 @@ module {
         dropped = do ? { perKvb(cur.dropped!) };
       });
       cur := opened();
-      for ((k, t) in deferred.values()) {
-        modified.add(compareKey, k, t);
-        modKey.add(Blob.compare, t, k);
+      // What waited goes on, at its package's rate now: the block may
+      // have taken some of its ancestors after it was tried.
+      for ((k, t) in deferred.values()) if (not at.containsKey(Blob.compare, t)) switch (self.txs.get(Blob.compare, t)) {
+        case (?e) {
+          let (_, f, v) = remaining(e);
+          let r = rateKey(f, v);
+          let k2 = if (r == k.1) k else (1, r, e.seq);
+          modified.add(compareKey, k2, t);
+          modKey.add(Blob.compare, t, k2);
+        };
+        case null {};
       };
       deferred.clear();
     };
@@ -2640,10 +2659,13 @@ module {
 
   // The vsize of what's counted ahead of `e` in the ranking (null if it
   // isn't counted): the bands above its rate's, and those of its band
-  // above it; what a block holds left out.
+  // above it; what a block holds left out. Null too while more than
+  // HELD_BLOCKS blocks wait to be applied (`lookup`): the bands' sums
+  // can't leave out what those hold, and looking up each transaction
+  // ahead costs too much.
   func inFront(self : State, chain : Chain.State, h : Held, e : Entry) : ?Nat {
     let ?k = e.view.key else return null;
-    if (k.0 == 0 or isOut(chain, h, e.txid)) return null;
+    if (k.0 == 0 or h.lookup or isOut(chain, h, e.txid)) return null;
     let band = bandOf(perKvb(k.1));
     var sum = 0;
     var b = band + 1;
@@ -2757,11 +2779,10 @@ module {
     { count; vsize; fees; histogram = hist.toArray() };
   };
 
-  // A scripthash's counted transactions (what a block holds left out):
-  // what they pay it and spend of it, how many, and the newest
-  // SCRIPT_TXS, newest first.
   // The view's reads, each computing what it needs once: what a block
-  // holds (`heldOf`) and the projection.
+  // holds (`heldOf`) and the projection. What a transaction's place and a
+  // script's mempool would cost now (`viewCost`, `scriptCost`): nothing
+  // for what's computed already.
   public type Viewer = {
     held : () -> Held;
     projection : () -> Projection;
@@ -2769,6 +2790,30 @@ module {
     estimates : () -> [Esplora.Estimate];
     view : Blob -> ?Esplora.TxView;
     script : Blob -> Esplora.ScriptMempool;
+    viewCost : () -> Nat;
+    scriptCost : Blob -> Nat;
+  };
+
+  // The projection's cost, at most: the counted transactions in the
+  // highest bands that fill PROJECTED templates (the last band's by its
+  // average vsize), and MAX_FAILURES tries a block.
+  func projectionCost(self : State) : Nat {
+    let want = PROJECTED * self.template / 4;
+    var vsize = 0;
+    var n = 0;
+    var b = BANDS.size();
+    while (b > 0 and vsize < want) {
+      b -= 1;
+      let bv = self.rankVsize[b];
+      if (vsize + bv <= want) {
+        vsize += bv;
+        n += self.rankCount[b];
+      } else {
+        n += self.rankCount[b] * (want - vsize : Nat) / bv + 1;
+        vsize := want;
+      };
+    };
+    COST_PROJECT_TX * n + COST_PROJECT_MISS * PROJECTED * MAX_FAILURES;
   };
 
   public func viewer(self : State, chain : Chain.State, raw : RawBlocks.State) : Viewer {
@@ -2790,6 +2835,7 @@ module {
         x;
       };
     };
+    func heldCost() : Nat = switch h { case (?_) 0; case null COST_HELD };
     {
       held;
       projection;
@@ -2797,9 +2843,14 @@ module {
       estimates = func() : [Esplora.Estimate] = estimatesOf(self, chain, held(), projection());
       view = func(txid : Blob) : ?Esplora.TxView = viewOf(self, chain, held(), projection, txid);
       script = func(hash : Blob) : Esplora.ScriptMempool = scriptIn(self, chain, held(), hash);
+      viewCost = func() : Nat = heldCost() + (switch p { case (?_) 0; case null projectionCost(self) });
+      scriptCost = func(hash : Blob) : Nat = heldCost() + COST_SCRIPT_ENTRY * (switch (self.byScript.get(Blob.compare, hash)) { case (?m) m.size(); case null 0 });
     };
   };
 
+  // A scripthash's counted transactions (what a block holds left out):
+  // what they pay it and spend of it, how many, and the newest
+  // SCRIPT_TXS, newest first.
   func scriptIn(self : State, chain : Chain.State, h : Held, hash : Blob) : Esplora.ScriptMempool {
     var funded_count = 0;
     var funded_sum = 0;
@@ -3141,6 +3192,8 @@ module {
       estimates = v.estimates;
       view = v.view;
       script = v.script;
+      viewCost = v.viewCost;
+      scriptCost = v.scriptCost;
       raw = func(txid : Blob) : ?Blob = switch (pending(txid)) {
         case (?e) ?e.raw;
         case null null;

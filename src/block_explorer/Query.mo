@@ -190,6 +190,7 @@ module {
 
   public func mempoolBlocks(r : Reads) : ?MempoolBlocks = do ? {
     let pool = r.pool!;
+    if (not r.budget.fits(0, pool.viewCost())) null!;
     { blocks = pool.blocks(); estimates = pool.estimates() };
   };
 
@@ -608,7 +609,13 @@ module {
       case (null, null) return null;
     };
     let budget = r.budget;
-    let mempool = ?{ first_seen = e.first_seen; vsize = e.vsize; view = if (lost) null else pool.view(txid) };
+    // Its place, last, where the budget left fits it: the projection it
+    // may compute is optional, the body and prevouts aren't.
+    func mempool() : ?Unconfirmed = ?{
+      first_seen = e.first_seen;
+      vsize = e.vsize;
+      view = if (lost or not budget.fits(0, pool.viewCost())) null else pool.view(txid);
+    };
     func fail(err : Error) : ?Tx = ?{
       txid;
       block = null;
@@ -618,7 +625,7 @@ module {
       fee = ?e.fee;
       prevouts_missing = null;
       spent_missing = null;
-      mempool;
+      mempool = mempool();
       conflicts = null;
     };
     let size = e.raw.size();
@@ -681,7 +688,7 @@ module {
       fee = ?e.fee;
       prevouts_missing = prevoutsMissing;
       spent_missing = spentMissing;
-      mempool;
+      mempool = mempool();
       conflicts = null;
     };
   };
@@ -830,11 +837,15 @@ module {
       next = if (listed.size() > limit and shown > 0) ?{ txid = page[shown - 1].txid; vout = page[shown - 1].vout } else null;
       height = switch (r.raw.newest) { case (?(_, h)) h; case null 0 };
       in_progress = do ? { en.state.block!.height };
+      // Where the budget left fits it: a script's mempool reads each of
+      // its entries.
       mempool = do ? {
         let pool = r.pool!;
         sha.reset();
         sha.writeBlob(script);
-        pool.script(sha.sum());
+        let hash = sha.sum();
+        if (not r.budget.fits(0, pool.scriptCost(hash))) null!;
+        pool.script(hash);
       };
     };
   };

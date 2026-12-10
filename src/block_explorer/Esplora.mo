@@ -622,6 +622,10 @@ module {
     estimates : () -> [Estimate];
     view : (txid : Blob) -> ?TxView;
     script : (scripthash : Blob) -> ScriptMempool;
+    // What `view` and `script` would cost now, at most (instructions;
+    // nothing for what's computed already): for the typed query's budget.
+    viewCost : () -> Nat;
+    scriptCost : (scripthash : Blob) -> Nat;
   };
 
   public type PoolTx = { tx : BitcoinTx.Tx; prevouts : [?Types.TxOut]; fee : Nat };
@@ -646,8 +650,9 @@ module {
 
   // A mempool transaction's place: its package (itself with its ancestors
   // in the mempool), whether the ranking counts it, the vsize counted
-  // ahead of it, and its projected block (1 for the next; null past the
-  // projected ones, or not counted).
+  // ahead of it (null while more than two blocks wait to be applied), and
+  // its projected block (1 for the next; null past the projected ones, or
+  // not counted).
   public type TxView = { package_fee : Nat; package_vsize : Nat; counted : Bool; in_front : ?Nat; projected : ?Nat };
 
   // `/fee-estimates`: the rate that gets into `target` blocks.

@@ -3973,32 +3973,43 @@ mempool.space's first projected block) wait for the user's word.
   upload's tip, read from their txids while there are at most two, and
   the versions that conflict with them, with their descendants. Further
   behind (the catch-up, a reorg), each transaction is looked up in the
-  txid index, and its conflicts stay.
+  txid index, and its conflicts stay. A child of a held transaction that
+  its conflict group didn't count stays out until the block is applied
+  (the stored ranking doesn't know what a block holds).
 - **Projected blocks** (`project`), three, computed when read, as Core's
   BlockAssembler fills one: packages in ranking order, a package being a
   transaction with its ancestors that no block took yet, by weight (4
   times the vsize) up to 3,996,000 WU. A package that doesn't fit waits
   for the next block, and smaller ones after it fill the gap. Once a
   block takes part of a transaction's ancestors, the transaction moves
-  to the rate of what's left (Core's `mapModifiedTx`). A block closes
+  to the rate of what's left (Core's `mapModifiedTx`), one that waits
+  for the next block too. A block closes
   after 1,000 misses in a row within 4,000 WU of full (Core's rule), or
   once nothing is left to try. The sigop limit isn't applied. Each block
   has its vsize, count, fees, lowest and highest package rate, and the
   highest rate it left out.
 - **"How many are in front":** the vsize counted at a higher package rate
   (the bands above its own, and a walk within it), less what a block
-  holds.
+  holds; not answered while more than two blocks wait to be applied.
 - **The global cap evicts** (`roomFor`): for a newcomer that doesn't fit,
   the lowest ranked go, uncounted versions first, each with its
   descendants, if all of them rank below the newcomer and none is its
   ancestor. A parent whose child pays for it (CPFP) so goes only as low
-  as the child ranks. Not enough among the 200 lowest (`ROOM_WALK`):
-  "mempool full". The filter plans the room, so `inspect` answers as
-  admission will, and refuses a later transaction of the batch whose
-  ancestor the plan evicts; admission evicts. `trimmed` counts them
-  (metric `mempool_trimmed`); a transaction of the batch evicted for a
-  later one says so. An undo's return over the cap is trimmed the same
-  way.
+  as the child ranks. The newcomer counts as its conflict group, with
+  it, would count it.
+  - **Kept:** what a block holds (its inputs stay taken until the block
+    is applied), and one with a descendant in the journal (an undo puts
+    it back) or in the batch (not ranked yet).
+  - **Not enough** among the 200 lowest (`ROOM_WALK`): "mempool full".
+  - **The filter plans the room,** so `inspect` answers as admission
+    will, and refuses a later transaction of the batch whose ancestor
+    the plan evicts; admission evicts. The plan evicts only the
+    store's: a transaction of the batch that a later one outranks
+    stays, and the later one may be refused where, sent apart, it would
+    evict it.
+  - `trimmed` counts them (metric `mempool_trimmed`); a transaction of
+    the batch evicted for a later one says so. An undo's return over
+    the cap is trimmed the same way.
 - **The address index** (`byScript`): each scripthash's transactions, by
   admission; an entry keeps what it does to each script it pays or
   spends from (no OP_RETURN, nor a script over 10,000 bytes, as the
@@ -4016,7 +4027,9 @@ mempool.space's first projected block) wait for the user's word.
 - **The typed query:** `mempool_blocks` (the projected blocks and the
   estimates); a mempool transaction's `view` (its package, counted, the
   vsize in front, its projected block), also in `mempool_entry`; a
-  script's `mempool` beside its UTXOs. Metrics `mempool_trimmed`,
+  script's `mempool` beside its UTXOs. The view and a script's mempool
+  are answered where the query's budget fits their estimate
+  (`viewCost`, `scriptCost`), after what it was asked for; else null. Metrics `mempool_trimmed`,
   `mempool_counted`, `mempool_counted_vsize`.
 - **The frontend:** the Mempool page's "Next block" card (the rate to get
   in, from the lowest taken to the highest left out; the block's vsize,
@@ -4845,27 +4858,27 @@ signing):
 | Row | main | 2e |
 |---|---|---|
 | filter, 300 | 148.6M | 142.5M |
-| admit, 300 (with filter and collect) | 565.4M | 646.6M |
+| admit, 300 (with filter and collect) | 565.4M | 649.8M |
 | filter, 100 | 47.7M | 45.6M |
-| admit, 100 (with filter and collect) | 184.0M | 208.4M |
+| admit, 100 (with filter and collect) | 184.0M | 209.5M |
 | `inspect`, a single transaction | 0.40M | 0.38M |
-| admission only, 100 | 22.3M | 48.8M |
-| admission only, 100 replacements | 47.9M | 87.4M |
-| admission only, the 26th of 25, evicting the last | 1.73M | 2.89M |
+| admission only, 100 | 22.3M | 49.8M |
+| admission only, 100 replacements | 47.9M | 88.5M |
+| admission only, the 26th of 25, evicting the last | 1.73M | 2.90M |
 | a block of 1 transaction, an empty mempool | 4.11M | 4.14M |
 | a block mining 1 of 25 versions (24 lost) | 6.77M | 6.74M |
-| admission only, 100, the cap full (each evicting one) | | 83.3M |
-| the projected blocks, 300 | | 32.4M |
-| the fee estimates, 300 | | 32.4M |
+| admission only, 100, the cap full (each evicting one) | | 84.5M |
+| the projected blocks, 300 | | 38.2M |
+| the fee estimates, 300 | | 38.3M |
 | `/mempool`, 300 | | 4.8M |
-| a transaction's place, 300 | | 33.3M |
+| a transaction's place, 300 | | 39.2M |
 | a script's mempool, 300 | | 2.6M |
 | a block mining 100 of 300 | | 116.5M |
 
-- **Admission** costs 0.26M more a transaction: its package (the
+- **Admission** costs 0.27M more a transaction: its package (the
   ancestors' lookups), its scripthashes (two SHA-256 here) and their
   index, its conflict groups checked, its key in the ranking and its
-  band. Filter, collect and admission together, 14% more. The filter
+  band. Filter, collect and admission together, 15% more. The filter
   costs 4% less: the walks of a transaction's spenders seek the
   spent-by map by its txid, which sorts before its outpoints, where 2d
   built the 36-byte key of output 0 (`Policy.outpoint`) for each.
@@ -4874,12 +4887,16 @@ signing):
 - **The cap:** a newcomer that evicts one costs 0.35M more than one
   admitted under the cap: the walk up the ranking, the victim and its
   descendants out, the room planned again by admission.
-- **The projected blocks are computed when read:** 0.11M a
+- **The projected blocks are computed when read:** 0.14M a
   transaction they take (a package's ancestors, the descendants
-  re-keyed once their ancestors are taken), computed once per read and
-  shared by the estimates and a transaction's place. A mainnet mempool
-  of 10,000 transactions within three blocks: about 1.1B, in a query's
-  5B. `/mempool` costs 16K a transaction (its histogram), a script's
+  re-keyed once their ancestors are taken, what waits re-keyed as each
+  block closes; with this bench's small template, most of the 300 wait
+  at each close), computed once per read and shared by the estimates
+  and a transaction's place. A mainnet mempool of 10,000 transactions
+  within three blocks: about 1.4B, in a query's 5B. The typed query
+  answers the view only where its budget fits an estimate
+  (`Mempool.COST_PROJECT_TX`, 0.2M a transaction within three
+  templates by the bands, and 50K for each of 1,000 misses a block). `/mempool` costs 16K a transaction (its histogram), a script's
   mempool its transactions' lookups.
 - **The sync:** a block mining 100 of the 300, 1.2M a transaction in
   the synthetic world, the block's apply included: each mined

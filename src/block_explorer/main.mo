@@ -1483,7 +1483,8 @@ actor BlockExplorer {
   //             `limit` of them (at most 100);
   //   mempool_blocks  the projected blocks and the fee estimates (step
   //             2e, Query.mempoolBlocks: the next 3 blocks a miner's template
-  //             would take, by package fee rate, and `/fee-estimates`).
+  //             would take, by package fee rate, and `/fee-estimates`);
+  //             null where the budget doesn't fit their estimate.
   //
   // The reply always holds the tip's height, hash and time, and the time
   // of the state it was read from (`state_time`: the replica's block time,
