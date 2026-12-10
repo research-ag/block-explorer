@@ -1118,7 +1118,9 @@ on PocketIC on 2026-12-09 (see "Measured" below, and Appendix A,
   2. **The heap-delta rate limit,** 75 MiB a canister and round: a
      written page counts 4 KiB toward it, though its instructions are
      charged by the 64 KiB Wasm page, and a canister runs messages in a
-     round while its debit is under the limit. Applying dirtied about
+     round while its debit is under the limit. Each message counts the
+     pages it wrote, even if an earlier message of the round wrote them,
+     so a larger step writes less in all. Applying dirtied about
      40 MiB per 1B on the harness, about 230 MiB a block. On mainnet the
      same pages are written over about 1.7 times the instructions, about
      25 MiB per 1B. So a round of one 1.8B step stays under the limit,
@@ -4319,6 +4321,12 @@ A canister's round ends once it has used about 2B, not at the 2.5B to
   skipped; 10,000 (39 MiB) ran two steps a round, and none was skipped.
   A canister runs messages in a round while its debit is under 75 MiB,
   and the debit drops by 75 MiB a round.
+- **Each message counts its own pages,** even those an earlier message
+  of the same round wrote. Steps that wrote the same 10,000 pages each
+  ran two a round, as steps of 10,000 new pages did; 5,000, four a
+  round either way. So what every step writes (the log's and the
+  leaves' last pages, the maps' busy pages) counts once a step, like
+  its instructions.
 - **Random writes alone can't reach it:** a page written at random
   costs at least 160K instructions, so a round's 2B writes at most
   12,500 of them, 49 MiB. Writes in sequence can: the heap's
