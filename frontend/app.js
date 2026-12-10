@@ -1968,20 +1968,27 @@ function renderForks(forks) {
   const filter = $("forks-filter").value.trim().toLowerCase();
   const rows = filter ? allForks.filter((f) => f.tip_hash_be_hex.includes(filter)) : allForks.slice();
 
+  // The canister lists the tips in hash order, so every sort breaks its
+  // ties by tip height, newest first, then by hash: most forks are one
+  // block long and would otherwise tie in hash order.
   const sort = $("forks-sort").value;
-  rows.sort((a, b) => {
+  const byKey = (a, b) => {
     switch (sort) {
       case "length-desc":
         return cmpBig(b.length, a.length);
-      case "tipheight-desc":
-        return cmpBig(b.tip_height, a.tip_height);
       case "branchheight-desc":
         return cmpBig(b.branch_height, a.branch_height);
       case "branchheight-asc":
         return cmpBig(a.branch_height, b.branch_height);
     }
     return 0;
-  });
+  };
+  rows.sort(
+    (a, b) =>
+      byKey(a, b) ||
+      cmpBig(b.tip_height, a.tip_height) ||
+      (a.tip_hash_be_hex < b.tip_hash_be_hex ? -1 : a.tip_hash_be_hex > b.tip_hash_be_hex ? 1 : 0),
+  );
 
   const pageSize = parseInt($("forks-page-size").value, 10) || 25;
   const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
