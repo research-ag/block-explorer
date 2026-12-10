@@ -401,8 +401,8 @@ suite(
         B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), blk);
         // Stored; then the coinbase (2 outputs), A and C2 applied, and the
         // last transaction's input: paused before its output.
-        ignore B.get(B.pushBoth(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
-        ignore B.get(s.w.raw.continueRaw(s.w.chain, SHA, s.w.eng(), B.steps(7)));
+        ignore B.get(B.pushStep(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
+        assert s.w.raw.step(s.w.chain, SHA, s.w.eng(), B.steps(7)) == null;
         switch (BlockEngine.status(s.w.eng()).in_progress) {
           case (?p) assert p.applied == 3;
           case null Runtime.trap("nothing in progress");
@@ -460,8 +460,8 @@ suite(
           let fan = pay([inOf(s.coins[1])], 1_000);
           let blk = s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000), (fan, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(if finish 71 else 70), true);
           B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), blk);
-          ignore B.get(B.pushBoth(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
-          ignore B.get(s.w.raw.continueRaw(s.w.chain, SHA, s.w.eng(), B.steps(5)));
+          ignore B.get(B.pushStep(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
+          assert s.w.raw.step(s.w.chain, SHA, s.w.eng(), B.steps(5)) == null;
           switch (BlockEngine.status(s.w.eng()).in_progress) {
             case (?p) assert p.applied == 2;
             case null Runtime.trap("nothing in progress");

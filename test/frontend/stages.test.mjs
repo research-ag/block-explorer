@@ -1,6 +1,6 @@
 // The "Near the tip" bars' stages (frontend/stages.js): what share of a
-// block's txids, wtxids and raw transactions the canister has, from what
-// the uploads report; the poll's pace; the order of the typed query's
+// block's txids, wtxids and raw transactions the canister has, and of the
+// block the set has applied, from what the uploads report; the poll's pace; the order of the typed query's
 // replies.
 //
 //   node test/frontend/stages.test.mjs
@@ -110,6 +110,33 @@ await test("the raw upload under way: exact", () => {
   assert.deepEqual(fs(st), [1, 1, 0.25]);
   assert.equal(st.raw.pos, 1000n);
   assert.equal(blockStages(block(102n), c).raw.f, 0);
+});
+
+await test("with the set: stored ahead of applying, the block being applied", () => {
+  // Applied up to 100; 101 and 102 stored whole, 101 being applied; 103
+  // being stored.
+  const c = ctx({
+    hasSet: true,
+    stored: 102n,
+    applying: { height: 101n, applied: 1000n, txCount: 4000n },
+    raw: { height: 103n, pos: 10n, txCount: 4000n },
+    txidHeight: 104n,
+  });
+  const fs4 = (st) => [...fs(st), st.applied.f];
+  assert.deepEqual(fs4(blockStages(block(100n), c)), [1, 1, 1, 1]);
+  const s101 = blockStages(block(101n), c);
+  assert.deepEqual(fs4(s101), [1, 1, 1, 0.25]);
+  assert.equal(s101.applied.applied, 1000n);
+  assert.deepEqual(fs4(blockStages(block(102n), c)), [1, 1, 1, 0]);
+  assert.deepEqual(fs4(blockStages(block(103n), c)), [1, 1, 10 / 4000, 0]);
+  // While a block is undone, the engine's counter may be the displaced
+  // block's: no progress shown at its height.
+  assert.equal(blockStages(block(101n), { ...c, undoing: true }).applied.f, 0);
+  // Without the set: no applied stage.
+  assert.equal(blockStages(block(100n), ctx()).applied, null);
+  // `stored` left out: the newest applied block is the newest stored.
+  assert.deepEqual(fs4(blockStages(block(100n), ctx({ hasSet: true }))), [1, 1, 1, 1]);
+  assert.deepEqual(fs4(blockStages(block(101n), ctx({ hasSet: true }))), [1, 1, 0, 0]);
 });
 
 await test("the wtxid upload loading or halted: nothing past the stored blocks", () => {

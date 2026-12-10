@@ -14,10 +14,11 @@
 //     unspendable one is counted but not stored);
 //   - per block: the fees and each transaction's fee rate, the coinbase's
 //     outputs, and at the end the coinbase check.
-// A call applies what fits its instruction budget (`budget`, the
+// A step applies what fits its instruction budget (`budget`, the
 // instruction counter in a canister) and stops between two inputs or
-// outputs; `continue_raw()` calls do the rest, reading the bytes back from
-// the raw buffer.
+// outputs; the next step goes on from there, reading the bytes back from
+// the raw buffer (spec "Storing apart from applying": the steps are the
+// canister's chain of self-calls, main.mo).
 //
 // The three checks ("Checks that come free" under Stage 1):
 //   1. every spent outpoint is in the set;
@@ -46,9 +47,6 @@
 // log, paired in `Engine` too; a block's entries open with its log, are
 // sorted when it completes, and go when it is undone.
 //
-// One cost estimator, `cost`, serves `inspect` and the update alike: a raw
-// chunk over APPLY_LIMIT is rejected by both (RawBlocks).
-//
 // The loader: the snapshot's chunks, in index order, each with its merkle
 // proof against the pinned root (Snapshot), checked in the update as in
 // `inspect`. Each transaction's txid must be the txid trie's at its F, at
@@ -74,6 +72,7 @@ import Tx "mo:bitcoin-primitives/Tx";
 
 import Chain "Chain";
 import DeletionIndex "DeletionIndex";
+import RawProgress "RawProgress";
 import Snapshot "Snapshot";
 import UndoLog "UndoLog";
 import UtxoSet "UtxoSet";
@@ -81,27 +80,13 @@ import UtxoSet "UtxoSet";
 module {
 
   // ---------------------------------------------------------------------
-  // The cost estimator.
+  // The step's budget.
   // ---------------------------------------------------------------------
 
-  // A call's budget for applying, by the instruction counter, and the
-  // estimate a raw chunk must fit (spec "One round per call"). The terms:
-  // the page touches of an input and an output (UTXO map, address maps,
-  // links, allocator), each byte's hashing, decoding and buffering, and
-  // each transaction's two digests and parse.
+  // A step's budget for applying, by the instruction counter (spec
+  // "Storing apart from applying"): 1.8B, so a step ends within one DTS
+  // slice and a round runs one step, two at most.
   public let APPLY_LIMIT : Nat = 1_800_000_000;
-  public let COST_PER_INPUT : Nat = 1_420_000;
-  public let COST_PER_OUTPUT : Nat = 800_000;
-  public let COST_PER_BYTE : Nat = 220;
-  public let COST_PER_TX : Nat = 35_000;
-
-  // The estimated cost of applying a transaction, or a head, with its
-  // inputs, outputs and bytes.
-  public func cost(inputs : Nat, outputs : Nat, bytes : Nat) : Nat = inputs * COST_PER_INPUT + outputs * COST_PER_OUTPUT + bytes * COST_PER_BYTE + COST_PER_TX;
-
-  // The cost of bytes alone: a tail or a middle piece, or a transaction
-  // over the limit at the end of its chunk.
-  public func bytesCost(bytes : Nat) : Nat = bytes * COST_PER_BYTE;
 
   // ---------------------------------------------------------------------
   // Types.
@@ -141,8 +126,10 @@ module {
     var lag : Nat;
   };
 
-  // The engine with its undo log (step 1e) and the log's deletion index
-  // (step 1g): three stable values, paired for each call. `ratesFrom`:
+  // The engine with its undo log (step 1e), the log's deletion index
+  // (step 1g) and the raw upload's blocks stored ahead of the block being
+  // applied (`ahead`, RawBlocks, in height order; "Storing apart from
+  // applying"): four stable values, paired for each call. `ratesFrom`:
   // the lowest height whose record's fee rates follow Core's rule (see
   // `feeRate`), so are served; the blocks begun before the rule have
   // others (main.mo). `onApply`: what the engine does, for the mempool's
@@ -153,6 +140,7 @@ module {
     index : DeletionIndex.State;
     ratesFrom : Nat;
     onApply : Apply -> ();
+    ahead : List.List<RawProgress.Progress>;
   };
 
   // `#spend(f, txid, vout)`: the transaction at F `f` spends output `vout`

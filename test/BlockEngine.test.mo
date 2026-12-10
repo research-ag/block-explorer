@@ -1,8 +1,8 @@
 // @testmode wasi
 // Tests for the block engine (step 1c.3 of docs/utxo-set-spec.md): blocks
-// applied to the UTXO set through the raw upload, from a cursor across
-// continue_raw() calls, with the record's fee fields, the three checks, and
-// inspect/update parity for the new rejections. Since step 1e a failed
+// stored by the raw upload and applied to the UTXO set by the chain's
+// steps, from a cursor across them, with the record's fee fields, the
+// three checks, and inspect/update parity for the rejections. Since step 1e a failed
 // check undoes what its block applied and flags it; the undo log's own
 // tests and the reorgs are in UndoLog.test.mo and Reorg.test.mo.
 //
@@ -119,14 +119,14 @@ func expectInvalid(w : W.World, hash : Blob, before : [Text]) {
   assert BlockEngine.status(w.eng()).in_progress == null;
   M.expectSameDump(w.dump(), before);
   w.checkInvariants();
-  assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), hash, 0, [#whole("\00\00\00\00\00\00")], B.steps(100))) == "the raw upload stands before a block that failed a check";
-  assert B.errText(w.raw.continueRaw(w.chain, D, w.eng(), B.steps(100))) == "no continue_raw() work is pending";
+  assert B.errText(B.pushStep(D, w.raw, w.chain, w.eng(), hash, 0, [#whole("\00\00\00\00\00\00")], B.steps(100))) == "the raw upload stands before a block that failed a check";
+  assert not w.raw.workPending(w.chain, w.eng());
 };
 
 // A world with one coin of 50 BTC at block 1, and block 2 holding the
 // transactions `build` makes of it, the coinbase taking `pay` (given the
-// fees). Block 2 is uploaded, and what continue_raw() then has to do is
-// done. With the dump of the set before block 2.
+// fees). Block 2 is uploaded, and what the chain's steps then have to do
+// is done. With the dump of the set before block 2.
 func spendBlock(build : W.Coin -> [B.Tx], pay : Nat -> Nat, committed : Bool, badTxid : ?Nat) : (W.World, B.Blk, [Text]) {
   let w = W.World(12, 0);
   ignore w.fund(p2wpkh(1));
@@ -137,7 +137,7 @@ func spendBlock(build : W.Coin -> [B.Tx], pay : Nat -> Nat, committed : Bool, ba
   let b = B.mkBlockWith(D, w.tip, w.height, [(pay(BlockEngine.subsidy(w.height)), p2wpkh(2))], txs, committed, badTxid);
   B.add(D, w.chain, b);
   w.tip := b.hash;
-  ignore B.pushBoth(D, w.raw, w.chain, w.eng(), b.hash, 0, b.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000));
+  ignore B.pushStep(D, w.raw, w.chain, w.eng(), b.hash, 0, b.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000));
   ignore B.drain(D, w.raw, w.chain, w.eng(), 1_000);
   (w, b, before);
 };
@@ -201,7 +201,7 @@ suite(
         uploadBlockWtxids(w, b3);
         let entries = b3.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
         // The coinbase and t1 applied by the code before, one entry each.
-        let ok = B.get(B.pushBoth(D, w.raw, w.chain, w.eng(), b3.hash, 0, [entries[0], entries[1]], func() = true));
+        let ok = B.get(B.pushStep(D, w.raw, w.chain, w.eng(), b3.hash, 0, [entries[0], entries[1]], func() = true));
         assert ok.pos == 2 and not ok.complete;
         switch (w.engine.block) {
           case (?b) {
@@ -211,7 +211,7 @@ suite(
           };
           case null Runtime.trap("nothing in progress");
         };
-        ignore B.get(B.pushBoth(D, w.raw, w.chain, w.eng(), b3.hash, 2, [entries[2]], func() = true));
+        ignore B.get(B.pushStep(D, w.raw, w.chain, w.eng(), b3.hash, 2, [entries[2]], func() = true));
         w.notHalted();
         let r = w.record(3);
         assert r.fees == 6_000;
@@ -228,7 +228,7 @@ suite(
     );
 
     test(
-      "a transaction across continue_raw() calls",
+      "a transaction across steps; storing doesn't wait for applying",
       func() {
         let w = W.World(12, 0);
         // Block 2: 300 outputs of 0.01 BTC to one address, and change.
@@ -242,7 +242,7 @@ suite(
         w.checkSet();
 
         // Block 3: one transaction spends the 300 to 200 outputs, applied 7
-        // inputs or outputs per call.
+        // inputs or outputs per step.
         let coins = w.takeWhere(func(x) = x.script == p2wpkh(5), 300);
         assert coins.size() == 300;
         let outs2 = Array.tabulate<B.Out>(200, func(i) = (1_400_000, p2wpkh(7 + i % 3)));
@@ -251,16 +251,23 @@ suite(
         let b3 = w.blockOf([t2], p2wpkh(2), true);
         uploadBlockWtxids(w, b3);
         let entries = b3.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
-        let ok = B.get(B.pushBoth(D, w.raw, w.chain, w.eng(), b3.hash, 0, entries, B.steps(7)));
+        let ok = B.get(B.pushStep(D, w.raw, w.chain, w.eng(), b3.hash, 0, entries, B.steps(7)));
         assert ok.pos == 2 and not ok.complete;
-        // The bytes are stored; applying waits for continue_raw().
-        assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #continue_;
+        // The bytes are stored whole; applying waits for the next step,
+        // and storing for block 4's txids, not for applying.
+        assert w.raw.workPending(w.chain, w.eng());
+        assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #waiting { reason = #txids };
+        switch (w.raw.statusSet(w.chain, ?w.eng()).stored) {
+          case (?s) assert s.height == 3 and s.hash == b3.hash;
+          case null Runtime.trap("nothing stored");
+        };
+        assert w.raw.statusSet(w.chain, ?w.eng()).in_progress == null;
         switch (BlockEngine.status(w.eng()).in_progress) {
           case (?p) assert p.height == 3 and p.applied == 1 and p.input == ?5 and p.output == ?0;
           case null Runtime.trap("nothing in progress");
         };
-        // Both reject a raw chunk meanwhile.
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b3.hash, 2, entries, B.steps(7))) == "continue_raw() work is pending";
+        // The block is stored: both reject its chunks again.
+        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b3.hash, 2, entries)) == "the raw upload is waiting: #txids";
         let calls = B.drain(D, w.raw, w.chain, w.eng(), 7);
         assert calls == (2 + 300 + 200 - 7 + 6) / 7; // the coinbase's 2 outputs and 5 inputs in the push
         w.notHalted();
@@ -268,8 +275,8 @@ suite(
         switch (w.raw.expectedSet(w.chain, ?w.eng()).raw) { case (#waiting _) {}; case _ assert false };
         w.expectFees(b3, func(_) = 20_000_000);
         w.checkSet();
-        // No continue_raw() work is pending now.
-        assert B.errText(w.raw.continueRaw(w.chain, D, w.eng(), B.steps(7))) == "no continue_raw() work is pending";
+        // No work is pending now.
+        assert not w.raw.workPending(w.chain, w.eng());
       },
     );
 
@@ -319,7 +326,7 @@ suite(
           let b = B.mkBlock(D, w.tip, w.height, payouts, [], false);
           B.add(D, w.chain, b);
           w.tip := b.hash;
-          let why = B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b.hash, 0, [#whole(b.txs[0].full)], B.steps(1_000)));
+          let why = B.errText(B.pushStep(D, w.raw, w.chain, w.eng(), b.hash, 0, [#whole(b.txs[0].full)], B.steps(1_000)));
           expectInvalid(w, b.hash, before);
           why;
         };
@@ -360,7 +367,7 @@ suite(
         B.add(D, w.chain, b);
         w.tip := b.hash;
         uploadBlockWtxids(w, b);
-        let r = B.pushBoth(D, w.raw, w.chain, w.eng(), b.hash, 0, b.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000));
+        let r = B.pushStep(D, w.raw, w.chain, w.eng(), b.hash, 0, b.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000));
         assert B.errText(r).contains(#text "failed a check: the txid of transaction 1 doesn't match");
         assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #invalidBlock { hash = b.hash };
         assert w.log.count == 1; // block 1's log only
@@ -379,8 +386,8 @@ suite(
         B.add(D, w2.chain, b2);
         w2.tip := b2.hash;
         uploadBlockWtxids(w2, b2);
-        ignore B.get(B.pushBoth(D, w2.raw, w2.chain, w2.eng(), b2.hash, 0, [#whole(b2.txs[0].full), #whole(b2.txs[1].full)], B.steps(1_000)));
-        let r2 = B.pushBoth(D, w2.raw, w2.chain, w2.eng(), b2.hash, 2, [#whole(b2.txs[2].full)], B.steps(1_000));
+        ignore B.get(B.pushStep(D, w2.raw, w2.chain, w2.eng(), b2.hash, 0, [#whole(b2.txs[0].full), #whole(b2.txs[1].full)], B.steps(1_000)));
+        let r2 = B.pushStep(D, w2.raw, w2.chain, w2.eng(), b2.hash, 2, [#whole(b2.txs[2].full)], B.steps(1_000));
         assert B.errText(r2).contains(#text "failed a check: the txid of transaction 2 doesn't match");
         assert w2.raw.expectedSet(w2.chain, ?w2.eng()).raw == #undo { hash = b2.hash };
         expectInvalid(w2, b2.hash, before2);
@@ -388,7 +395,7 @@ suite(
     );
 
     test(
-      "a failed check answers #err, from push_raw and from continue_raw, and marks the undo",
+      "a failed check, in the step that applies the block, marks the undo",
       func() {
         // One input of 50 BTC paying out 50 BTC + 1.
         func world() : (W.World, B.Blk) {
@@ -406,17 +413,17 @@ suite(
         let (w, b) = world();
         let before = w.dump();
         let entries = b.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b.hash, 0, entries, B.steps(1_000))) == why;
+        assert B.errText(B.pushStep(D, w.raw, w.chain, w.eng(), b.hash, 0, entries, B.steps(1_000))) == why;
         // The mark: what the block applied is undone first.
         assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #undo { hash = b.hash };
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b.hash, 0, entries, B.steps(1_000))) == "a block is being undone: continue_raw() work is pending";
+        assert B.errText(B.pushStep(D, w.raw, w.chain, w.eng(), b.hash, 0, entries, B.steps(1_000))) == "a block is being undone";
         expectInvalid(w, b.hash, before);
-        // Paused after the coinbase, then failing in continue_raw.
+        // Paused after the coinbase, then failing in the next step.
         let (w2, b2) = world();
         let before2 = w2.dump();
-        ignore B.get(B.pushBoth(D, w2.raw, w2.chain, w2.eng(), b2.hash, 0, b2.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1)));
-        assert w2.raw.expectedSet(w2.chain, ?w2.eng()).raw == #continue_;
-        assert B.errText(w2.raw.continueRaw(w2.chain, D, w2.eng(), B.steps(1_000))) == why;
+        ignore B.get(B.pushStep(D, w2.raw, w2.chain, w2.eng(), b2.hash, 0, b2.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1)));
+        assert w2.raw.workPending(w2.chain, w2.eng());
+        assert w2.raw.step(w2.chain, D, w2.eng(), B.steps(1_000)) == ?why;
         assert w2.raw.expectedSet(w2.chain, ?w2.eng()).raw == #undo { hash = b2.hash };
         expectInvalid(w2, b2.hash, before2);
       },
@@ -430,26 +437,23 @@ suite(
         let e = w.raw.expectedSet(w.chain, ?w.eng());
         assert e.raw == #loading { chunk = 0; count = 1 };
         assert e.wtxids == #loading { chunk = 0; count = 1 };
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b.hash, 0, [#whole(b.txs[0].full)], B.steps(10))) == "the snapshot is loading";
+        assert B.errText(B.pushStep(D, w.raw, w.chain, w.eng(), b.hash, 0, [#whole(b.txs[0].full)], B.steps(10))) == "the snapshot is loading";
       },
     );
 
     test(
-      "the cost of applying: parity",
+      "a chunk is limited by inspect's hashing alone: no estimate of applying",
       func() {
         let w = W.World(12, 0);
         ignore w.fund(p2wpkh(1));
         func junk(inputs : Nat, seed : Nat) : Blob = B.tx(D, Array.tabulate<B.In>(inputs, func(i) = (B.fill(32, seed + i), 0)), [(1, p2wpkh(1))], null, seed).full;
-        // A transaction over the limit (2,000 inputs, about 2.9B) must end
-        // its chunk.
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), w.tip, 0, [#whole(junk(2_000, 1)), #whole(junk(1, 2))], B.steps(1))) == "a transaction over the limit of applying ends its chunk";
-        // Three of 450 inputs: about 1.92B together.
-        let three = [#whole(junk(450, 3)), #whole(junk(450, 4)), #whole(junk(450, 5))];
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), w.tip, 0, three, B.steps(1))).contains(#text "the chunk's estimated cost of applying");
-        // Two pass the estimate (and then fail as the wrong block).
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), w.tip, 0, [three[0], three[1]], B.steps(1))) == "the raw upload is waiting: #txids";
-        // A transaction over the limit, last: its bytes only.
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), w.tip, 0, [#whole(junk(1, 2)), #whole(junk(2_000, 1))], B.steps(1))) == "the raw upload is waiting: #txids";
+        // 2,000 inputs, or three of 450, were over the estimate of applying
+        // before (about 2.9B and 1.92B): they pass it now, and fail as the
+        // wrong block.
+        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), w.tip, 0, [#whole(junk(2_000, 1)), #whole(junk(1, 2))])) == "the raw upload is waiting: #txids";
+        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), w.tip, 0, [#whole(junk(450, 3)), #whole(junk(450, 4)), #whole(junk(450, 5))])) == "the raw upload is waiting: #txids";
+        // Over inspect's limit: 1.6 MB.
+        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), w.tip, 0, [#whole(B.fill(800_000, 1)), #whole(B.fill(800_000, 2))])).contains(#text "is over 190000000");
       },
     );
   },

@@ -40,17 +40,18 @@
 //
 // Step 1c adds the UTXO set (BlockEngine): every entry point has a form
 // that takes the engine (`?BlockEngine.Engine` since 1e); the 1b forms
-// pass null and behave as before. With an engine, the raw upload also
-// applies what it stores:
-//   - "stored" is "applied": a block is complete, and gets its record with
-//     the fee fields, once the engine has applied all of it and the
-//     coinbase check has passed;
-//   - a raw chunk must also fit BlockEngine's estimate (APPLY_LIMIT), in
-//     inspect and the update alike, except that a transaction over it on
-//     its own ends its chunk and counts its bytes only;
-//   - a call applies what fits its budget; while transactions are stored
-//     but not applied, raw chunks are rejected and "expected next" says
-//     #continue: `continueRaw` applies them from the buffer;
+// pass null and behave as before. With an engine, what the raw upload
+// stores is applied to the set:
+//   - c is the newest applied block: a block is complete, and gets its
+//     record with the fee fields, once the engine has applied all of it
+//     and the coinbase check has passed;
+//   - since "Storing apart from applying" (spec), `pushRawSet` only
+//     stores, and `step`, a step of the canister's chain of self-calls
+//     (main.mo), applies what's stored, block after block. The block in
+//     progress is c + 1, the block being applied; storing may run up to
+//     RAW_AHEAD blocks above c, and the blocks stored above c + 1 are the
+//     engine's `ahead`, in height order. Past that "expected next" says
+//     #waiting #applying;
 //   - while the snapshot loads, both uploads wait (#loading);
 //   - until 1e, a failed check (a second check here, or one of the
 //     engine's) halted the set, and so did a reorg that displaced an
@@ -68,10 +69,11 @@
 // BlockEngine.Engine, the set's state with its log):
 //   - the set follows the tip through reorgs: when the newest log, the
 //     newest applied block or the block in progress, isn't canonical,
-//     `syncSet` sets the mark (`undoing`) on it, and `continueRaw` undoes
-//     it to its start (#undo), whatever the chain does meanwhile; the
-//     undo of a stored block drops its record. Then the rule is
-//     evaluated again;
+//     `syncSet` sets the mark (`undoing`) on it, and `step` undoes it to
+//     its start (#undo), whatever the chain does meanwhile; the undo of
+//     an applied block drops its record. Then the rule is evaluated
+//     again. Blocks stored but not applied are dropped once they aren't
+//     canonical, and with the block below them;
 //   - a reorg whose fork point is below the window halts the set: the
 //     canonical block at `floor` isn't the floor's;
 //   - a failed check undoes what the block applied (the mark) and flags
@@ -79,9 +81,8 @@
 //   - while the mark is set, the wtxid upload waits (#waiting #ahead): the
 //     undo moves the newest stored block down to the fork point, and a
 //     wtxid upload started above it would block the ones below;
-//   - pending frees of logs leaving the window: the call that completes a
-//     block does what fits its budget, `continueRaw` the rest (#continue);
-//   - `continueRaw` does undo steps, then frees, then applying.
+//   - pending frees of logs leaving the window: done by the steps;
+//   - a step does undo steps, then frees, then applying.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -107,6 +108,7 @@ import BlockEngine "BlockEngine";
 import Chain "Chain";
 import Coinbases "Coinbases";
 import HeaderValue "HeaderValue";
+import RawProgress "RawProgress";
 import UndoLog "UndoLog";
 
 module {
@@ -121,6 +123,12 @@ module {
 
   // How far the wtxid upload may run ahead of the newest stored block.
   public let AHEAD : Nat = 6;
+
+  // With the set, how far storing may run ahead of applying (spec
+  // "Storing apart from applying"): the raw upload takes block h only
+  // while h <= c + RAW_AHEAD, c the newest applied block. So at most the
+  // block being applied and the next one wait in the ring.
+  public let RAW_AHEAD : Nat = 2;
 
   // The raw-transaction buffer: a ring of 512 MiB.
   public let RING_BYTES : Nat64 = 536_870_912;
@@ -176,53 +184,20 @@ module {
     wtxids : List.List<Blob>; // complete when it has txCount
   };
 
-  // A block's bytes in the ring: its header and transaction count, then
-  // its transactions, as in a serialized block. Positions are absolute
-  // (bytes written since the ring was created); the ring offset is the
-  // position mod RING_BYTES.
-  type BufEntry = {
-    start : Nat64;
-    // offsets[i]: where transaction i starts, from `start`. offsets[0] is
-    // the length of the header and the count; offsets[i + 1] is set once
-    // transaction i's length is known.
-    offsets : [var Nat32];
-    var complete : Nat; // transactions [0, complete) are in the ring
-  };
-
-  // A transaction longer than PIECE, between its tail and its head.
-  type Big = {
-    length : Nat;
-    next : Nat; // the next piece expected, back to front; 0 is the head
-    trusted : Blob; // the midstate before piece `next + 1`
-    // The locktime, the transaction's last 4 bytes. A tail of 1 to 3 bytes
-    // holds only its end; the piece before the tail gives the rest.
-    locktime : Blob;
-    slot : Nat64; // absolute position of the transaction's first byte
-  };
-
-  // The block in progress, c + 1.
-  type Progress = {
-    hash : Blob;
-    height : Nat;
-    firstTx : Nat; // the index of its coinbase in the txid trie
-    txCount : Nat;
-    committed : Bool; // the coinbase has a witness commitment
-    w : Blob;
-    reserved : Blob;
-    entry : BufEntry;
-    var pos : Nat; // the next transaction expected
-    var big : ?Big;
-    var size : Nat; // sums over the transactions so far
-    var stripped : Nat;
-    var inputs : Nat; // the coinbase's input isn't counted
-    var outputs : Nat;
-  };
+  // A block's bytes in the ring, a transaction over PIECE between its tail
+  // and its head, and a block being stored: see RawProgress.
+  type BufEntry = RawProgress.BufEntry;
+  type Big = RawProgress.Big;
+  public type Progress = RawProgress.Progress;
 
   public type State = {
     startHeight : Nat; // H0: records start at H0 + 1
-    // The newest stored block c: hash and height. Null until the header
-    // chain reaches H0; the block at H0 is fixed then.
+    // The newest stored block c (with the set, the newest applied block):
+    // hash and height. Null until the header chain reaches H0; the block
+    // at H0 is fixed then.
     var newest : ?(Blob, Nat);
+    // The block in progress, c + 1 (with the set, the block being
+    // applied); the blocks stored above it are the engine's `ahead`.
     var progress : ?Progress;
     var invalid : ?Blob; // a block that failed a second check
     var halted : Bool; // a reorg went below H0
@@ -270,7 +245,7 @@ module {
     height : Nat;
     pos : Nat; // the next transaction expected (the count once complete)
     piece : ?Nat; // the next piece of transaction `pos`, if it's split
-    complete : Bool;
+    complete : Bool; // the block is stored whole (with the set, not yet applied)
   };
 
   // What the uploaders should send next (spec "What's expected next").
@@ -281,20 +256,25 @@ module {
     #loading : { chunk : Nat; count : Nat };
     #halted;
   };
+  // #undo: a block is being undone; the raw upload waits for it. #waiting
+  // #applying: storing is RAW_AHEAD blocks ahead of applying.
   public type RawNext = {
     #raw : { hash : Blob; pos : Nat; piece : ?Nat };
-    #continue_;
     #undo : { hash : Blob };
-    #waiting : { reason : { #start; #txids; #coinbase; #wtxids; #depth } };
+    #waiting : { reason : { #start; #txids; #coinbase; #wtxids; #depth; #applying } };
     #invalidBlock : { hash : Blob };
     #loading : { chunk : Nat; count : Nat };
     #halted;
   };
   public type Expected = { wtxids : WtxidsNext; raw : RawNext };
 
+  // `newest`: the newest applied block (without the set, stored); `stored`:
+  // the newest block stored whole, at or above it; `in_progress`: the block
+  // being stored, if one is begun and not stored whole.
   public type Status = {
     start_height : Nat;
     newest : ?{ hash : Blob; height : Nat };
+    stored : ?{ hash : Blob; height : Nat };
     in_progress : ?{ hash : Blob; height : Nat; pos : Nat; piece : ?Nat; tx_count : Nat };
     invalid_block : ?Blob;
     halted : Bool;
@@ -557,12 +537,12 @@ module {
 
   // As `sync`, with the UTXO set and its undo log (step 1e). A reorg that
   // displaces the snapshot's block, or whose fork point is below the
-  // window, halts the set. Otherwise, while the set isn't halted, the
-  // stored blocks are the applied ones, and a reorg drops none of them
-  // here: when the newest log (the newest applied block, or the block in
-  // progress) isn't canonical, the mark is set on it, before anything else
-  // changes, and `continueRaw` undoes it. Once the set is halted, the
-  // records follow the header chain as in `sync`.
+  // window, halts the set. Otherwise, while the set isn't halted, a reorg
+  // drops no applied block here: when the newest log (the newest applied
+  // block, or the block in progress) isn't canonical, the mark is set on
+  // it, before anything else changes, and `step` undoes it. Blocks stored
+  // but not begun are dropped once they aren't canonical. Once the set is
+  // halted, the records follow the header chain as in `sync`.
   public func syncSet(self : State, chain : Chain.State, engine : ?BlockEngine.Engine) {
     if (self.halted) return;
     // Whether the records follow the header chain (no set, or a halted
@@ -635,7 +615,7 @@ module {
         cur := b.prevHash;
       };
     };
-    syncUploads(self, chain);
+    syncUploads(self, chain, engine);
   };
 
   // For a query that reads the records, after `syncSet`: while the mark is
@@ -644,20 +624,40 @@ module {
   // to its branch before the undo is done would show it again. Only the
   // newest log can be marked. A query's changes are discarded.
   public func hideMarked(self : State, engine : ?BlockEngine.Engine) {
-    let ?{ state = e; log } = engine else return;
-    if (self.halted or e.halted != null or log.undoing == null) return;
-    switch (log.newest()) {
-      case (?l) undone(self, log, l);
+    let ?en = engine else return;
+    if (self.halted or en.state.halted != null or en.log.undoing == null) return;
+    switch (en.log.newest()) {
+      case (?l) undone(self, en, l);
       case null {};
     };
   };
 
-  // Drop the block in progress, the invalid flag and the wtxid-upload
-  // state of blocks that are no longer canonical or are stored already.
-  func syncUploads(self : State, chain : Chain.State) {
+  // Drop the block in progress, the blocks stored ahead of it, the invalid
+  // flag and the wtxid-upload state of blocks that are no longer canonical
+  // or are stored already. A block stored ahead stays only while it builds
+  // on the block below it, which stays.
+  func syncUploads(self : State, chain : Chain.State, engine : ?BlockEngine.Engine) {
     let c = switch (self.newest) { case (?(_, h)) h; case null return };
     switch (self.progress) {
       case (?p) if (p.height != c + 1 or not isCanonical(chain, p.hash)) self.progress := null;
+      case null {};
+    };
+    switch engine {
+      case (?en) if (en.ahead.size() > 0) {
+        var keep = 0;
+        switch (self.progress) {
+          case (?p) {
+            var below = p.height;
+            label scan for (a in en.ahead.values()) {
+              if (a.height != below + 1 or not isCanonical(chain, a.hash)) break scan;
+              below := a.height;
+              keep += 1;
+            };
+          };
+          case null {};
+        };
+        en.ahead.truncate(keep);
+      };
       case null {};
     };
     switch (self.invalid) {
@@ -718,26 +718,27 @@ module {
         if (e.halted != null) return #halted;
         if (e.loading()) return #loading { chunk = e.loaded; count = e.pin.count };
         switch (log.undoing) { case (?h) return #undo { hash = h }; case null {} };
-        if (log.pendingFrees() > 0) return #continue_;
       };
       case null {};
     };
     switch (self.invalid) { case (?h) return #invalidBlock { hash = h }; case null {} };
-    switch (self.progress) {
-      case (?p) {
-        if (pending(p, engine)) return #continue_;
-        return #raw { hash = p.hash; pos = p.pos; piece = nextPiece(p.big) };
-      };
-      case null {};
-    };
     let c = switch (self.newest) { case (?(_, h)) h; case null return #waiting { reason = #start } };
-    if (c + 1 >= chain.bodiesHeight()) return #waiting { reason = #txids };
-    let b = switch (chain.canonicalAt(c + 1)) { case (?b) b; case null return #waiting { reason = #txids } };
+    // The block being stored, or the next one to begin.
+    let h = switch (top(self, engine)) {
+      case (?p) {
+        if (p.pos < p.txCount) return #raw { hash = p.hash; pos = p.pos; piece = nextPiece(p.big) };
+        p.height + 1;
+      };
+      case null c + 1;
+    };
+    switch engine { case (?_) if (h > c + RAW_AHEAD) return #waiting { reason = #applying }; case null {} };
+    if (h >= chain.bodiesHeight()) return #waiting { reason = #txids };
+    let b = switch (chain.canonicalAt(h)) { case (?b) b; case null return #waiting { reason = #txids } };
     switch engine {
-      case (?{ state = e }) if (chain.tipHeight() < c + 1 + e.lag) return #waiting { reason = #depth };
+      case (?{ state = e }) if (chain.tipHeight() < h + e.lag) return #waiting { reason = #depth };
       case null {};
     };
-    switch (commitmentAt(chain, c + 1)) {
+    switch (commitmentAt(chain, h)) {
       case (#missing) #waiting { reason = #coinbase };
       case (#none) #raw { hash = b.hash; pos = 0; piece = null };
       case (#some _) switch (self.wtxids.get(Blob.compare, b.hash)) {
@@ -795,24 +796,48 @@ module {
     case null false;
   };
 
+  // The blocks with bytes stored above the newest applied one, in height
+  // order: the block in progress, then those stored ahead of it.
+  func storedBlocks(self : State, engine : ?BlockEngine.Engine) : [Progress] {
+    let ?p = self.progress else return [];
+    switch engine {
+      case (?en) [p].concat(en.ahead.toArray());
+      case null [p];
+    };
+  };
+
+  // The newest block with stored bytes above the newest applied one.
+  func top(self : State, engine : ?BlockEngine.Engine) : ?Progress {
+    let all = storedBlocks(self, engine);
+    if (all.size() == 0) null else ?all[all.size() - 1];
+  };
+
+  // The newest block stored whole: the newest applied one, or one above it.
+  func storedTop(self : State, engine : ?BlockEngine.Engine) : ?(Blob, Nat) {
+    var s = self.newest;
+    for (p in storedBlocks(self, engine).values()) if (p.pos == p.txCount) s := ?(p.hash, p.height);
+    s;
+  };
+
   public func status(self : State, chain : Chain.State) : Status {
     sync(self, chain);
-    statusOf(self);
+    statusOf(self, null);
   };
 
-  // As `status`, after `syncSet`: with the set, the newest stored block is
-  // the newest applied one, in transition or not.
+  // As `status`, after `syncSet`: with the set, `newest` is the newest
+  // applied block, in transition or not.
   public func statusSet(self : State, chain : Chain.State, engine : ?BlockEngine.Engine) : Status {
     syncSet(self, chain, engine);
-    statusOf(self);
+    statusOf(self, engine);
   };
 
-  func statusOf(self : State) : Status {
+  func statusOf(self : State, engine : ?BlockEngine.Engine) : Status {
     {
       start_height = self.startHeight;
       newest = switch (self.newest) { case (?(h, n)) ?{ hash = h; height = n }; case null null };
-      in_progress = switch (self.progress) {
-        case (?p) ?{ hash = p.hash; height = p.height; pos = p.pos; piece = nextPiece(p.big); tx_count = p.txCount };
+      stored = switch (storedTop(self, engine)) { case (?(h, n)) ?{ hash = h; height = n }; case null null };
+      in_progress = switch (top(self, engine)) {
+        case (?p) if (p.pos < p.txCount) ?{ hash = p.hash; height = p.height; pos = p.pos; piece = nextPiece(p.big); tx_count = p.txCount } else null;
         case null null;
       };
       invalid_block = self.invalid;
@@ -910,8 +935,9 @@ module {
   // The raw upload.
   // ---------------------------------------------------------------------
 
-  // The block at c + 1, with nothing of it uploaded yet. Its buffer entry
-  // starts at the ring's head, with the header and the transaction count.
+  // The next block to store, with nothing of it uploaded yet. Its buffer
+  // entry starts at the ring's head, with the header and the transaction
+  // count.
   func begin(self : State, chain : Chain.State, b : Chain.StoredBlock) : Result.Result<Progress, Text> {
     let txCount = switch (chain.txCountAt(b.height)) { case (?n) n; case null return #err("txids not complete") };
     let (committed, w, reserved) = switch (commitmentAt(chain, b.height)) {
@@ -939,6 +965,16 @@ module {
       var stripped = 0;
       var inputs = 0;
       var outputs = 0;
+    };
+  };
+
+  // `begin` for block `hash`, with the header and the transaction count
+  // that start its buffer entry.
+  func beginAt(self : State, chain : Chain.State, hash : Blob) : Result.Result<(Progress, ?Blob), Text> {
+    let b = switch (chain.byHashInternal(hash)) { case (?b) b; case null return #err("unknown block") };
+    switch (begin(self, chain, b)) {
+      case (#ok p) #ok(p, ?join([Chain.rawHeaderOf(b), Tx.compactSizeBytes(p.txCount)]));
+      case (#err e) #err(e);
     };
   };
 
@@ -979,10 +1015,10 @@ module {
     pos : Nat,
     entries : [Entry],
     full : Bool,
-  ) : Result.Result<RawOk, Text> = pushRawSet(self, chain, d, hash, pos, entries, full, null, func() = true);
+  ) : Result.Result<RawOk, Text> = pushRawSet(self, chain, d, hash, pos, entries, full, null);
 
-  // As `pushRaw`, applying to the UTXO set of `engine` while `budget()`
-  // allows (see the module's comment).
+  // As `pushRaw`, with the UTXO set of `engine`: the chunk is stored, and
+  // applied later by `step` (see the module's comment).
   public func pushRawSet(
     self : State,
     chain : Chain.State,
@@ -992,34 +1028,29 @@ module {
     entries : [Entry],
     full : Bool,
     engine : ?BlockEngine.Engine,
-    budget : () -> Bool,
   ) : Result.Result<RawOk, Text> {
     syncSet(self, chain, engine);
     if (entries.size() == 0) return #err("empty chunk");
-    let (cost, applyCost) = switch engine {
-      case (?_) switch (setCosts(entries)) { case (#ok c) c; case (#err e) return #err(e) };
-      case null (chunkCost(entries), 0);
-    };
+    let cost = chunkCost(entries);
     if (cost > INSPECT_LIMIT) return #err("the chunk's estimated cost " # cost.toText() # " is over " # INSPECT_LIMIT.toText());
-    if (applyCost > BlockEngine.APPLY_LIMIT) return #err("the chunk's estimated cost of applying " # applyCost.toText() # " is over " # BlockEngine.APPLY_LIMIT.toText());
     switch (rawNext(self, chain, engine)) {
       case (#raw x) if (x.hash != hash) return #err("the raw upload expects another block");
-      case (#continue_) return #err("continue_raw() work is pending");
-      case (#undo _) return #err("a block is being undone: continue_raw() work is pending");
+      case (#undo _) return #err("a block is being undone");
       case (#waiting { reason }) return #err("the raw upload is waiting: " # debug_show reason);
       case (#invalidBlock _) return #err("the raw upload stands before a block that failed a check");
       case (#loading _) return #err("the snapshot is loading");
       case (#halted) return #err("halted");
     };
-    // `prefix`: the header and the transaction count, for a block not begun.
-    let (p, prefix) : (Progress, ?Blob) = switch (self.progress) {
-      case (?p) (p, null);
-      case null {
-        let b = switch (chain.byHashInternal(hash)) { case (?b) b; case null return #err("unknown block") };
-        switch (begin(self, chain, b)) {
-          case (#ok p) (p, ?join([Chain.rawHeaderOf(b), Tx.compactSizeBytes(p.txCount)]));
-          case (#err e) return #err(e);
-        };
+    // The block being stored, or (`prefix`: its header and transaction
+    // count) the next one, begun.
+    let (p, prefix) : (Progress, ?Blob) = switch (top(self, engine)) {
+      case (?p) if (p.pos < p.txCount) (p, null) else switch (beginAt(self, chain, hash)) {
+        case (#ok x) x;
+        case (#err e) return #err(e);
+      };
+      case null switch (beginAt(self, chain, hash)) {
+        case (#ok x) x;
+        case (#err e) return #err(e);
       };
     };
     let fresh = prefix != null;
@@ -1154,9 +1185,11 @@ module {
     switch (invalidWhy) {
       case (?why) {
         self.invalid := ?hash;
-        self.progress := null;
-        // What the engine applied of the block (earlier calls) is undone
-        // from its log: the mark. A block not begun has nothing to undo.
+        // The block is dropped, if begun (it is the newest with stored
+        // bytes). What the engine applied of it is undone from its log:
+        // the mark. A block the engine hasn't begun has nothing to undo,
+        // and the blocks below it are still applied.
+        if (prefix == null) dropFrom(self, engine, hash);
         switch engine {
           case (?en) switch (en.log.newest()) {
             case (?l) if (l.hash == hash) en.log.undoing := ?hash;
@@ -1171,10 +1204,15 @@ module {
     let ok = { height = p.height; pos = i; piece = nextPiece(big); complete = i == p.txCount };
     if (not full) return #ok(ok);
 
-    // Every entry passed: write back.
+    // Every entry passed: write back. A block begun is the block in
+    // progress, or with the set one stored ahead of it.
     switch (prefix) {
       case (?b) {
-        self.progress := ?p;
+        switch (self.progress, engine) {
+          case (null, _) self.progress := ?p;
+          case (?_, ?en) en.ahead.add(p);
+          case (?_, null) Runtime.trap("RawBlocks: a block begins above the block in progress");
+        };
         self.entries.add(Blob.compare, hash, p.entry);
         ringWrite(self, p.entry.start, b);
       };
@@ -1190,37 +1228,58 @@ module {
     p.inputs := inputs;
     p.outputs := outputs;
     p.entry.complete := i;
-    switch engine {
-      case (?e) switch (applyPending(self, chain, d, e, p, budget)) {
-        case (?msg) { evict(self); return #err(msg) };
-        case null {};
-      };
-      case null if (i == p.txCount) complete(self, p, null);
-    };
+    // With the set, `step` applies it; without, it is complete once stored.
+    switch engine { case (?_) {}; case null if (i == p.txCount) complete(self, p, null) };
     evict(self);
-    #ok(okAfter(self, p, ok));
+    #ok(ok);
   };
 
-  // The answer after applying: what the call stored, and whether the block
-  // is complete (stored and applied).
-  func okAfter(self : State, p : Progress, ok : RawOk) : RawOk {
-    let done = switch (self.newest) { case (?(h, _)) h == p.hash; case null false };
-    { ok with complete = done };
+  // Drop block `hash`, the newest with stored bytes: the block in progress
+  // with every block stored ahead of it, or a block stored ahead with those
+  // above it.
+  func dropFrom(self : State, engine : ?BlockEngine.Engine, hash : Blob) {
+    switch (self.progress) {
+      case (?p) if (p.hash == hash) {
+        self.progress := null;
+        switch engine { case (?en) en.ahead.clear(); case null {} };
+        return;
+      };
+      case null return;
+    };
+    let ?en = engine else return;
+    switch (en.ahead.findIndex(func(a : Progress) : Bool = a.hash == hash)) {
+      case (?k) en.ahead.truncate(k);
+      case null {};
+    };
   };
 
-  // Apply the stored transactions of block `p` that the engine hasn't, while
-  // `budget()` allows; complete the block when all are applied, then do
-  // the frees its completion queued, while `budget()` allows.
+  // The blocks stored ahead move down: the lowest becomes the block in
+  // progress, once the one below it is applied.
+  func promote(self : State, en : BlockEngine.Engine) {
+    if (en.ahead.size() == 0) return;
+    switch (self.progress) { case (?_) return; case null {} };
+    let all = en.ahead.toArray();
+    self.progress := ?all[0];
+    en.ahead.clear();
+    for (k in all.keys()) if (k > 0) en.ahead.add(all[k]);
+  };
+
+  // Apply the stored transactions of block `p`, the block in progress, that
+  // the engine hasn't, while `budget()` allows; complete the block when all
+  // are applied (the lowest block stored ahead becomes the block in
+  // progress), then do the frees its completion queued, while `budget()`
+  // allows.
   //
   // A failed check flags the block and sets the mark on it, so that what
-  // it applied is undone (step 1e), and the call answers #err with the
-  // reason (the flag and the mark stay: the update doesn't trap). Null
-  // when the block is applied or `budget()` paused it.
+  // it applied is undone (step 1e); the blocks stored above it are
+  // dropped, as they build on it. The reason is returned. Null when the
+  // block is applied, `budget()` paused it, or it waits for its bytes.
   func applyPending(self : State, chain : Chain.State, d : Sha256.Digest, en : BlockEngine.Engine, p : Progress, budget : () -> Bool) : ?Text {
     if (en.state.halted != null) return null;
     func fail(why : Text) : ?Text {
       self.invalid := ?p.hash;
       self.progress := null;
+      en.ahead.clear();
       en.log.undoing := ?p.hash;
       ?("block " # p.height.toText() # " failed a check: " # why);
     };
@@ -1241,6 +1300,7 @@ module {
       switch (en.finishBlock(b)) {
         case (#ok fees) {
           complete(self, p, ?fees);
+          promote(self, en);
           ignore en.freeStep(budget);
         };
         case (#err why) return fail(why);
@@ -1250,14 +1310,14 @@ module {
   };
 
   // The marked block's log was undone to its start (BlockEngine.undoStep):
-  // a stored block's record is dropped, and the newest stored block is
+  // an applied block's record is dropped, and the newest applied block is
   // the one below it, whose hash the log knows; a block in progress is
-  // dropped.
-  func undone(self : State, log : UndoLog.State, l : UndoLog.BlockLog) {
+  // dropped, with the blocks stored ahead of it.
+  func undone(self : State, en : BlockEngine.Engine, l : UndoLog.BlockLog) {
     switch (self.newest) {
       case (?(h, height)) if (h == l.hash and height == l.height) {
         let below = height - 1 : Nat;
-        let hash = switch (log.hashAt(below)) {
+        let hash = switch (en.log.hashAt(below)) {
           case (?x) x;
           case null Runtime.trap("RawBlocks: no hash below an undone block");
         };
@@ -1267,123 +1327,66 @@ module {
       case _ {};
     };
     switch (self.progress) {
-      case (?p) if (p.hash == l.hash) self.progress := null;
+      case (?p) if (p.hash == l.hash) {
+        self.progress := null;
+        en.ahead.clear();
+      };
       case null {};
     };
   };
 
-  // A `continue_raw()` call: the raw upload's work that needs no bytes
-  // (spec "Calls that bring no bytes"), in this order, while `budget()`
-  // allows: undo steps of the marked block (#undo), and of each block the
-  // rule then marks; pending frees; the stored transactions the engine
-  // hasn't applied (#continue). Accepted only when such work is pending.
-  public func continueRaw(self : State, chain : Chain.State, d : Sha256.Digest, en : BlockEngine.Engine, budget : () -> Bool) : Result.Result<RawOk, Text> {
+  // Whether the chain has work (spec "Work is pending"): undo steps,
+  // pending frees, or stored transactions the engine hasn't applied. None
+  // while the set loads its snapshot or once it is halted. After `syncSet`.
+  func hasWork(self : State, en : BlockEngine.Engine) : Bool {
+    if (self.halted or en.state.halted != null or en.state.loading()) return false;
+    if (en.log.undoing != null or en.log.pendingFrees() > 0) return true;
+    switch (self.progress) {
+      case (?p) pending(p, ?en);
+      case null false;
+    };
+  };
+
+  public func workPending(self : State, chain : Chain.State, en : BlockEngine.Engine) : Bool {
     syncSet(self, chain, ?en);
-    switch (rawNext(self, chain, ?en)) {
-      case (#continue_ or #undo _) {};
-      case _ return #err("no continue_raw() work is pending");
-    };
-    // Undo, block by block, while the rule marks one.
-    label undo while (en.log.undoing != null) {
-      switch (en.undoStep(budget)) {
-        case (#paused) break undo;
-        case (#done l) {
-          undone(self, en.log, l);
-          en.log.undoing := null;
-          syncSet(self, chain, ?en);
-        };
-      };
-    };
+    hasWork(self, en);
+  };
+
+  // A step of the chain that applies what's stored (spec "Applying by one
+  // chain of self-calls"): while `budget()` allows, the first of these
+  // that applies, again and again: undo steps of the marked block, and of
+  // each block the rule then marks; pending frees; the stored transactions
+  // the engine hasn't applied, block after block. Each asks `budget()`
+  // before each input, output or free, so a step ends only between two.
+  // A failed check flags the block and sets the mark (`applyPending`), and
+  // the step returns its reason; nobody else hears of it.
+  public func step(self : State, chain : Chain.State, d : Sha256.Digest, en : BlockEngine.Engine, budget : () -> Bool) : ?Text {
+    syncSet(self, chain, ?en);
     var failed : ?Text = null;
-    if (en.log.undoing == null and en.freeStep(budget)) {
-      switch (self.progress) {
-        case (?p) if (self.invalid == null and pending(p, ?en)) failed := applyPending(self, chain, d, en, p, budget);
-        case null {};
+    label work while (failed == null and hasWork(self, en)) {
+      if (en.log.undoing != null) {
+        switch (en.undoStep(budget)) {
+          case (#paused) break work;
+          case (#done l) {
+            undone(self, en, l);
+            en.log.undoing := null;
+            syncSet(self, chain, ?en);
+          };
+        };
+      } else if (en.log.pendingFrees() > 0) {
+        if (not en.freeStep(budget)) break work;
+      } else switch (self.progress) {
+        case (?p) {
+          let before = self.newest;
+          failed := applyPending(self, chain, d, en, p, budget);
+          // Paused, or the block waits for its bytes.
+          if (failed == null and self.newest == before) break work;
+        };
+        case null break work;
       };
     };
     evict(self);
-    switch failed { case (?msg) return #err(msg); case null {} };
-    #ok(
-      switch (self.progress) {
-        case (?p) okAfter(self, p, { height = p.height; pos = p.pos; piece = nextPiece(p.big); complete = false });
-        case null {
-          let c = switch (self.newest) { case (?(_, c)) c; case null self.startHeight };
-          { height = c; pos = 0; piece = null; complete = true };
-        };
-      }
-    );
-  };
-
-  // inspect's estimate (chunkCost plus counting each whole transaction's
-  // and head's inputs and outputs, at the calibrated 0.72K and 0.64K) and
-  // the engine's estimate of applying the chunk. A transaction or head whose
-  // own estimate is over APPLY_LIMIT must end the chunk, and counts its
-  // bytes only. Counting a transaction stops once it is over the limit.
-  func setCosts(entries : [Entry]) : Result.Result<(Nat, Nat), Text> {
-    var inspectCost = chunkCost(entries);
-    var applyCost = 0;
-    let last = entries.size() - 1 : Nat;
-    for (k in entries.keys()) {
-      switch (entries[k]) {
-        case (#whole raw) {
-          let (nIn, nOut, over) = countIO(raw);
-          inspectCost += 720 * nIn + 640 * nOut;
-          let own = BlockEngine.cost(nIn, nOut, raw.size());
-          if (over or own > BlockEngine.APPLY_LIMIT) {
-            if (k != last) return #err("a transaction over the limit of applying ends its chunk");
-            applyCost += BlockEngine.bytesCost(raw.size());
-          } else applyCost += own;
-        };
-        case (#head raw) {
-          let (nIn, nOut, over) = countIO(raw);
-          inspectCost += 720 * nIn + 640 * nOut;
-          let own = BlockEngine.cost(nIn, nOut, raw.size());
-          if (over or own > BlockEngine.APPLY_LIMIT) {
-            if (k != last) return #err("a head over the limit of applying ends its chunk");
-            applyCost += BlockEngine.bytesCost(raw.size());
-          } else applyCost += own;
-        };
-        case (#tail t) applyCost += BlockEngine.bytesCost(t.bytes.size());
-        case (#middle m) applyCost += BlockEngine.bytesCost(m.bytes.size());
-      };
-    };
-    #ok(inspectCost, applyCost);
-  };
-
-  // The inputs and outputs of a transaction or head, counted up to the end
-  // of its outputs, and whether counting stopped because the transaction's
-  // own estimate went over APPLY_LIMIT. Malformed bytes count as far as
-  // they parse: the hash checks reject them anyway.
-  func countIO(raw : Blob) : (Nat, Nat, Bool) {
-    let n = raw.size();
-    if (n < 6) return (0, 0, false);
-    var at = if (raw[4] == 0 and raw[5] == 1) 6 else 4;
-    func cs() : ?Nat = switch (Tx.readCompactSize(raw, at)) {
-      case (#ok(v, k)) { at += k; ?v };
-      case (#err _) null;
-    };
-    let base = BlockEngine.bytesCost(n) + BlockEngine.COST_PER_TX;
-    let ?nIn = cs() else return (0, 0, false);
-    var i = 0;
-    while (i < nIn) {
-      if (base + (i + 1) * BlockEngine.COST_PER_INPUT > BlockEngine.APPLY_LIMIT) return (i, 0, true);
-      at += 36;
-      let ?sl = cs() else return (i, 0, false);
-      at += sl + 4;
-      if (at > n) return (i, 0, false);
-      i += 1;
-    };
-    let ?nOut = cs() else return (nIn, 0, false);
-    i := 0;
-    while (i < nOut) {
-      if (base + nIn * BlockEngine.COST_PER_INPUT + (i + 1) * BlockEngine.COST_PER_OUTPUT > BlockEngine.APPLY_LIMIT) return (nIn, i, true);
-      at += 8;
-      let ?len = cs() else return (nIn, i, false);
-      at += len;
-      if (at > n) return (nIn, i, false);
-      i += 1;
-    };
-    (nIn, nOut, false);
+    failed;
   };
 
   // The block is stored (and applied, with an engine): write its record,

@@ -2,6 +2,14 @@ import type { Principal } from '@icp-sdk/core/principal';
 import type { ActorMethod } from '@icp-sdk/core/agent';
 import type { IDL } from '@icp-sdk/core/candid';
 
+export interface Applying {
+  'last_error' : [] | [{ 'time' : bigint, 'message' : string }],
+  'running_since' : [] | [bigint],
+  'steps' : bigint,
+  'work_pending' : boolean,
+  'last_failed_check' : [] | [{ 'time' : bigint, 'message' : string }],
+  'last_step' : [] | [bigint],
+}
 export interface BatchPushResult {
   'last_error' : [] | [string],
   'tip_height' : bigint,
@@ -276,13 +284,13 @@ export type RawNext = {
     }
   } |
   { 'loading' : { 'chunk' : bigint, 'count' : bigint } } |
-  { 'continue' : null } |
   { 'undo' : { 'hash' : Uint8Array | number[] } } |
   { 'invalidBlock' : { 'hash' : Uint8Array | number[] } } |
   { 'halted' : null } |
   {
     'waiting' : {
       'reason' : { 'txids' : null } |
+        { 'applying' : null } |
         { 'start' : null } |
         { 'wtxids' : null } |
         { 'coinbase' : null } |
@@ -365,6 +373,29 @@ export interface ScriptUtxos {
   'count' : bigint,
   'utxos' : Array<Utxo>,
 }
+export interface SetStatus {
+  'lag' : bigint,
+  'log' : Status__2,
+  'pin' : Pin,
+  'set' : Stats,
+  'loading' : [] | [{ 'next' : bigint, 'count' : bigint }],
+  'applying' : Applying,
+  'outputs_applied' : bigint,
+  'in_progress' : [] | [
+    {
+      'height' : bigint,
+      'output' : [] | [bigint],
+      'hash' : Uint8Array | number[],
+      'applied' : bigint,
+      'tx_count' : bigint,
+      'input' : [] | [bigint],
+    }
+  ],
+  'halted' : [] | [string],
+  'inputs_applied' : bigint,
+  'blocks_applied' : bigint,
+  'loaded_coins' : bigint,
+}
 export interface Signed {
   'sig' : Uint8Array | number[],
   'sighash' : Uint8Array | number[],
@@ -388,8 +419,9 @@ export interface Stats {
   'allocPages' : bigint,
 }
 export interface Status {
-  'set' : [] | [Status__2],
+  'set' : [] | [SetStatus],
   'wtxid_blocks' : bigint,
+  'stored' : [] | [{ 'height' : bigint, 'hash' : Uint8Array | number[] }],
   'start_height' : bigint,
   'buffered_blocks' : bigint,
   'mempool' : [] | [Status__1],
@@ -421,28 +453,6 @@ export interface Status__1 {
   'removed' : bigint,
 }
 export interface Status__2 {
-  'lag' : bigint,
-  'log' : Status__3,
-  'pin' : Pin,
-  'set' : Stats,
-  'loading' : [] | [{ 'next' : bigint, 'count' : bigint }],
-  'outputs_applied' : bigint,
-  'in_progress' : [] | [
-    {
-      'height' : bigint,
-      'output' : [] | [bigint],
-      'hash' : Uint8Array | number[],
-      'applied' : bigint,
-      'tx_count' : bigint,
-      'input' : [] | [bigint],
-    }
-  ],
-  'halted' : [] | [string],
-  'inputs_applied' : bigint,
-  'blocks_applied' : bigint,
-  'loaded_coins' : bigint,
-}
-export interface Status__3 {
   'floor' : bigint,
   'window_bytes' : bigint,
   'window' : bigint,
@@ -593,7 +603,6 @@ export interface _SERVICE {
   'check_page' : ActorMethod<[boolean, bigint, bigint, [] | [Walk]], CheckPage>,
   'check_totals' : ActorMethod<[bigint, bigint], Array<string>>,
   'coinbase_backfill_status' : ActorMethod<[], CoinbaseBackfillStatus>,
-  'continue_raw' : ActorMethod<[], Result_1>,
   'cycles_balance' : ActorMethod<[], bigint>,
   'dump_page' : ActorMethod<
     [boolean, bigint, bigint, bigint],
@@ -684,6 +693,7 @@ export interface _SERVICE {
   >,
   'rehash' : ActorMethod<[bigint, bigint], [] | [Uint8Array | number[]]>,
   'reorg_log' : ActorMethod<[bigint, bigint], Array<ReorgEvent>>,
+  'resume' : ActorMethod<[], boolean>,
   'script_checks' : ActorMethod<[Request], Response>,
   'status' : ActorMethod<[], Status>,
   'total_indexed_txids' : ActorMethod<[], bigint>,

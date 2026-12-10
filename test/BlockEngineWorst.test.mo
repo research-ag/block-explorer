@@ -2,10 +2,10 @@
 // The block engine's synthetic worst cases (step 1c.3 of
 // docs/utxo-set-spec.md): 24K inputs, 111K outputs, 100 scripts of 10 KB
 // (freed late since step 1e), and a block emptying 24K multisig addresses. Each transaction is over
-// the limit of applying, ends its chunk, and is applied across
-// continue_raw() calls; the set is then compared with the model.
+// a step's budget, and is applied across the chain's steps; the set is
+// then compared with the model.
 //
-// The budget here is a count of inputs and outputs per call; the
+// The budget here is a count of inputs and outputs per step; the
 // instructions they take are measured on a replica (test/e2e).
 
 import { test; suite } "mo:test";

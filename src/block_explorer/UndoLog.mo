@@ -41,7 +41,7 @@
 // consecutive, in `slots` by height. The last may be the block in progress.
 // A completed block beyond WINDOW drops the oldest log: `floor` moves up to
 // it before its long scripts are freed, and the frees go to `queue`, worked
-// off under the call's budget (`continue_raw()` does the rest). If the ring
+// off by the steps of the chain that applies, under each step's budget. If the ring
 // fills (about 100 maximal blocks would take 212 MB of its 256 MiB), the
 // oldest log is dropped early in the same way.
 //

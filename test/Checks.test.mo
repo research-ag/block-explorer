@@ -337,7 +337,7 @@ suite(
         let b = w.blockOf(ts, p2wpkh(51), false);
         // Paused in transaction 2 (as Query.test's).
         let entries = b.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
-        ignore B.get(B.pushBoth(SHA, w.raw, w.chain, w.eng(), b.hash, 0, entries, B.steps(4)));
+        ignore B.get(B.pushStep(SHA, w.raw, w.chain, w.eng(), b.hash, 0, entries, B.steps(4)));
         let r = ok(run(w, page(b.hash, 0, 10, 0)));
         assert r.txs.size() == 1 and r.next == ?{ position = 2; input = 0 };
         assert run(w, page(b.hash, 2, 10, 0)) == #err(#unavailable("the UTXO set hasn't applied this transaction yet (block 4; the newest applied block is 3)"));

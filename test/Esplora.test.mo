@@ -811,7 +811,7 @@ func realSet() : RealSet {
   };
   let state = BlockEngine.new(UtxoSet.testConfig(12), { root = ""; count = 0; height = 1; hash = hashOf(h) });
   let log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 1, hashOf(h));
-  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log); ratesFrom = 0; onApply = BlockEngine.noApply };
+  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log); ratesFrom = 0; onApply = BlockEngine.noApply; ahead = List.empty() };
   let script = switch (Address.toScript(Address.MAINNET, ADDR_14XB)) {
     case (?s) s;
     case null Runtime.trap("14xb's script");
@@ -1089,7 +1089,7 @@ suite(
         // Block 4 in progress: its transactions in one chunk, the call
         // paused after the coinbase and ts[0], in ts[1].
         let entries = b4.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
-        ignore B.get(B.pushBoth(SHA, w.raw, w.chain, w.eng(), b4.hash, 0, entries, B.steps(4)));
+        ignore B.get(B.pushStep(SHA, w.raw, w.chain, w.eng(), b4.hash, 0, entries, B.steps(4)));
         switch (BlockEngine.status(w.eng()).in_progress) {
           case (?p) if (p.applied != 2) Runtime.trap("applied " # p.applied.toText() # ", expected 2");
           case null Runtime.trap("nothing in progress");
@@ -1229,7 +1229,7 @@ func real759892() : RealSet {
   };
   let state = BlockEngine.new(UtxoSet.testConfig(12), { root = ""; count = 0; height = 0; hash = hashOf(root) });
   let log = UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, 0, hashOf(root));
-  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log); ratesFrom = 0; onApply = BlockEngine.noApply };
+  let en : BlockEngine.Engine = { state; log; index = DeletionIndex.forLog(log); ratesFrom = 0; onApply = BlockEngine.noApply; ahead = List.empty() };
   // The outputs it spends, in (F, vout) order as blocks add them.
   let outs = F759892.PREVOUTS.map<(Text, Nat, Nat, Text), (Nat, Nat, Nat, Blob)>(func((txid, vout, value, script)) = (fOf(c, txid), vout, value, Header.hexToBlob(script)));
   let sorted = outs.sort(func(a, b) = if (a.0 != b.0) Nat.compare(a.0, b.0) else Nat.compare(a.1, b.1));
@@ -1445,7 +1445,7 @@ suite(
         // In one chunk, the call paused in t3: 8 steps are the coinbase's
         // output, t0's to t2's input and output, and t3's input.
         let entries = b4.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
-        ignore B.get(B.pushBoth(SHA, w.raw, w.chain, w.eng(), b4.hash, 0, entries, B.steps(8)));
+        ignore B.get(B.pushStep(SHA, w.raw, w.chain, w.eng(), b4.hash, 0, entries, B.steps(8)));
         switch (BlockEngine.status(w.eng()).in_progress) {
           case (?p) if (p.applied != 4) Runtime.trap("applied " # p.applied.toText() # ", expected 4");
           case null Runtime.trap("nothing in progress");
@@ -1495,7 +1495,7 @@ suite(
         wexpect(w, "/api/tx/" # be(ta.0.txid), 404, "Transaction not found");
         wexpect(w, "/api/block/" # be(a4.hash) # "/txs", 404, "Block transactions are served for the best chain's blocks only");
         // One step of the undo: still in transition.
-        ignore B.get(w.raw.continueRaw(w.chain, SHA, w.eng(), B.steps(1)));
+        assert w.raw.step(w.chain, SHA, w.eng(), B.steps(1)) == null;
         assert w.log.undoing == ?a4.hash;
         wexpect(w, "/api/tx/" # be(tb.0.txid), 503, undoing);
         ignore B.drain(SHA, w.raw, w.chain, w.eng(), 1_000);
