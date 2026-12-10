@@ -133,7 +133,7 @@ func occurrences(t : Text, part : Text) : Nat {
 
 func route(s : Setup, url : Text) : (Nat16, Text) {
   let set = ?s.w.eng();
-  let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, set), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
+  let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, set, s.clock.ns), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
   (r.status_code, switch (r.body.decodeUtf8()) { case (?t) t; case null "<bytes>" });
 };
 
@@ -146,7 +146,7 @@ func expectRoute(s : Setup, url : Text, status : Nat16, part : Text) {
 // them, with `bytes` of reply left.
 func reads(s : Setup, bytes : Nat) : Query.Reads {
   let set = ?s.w.eng();
-  Query.Reads(s.w.chain, s.w.raw, set, Query.Budget(bytes, Query.INSTRUCTIONS, func() = 0), ?s.pool.pool(s.w.chain, set));
+  Query.Reads(s.w.chain, s.w.raw, set, Query.Budget(bytes, Query.INSTRUCTIONS, func() = 0), ?s.pool.pool(s.w.chain, set, s.clock.ns));
 };
 
 func bodyOf(t : Query.Tx) : Query.TxBody = switch (t.body) {
@@ -154,7 +154,7 @@ func bodyOf(t : Query.Tx) : Query.TxBody = switch (t.body) {
   case (#err e) Runtime.trap(debug_show e);
 };
 
-func recentOf(s : Setup) : [Query.Recent] = s.pool.pool(s.w.chain, ?s.w.eng()).recent();
+func recentOf(s : Setup) : [Query.Recent] = s.pool.pool(s.w.chain, ?s.w.eng(), s.clock.ns).recent();
 
 // --- Admission -----------------------------------------------------------
 
@@ -364,7 +364,7 @@ suite(
           case _ assert false;
         };
         assert s.pool.witnessOf(s.w.chain, s.w.raw, b.txid) == ? #pending;
-        assert s.pool.pool(s.w.chain, ?s.w.eng()).raw(a.txid) == null;
+        assert s.pool.pool(s.w.chain, ?s.w.eng(), s.clock.ns).raw(a.txid) == null;
         // Applied: removed; its outputs are the set's, the child's input.
         ignore s.w.upload(blk, 10, 10_000_000);
         s.w.notHalted();
@@ -1165,7 +1165,7 @@ func payOther(ins : [(Blob, Nat, Nat)], fee : Nat) : B.Tx {
   Sign.spendP2wpkh(SHA, KEY, ins, [(sum - fee : Nat, OTHER)]);
 };
 
-func conflictsOf(s : Setup, txid : Blob) : ?Esplora.Conflicts = s.pool.conflicts(s.w.chain, txid);
+func conflictsOf(s : Setup, txid : Blob) : ?Esplora.Conflicts = s.pool.conflicts(s.w.chain, txid, s.clock.ns);
 
 func statusOf(s : Setup, txid : Blob) : ?Esplora.ConflictStatus = do ? { conflictsOf(s, txid)!.status };
 
@@ -1340,7 +1340,7 @@ suite(
         assert conflictsOf(s, vs[0].txid) == null;
         assert s.pool.spender(s.w.chain, vs[0].txid, 0) == null;
         // The list keeps the 25 latest, newest first.
-        let rs = s.pool.replacements();
+        let rs = s.pool.replacements(s.clock.ns);
         assert rs.size() == 25 and rs[0].txid == high.txid and rs[0].replaces == [vs[24].txid];
       },
     );
@@ -1412,6 +1412,12 @@ suite(
         let b = pay([inOf(s.coins[1])], 1_000);
         expectOutcomes(uploadAt(s, [b.full], t0 + Mempool.LOST_KEPT - 1), ["admitted"]);
         assert s.pool.status().gone == 4;
+        // At 24 hours, with no write to sweep them: the reads don't see them.
+        s.clock.ns := t0 + Mempool.LOST_KEPT;
+        assert conflictsOf(s, a.txid) == null and conflictsOf(s, a2.txid) == null and s.pool.status().gone == 4;
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/conflicts", 404, "");
+        expectRoute(s, "/api/v1/tx/" # hex(a.txid) # "/rbf", 200, "{\"replacements\":null,\"replaces\":null}");
+        assert Query.tx(reads(s, Query.REPLY_BYTES), a.txid).mempool == null;
         expectOutcomes(uploadAt(s, [pay([out0(b, AMOUNT - 1_000)], 1_000).full], t0 + Mempool.LOST_KEPT), ["admitted"]);
         assert s.pool.status().gone == 0 and s.pool.status().expired == 4 and s.pool.status().gone_bytes == 0;
         assert conflictsOf(s, a.txid) == null and conflictsOf(s, a2.txid) == null;
@@ -1446,16 +1452,117 @@ suite(
           case (?c) assert c.versions.map<Esplora.Version, Esplora.VersionState>(func v = v.state) == [#pending];
           case null assert false;
         };
-        let (_, tree) = route(s, "/api/v1/tx/" # hex(a.txid) # "/rbf");
-        assert not tree.contains(#text "\"mined\":true");
-        // B, admitted meanwhile, then A again: A keeps its first-seen time
-        // and its place before B.
+        let (code, tree) = route(s, "/api/v1/tx/" # hex(a.txid) # "/rbf");
+        assert code == 200 and tree.startsWith(#text("{\"replacements\":{\"tx\":{\"txid\":\"" # hex(a2.txid) # "\""));
+        assert tree.contains(#text("\"replaces\":[{\"tx\":{\"txid\":\"" # hex(a.txid) # "\"")) and not tree.contains(#text "\"mined\":true");
+        // B, admitted meanwhile, and R, a version of A's coin at a lower
+        // fee rate; then A again: A keeps its first-seen time and its place
+        // before them, and replaces R a second after R came.
         let b = pay([inOf(s.coins[1])], 1_000);
+        let r = pay([inOf(s.coins[0])], 900);
         expectOutcomes(uploadAt(s, [b.full], 7 * SEC), ["admitted"]);
+        expectOutcomes(uploadAt(s, [r.full], 8 * SEC), ["admitted"]);
         expectOutcomes(uploadAt(s, [a.full], 9 * SEC), ["admitted"]);
         assert entryOf2(s, a.txid).time == 5 * SEC and s.pool.status().gone == 1;
         assert s.pool.summary(10 * SEC).oldest == ?(5 * SEC);
-        assert s.pool.page(s.w.chain, #first_seen, false, 0, 10).rows.map<Mempool.Row, Blob>(func r = r.txid) == [a.txid, b.txid];
+        assert s.pool.page(s.w.chain, #first_seen, false, 0, 10).rows.map<Mempool.Row, Blob>(func r = r.txid) == [a.txid, b.txid, r.txid];
+        assert entryOf2(s, a.txid).replaces == [r.txid];
+        expectRoute(s, "/api/v1/tx/" # hex(r.txid) # "/rbf", 200, "\"time\":8,\"interval\":1,");
+      },
+    );
+    test(
+      "a winner that comes again after its block's undo: its lost versions list it",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let a2 = pay([inOf(s.coins[0])], 2_000);
+        expectOutcomes(uploadAt(s, [a.full], 5 * SEC), ["admitted"]);
+        expectOutcomes(uploadAt(s, [a2.full], 6 * SEC), ["admitted"]);
+        let m = s.w.mark();
+        let blk = s.w.blockOf([(a2, [(AMOUNT - 2_000 : Nat, SCRIPT)], 2_000)], W.p2wpkh(69), true);
+        ignore s.w.upload(blk, 10, 10_000_000);
+        s.w.notHalted();
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(70), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(71), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        expectOutcomes(uploadAt(s, [a2.full], 7 * SEC), ["admitted"]);
+        assert has(s, a2.txid) and s.pool.status().gone == 1;
+        switch (conflictsOf(s, a.txid)) {
+          case (?c) {
+            assert c.status == #replaced { by = a2.txid; height = ?blk.height; via = null };
+            assert c.versions.map<Esplora.Version, (Blob, Esplora.VersionState)>(func v = (v.txid, v.state)) == [(a2.txid, #pending)];
+          };
+          case null assert false;
+        };
+      },
+    );
+    test(
+      "a conflict with a journaled ancestor is refused",
+      func() {
+        let s = setup(3);
+        // A spends X and Y; its child B, A's output.
+        let a = pay([inOf(s.coins[0]), inOf(s.coins[1])], 1_000);
+        let b = pay([out0(a, 2 * AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
+        // A block holding A pauses after spending X: A goes into the
+        // journal, B stays, Y is still A's.
+        let parent = (s.w.tip, s.w.height);
+        ignore pauseIn(s, [(a, [(2 * AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], 3, 1);
+        assert not has(s, a.txid) and has(s, b.txid);
+        // C spends B's output and Y: it conflicts with A, its ancestor.
+        let c = pay([out0(b, 2 * AMOUNT - 2_000), inOf(s.coins[1])], 5_000);
+        assert not inspect(s, [c.full]);
+        expectOutcomes(upload(s, [c.full]), ["bad-txns-spends-conflicting-tx"]);
+        // A version of Y alone is admitted beside A.
+        expectOutcomes(upload(s, [payOther([inOf(s.coins[1])], 5_000).full]), ["admitted"]);
+        undoBy(s, parent, 950);
+        assert has(s, a.txid) and has(s, b.txid) and not has(s, c.txid);
+      },
+    );
+    test(
+      "a batch's transaction that the cap evicts for a later one of it isn't admitted",
+      func() {
+        let s = setup(2);
+        let (x, y) = (inOf(s.coins[0]), inOf(s.coins[1]));
+        // 23 versions of X, and a bridge spending X and Y: 24.
+        for (i in Nat.range(0, 23)) expectOutcomes(upload(s, [pay([x], 2_000 + 1_000 * i).full]), ["admitted"]);
+        expectOutcomes(upload(s, [pay([x, y], 40_000).full]), ["admitted"]);
+        // A, a version of Y at the lowest fee rate, is the 25th; N, of X,
+        // the 26th, which evicts A.
+        let a = pay([y], 1_000);
+        let n = pay([x], 60_000);
+        expectOutcomes(upload(s, [a.full, n.full]), ["evicted it for a later transaction of the batch", "admitted"]);
+        assert not has(s, a.txid) and has(s, n.txid) and s.pool.status().evicted == 1 and s.pool.status().count == 25;
+      },
+    );
+    test(
+      "an undo keeps its groups within 25 versions",
+      func() {
+        let s = setup(3);
+        // C spends coins 0 and 1; a block's C2 spends coin 0: C goes into
+        // the journal.
+        let c = pay([inOf(s.coins[0]), inOf(s.coins[1])], 1_000);
+        expectOutcomes(upload(s, [c.full]), ["admitted"]);
+        let parent = (s.w.tip, s.w.height);
+        let c2 = payOther([inOf(s.coins[0])], 5_000);
+        let fan = pay([inOf(s.coins[2])], 1_000);
+        ignore pauseIn(s, [(c2, [(AMOUNT - 5_000 : Nat, OTHER)], 5_000), (fan, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], 5, 2);
+        // 25 versions of coin 1 meanwhile, V0 at a lower fee rate than C.
+        let v0 = pay([inOf(s.coins[1])], 300);
+        expectOutcomes(upload(s, [v0.full]), ["admitted"]);
+        for (i in Nat.range(0, 24)) expectOutcomes(upload(s, [pay([inOf(s.coins[1])], 9_000 + 1_000 * i).full]), ["admitted"]);
+        assert s.pool.status().count == 25 and s.pool.status().evicted == 0;
+        // Undone: C is back, and the group of 26 keeps 25: V0 is evicted.
+        undoBy(s, parent, 960);
+        assert has(s, c.txid) and not has(s, v0.txid) and s.pool.status().count == 25 and s.pool.status().evicted == 1;
+        switch (conflictsOf(s, c.txid)) {
+          case (?k) assert k.versions.size() == 24;
+          case null assert false;
+        };
       },
     );
     test(

@@ -244,13 +244,13 @@ module {
           return;
         };
         if (row == "conflicts, a version of 25") {
-          switch (grp.conflicts(w.chain, vs[0].txid)) {
+          switch (grp.conflicts(w.chain, vs[0].txid, 0)) {
             case (?c) if (c.versions.size() != 24) Runtime.trap("versions: " # c.versions.size().toText());
             case null Runtime.trap("no conflicts");
           };
           return;
         };
-        if (row == "rbf, a tree of 25 versions") return ignore grp.rbf(w.chain, vs[0].txid);
+        if (row == "rbf, a tree of 25 versions") return ignore grp.rbf(w.chain, vs[0].txid, 0);
         if (row == "a block of 1 tx, an empty mempool") {
           let empty = Mempool.new();
           w.onApply := func(a) = empty.applied(w.chain, w.raw, a, 0);

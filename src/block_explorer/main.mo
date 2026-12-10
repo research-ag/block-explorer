@@ -1545,7 +1545,7 @@ actor BlockExplorer {
     syncForRecords();
     let en = live();
     let budget = Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = Prim.performanceCounter(0));
-    let pool = mempool.pool(chain, en);
+    let pool = mempool.pool(chain, en, Time.now());
     let reads = Query.Reads(chain, raw, en, budget, ?pool);
     let tipBlock = chain.tipBlock();
     let chainInfo = do ? {
@@ -1759,7 +1759,7 @@ actor BlockExplorer {
     // update would store, so the routes that read the set (step 1f) and the
     // metrics see it. In a query: kept for this response only.
     let set = live();
-    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, set), sha, renderer.renderExposition, req);
+    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, set, Time.now()), sha, renderer.renderExposition, req);
     // With the instructions so far (`x-instructions`), and for a body over
     // a reply the callback below.
     Esplora.toHttp(r, BlockExplorer.http_request_streaming_callback, Prim.performanceCounter(0));

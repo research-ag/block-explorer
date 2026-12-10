@@ -679,6 +679,7 @@ module {
     weight : Nat;
     value : Nat;
     time : Int; // first seen, ns
+    admitted : Int; // when it replaced those below, ns
     rbf : Bool; // signals BIP125
     mined : Bool;
     double_spend : Bool;
@@ -805,22 +806,24 @@ module {
 
   // A replacement tree node as mempool.space's `RbfTree`: `tx` with its
   // vsize (weight / 4, as mempool.space has it) and fee rate in sat/vB,
-  // times in seconds, `interval` from it to the version that replaced it,
+  // times in seconds, `interval` from it to when the version that
+  // replaced it came (that one's first-seen time, or later when it came
+  // again after an undo),
   // `fullRbf` when a version it replaced (or one below) didn't signal
   // BIP125, `mined` when a block holds it. Ours: `doubleSpend`, the
   // version that replaced it pays other payees; `coreWouldRefuse`.
-  func rbfJson(n : RbfNode, parentTime : ?Int) : (Text, Bool) {
+  func rbfJson(n : RbfNode, replacedAt : ?Int) : (Text, Bool) {
     var kids = "[";
     var full = false;
     for (i in n.replaces.keys()) {
-      let (t, f) = rbfJson(n.replaces[i], ?n.time);
+      let (t, f) = rbfJson(n.replaces[i], ?n.admitted);
       kids #= (if (i > 0) "," else "") # t;
       if (f or not n.replaces[i].rbf) full := true;
     };
     kids #= "]";
     let mined = if (n.mined) ",\"mined\":true" else "";
     let tx = "{\"txid\":\"" # hashHex(n.txid) # "\",\"fee\":" # n.fee.toText() # ",\"vsize\":" # decimal(n.weight, 4, 2) # ",\"value\":" # n.value.toText() # ",\"rate\":" # decimal(4 * n.fee, n.weight, 8) # ",\"time\":" # secs(n.time) # ",\"rbf\":" # debug_show n.rbf # (if (n.replaces.size() > 0) ",\"fullRbf\":" # debug_show full else "") # mined # "}";
-    let interval = switch parentTime {
+    let interval = switch replacedAt {
       case (?p) ",\"interval\":" # secs(p - n.time);
       case null "";
     };
