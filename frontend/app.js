@@ -1284,7 +1284,7 @@ const mp = { sort: "first_seen", descending: true, offset: 0, paused: false };
 const mpKey = () => `${mp.sort}:${mp.descending}:${mp.offset}`;
 const mpPart = () => ({ sort: mp.sort, descending: mp.descending, offset: mp.offset, limit: MP_PAGE });
 let mpSummaryOrder = NO_ORDER;
-let mpShown = null; // the list on screen: its key, the reply's order, its txids (null: none)
+let mpShown = null; // the list on screen: its key and the reply's order
 
 async function loadMempool() {
   const current = startNav();
@@ -1315,8 +1315,40 @@ function rateColor(rate) {
   return `hsl(${Math.round((140 - 200 * t + 360) % 360)}, 70%, 55%)`;
 }
 
-const tileValue = (id, text, sub, title) =>
-  $(id).replaceChildren(el("span", { title }, text), sub ? el("span", { class: "sub" }, sub) : null);
+// The page's parts are redrawn only when what they show changed: the poll
+// comes every second, and a rebuilt part flickers even when it's the same.
+function changed(node, sig) {
+  if (node.dataset.sig === sig) return false;
+  node.dataset.sig = sig;
+  return true;
+}
+
+function setText(id, text) {
+  const node = $(id);
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function tileValue(id, text, sub, title) {
+  const node = $(id);
+  if (changed(node, `${text}\u0000${sub ?? ""}\u0000${title ?? ""}`))
+    node.replaceChildren(el("span", { title }, text), sub ? el("span", { class: "sub" }, sub) : null);
+}
+
+// Bars from `specs` ({ cls, height, title }), the ones there updated in place
+// (their heights move by the CSS transition), rebuilt only when their number
+// changed.
+function setBars(node, specs) {
+  if (node.children.length !== specs.length) {
+    node.replaceChildren(...specs.map(() => el("span", {})));
+    delete node.dataset.sig;
+  }
+  specs.forEach((s, i) => {
+    const b = node.children[i];
+    if (b.className !== (s.cls ?? "")) b.className = s.cls ?? "";
+    if (b.style.height !== s.height) b.style.height = s.height;
+    if (b.title !== s.title) b.title = s.title;
+  });
+}
 
 // The summary from a reply at `order` (orderOf); an older one leaves it.
 // A reply that asked for it and has none (a canister without the part)
@@ -1326,17 +1358,20 @@ function renderMempoolSummary(m, r, order) {
   mpSummaryOrder = order;
   const tiles = ["mp-count", "mp-vsize", "mp-fees", "mp-oldest", "mp-incoming"];
   if (!m) {
-    for (const id of tiles) $(id).textContent = "—";
-    $("mp-spark").replaceChildren();
-    $("mp-minutes").replaceChildren();
-    $("mp-bands").replaceChildren();
-    $("mp-hist").replaceChildren();
+    for (const id of tiles) {
+      $(id).textContent = "—";
+      delete $(id).dataset.sig;
+    }
+    for (const id of ["mp-spark", "mp-minutes", "mp-bands", "mp-hist"]) {
+      $(id).replaceChildren();
+      delete $(id).dataset.sig;
+    }
     $("mp-hist-note").textContent = "";
     $("mp-hist-empty").style.display = "none";
     $("mp-note").textContent = "the canister didn't answer it";
     return;
   }
-  $("mp-note").textContent = "";
+  setText("mp-note", "");
   tileValue("mp-count", fmtNat(m.count), `${fmtBytesShort(m.bytes)} raw`);
   tileValue("mp-vsize", fmtVb(m.vsize), `≈ ${(Number(m.vsize) / 1e6).toFixed(2)} blocks`);
   tileValue(
@@ -1369,29 +1404,30 @@ function renderMempoolSummary(m, r, order) {
     bars.push([minute - i * MINUTE_NS, b]);
     if (b && b.vsize > max) max = b.vsize;
   }
-  $("mp-spark").replaceChildren(
-    ...bars.map(([start, b]) =>
-      el("span", {
-        class: start === minute ? "now" : null,
-        style: `height: ${max > 0n && b ? Number((b.vsize * 1000n) / max) / 10 : 0}%`,
-        title: `${fmtTime(nsToSecs(start)).slice(11, 16)} UTC${start === minute ? " (so far)" : ""}: ${b ? `${plural(b.count, "transaction")}, ${fmtVb(b.vsize)}` : "none"}`,
-      }),
-    ),
+  setBars(
+    $("mp-spark"),
+    bars.map(([start, b]) => ({
+      cls: start === minute ? "now" : null,
+      height: `${max > 0n && b ? Number((b.vsize * 1000n) / max) / 10 : 0}%`,
+      title: `${fmtTime(nsToSecs(start)).slice(11, 16)} UTC${start === minute ? " (so far)" : ""}: ${b ? `${plural(b.count, "transaction")}, ${fmtVb(b.vsize)}` : "none"}`,
+    })),
   );
   // The same as a table, the newest minute first (the details under it).
-  $("mp-minutes").replaceChildren(
-    ...bars
-      .map(([start, b]) =>
-        el(
-          "tr",
-          {},
-          el("td", {}, `${fmtTime(nsToSecs(start)).slice(11, 16)} UTC${start === minute ? " (so far)" : ""}`),
-          el("td", {}, fmtNat(b ? b.count : 0n)),
-          el("td", {}, fmtVb(b ? b.vsize : 0n)),
-        ),
-      )
-      .reverse(),
-  );
+  const minutesSig = bars.map(([start, b]) => `${start}:${b ? `${b.count}:${b.vsize}` : ""}`).join() + `|${minute}`;
+  if (changed($("mp-minutes"), minutesSig))
+    $("mp-minutes").replaceChildren(
+      ...bars
+        .map(([start, b]) =>
+          el(
+            "tr",
+            {},
+            el("td", {}, `${fmtTime(nsToSecs(start)).slice(11, 16)} UTC${start === minute ? " (so far)" : ""}`),
+            el("td", {}, fmtNat(b ? b.count : 0n)),
+            el("td", {}, fmtVb(b ? b.vsize : 0n)),
+          ),
+        )
+        .reverse(),
+    );
   renderHistogram(m.bands);
 }
 
@@ -1401,8 +1437,10 @@ function renderHistogram(bands) {
   const used = bands.flatMap((b, i) => (b.count > 0n ? [i] : []));
   $("mp-hist-empty").style.display = used.length ? "none" : "";
   if (!used.length) {
-    $("mp-hist").replaceChildren();
-    $("mp-bands").replaceChildren();
+    for (const id of ["mp-hist", "mp-bands"]) {
+      $(id).replaceChildren();
+      delete $(id).dataset.sig;
+    }
     $("mp-hist-note").textContent = "";
     return;
   }
@@ -1413,42 +1451,229 @@ function renderHistogram(bands) {
   // A label every few columns, so that they don't overlap: about 30 px
   // each.
   const every = Math.max(1, Math.ceil((30 * shown.length) / Math.max(1, $("mp-hist").clientWidth)));
-  $("mp-hist-note").textContent = `the tallest ${fmtVb(max)}`;
+  setText("mp-hist-note", `the tallest ${fmtVb(max)}`);
   const spanOf = (b, j) => {
     const next = bands[lo + j + 1];
     return next ? `${fmtRate(b.rate)}–${fmtRate(next.rate)} sat/vB` : `${fmtRate(b.rate)} sat/vB and more`;
   };
   // The same as a table, the highest rates first (the details under it).
-  $("mp-bands").replaceChildren(
-    ...shown
-      .map((b, j) => el("tr", {}, el("td", {}, spanOf(b, j)), el("td", {}, fmtNat(b.count)), el("td", {}, fmtVb(b.vsize))))
-      .reverse(),
-  );
-  $("mp-hist").replaceChildren(
-    ...shown.map((b, j) => {
-      const span = spanOf(b, j);
-      return el(
-        "div",
-        { class: "hist-col", title: `${span}: ${plural(b.count, "transaction")}, ${fmtVb(b.vsize)}` },
+  if (changed($("mp-bands"), shown.map((b) => `${b.count}:${b.vsize}`).join() + `|${lo}`))
+    $("mp-bands").replaceChildren(
+      ...shown
+        .map((b, j) => el("tr", {}, el("td", {}, spanOf(b, j)), el("td", {}, fmtNat(b.count)), el("td", {}, fmtVb(b.vsize))))
+        .reverse(),
+    );
+  // The columns are rebuilt only when the bands they span or their labels
+  // change; otherwise each one's height and title are updated in place, and
+  // the height moves by the CSS transition.
+  const hist = $("mp-hist");
+  if (changed(hist, `${lo}:${hi}:${every}`))
+    hist.replaceChildren(
+      ...shown.map((b, j) =>
         el(
           "div",
-          { class: "plot" },
-          el("div", {
-            class: "fill",
-            style: `height: ${max > 0n ? Number((b.vsize * 1000n) / max) / 10 : 0}%; background: ${rateColor(Number(b.rate) / 1000)}`,
-          }),
+          { class: "hist-col" },
+          el("div", { class: "plot" }, el("div", { class: "fill", style: `background: ${rateColor(Number(b.rate) / 1000)}` })),
+          el("div", { class: "tick" }, j % every === 0 ? fmtRate(b.rate) : ""),
         ),
-        el("div", { class: "tick" }, j % every === 0 ? fmtRate(b.rate) : ""),
-      );
-    }),
+      ),
+    );
+  shown.forEach((b, j) => {
+    const col = hist.children[j];
+    const title = `${spanOf(b, j)}: ${plural(b.count, "transaction")}, ${fmtVb(b.vsize)}`;
+    if (col.title !== title) col.title = title;
+    const fill = col.querySelector(".fill");
+    const height = `${max > 0n ? Number((b.vsize * 1000n) / max) / 10 : 0}%`;
+    if (fill.style.height !== height) fill.style.height = height;
+  });
+}
+
+// The list's rows on screen, by txid hex, so that a poll changes only what
+// changed: a row's age and its block badge. Nothing else of a row changes,
+// and a row that stays isn't rebuilt.
+//
+// On the live view (the first page, newest first), rows newer than any on
+// screen don't come in all at once with the poll. They wait in `mpQueue`,
+// oldest first, and come in one at a time, spread over about the next
+// poll's interval: each grows in at the top while the last row leaves.
+// The queue holds while the list is paused or the pointer is over it.
+// Past MP_TRICKLE_MAX waiting, about two seconds of rows at the shortest
+// gap, they come in at once: after the uploader's full send, a long pause
+// or a long hover. It's below MP_PAGE, since only the reply's page can
+// wait.
+const mpRows = new Map(); // hex -> { hex, tr, seenNs, block, txCell, ageCell }
+let mpQueue = []; // [{ t, hex }], oldest first
+let mpTimer = null;
+let mpHover = false;
+const MP_TRICKLE_MAX = 25;
+
+// A cell's content sits in a div, so that a new row can grow from nothing.
+const mpCell = (props, ...kids) => el("td", props, el("div", {}, ...kids));
+const mpTxKids = (t, hex, block) => [
+  txLink(t.txid, shortHex(hex)),
+  block !== null
+    ? link(`#h=${block}`, "In this block, whose transactions the canister hasn't applied yet", `in block ${fmtNat(block)}`, "badge inblock")
+    : null,
+];
+
+// The row of `t`, the one on screen updated, or a new one.
+function mpRecord({ t, hex }) {
+  const block = opt(t.block);
+  const had = mpRows.get(hex);
+  if (had) {
+    if (had.block !== block) {
+      had.block = block;
+      had.txCell.firstChild.replaceChildren(...mpTxKids(t, hex, block));
+    }
+    // A new first seen: the mempool was dropped (an upgrade) and the
+    // transaction sent again.
+    if (had.seenNs !== t.first_seen) {
+      had.seenNs = t.first_seen;
+      had.ageCell.title = `${fmtTime(nsToSecs(t.first_seen))} UTC`;
+    }
+    return had;
+  }
+  const seen = nsToSecs(t.first_seen);
+  const rate = Number(t.fee) / Number(t.vsize);
+  const txCell = mpCell({}, ...mpTxKids(t, hex, block));
+  const ageCell = mpCell({ title: `${fmtTime(seen)} UTC` }, fmtAgo(seen));
+  const tr = el(
+    "tr",
+    {},
+    txCell,
+    ageCell,
+    mpCell({}, fmtBtc(t.value)),
+    mpCell({}, fmtSats(t.fee)),
+    mpCell({}, `${fmtNat(t.vsize)} vB`),
+    mpCell({ style: `color: ${rateColor(rate)}` }, rate.toFixed(2)),
   );
+  tr.dataset.hex = hex;
+  // A row grows in once: the class goes when its glow ends, so that a later
+  // move (a sort, a page) doesn't play it again.
+  tr.addEventListener("animationend", (e) => {
+    if (e.target === tr) tr.classList.remove("row-in");
+  });
+  const r = { hex, tr, seenNs: t.first_seen, block, txCell, ageCell };
+  mpRows.set(hex, r);
+  return r;
+}
+
+// The body holds exactly `list`, in order, moving only rows that moved.
+function mpPlace(list) {
+  const body = $("mp-body");
+  const want = new Set(list.map((r) => r.tr));
+  for (const tr of [...body.children]) if (!want.has(tr)) tr.remove();
+  let at = body.firstElementChild;
+  for (const r of list) {
+    if (r.tr === at) at = at.nextElementSibling;
+    else body.insertBefore(r.tr, at);
+  }
+  const keep = new Set(list.map((r) => r.hex));
+  for (const h of [...mpRows.keys()]) if (!keep.has(h)) mpRows.delete(h);
+}
+
+function mpAges() {
+  for (const r of mpRows.values()) {
+    const text = fmtAgo(nsToSecs(r.seenNs));
+    const div = r.ageCell.firstChild;
+    if (div.textContent !== text) div.textContent = text;
+  }
+}
+
+function mpStopTrickle() {
+  clearTimeout(mpTimer);
+  mpTimer = null;
+  mpQueue = [];
+  for (const r of mpRows.values()) r.tr.classList.remove("row-in");
+}
+
+// One waiting row in at the top; the last leaves past a page.
+function mpInsert(q, animate) {
+  const body = $("mp-body");
+  const r = mpRecord(q);
+  r.tr.classList.toggle("row-in", animate);
+  body.insertBefore(r.tr, body.firstElementChild);
+  while (body.children.length > MP_PAGE) {
+    const last = body.lastElementChild;
+    mpRows.delete(last.dataset.hex);
+    last.remove();
+  }
+}
+
+function mpFlush() {
+  clearTimeout(mpTimer);
+  mpTimer = null;
+  for (const q of mpQueue) mpInsert(q, false);
+  mpQueue = [];
+  mpAges();
+}
+
+// The next waiting row, after a gap that spreads the queue over about a
+// poll's interval.
+function mpSchedule() {
+  if (mpTimer !== null || mpQueue.length === 0) return;
+  const gap = Math.min(700, Math.max(80, POLL_BUSY_MS / mpQueue.length));
+  mpTimer = setTimeout(() => {
+    mpTimer = null;
+    if (mp.paused || mpHover || shownKind !== "mempool") return; // resumed by the pointer leaving or ▶
+    const q = mpQueue.shift();
+    if (q) mpInsert(q, true);
+    mpSchedule();
+  }, gap);
+}
+
+// The live view's rows from a reply: what's on screen stays in place,
+// updated; rows newer than any on screen or waiting join the queue; rows
+// that left the mempool leave; older rows the page now reaches are placed
+// at once. Rows pushed off the page by rows still waiting stay at the
+// bottom until those come in.
+function mpTrickle(rows) {
+  // What still waits takes the reply's data (a block badge, say), in its
+  // place in the queue.
+  const byHex = new Map(rows.map((r) => [r.hex, r]));
+  mpQueue = mpQueue.filter((q) => byHex.has(q.hex)).map((q) => byHex.get(q.hex));
+  const queued = new Set(mpQueue.map((q) => q.hex));
+  let head = null; // the newest first-seen on screen or waiting
+  for (const r of mpRows.values()) if (head === null || r.seenNs > head) head = r.seenNs;
+  for (const q of mpQueue) if (head === null || q.t.first_seen > head) head = q.t.first_seen;
+  const fresh = [];
+  const settled = [];
+  for (const r of rows) {
+    if (queued.has(r.hex)) continue;
+    if (!mpRows.has(r.hex) && head !== null && r.t.first_seen > head) fresh.push(r);
+    else settled.push(mpRecord(r));
+  }
+  // Rows older than the reply's last stay at the bottom only as many as
+  // wait: those the waiting rows pushed off the page. With none waiting,
+  // the list is the reply's rows, so rows a block took leave.
+  const last = rows.length ? rows[rows.length - 1].t.first_seen : null;
+  let room = mpQueue.length + fresh.length;
+  for (const tr of $("mp-body").children) {
+    if (room === 0 || settled.length >= MP_PAGE) break;
+    const r = mpRows.get(tr.dataset.hex);
+    if (r && !byHex.has(r.hex) && last !== null && r.seenNs < last) {
+      settled.push(r);
+      room--;
+    }
+  }
+  mpPlace(settled);
+  mpQueue.push(...fresh.reverse());
+  mpGo();
+}
+
+// What waits goes on: at once past MP_TRICKLE_MAX, else one at a time.
+// Nothing comes in while the list is paused or under the mouse.
+function mpGo() {
+  if (mp.paused || mpHover) return;
+  if (mpQueue.length > MP_TRICKLE_MAX) mpFlush();
+  else mpSchedule();
 }
 
 // The list from a reply at `order` that asked for page `key` (mpKey): one
 // for another page (the sort or the offset changed since) is dropped, and
 // so is one older than the list's for the same page. With `animate`, on the
-// first page of the newest, rows the last render didn't have slide in (a
-// load shows its rows as they are).
+// live view, new rows trickle in (mpTrickle); otherwise, and on a load, the
+// rows are placed as they are.
 function renderMempoolList(p, key, order, animate = true) {
   if (key !== mpKey()) return;
   const same = mpShown !== null && mpShown.key === key;
@@ -1458,46 +1683,31 @@ function renderMempoolList(p, key, order, animate = true) {
     b.classList.toggle("asc", b.dataset.sort === mp.sort && !mp.descending);
   }
   if (!p) {
-    mpShown = { key, order, txids: null };
-    $("mp-body").replaceChildren();
+    mpShown = { key, order };
+    mpStopTrickle();
+    mpPlace([]);
     $("mp-empty").style.display = "none";
     $("mp-range").textContent = "the canister didn't answer it";
     for (const id of ["mp-first", "mp-prev", "mp-next"]) $(id).disabled = true;
     return;
   }
   const live = mp.sort === "first_seen" && mp.descending && mp.offset === 0;
-  const before = animate && same && live ? mpShown.txids : null;
-  const hexes = p.rows.map((t) => hashToHex(t.txid));
-  $("mp-body").replaceChildren(
-    ...p.rows.map((t, i) => {
-      const seen = nsToSecs(t.first_seen);
-      const rate = Number(t.fee) / Number(t.vsize);
-      const block = opt(t.block);
-      return el(
-        "tr",
-        { class: before && !before.has(hexes[i]) ? "row-new" : null },
-        el(
-          "td",
-          {},
-          txLink(t.txid, shortHex(hexes[i])),
-          block !== null
-            ? link(`#h=${block}`, "In this block, whose transactions the canister hasn't applied yet", `in block ${fmtNat(block)}`, "badge inblock")
-            : null,
-        ),
-        el("td", { title: `${fmtTime(seen)} UTC` }, fmtAgo(seen)),
-        el("td", {}, fmtBtc(t.value)),
-        el("td", {}, fmtSats(t.fee)),
-        el("td", {}, `${fmtNat(t.vsize)} vB`),
-        el("td", { style: `color: ${rateColor(rate)}` }, rate.toFixed(2)),
-      );
-    }),
-  );
-  mpShown = { key, order, txids: new Set(hexes) };
+  const rows = p.rows.map((t) => ({ t, hex: hashToHex(t.txid) }));
+  if (animate && same && live && mpRows.size > 0) mpTrickle(rows);
+  else {
+    mpStopTrickle();
+    mpPlace(rows.map(mpRecord));
+  }
+  mpAges();
+  mpShown = { key, order };
   const offset = Number(p.offset);
   $("mp-empty").style.display = p.rows.length ? "none" : "";
-  $("mp-range").textContent = p.rows.length
+  setText(
+    "mp-range",
+    p.rows.length
     ? `${range("row", offset + 1, offset + p.rows.length)} of ${fmtNat(p.total)}`
-    : `none from ${fmtNat(offset + 1)}, of ${fmtNat(p.total)}`;
+    : `none from ${fmtNat(offset + 1)}, of ${fmtNat(p.total)}`,
+  );
   $("mp-first").disabled = offset === 0;
   $("mp-prev").disabled = offset === 0;
   $("mp-next").disabled = offset + p.rows.length >= Number(p.total);
@@ -1535,7 +1745,20 @@ $("mp-pause").addEventListener("click", () => {
   btn.textContent = mp.paused ? "▶ resume" : "⏸ pause";
   btn.setAttribute("aria-pressed", String(mp.paused));
   $("mp-shown").textContent = mp.paused ? "paused" : "";
-  if (!mp.paused) poll();
+  if (!mp.paused) {
+    poll();
+    mpGo();
+  }
+});
+// A mouse over the list holds what waits, so that no row moves under it;
+// leaving lets the queue go on. A touch doesn't hold it: no leave follows a
+// tap until one outside the list.
+$("mp-body").addEventListener("pointerenter", (e) => {
+  if (e.pointerType === "mouse") mpHover = true;
+});
+$("mp-body").addEventListener("pointerleave", () => {
+  mpHover = false;
+  mpGo();
 });
 
 // ---------------------------------------------------------------------------
