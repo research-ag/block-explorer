@@ -241,7 +241,50 @@ module {
   // `at`, when its block was applied whole.
   public type Gone = { entry : Entry; fate : { #mined : Nat; #lost : Lost }; at : Int; n : Nat };
 
+  // Step 2d.1: a version a block double-spent (`relation`; one whose
+  // winner's outputs couldn't be read is taken as the worse, as
+  // `lossOf`), kept in the `Log`. What the reads need of it: its bytes,
+  // the outputs its inputs spent, its figures and history; the
+  // transaction it lost to and that one's block; when the block was
+  // applied whole; the winner's figures, where the mempool had it; its
+  // place in the log. A shape of its own, not `Entry`: the log outlives
+  // the store's format.
+  public type DoubleSpent = {
+    raw : Blob;
+    prevouts : [{ value : Nat; script : Blob }];
+    fee : Nat;
+    vsize : Nat;
+    value : Nat;
+    first_seen : Int;
+    core_refuses : Bool;
+    replaces : [Blob];
+    replaced_by : ?Blob;
+    by : Blob;
+    height : Nat;
+    at : Int;
+    winner : ?{ first_seen : Int; fee : Nat; vsize : Nat; value : Nat };
+    n : Nat;
+  };
+
+  // The double-spends kept: on the heap, but not transient (main.mo's
+  // `doubleSpends`), so an upgrade keeps them, unlike the mempool; an
+  // upgrade that drops the field discards them. By txid, in the order
+  // they were kept, and their bytes (the transactions').
+  public type Log = {
+    txs : Map.Map<Blob, DoubleSpent>;
+    order : Map.Map<Nat, Blob>;
+    var n : Nat;
+    var bytes : Nat;
+  };
+
+  public func newLog() : Log = { txs = Map.empty(); order = Map.empty(); var n = 0; var bytes = 0 };
+
+  // The double-spends a page of the list holds (`doubleSpends`).
+  public let DOUBLE_SPENDS_PAGE : Nat = 25;
+
   public type State = {
+    // The double-spends kept (step 2d.1), which outlive this state.
+    log : Log;
     txs : Map.Map<Blob, Entry>;
     // Each outpoint's spenders: the store's, and the journal's, whose
     // outpoints stay reserved until the block in progress is applied
@@ -303,7 +346,13 @@ module {
     var seq : Nat; // the next admission's number
   };
 
-  public func new() : State = {
+  // A mempool with a log of its own (tests, benches).
+  public func new() : State = keeping(newLog());
+
+  // A mempool that keeps its double-spends in `log`: main.mo's, which an
+  // upgrade keeps.
+  public func keeping(log : Log) : State = {
+    log;
     txs = Map.empty();
     spentBy = Map.empty();
     recent = List.empty();
@@ -357,6 +406,9 @@ module {
     gone : Nat;
     gone_bytes : Nat;
     expired : Nat;
+    // Step 2d.1: the double-spends kept, and their bytes.
+    double_spends : Nat;
+    double_spends_bytes : Nat;
   };
 
   public func status(self : State) : Status = {
@@ -374,6 +426,8 @@ module {
     gone = self.gone.size();
     gone_bytes = self.goneBytes;
     expired = self.expired;
+    double_spends = self.log.txs.size();
+    double_spends_bytes = self.log.bytes;
   };
 
   // ------------------------------------------------------------------
@@ -1679,7 +1733,9 @@ module {
   // cleared. An undo begins: the block in progress, if any, is the first
   // undone, so what its spends removed and dropped comes back.
   // `now`: when the block engine reports it (lost versions are kept for
-  // LOST_KEPT from the block that applied their conflict).
+  // LOST_KEPT from the block that applied their conflict). A lost version
+  // the block double-spent goes into the log too (step 2d.1), not its
+  // descendants.
   public func applied(self : State, chain : Chain.State, raw : RawBlocks.State, a : BlockEngine.Apply, now : Int) {
     switch a {
       case (#spend(f, txid, vout)) spent(self, chain, raw, f, txid, vout);
@@ -1687,7 +1743,10 @@ module {
         for ((e, fate) in self.journal.values()) {
           if (not self.txs.containsKey(Blob.compare, e.txid)) release(self, e);
           switch fate {
-            case (#lost l) remember(self, e, #lost l, now);
+            case (#lost l) {
+              remember(self, e, #lost l, now);
+              if (l.via == null and l.relation != ? #fee_bump) keep(self, e, l, now);
+            };
             case (#removed _) {};
           };
         };
@@ -1816,6 +1875,56 @@ module {
       case (#lost l) self.lostTo.add(Blob.compare, l.by, listed(self.lostTo, l.by).concat([e.txid]));
       case (#mined _) {};
     };
+  };
+
+  // `e`, lost to `l.by`, which double-spent it, into the log (in its place
+  // again if it's there: it came again and lost again), with the winner's
+  // figures where the mempool had it (journaled, removed by this block).
+  func keep(self : State, e : Entry, l : Lost, now : Int) {
+    let log = self.log;
+    switch (log.txs.get(Blob.compare, e.txid)) {
+      case (?d) {
+        log.order.remove(Nat.compare, d.n);
+        log.bytes -= Nat.min(d.raw.size(), log.bytes);
+      };
+      case null {};
+    };
+    let winner = do ? {
+      let w = self.journaled.get(Blob.compare, l.by)!;
+      { first_seen = w.time; fee = w.fee; vsize = w.vsize; value = valueOf(w) };
+    };
+    log.txs.add(
+      Blob.compare,
+      e.txid,
+      {
+        raw = e.raw;
+        prevouts = prevoutsOf(e);
+        fee = e.fee;
+        vsize = e.vsize;
+        value = valueOf(e);
+        first_seen = e.time;
+        core_refuses = e.coreRefuses;
+        replaces = e.replaces;
+        replaced_by = self.replacedBy.get(Blob.compare, e.txid);
+        by = l.by;
+        height = l.height;
+        at = now;
+        winner;
+        n = log.n;
+      },
+    );
+    log.order.add(Nat.compare, log.n, e.txid);
+    log.n += 1;
+    log.bytes += e.raw.size();
+  };
+
+  // A double-spend the log keeps, for the reads: not while it's in the
+  // store again, nor once a block whose txids are complete holds it (its
+  // winner's block undone, it was mined); the kept version, within
+  // LOST_KEPT, answers first.
+  func logged(self : State, chain : Chain.State, txid : Blob) : ?DoubleSpent {
+    if (self.txs.containsKey(Blob.compare, txid) or mined(chain, txid)) return null;
+    self.log.txs.get(Blob.compare, txid);
   };
 
   // A kept version, for the reads: within LOST_KEPT (`expire` drops it at
@@ -1965,7 +2074,24 @@ module {
   public func conflicts(self : State, chain : Chain.State, txid : Blob, now : Int) : ?Esplora.Conflicts {
     switch (self.txs.get(Blob.compare, txid)) {
       case (?e) liveConflicts(self, chain, e);
-      case null do ? { goneConflicts(self, chain, kept(self, txid, now)!, now) };
+      case null switch (kept(self, txid, now)) {
+        case (?g) ?goneConflicts(self, chain, g, now);
+        case null do ? { loggedConflicts(chain, logged(self, chain, txid)!) };
+      };
+    };
+  };
+
+  // A logged double-spend's conflicts (step 2d.1): lost to the
+  // transaction that double-spent it, at that one's block, with that
+  // one's version where the mempool had it.
+  func loggedConflicts(chain : Chain.State, d : DoubleSpent) : Esplora.Conflicts = {
+    status = #double_spent { by = d.by; height = ?d.height; via = null };
+    core_would_refuse = d.core_refuses;
+    replaces = d.replaces;
+    replaced_by = d.replaced_by;
+    versions = switch (d.winner) {
+      case (?w) [{ txid = d.by; first_seen = w.first_seen; fee = w.fee; vsize = w.vsize; value = w.value; relation = #double_spend; state = heldState(chain, d.by) }];
+      case null [];
     };
   };
 
@@ -2256,16 +2382,50 @@ module {
         let e = pending(txid)!;
         { raw = e.raw; fee = e.fee; first_seen = e.time; vsize = e.vsize; prevouts = prevoutsOf(e) };
       };
-      gone = func(txid : Blob) : ?Esplora.PoolEntry = do ? {
-        let g = kept(self, txid, now)!;
-        switch (g.fate) { case (#lost _) {}; case (#mined _) null! };
-        let e = g.entry;
-        { raw = e.raw; fee = e.fee; first_seen = e.time; vsize = e.vsize; prevouts = prevoutsOf(e) };
+      gone = func(txid : Blob) : ?Esplora.PoolEntry = switch (kept(self, txid, now)) {
+        case (?g) switch (g.fate) {
+          case (#lost _) {
+            let e = g.entry;
+            ?{ raw = e.raw; fee = e.fee; first_seen = e.time; vsize = e.vsize; prevouts = prevoutsOf(e) };
+          };
+          case (#mined _) null;
+        };
+        // Past LOST_KEPT, or after an upgrade: a double-spend the log keeps.
+        case null do ? {
+          let d = logged(self, chain, txid)!;
+          { raw = d.raw; fee = d.fee; first_seen = d.first_seen; vsize = d.vsize; prevouts = d.prevouts };
+        };
       };
       conflicts = func(txid : Blob) : ?Esplora.Conflicts = conflicts(self, chain, txid, now);
       rbf = func(txid : Blob) : Esplora.Rbf = rbf(self, chain, txid, now);
       replacements = func() : [Esplora.Replacement] = replacements(self, now);
+      doubleSpends = func(lastSeen : ?Blob) : ?[Esplora.DoubleSpend] = doubleSpends(self, chain, lastSeen);
     };
+  };
+
+  // The double-spends the log keeps, newest first (step 2d.1): a page of
+  // DOUBLE_SPENDS_PAGE, from the newest or after `lastSeen`; null if the
+  // log doesn't keep `lastSeen`. Those the reads don't show (`logged`)
+  // are left out.
+  public func doubleSpends(self : State, chain : Chain.State, lastSeen : ?Blob) : ?[Esplora.DoubleSpend] {
+    let log = self.log;
+    let from = switch lastSeen {
+      case null log.order.reverseEntries();
+      case (?t) {
+        let ?d = log.txs.get(Blob.compare, t) else return null;
+        if (d.n == 0) return ?[];
+        log.order.reverseEntriesFrom(Nat.compare, d.n - 1 : Nat);
+      };
+    };
+    let out = List.empty<Esplora.DoubleSpend>();
+    label page for ((_, t) in from) {
+      if (out.size() >= DOUBLE_SPENDS_PAGE) break page;
+      switch (logged(self, chain, t)) {
+        case (?d) out.add({ txid = t; by = d.by; block_height = d.height; first_seen = d.first_seen; fee = d.fee; vsize = d.vsize; value = d.value });
+        case null {};
+      };
+    };
+    ?out.toArray();
   };
 
   // The txids from `start` (or the first), in txid order, at most `max`,

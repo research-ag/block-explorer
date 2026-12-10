@@ -3103,6 +3103,7 @@ the frontend follow each step.
 | 2b Script checks, stateless | The verifier deployed; a query that returns a recent transaction's checks | Every input of the last 100 blocks verified on mainnet through queries |
 | 2c The mempool, first-seen | The upload, `inspect`'s filter, admission in the verifier's callback, a store that rejects conflicts, the sync, the mempool uploader | Unconfirmed transactions in `/tx/:txid`, the mempool's txid lists, outspends that name a mempool spender |
 | 2d Conflicts kept | Spent-by sets, conflict groups and their statuses, fee bump or double-spend, the per-group cap | Replacement history and pending double-spends |
+| 2d.1 Double-spends kept | A log on the heap, not transient, of the versions a block double-spent | Those double-spends past 24 hours and across upgrades, `/api/mempool/double-spends` |
 | 2e The mempool view | Package fee rates, the counting rule, eviction under the global cap, the mempool's address index | Fee advice, "how many are in front", `/mempool`, `/fee-estimates`, address `mempool_stats` |
 | 2f The per-transaction record | The Region, written by the raw upload; re-entry after a reorg from the raw buffer | Time pending and history for confirmed transactions |
 | 2g `POST /api/tx` | The HTTP upgrade; single uploads sharing a verifier call | Submitting a transaction over HTTP, into the explorer's mempool only |
@@ -3122,7 +3123,8 @@ the frontend follow each step.
 
   Before 2f none of that goes into a permanent record, so 2c to 2e accept
   the loss at their upgrades. Each of them can change the store's format
-  without a migration, unlike the set's.
+  without a migration, unlike the set's. The exception is 2d.1's log of
+  double-spends: an upgrade keeps it, and it has a format of its own.
 - **The one permanent piece comes late** (2f). The per-transaction
   record is kept forever, so it waits until 2d has settled the history it
   holds. From 2f on, a dropped mempool loses first-seen times that would
@@ -3901,9 +3903,72 @@ frontend's sync and the mainnet check wait for the user's word.
   - **Lost stays lost** after an undo of the block that mined its
     conflict, until it comes again (2f's re-entry would bring it).
   - **Transient:** an upgrade drops the conflicts, the kept versions and
-    the replacement history, as 2c's store.
+    the replacement history, as 2c's store (but 2d.1 keeps the versions
+    a block double-spent).
   - **Valid spam** is bounded per group, not per sender: each version
     costs about 15M cycles in a batch.
+
+**2d.1. Double-spends kept.** Decided 2026-12-10: a version a block
+double-spent is kept past 2d's 24 hours, on the heap, where a later
+upgrade can discard it.
+- **What's kept:** a lost version whose winner, the block's transaction
+  that spent its outpoint, is a double-spend of it by 2d's heuristic
+  (`relation`: it drops a payee, or pays more than one of them less).
+  One whose winner's outputs couldn't be read counts as double-spent,
+  as its status does. Not kept: a version a fee bump beat, and the
+  descendants of a double-spent one (they lost through it; they aren't
+  double-spends themselves).
+- **The log** (`Mempool.Log`, main.mo's `doubleSpends`): a field of the
+  persistent actor that isn't `transient`, so an upgrade keeps it, while
+  the mempool around it starts empty. The mempool holds it
+  (`Mempool.keeping`). Each record (`Mempool.DoubleSpent`) has a shape
+  of its own, not the store's `Entry`, so that the store's format can
+  still change without a migration:
+  - the transaction's bytes, the outputs its inputs spent, its fee,
+    vsize, output total, first-seen time, Core's label, what it
+    replaced and what replaced it;
+  - the winner's txid and block height, and when the block was applied
+    whole;
+  - the winner's first-seen time, fee, vsize and output total, where the
+    mempool had it (journaled, removed by the same block).
+
+  A record is written at `#finish`, beside 2d's kept copy. One that comes
+  again and loses again is written again, in its new place.
+- **Discarding it:** no method does (every method is open to anyone). An
+  upgrade that drops the field, with a migration that takes it, discards
+  the lot.
+- **The reads:** 2d's kept copy answers first, for 24 hours; then the
+  log's record:
+  - `/api/tx/:txid/conflicts` and the typed query's `conflicts`: status
+    double-spent, the winner and its block, the winner's version where
+    it's known (confirmed, or pending again once its block is undone);
+  - the typed query's body, prevouts and fee, `mempool` set, as for a
+    kept version (`Pool.gone`);
+  - `/api/mempool/double-spends`, 25 a page, newest first;
+    `/api/mempool/double-spends/:last_seen_txid` for the next page (400
+    if the log doesn't hold that txid).
+
+  A record isn't shown while its transaction is in the mempool again, nor
+  once a block whose txids are complete holds it (its winner's block
+  undone, it was mined instead). The record stays.
+- **The frontend's transaction page** says a double-spent version is
+  "kept as a double-spend", not "kept 24 hours".
+- **The metrics:** `mempool_double_spends` and
+  `mempool_double_spends_bytes` (the transactions' bytes); the status
+  gains `double_spends` and `double_spends_bytes`.
+- **Size:** under 1 KB a record for a typical transaction, with the two
+  maps' keys. In the two hours after 2d's deploy, blocks double-spent 5
+  versions in the mempool, about 60 a day: some 20 MB a year, small
+  beside the heap's 1 GiB `HEAP_LIMIT`.
+- **Tests** (test/Mempool.test.mo, "conflicts kept"): a block whose
+  transactions beat a fee bump, a double-spend and its child, and a
+  version a block's transaction never in the mempool double-spends.
+  Only the two double-spends are kept, and they're read past 24 hours
+  (status, versions, the route, the typed query, the list and its
+  pages) and by a new mempool over the same log. A kept double-spend
+  isn't shown while it's in the mempool again, nor once a block mines
+  it.
+- **Bench:** Appendix A, "Calibration, step 2d.1".
 
 **2e. The mempool view.** "The mempool view" and the global cap.
 - **Package fee rates,** with each transaction's unconfirmed ancestors.
@@ -4719,6 +4784,25 @@ main (73d7765) on the same toolchain for comparison.
   output, its value and script), for the lost versions' answers and a
   child whose parent an undo took. The kept versions use only what the
   100 MB cap leaves.
+
+### Calibration, step 2d.1 (2026-12-10)
+
+The same bench (PocketIC 15.0.0) with a row for a block whose
+transaction, never in the mempool, double-spends one that is: it is
+lost, kept 24 hours and logged. The bench's coins gained one for it;
+every other row is within 0.5% of 2d's.
+
+| Row | 2d.1 |
+|---|---|
+| a block of 1 transaction, an empty mempool | 4.09M |
+| a block double-spending 1 transaction, kept | 4.25M |
+
+- **A logged double-spend** costs the sync 0.15M: the lost version
+  journaled, the winner's outputs parsed from the raw buffer (it isn't
+  in the mempool) for `relation`, the kept copy and the log's record.
+  A winner the mempool had (a replacement mined) skips the parse.
+- **A fee bump's loss** costs nothing more than in 2d: one comparison
+  of its relation.
 
 ### Calibration, storing apart from applying (2026-12-09)
 

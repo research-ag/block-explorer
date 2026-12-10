@@ -289,10 +289,15 @@ actor BlockExplorer {
     case _ {};
   };
 
+  // Step 2d.1: the versions a block double-spent (Mempool.Log), on the heap
+  // and not transient: an upgrade keeps them, unlike the mempool around
+  // them, and one that drops this field discards them.
+  let doubleSpends : Mempool.Log = Mempool.newLog();
+
   // Steps 2c and 2d: the mempool (Mempool.mo), conflicts kept. On the heap
   // and transient: an upgrade drops it (allowed through step 2e), and the
   // mempool uploader sends the node's whole mempool again at its start.
-  transient let mempool = Mempool.new();
+  transient let mempool = Mempool.keeping(doubleSpends);
 
   // The verifier canister (verifier/, step 2b) on the explorer's subnet:
   // `verify` answers whether each check passes. The explorer takes its
@@ -439,6 +444,10 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("mempool_evicted", [], func() = mempool.evicted));
   renderer.addValue(PT.newValue("mempool_gone", [], func() = mempool.status().gone));
   renderer.addValue(PT.newValue("mempool_expired", [], func() = mempool.expired));
+  // Step 2d.1: the double-spends kept, and their bytes (since the log
+  // began, across upgrades).
+  renderer.addValue(PT.newValue("mempool_double_spends", [], func() = doubleSpends.txs.size));
+  renderer.addValue(PT.newValue("mempool_double_spends_bytes", [], func() = doubleSpends.bytes));
   // The undo log (step 1e): the floor, the logs in the window and their
   // bytes, whether a block is being undone, the pending frees, and the
   // blocks undone and dropped, ever.

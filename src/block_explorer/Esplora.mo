@@ -187,6 +187,14 @@
 //   GET /api/v1/tx/:txid/rbf              -> json {replacements, replaces},
 //                                            mempool.space's tree
 //   GET /api/v1/replacements              -> json [tree, ...], mempool.space's
+// A version a block double-spent (not one a fee bump replaced, nor a
+// descendant) is kept past the 24 hours and across upgrades (step 2d.1):
+// /api/tx/:txid/conflicts answers for it, and it's listed:
+//   GET /api/mempool/double-spends        -> json [{txid, by, block_height,
+//                                            first_seen, fee, vsize,
+//                                            value}, ...], 25, newest first
+//   GET /api/mempool/double-spends/:last_seen_txid
+//                                         -> the 25 after that one
 //
 // Not implemented (would require full tx / address history):
 //   /tx/:txid and /block/:hash/txs below the undo log's window (but
@@ -587,7 +595,10 @@ module {
   // mempool, and `spender` names the one that ranks first. `gone` is a
   // version lost to a mined conflict, kept for a while (Mempool.LOST_KEPT);
   // `conflicts` a transaction's conflict group and status, `rbf` its
-  // replacement tree, `replacements` the latest replacements.
+  // replacement tree, `replacements` the latest replacements. Step 2d.1
+  // keeps the versions a block double-spent past that while (Mempool.Log):
+  // `gone` and `conflicts` answer for them too, and `doubleSpends` lists
+  // them.
   public type Pool = {
     raw : (txid : Blob) -> ?Blob;
     tx : (txid : Blob) -> ?PoolTx;
@@ -600,6 +611,7 @@ module {
     conflicts : (txid : Blob) -> ?Conflicts;
     rbf : (txid : Blob) -> Rbf;
     replacements : () -> [Replacement];
+    doubleSpends : (lastSeen : ?Blob) -> ?[DoubleSpend];
   };
 
   public type PoolTx = { tx : BitcoinTx.Tx; prevouts : [?Types.TxOut]; fee : Nat };
@@ -704,6 +716,18 @@ module {
     vsize : Nat;
   };
 
+  // A double-spend kept (step 2d.1): the version lost, the transaction
+  // that double-spent it and that one's block, and the lost one's figures.
+  public type DoubleSpend = {
+    txid : Blob;
+    by : Blob;
+    block_height : Nat;
+    first_seen : Int;
+    fee : Nat;
+    vsize : Nat;
+    value : Nat;
+  };
+
   // An item of `/mempool/recent`: Esplora's {txid, fee, vsize, value},
   // the value being what the outputs pay, and when it was first seen (the
   // typed query's; the JSON leaves it out).
@@ -782,6 +806,17 @@ module {
     for (i in rs.keys()) {
       let r = rs[i];
       out #= (if (i > 0) "," else "") # "{\"txid\":\"" # hashHex(r.txid) # "\",\"replaces\":" # hashList(r.replaces) # ",\"double_spend\":" # debug_show r.double_spend # ",\"core_would_refuse\":" # debug_show r.core_would_refuse # ",\"first_seen\":" # secs(r.first_seen) # ",\"fee\":" # r.fee.toText() # ",\"vsize\":" # r.vsize.toText() # "}";
+    };
+    out # "]";
+  };
+
+  // `/api/mempool/double-spends[/:last_seen_txid]`: the double-spends
+  // kept, newest first.
+  func doubleSpendsJson(ds : [DoubleSpend]) : Text {
+    var out = "[";
+    for (i in ds.keys()) {
+      let d = ds[i];
+      out #= (if (i > 0) "," else "") # "{\"txid\":\"" # hashHex(d.txid) # "\",\"by\":\"" # hashHex(d.by) # "\",\"block_height\":" # d.block_height.toText() # ",\"first_seen\":" # secs(d.first_seen) # ",\"fee\":" # d.fee.toText() # ",\"vsize\":" # d.vsize.toText() # ",\"value\":" # d.value.toText() # "}";
     };
     out # "]";
   };
@@ -1523,6 +1558,17 @@ module {
       if (p.size() == 2 or (p.size() == 3 and p[2] == "utxo")) return scriptRoute(chain, raw, set, sha, p, req.url);
       if (p.size() >= 3 and p[2] == "txs") return notFound("Address history is not kept (the explorer keeps the unspent outputs only): /" # p[0] # "/:" # p[0] # "/txs is not served");
       return notFound("not found");
+    };
+
+    // /api/mempool/double-spends[/:last_seen_txid] (step 2d.1)
+    if (p[0] == "mempool" and (p.size() == 2 or p.size() == 3) and p[1] == "double-spends") {
+      let ?pl = pool else return notFound("not found");
+      let lastSeen = if (p.size() == 2) null else switch (Parse.hash(p[2])) {
+        case (?t) ?t;
+        case null return error(#invalidHex);
+      };
+      let ?ds = pl.doubleSpends(lastSeen) else return badRequest("last_seen_txid=" # p[2] # " is not a double-spend the explorer keeps");
+      return json(200, doubleSpendsJson(ds));
     };
 
     // /api/mempool/txids, /api/mempool/recent (step 2c),
