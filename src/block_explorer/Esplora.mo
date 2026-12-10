@@ -172,6 +172,22 @@
 //   GET /api/mempool/recent               -> json [{txid, fee, vsize,
 //                                            value}, ...], the 10 newest
 //
+// Conflicts kept (step 2d): a conflicting version is admitted beside the
+// others, ranked in its group; one a block's transaction beats is lost,
+// and kept 24 hours (not in the routes above: it was never mined):
+//   GET /api/tx/:txid/conflicts           -> json {txid, status, by,
+//                                            block_height, via,
+//                                            core_would_refuse, replaces,
+//                                            replaced_by, versions}, for a
+//                                            transaction of the mempool, a
+//                                            lost one, or a block's
+//   GET /api/mempool/replacements         -> json [{txid, replaces,
+//                                            double_spend, ...}, ...], the
+//                                            25 latest, newest first
+//   GET /api/v1/tx/:txid/rbf              -> json {replacements, replaces},
+//                                            mempool.space's tree
+//   GET /api/v1/replacements              -> json [tree, ...], mempool.space's
+//
 // Not implemented (would require full tx / address history):
 //   /tx/:txid and /block/:hash/txs below the undo log's window (but
 //   coinbases), /address/:address/txs[/...], /scripthash/:hash/txs[/...],
@@ -179,6 +195,7 @@
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
+import Int "mo:core/Int";
 import Iter "mo:core/Iter";
 import List "mo:core/List";
 import Nat "mo:core/Nat";
@@ -563,9 +580,14 @@ module {
   // count; `txids`, null when there are too many to check; `recent`, the
   // last admitted), and the spender of an outpoint in the mempool and its
   // input, which may be confirmed by now. The typed query (Query.mo) reads
-  // a transaction's entry and its prevouts apart (`entry`, `prevouts`),
-  // so that it can budget the prevouts' reads; `prevouts` is null without
-  // a set.
+  // a transaction's entry (`entry`), with the outputs its inputs spend as
+  // they were when it was admitted.
+  //
+  // Step 2d keeps conflicts: an outpoint may have several spenders in the
+  // mempool, and `spender` names the one that ranks first. `gone` is a
+  // version lost to a mined conflict, kept for a while (Mempool.LOST_KEPT);
+  // `conflicts` a transaction's conflict group and status, `rbf` its
+  // replacement tree, `replacements` the latest replacements.
   public type Pool = {
     raw : (txid : Blob) -> ?Blob;
     tx : (txid : Blob) -> ?PoolTx;
@@ -574,15 +596,112 @@ module {
     txids : () -> ?[Blob];
     recent : () -> [PoolRecent];
     entry : (txid : Blob) -> ?PoolEntry;
-    prevouts : (tx : BitcoinTx.Tx) -> ?[?Types.TxOut];
+    gone : (txid : Blob) -> ?PoolEntry;
+    conflicts : (txid : Blob) -> ?Conflicts;
+    rbf : (txid : Blob) -> Rbf;
+    replacements : () -> [Replacement];
   };
 
   public type PoolTx = { tx : BitcoinTx.Tx; prevouts : [?Types.TxOut]; fee : Nat };
 
   // A transaction as the mempool keeps it: its bytes, its fee, when it was
   // first seen (nanoseconds since the epoch), its vsize as the policy
-  // counts it (the sigops' where larger).
-  public type PoolEntry = { raw : Blob; fee : Nat; first_seen : Int; vsize : Nat };
+  // counts it (the sigops' where larger), and the output each input spends,
+  // as it was when admitted.
+  public type PoolEntry = { raw : Blob; fee : Nat; first_seen : Int; vsize : Nat; prevouts : [Types.TxOut] };
+
+  // ------------------------------------------------------------------
+  // Conflicts (step 2d; spec, "Conflicts are kept").
+  // ------------------------------------------------------------------
+
+  // How another version relates to a transaction, by the outputs (a
+  // heuristic): a fee bump pays every script the transaction paid at
+  // least as much, except one output that shrank (the change); a
+  // double-spend drops a payee or pays it less.
+  public type Relation = { #fee_bump; #double_spend };
+
+  // What a transaction lost to: the version `by` that outranks it or was
+  // mined, `height` the block holding `by` once a block whose txids are
+  // complete does (for good once applied), and `via` the ancestor that
+  // lost when the transaction is only its descendant.
+  public type Loss = { by : Blob; height : ?Nat; via : ?Blob };
+
+  // A transaction's status: #pending a miner could take it (the first of
+  // its conflict group by the ranking, or in none); #replaced or
+  // #double_spent it lost to a version that outranks it, or was mined, by
+  // the relation of that version to it; #confirmed a block whose txids
+  // are complete holds it.
+  public type ConflictStatus = {
+    #pending;
+    #replaced : Loss;
+    #double_spent : Loss;
+    #confirmed : { height : Nat };
+  };
+
+  // Another version of a conflict: #pending it is counted, #outranked it
+  // loses to a version that outranks it, #confirmed a block holds it, #lost
+  // it lost to a mined one and is kept for a while.
+  public type VersionState = { #pending; #outranked; #confirmed : { height : Nat }; #lost };
+
+  // A version: when first seen (ns), its fee, vsize (the policy's) and what
+  // its outputs pay, and its relation to the transaction asked about.
+  public type Version = {
+    txid : Blob;
+    first_seen : Int;
+    fee : Nat;
+    vsize : Nat;
+    value : Nat;
+    relation : Relation;
+    state : VersionState;
+  };
+
+  // A transaction's conflicts: its status; whether Bitcoin Core would have
+  // refused it as a replacement of the versions it displaced when it came
+  // (its fee rules, see Mempool.coreRefuses); the versions it displaced
+  // then (`replaces`) and the one that displaced it (`replaced_by`); and
+  // the other versions of its conflict group, the first by the ranking
+  // first (for a lost one: those lost to the same transaction, and that
+  // one if the mempool had it).
+  public type Conflicts = {
+    status : ConflictStatus;
+    core_would_refuse : Bool;
+    replaces : [Blob];
+    replaced_by : ?Blob;
+    versions : [Version];
+  };
+
+  // A replacement tree, as mempool.space's `/api/v1/tx/:txid/rbf`: each
+  // version with those it replaced when it came. `double_spend`: the
+  // version that replaced this one pays other payees (false at the root).
+  public type RbfNode = {
+    txid : Blob;
+    fee : Nat;
+    weight : Nat;
+    value : Nat;
+    time : Int; // first seen, ns
+    rbf : Bool; // signals BIP125
+    mined : Bool;
+    double_spend : Bool;
+    core_would_refuse : Bool;
+    replaces : [RbfNode];
+  };
+
+  // A transaction's tree, from the latest version that replaced it (null
+  // when it replaced none and none replaced it), and the versions it
+  // replaced itself.
+  public type Rbf = { tree : ?RbfNode; replaces : [Blob] };
+
+  // A replacement: the version that came, those it replaced, and whether
+  // any of them it double-spends.
+  public type Replacement = {
+    txid : Blob;
+    replaces : [Blob];
+    double_spend : Bool;
+    core_would_refuse : Bool;
+    first_seen : Int;
+    fee : Nat;
+    vsize : Nat;
+  };
 
   // An item of `/mempool/recent`: Esplora's {txid, fee, vsize, value},
   // the value being what the outputs pay, and when it was first seen (the
@@ -596,6 +715,139 @@ module {
       let r = rs[i];
       if (i > 0) out #= ",";
       out #= "{\"txid\":\"" # hashHex(r.txid) # "\",\"fee\":" # r.fee.toText() # ",\"vsize\":" # r.vsize.toText() # ",\"value\":" # r.value.toText() # "}";
+    };
+    out # "]";
+  };
+
+  // ------------------------------------------------------------------
+  // Conflicts' JSON (step 2d).
+  // ------------------------------------------------------------------
+
+  func optHash(h : ?Blob) : Text = switch h {
+    case (?x) "\"" # hashHex(x) # "\"";
+    case null "null";
+  };
+
+  func optNat(n : ?Nat) : Text = switch n {
+    case (?x) x.toText();
+    case null "null";
+  };
+
+  func hashList(hs : [Blob]) : Text {
+    var out = "[";
+    for (i in hs.keys()) out #= (if (i > 0) "," else "") # "\"" # hashHex(hs[i]) # "\"";
+    out # "]";
+  };
+
+  func secs(ns : Int) : Text = (ns / 1_000_000_000).toText();
+
+  func relationText(r : Relation) : Text = switch r {
+    case (#fee_bump) "fee-bump";
+    case (#double_spend) "double-spend";
+  };
+
+  // `/api/tx/:txid/conflicts`: the transaction's status ("pending",
+  // "replaced", "double-spent" or "confirmed"), the version it lost to
+  // (`by`) and that one's block, or its own block (`block_height`), the
+  // ancestor that lost (`via`), whether Core would have refused it as a
+  // replacement, what it replaced and what replaced it, and the other
+  // versions of its group, each with its relation to it ("fee-bump" or
+  // "double-spend") and its own status ("pending", "outranked",
+  // "confirmed" or "lost").
+  func conflictsJson(txid : Blob, c : Conflicts) : Text {
+    let (status, by, height, via) = switch (c.status) {
+      case (#pending) ("pending", null, null, null);
+      case (#confirmed { height }) ("confirmed", null, ?height, null);
+      case (#replaced l) ("replaced", ?l.by, l.height, l.via);
+      case (#double_spent l) ("double-spent", ?l.by, l.height, l.via);
+    };
+    var versions = "[";
+    for (i in c.versions.keys()) {
+      let v = c.versions[i];
+      let (state, h) = switch (v.state) {
+        case (#pending) ("pending", null);
+        case (#outranked) ("outranked", null);
+        case (#confirmed { height }) ("confirmed", ?height);
+        case (#lost) ("lost", null);
+      };
+      versions #= (if (i > 0) "," else "") # "{\"txid\":\"" # hashHex(v.txid) # "\",\"relation\":\"" # relationText(v.relation) # "\",\"status\":\"" # state # "\",\"block_height\":" # optNat(h) # ",\"first_seen\":" # secs(v.first_seen) # ",\"fee\":" # v.fee.toText() # ",\"vsize\":" # v.vsize.toText() # ",\"value\":" # v.value.toText() # "}";
+    };
+    "{\"txid\":\"" # hashHex(txid) # "\",\"status\":\"" # status # "\",\"by\":" # optHash(by) # ",\"block_height\":" # optNat(height) # ",\"via\":" # optHash(via) # ",\"core_would_refuse\":" # debug_show c.core_would_refuse # ",\"replaces\":" # hashList(c.replaces) # ",\"replaced_by\":" # optHash(c.replaced_by) # ",\"versions\":" # versions # "]}";
+  };
+
+  // `/api/mempool/replacements`: the latest replacements, newest first.
+  func replacementsJson(rs : [Replacement]) : Text {
+    var out = "[";
+    for (i in rs.keys()) {
+      let r = rs[i];
+      out #= (if (i > 0) "," else "") # "{\"txid\":\"" # hashHex(r.txid) # "\",\"replaces\":" # hashList(r.replaces) # ",\"double_spend\":" # debug_show r.double_spend # ",\"core_would_refuse\":" # debug_show r.core_would_refuse # ",\"first_seen\":" # secs(r.first_seen) # ",\"fee\":" # r.fee.toText() # ",\"vsize\":" # r.vsize.toText() # "}";
+    };
+    out # "]";
+  };
+
+  // `n` / `d` in decimals, at most `places`, trailing zeros dropped (a
+  // JSON number).
+  public func decimal(n : Nat, d : Nat, places : Nat) : Text {
+    if (d == 0) return "0";
+    let whole = n / d;
+    var rest = n % d;
+    var frac = "";
+    var i = 0;
+    while (i < places and rest > 0) {
+      rest *= 10;
+      frac #= (rest / d).toText();
+      rest %= d;
+      i += 1;
+    };
+    // Trailing zeros can't come: the digits stop once the rest is 0.
+    if (frac == "") whole.toText() else whole.toText() # "." # frac;
+  };
+
+  // A replacement tree node as mempool.space's `RbfTree`: `tx` with its
+  // vsize (weight / 4, as mempool.space has it) and fee rate in sat/vB,
+  // times in seconds, `interval` from it to the version that replaced it,
+  // `fullRbf` when a version it replaced (or one below) didn't signal
+  // BIP125, `mined` when a block holds it. Ours: `doubleSpend`, the
+  // version that replaced it pays other payees; `coreWouldRefuse`.
+  func rbfJson(n : RbfNode, parentTime : ?Int) : (Text, Bool) {
+    var kids = "[";
+    var full = false;
+    for (i in n.replaces.keys()) {
+      let (t, f) = rbfJson(n.replaces[i], ?n.time);
+      kids #= (if (i > 0) "," else "") # t;
+      if (f or not n.replaces[i].rbf) full := true;
+    };
+    kids #= "]";
+    let mined = if (n.mined) ",\"mined\":true" else "";
+    let tx = "{\"txid\":\"" # hashHex(n.txid) # "\",\"fee\":" # n.fee.toText() # ",\"vsize\":" # decimal(n.weight, 4, 2) # ",\"value\":" # n.value.toText() # ",\"rate\":" # decimal(4 * n.fee, n.weight, 8) # ",\"time\":" # secs(n.time) # ",\"rbf\":" # debug_show n.rbf # (if (n.replaces.size() > 0) ",\"fullRbf\":" # debug_show full else "") # mined # "}";
+    let interval = switch parentTime {
+      case (?p) ",\"interval\":" # secs(p - n.time);
+      case null "";
+    };
+    ("{\"tx\":" # tx # ",\"time\":" # secs(n.time) # interval # ",\"fullRbf\":" # debug_show full # mined # ",\"replaces\":" # kids # ",\"doubleSpend\":" # debug_show n.double_spend # ",\"coreWouldRefuse\":" # debug_show n.core_would_refuse # "}", full);
+  };
+
+  // `/api/v1/tx/:txid/rbf`, as mempool.space's: the tree from the latest
+  // version, and the versions this one replaced; each null when none.
+  func rbfRouteJson(r : Rbf) : Text {
+    let tree = switch (r.tree) {
+      case (?t) rbfJson(t, null).0;
+      case null "null";
+    };
+    "{\"replacements\":" # tree # ",\"replaces\":" # (if (r.replaces.size() == 0) "null" else hashList(r.replaces)) # "}";
+  };
+
+  // `/api/v1/replacements`, as mempool.space's: the trees of the latest
+  // replacements, newest first, each tree once.
+  func rbfTreesJson(pool : Pool) : Text {
+    let roots = List.empty<Blob>();
+    var out = "[";
+    for (r in pool.replacements().values()) switch (pool.rbf(r.txid).tree) {
+      case (?t) if (roots.find(func(x : Blob) : Bool = x == t.txid) == null) {
+        roots.add(t.txid);
+        out #= (if (roots.size() > 1) "," else "") # rbfJson(t, null).0;
+      };
+      case null {};
     };
     out # "]";
   };
@@ -1270,10 +1522,12 @@ module {
       return notFound("not found");
     };
 
-    // /api/mempool/txids, /api/mempool/recent (step 2c)
-    if (p[0] == "mempool" and p.size() == 2 and (p[1] == "txids" or p[1] == "recent")) {
+    // /api/mempool/txids, /api/mempool/recent (step 2c),
+    // /api/mempool/replacements (2d)
+    if (p[0] == "mempool" and p.size() == 2 and (p[1] == "txids" or p[1] == "recent" or p[1] == "replacements")) {
       let ?pl = pool else return notFound("not found");
       if (p[1] == "recent") return json(200, recentJson(pl.recent()));
+      if (p[1] == "replacements") return json(200, replacementsJson(pl.replacements()));
       let ?ids = pl.txids() else return notFound("The mempool holds over 10,000 transactions, too many to check against the chain here; the Candid query mempool_txids pages them");
       return bytes(200, "application/json", Json.txids(ids));
     };
@@ -1281,6 +1535,43 @@ module {
     // /api/tx/:txid/outspend/:vout, /api/tx/:txid/outspends
     if (p[0] == "tx" and ((p.size() == 4 and p[2] == "outspend") or (p.size() == 3 and p[2] == "outspends"))) {
       return outspendRoute(chain, raw, set, pool, p);
+    };
+
+    // /api/tx/:txid/conflicts (step 2d): its status and its conflict
+    // group's versions; a transaction a block holds without any is
+    // "confirmed", one in the mempool without any "pending".
+    if (p[0] == "tx" and p.size() == 3 and p[2] == "conflicts") {
+      let txid = switch (Parse.hash(p[1])) {
+        case (?t) t;
+        case null return error(#invalidHex);
+      };
+      let ?pl = pool else return notFound("not found");
+      switch (pl.conflicts(txid)) {
+        case (?c) return json(200, conflictsJson(txid, c));
+        case null {};
+      };
+      let none = { core_would_refuse = false; replaces = []; replaced_by = null; versions = [] };
+      switch (chain.indexedTxLocation(txid)) {
+        case (?l) return json(200, conflictsJson(txid, { none with status = #confirmed { height = l.height } }));
+        case null {};
+      };
+      if (pl.entry(txid) != null) return json(200, conflictsJson(txid, { none with status = #pending }));
+      return error(#txNotFound);
+    };
+
+    // /api/v1/tx/:txid/rbf, /api/v1/replacements (step 2d), as
+    // mempool.space's.
+    if (p[0] == "v1" and p.size() == 4 and p[1] == "tx" and p[3] == "rbf") {
+      let txid = switch (Parse.hash(p[2])) {
+        case (?t) t;
+        case null return error(#invalidHex);
+      };
+      let ?pl = pool else return notFound("not found");
+      return json(200, rbfRouteJson(pl.rbf(txid)));
+    };
+    if (p[0] == "v1" and p.size() == 2 and p[1] == "replacements") {
+      let ?pl = pool else return notFound("not found");
+      return json(200, rbfTreesJson(pl));
     };
 
     // /api/tx/:txid: a coinbase's JSON, or a window transaction's with

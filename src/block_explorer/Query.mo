@@ -168,6 +168,11 @@ module {
     prevouts_missing : ?Error;
     spent_missing : ?Error;
     mempool : ?Unconfirmed;
+    // Step 2d: its conflicts (Mempool.conflicts), for a transaction asked
+    // for by txid: its status, the other versions of its conflict group,
+    // what it replaced and what replaced it. Null when there's nothing to
+    // tell, or where the budget ends.
+    conflicts : ?Esplora.Conflicts;
   };
 
   // A mempool transaction's record (step 2c): when the mempool first saw
@@ -395,6 +400,7 @@ module {
       prevouts_missing = null;
       spent_missing = null;
       mempool = null;
+      conflicts = null;
     };
 
     // The bytes: their size first, where the raw buffer says it (a
@@ -510,6 +516,7 @@ module {
       prevouts_missing = prevoutsMissing;
       spent_missing = spentMissing;
       mempool = null;
+      conflicts = null;
     };
   };
 
@@ -571,13 +578,18 @@ module {
   };
 
   // A mempool transaction no block whose txids are complete holds (step
-  // 2c), with what the budget allows: its body, each input's prevout (in
-  // the mempool, or the set), its fee, and its outputs' spenders in the
-  // mempool (none of them is spent in the set). Null if the mempool
-  // doesn't hold it.
+  // 2c), or a version lost to a mined one and kept for a while (step 2d,
+  // `mempool` set too: the mempool's record of it), with what the budget
+  // allows: its body, each input's prevout (as it was when admitted), its
+  // fee, and, for one in the mempool, its outputs' spenders there (none of
+  // them is spent in the set). Null if the mempool has neither.
   func unconfirmed(r : Reads, txid : Blob, forks : [TxBlock]) : ?Tx {
     let ?pool = r.pool else return null;
-    let ?e = pool.entry(txid) else return null;
+    let (e, lost) = switch (pool.entry(txid), pool.gone(txid)) {
+      case (?e, _) (e, false);
+      case (null, ?g) (g, true);
+      case (null, null) return null;
+    };
     let budget = r.budget;
     let mempool = ?{ first_seen = e.first_seen; vsize = e.vsize };
     func fail(err : Error) : ?Tx = ?{
@@ -590,6 +602,7 @@ module {
       prevouts_missing = null;
       spent_missing = null;
       mempool;
+      conflicts = null;
     };
     let size = e.raw.size();
     let bytes_ = bodyBytes(size);
@@ -606,40 +619,33 @@ module {
     let nIn = tx.inputs.size();
     let nOut = tx.outputs.size();
 
-    // The prevouts: in the mempool, or the set.
+    // The prevouts, kept with the entry.
     var prevouts : ?[?TxOut] = null;
     let prevoutCost = nIn * COST_INPUT;
     let fixed = nIn * PREVOUT_BYTES;
-    let prevoutsMissing : ?Error = switch (r.ready()) {
-      case (#err err) ?err;
-      case (#ok _) {
-        if (prevoutCost > budget.instructionsLeft()) {
-          ?over("Prevouts", nIn, "inputs", budget.instructionsLeft() / COST_INPUT, prevoutCost + COST_TX <= INSTRUCTIONS.toNat());
-        } else if (fixed > budget.bytesLeft()) {
-          ?over("Prevouts", fixed, "bytes", budget.bytesLeft(), bytes_ + fixed <= REPLY_BYTES);
-        } else switch (pool.prevouts(tx)) {
-          case null ?#unavailable("this canister has no UTXO set");
-          case (?ps) {
-            var n = 0;
-            for (p in ps.values()) n += PREVOUT_BYTES + (switch p { case (?o) o.script.size(); case null 0 });
-            if (n > budget.bytesLeft()) {
-              ?#too_large("Prevouts not read: their scripts are over the bytes this query had left; ask for the transaction in a query of its own");
-            } else {
-              budget.take(n);
-              prevouts := ?ps.map<?Types.TxOut, ?TxOut>(func p = do ? { let o = p!; { value = o.value.toNat64(); script = o.script } });
-              // A parent an undo took out of the set, not back in the
-              // mempool (spec, 2c's "Until 2f, such a child can wait").
-              if (ps.any(func(p : ?Types.TxOut) : Bool = p == null)) ?#unavailable("Some prevouts aren't in the mempool or the UTXO set: a block that held their transaction was undone, and it hasn't come back") else null;
-            };
-          };
-        };
+    let prevoutsMissing : ?Error = if (prevoutCost > budget.instructionsLeft()) {
+      ?over("Prevouts", nIn, "inputs", budget.instructionsLeft() / COST_INPUT, prevoutCost + COST_TX <= INSTRUCTIONS.toNat());
+    } else if (fixed > budget.bytesLeft()) {
+      ?over("Prevouts", fixed, "bytes", budget.bytesLeft(), bytes_ + fixed <= REPLY_BYTES);
+    } else {
+      var n = 0;
+      for (p in e.prevouts.values()) n += PREVOUT_BYTES + p.script.size();
+      if (n > budget.bytesLeft()) {
+        ?#too_large("Prevouts not read: their scripts are over the bytes this query had left; ask for the transaction in a query of its own");
+      } else {
+        budget.take(n);
+        prevouts := ?e.prevouts.map<Types.TxOut, ?TxOut>(func o = ?{ value = o.value.toNat64(); script = o.script });
+        null;
       };
     };
 
-    // Its outputs: unspent in the set, maybe spent in the mempool.
+    // Its outputs: unspent in the set, maybe spent in the mempool. A lost
+    // version's outputs exist nowhere: their flags are left out.
     var flags : ?[Bool] = null;
     var spenders : ?[?Spender] = null;
-    let spentMissing : ?Error = if (nOut * COST_OUTPUT > budget.instructionsLeft()) {
+    let spentMissing : ?Error = if (lost) {
+      ?#not_found("A version lost to a mined transaction: its outputs were never created");
+    } else if (nOut * COST_OUTPUT > budget.instructionsLeft()) {
       ?over("Spent flags", nOut, "outputs", budget.instructionsLeft() / COST_OUTPUT, nOut * COST_OUTPUT + COST_TX <= INSTRUCTIONS.toNat());
     } else switch (spendersOf(r, txid, func(_) = true, nOut)) {
       case (?s) {
@@ -659,7 +665,25 @@ module {
       prevouts_missing = prevoutsMissing;
       spent_missing = spentMissing;
       mempool;
+      conflicts = null;
     };
+  };
+
+  // A transaction's conflicts (step 2d), where the budget fits them: a
+  // fixed cost for the group's walk and ranking, and the bytes of what
+  // it answers.
+  public let COST_CONFLICTS : Nat = 5_000_000;
+  public let CONFLICT_BYTES : Nat = 200;
+  public let VERSION_BYTES : Nat = 100;
+
+  func withConflicts(r : Reads, t : Tx) : Tx {
+    let ?pool = r.pool else return t;
+    if (not r.budget.fits(CONFLICT_BYTES, COST_CONFLICTS)) return t;
+    let ?c = pool.conflicts(t.txid) else return t;
+    let n = CONFLICT_BYTES + VERSION_BYTES * c.versions.size() + 32 * c.replaces.size();
+    if (n > r.budget.bytesLeft()) return t;
+    r.budget.take(n);
+    { t with conflicts = ?c };
   };
 
   // The transaction `txid` (internal byte order): where it is, and, in
@@ -676,6 +700,7 @@ module {
       prevouts_missing = null;
       spent_missing = null;
       mempool = null;
+      conflicts = null;
     };
     if (txid.size() != 32) return none(#invalid("a txid is 32 bytes, " # txid.size().toText() # " given"), []);
     let forks = r.chain.txLocations(txid).forks.map<Chain.TxForkLoc, TxBlock>(
@@ -688,7 +713,7 @@ module {
     );
     let ?l = r.chain.indexedTxLocation(txid) else {
       switch (unconfirmed(r, txid, forks)) {
-        case (?t) return t;
+        case (?t) return withConflicts(r, t);
         case null {};
       };
       let orPool = switch (r.pool) { case (?_) ", nor in the mempool"; case null "" };
@@ -696,7 +721,7 @@ module {
     };
     let ?b = r.chain.canonicalAt(l.height) else return none(#not_found("Transaction not found"), forks);
     switch (detail(r, b, l.position, txid, ?l.index, forks, true)) {
-      case (?t) t;
+      case (?t) withConflicts(r, t);
       case null none(#internal("a transaction that must be answered wasn't"), forks);
     };
   };

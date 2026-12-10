@@ -1581,11 +1581,17 @@ measured); the verifier is Wasm32 (1). 1T cycles = 1 XDR ≈ $1.37; a
 - **The verifier serving `inspect`:** the IC allows no inter-canister calls
   in `inspect_message`.
 
-**Valid spam (open).** Anyone can sign any number of conflicting
-versions of their own spend. Each version that passes `inspect` costs
-about 15M cycles in a batch. The per-group cap bounds storage, not this
-cost. Whether to apply Bitcoin Core's fee rule (below) in `inspect`
-against it is open; it would make each new version raise the fee.
+**Valid spam (decided 2026-12-10: admitted and labeled).** Anyone can
+sign any number of conflicting versions of their own spend. Each version
+that passes `inspect` costs about 15M cycles in a batch. The per-group
+cap bounds storage, not this cost. Bitcoin Core's fee rule (below) is
+not applied, in `inspect` or in admission: a version that passes
+everything else and ranks within its group's cap is admitted, and
+whether Core would have refused it is kept as a label. Applying the rule
+would make each new version raise the fee; checking it walks each
+displaced version's descendants (up to 25 each), about 0.1M to 0.3M
+instructions a conflict against the filter's 0.5M a transaction, so
+`inspect` could have afforded it.
 
 **Conflicts are kept:**
 - **Spent-by map:** outpoint → set of spending transactions, usually
@@ -1602,7 +1608,9 @@ against it is open; it would make each new version raise the fee.
 - **Cap per conflict group:** keep the transaction with the highest fee
   rate plus up to N more with the next-highest. A new conflicting
   transaction that would rank below all of them in a full group is
-  rejected. N is open.
+  rejected. N is 24 (decided 2026-12-10): a group keeps 25 versions, as
+  many as Core's ancestor and descendant limits count. mempool.space's
+  25 latest replacement trees were 2 to 4 versions deep (2026-12-10).
 - **What counts in the ranking:** only what a miner could take. Within a
   group, take the transaction with the highest package fee rate, drop
   everything that conflicts with it, and repeat. In a chain of conflicts
@@ -1618,8 +1626,8 @@ against it is open; it would make each new version raise the fee.
   relay traffic a sender gets per satoshi. We don't need it to bound
   storage, because we keep conflicts anyway and the cap bounds that. It
   may still be needed against admission cost (see "Valid spam" above).
-  We can use it to label a conflicting transaction that Core nodes would
-  have refused.
+  It labels a conflicting transaction that Core nodes would have refused
+  (decided 2026-12-10, with "Valid spam").
 - **A global cap:** a total mempool size, with the lowest package fee
   rates evicted first. Its value is open.
 
@@ -1637,8 +1645,9 @@ against it is open; it would make each new version raise the fee.
     per-transaction record (see "Per-transaction record" below).
   - Every other transaction that spends one of the same outpoints, ours
     or not, is marked as lost (replaced or double-spent), with its
-    descendants. Lost transactions stay visible for a while, then are
-    dropped.
+    descendants. Lost transactions stay visible for 24 hours (decided
+    2026-12-10, as long as mempool.space keeps its replacement trees),
+    then are dropped.
   - Since the mempool keeps conflicts, this can hit transactions we had
     as well as ones we never had. Inputs of block transactions we never
     had are known only from the raw transaction, so this happens in
@@ -3689,19 +3698,158 @@ word.
   - each entry has its first-seen time, its links and a status (pending,
     replaced, double-spent, confirmed);
   - fee bump or double-spend, told apart by the outputs.
-- **The per-group cap:** N is decided here.
-- **Lost transactions** stay visible for a while, then are dropped. How
-  long is decided here.
-- **Valid spam** is decided here: whether `inspect` applies Core's fee
-  rule. Either way, a replacement Core would have refused can be
-  labeled.
+- **The per-group cap:** N = 24, a group of 25 (decided 2026-12-10).
+- **Lost transactions** stay visible for 24 hours, then are dropped
+  (decided 2026-12-10).
+- **Valid spam:** `inspect` doesn't apply Core's fee rule; a replacement
+  Core would have refused is admitted and labeled (decided 2026-12-10).
 - **What the uploader can give:** the node keeps only the winner of each
   conflict, and relays only replacements it accepts. So the versions we
   see are the ones it took, in turn. Other versions reach us only through
   direct uploads.
 - **Routes:** a transaction's replacements and conflicts, and its status.
-  Esplora has no such route; mempool.space's `/api/v1/tx/:txid/rbf` is a
-  model. The names are open.
+  Esplora has no such route. Both kinds are served (decided 2026-12-10):
+  mempool.space's `/api/v1/tx/:txid/rbf` and `/api/v1/replacements`, in
+  their shape, and `/api/tx/:txid/conflicts` and
+  `/api/mempool/replacements` in Esplora's style.
+
+**Done (2026-12-10), not deployed yet.** Built and tested; the deploy, the
+frontend and the mainnet check wait for the user's word.
+- **The decisions** (the user, 2026-12-10):
+  - **N = 24:** a group keeps 25 versions (`Mempool.CONFLICT_N`,
+    `GROUP_LIMIT`). The recommendation was 10.
+  - **24 hours** for lost versions (`LOST_KEPT`), as mempool.space's
+    replacement cache keeps a tree 24 hours after it is mined or
+    dropped.
+  - **Valid spam: admitted and labeled.** No fee rule in `inspect` or
+    in admission; Core's verdict is the label `core_would_refuse`. The
+    recommendation was Core's rule in `inspect`.
+  - **Routes: both,** mempool.space's and Esplora-style ones (below).
+- **The spent-by map** keeps each outpoint's spenders, (txid, vin), the
+  store's and the journal's. A conflict group is the store's
+  transactions linked by shared outpoints, directly or through each
+  other, found by a walk over the map (`groupOf`) that stops past 100
+  (`GROUP_WALK`, Core's rule 5: at most 100 clusters a replacement
+  evicts). An entry gains its prevouts (the outputs it spends, as
+  admitted), whether it signals BIP125, what it replaced, and the label.
+- **The ranking** (`rankOrder`, `counted`), within a group: a version a
+  block whose txids are complete holds first, then the higher own fee
+  rate (2e: the package's), then the first admitted. The counted
+  versions are taken greedily, as "What counts in the ranking".
+- **A transaction's status:**
+  - **pending:** counted, or in no group;
+  - **replaced** or **double-spent:** not counted, by the first counted
+    version that shares an outpoint with it, told apart by its outputs
+    against that one's; or counted itself, with an ancestor that isn't
+    (`via` names the ancestor);
+  - **confirmed:** a block whose txids are complete holds it, or it was
+    applied and is kept with the versions it beat;
+  - a lost version is replaced or double-spent by the applied one, at
+    its height.
+- **Fee bump or double-spend** (`Mempool.relation`): what each script is
+  paid, summed over the outputs. Every script the losing version paid
+  is paid at least as much by the other, except at most one that is
+  paid less but still paid (the change): a fee bump. Otherwise a
+  double-spend. Where the applied version's bytes left the raw buffer,
+  a lost version counts as double-spent.
+- **Admission with conflicts.** Still refused:
+  - **two versions in one batch** (`txn-mempool-conflict: it conflicts
+    with an earlier transaction of the batch`): their group would be the
+    batch's and the store's at once. The uploader's retry sends it
+    alone;
+  - **a conflict with a transaction a block holds** whose txids are
+    complete (`bad-txns-inputs-missingorspent`, as Core: the input is
+    spent);
+  - **a group over 100** (`too many potential replacements`, Core's);
+  - **a 26th version ranking below all 25** (`txn-mempool-conflict: its
+    conflict group keeps 25 versions, all at a higher fee rate`);
+  - **a version spending an output of one it conflicts with**
+    (`bad-txns-spends-conflicting-tx`, Core's).
+
+  Otherwise it is admitted, and the callback checks the same again.
+  - **It replaces** the counted versions it conflicts with, if the
+    ranking counts it in their place: `replaces`, and each of them is
+    `replaced_by` it. The 50 latest replacements are listed.
+  - **Its group keeps the 25 that rank first.** The rest are evicted
+    with their descendants (`evicted` in `status`), their outpoints
+    released.
+  - **The ancestor and descendant limits** count every stored version,
+    counted or not, as in 2c.
+  - **The label** (`Mempool.coreRefuses`): Core v31.3 would refuse it
+    if it paid less than the counted versions it displaces and their
+    descendants (rule 3), or not more by 100 sat/kvB on its own vsize
+    (rule 4, `INCREMENTAL_FEE`). Rule 6, that the mempool's feerate
+    diagram improves, is taken as a fee rate at least each displaced
+    one's.
+- **The sync:**
+  - **Applied:** of an outpoint's spenders, the applied transaction is
+    removed and each other is lost, with its descendants. Its relation
+    to the applied one is read from that one's outputs: in the mempool,
+    the journal, or the raw buffer.
+  - **Kept:** when the block is applied whole, the lost versions are kept
+    (`gone`), and so is the applied one if it replaced or beat any, for
+    their history: 24 hours from the block, and only in what the global
+    cap leaves (the oldest go first when it's needed). Their bytes don't
+    count against admission. `status` gains `gone`, `gone_bytes` and
+    `expired`.
+  - **A lost version that comes again** (after an undo that freed its
+    inputs) is admitted with its first-seen time.
+  - **A block in progress undone** puts back what its spends took. An
+    upload that spends a journaled version's outpoint meanwhile is
+    admitted (2c rejected it), and the undo puts the journaled version
+    back beside it, in one group.
+- **The routes** (Esplora.mo), for a txid in the mempool, kept, or in a
+  block:
+  - `/api/tx/:txid/conflicts`: `{txid, status, by, block_height, via,
+    core_would_refuse, replaces, replaced_by, versions}`, the status one
+    of `pending`, `replaced`, `double-spent`, `confirmed`; each version
+    of its group `{txid, relation, status, block_height, first_seen,
+    fee, vsize, value}`, its relation `fee-bump` or `double-spend` as
+    the transaction asked about would see it, its status `pending`,
+    `outranked`, `confirmed` or `lost`. A transaction of the mempool or
+    a block with nothing to tell answers `pending` or `confirmed`, with
+    no versions; an unknown one 404s.
+  - `/api/mempool/replacements`: the 25 latest replacements, newest
+    first, `{txid, replaces, double_spend, core_would_refuse,
+    first_seen, fee, vsize}`.
+  - `/api/v1/tx/:txid/rbf`: mempool.space's `{replacements, replaces}`,
+    the tree from the latest version that replaced it, each node
+    `{tx: {txid, fee, vsize, value, rate, time, rbf, fullRbf?, mined?},
+    time, interval?, fullRbf, mined?, replaces}`, plus `doubleSpend`
+    and `coreWouldRefuse`. `/api/v1/replacements`: those trees for the
+    latest replacements, each once.
+  - `/api/tx/:txid` 404s for a lost version: it was never mined, and
+    isn't in the mempool. `/api/mempool/txids` and `mempool_txids` list
+    the outranked versions too.
+- **The typed query** (`get`): a transaction asked for by txid gains
+  `conflicts`, as the route's, where its budget fits (5M instructions,
+  200 bytes and 100 a version). A lost version is answered from the
+  kept copy: its body, prevouts and fee, `mempool` set, and
+  `spent_missing` saying its outputs were never created. A mempool
+  transaction's prevouts are those it was admitted with, so a child
+  waiting for its parent after an undo has them (2c's `#unavailable` no
+  longer happens).
+- **The metrics** gain `mempool_evicted`, `mempool_gone` and
+  `mempool_expired`.
+- **Tests** (test/Mempool.test.mo, "conflicts kept"): a fee bump and a
+  double-spend, each version's status and the group's ranking, the
+  label, the cap of 25 and its eviction, the conflicts still refused,
+  versions lost to a mined one and kept 24 hours or the cap's slack, a
+  lost version that comes again, a version beside a journaled conflict
+  (applied whole and undone), the four routes and the typed query, and
+  `relation` and `coreRefuses` on their own.
+- **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
+  2d".
+- **Limits:**
+  - **The heuristic:** a batched payment that pays one payee less
+    passes for a fee bump, and a fee bump that adds a payee for a
+    double-spend only if it pays another one less.
+  - **Lost stays lost** after an undo of the block that mined its
+    conflict, until it comes again (2f's re-entry would bring it).
+  - **Transient:** an upgrade drops the conflicts, the kept versions and
+    the replacement history, as 2c's store.
+  - **Valid spam** is bounded per group, not per sender: each version
+    costs about 15M cycles in a batch.
 
 **2e. The mempool view.** "The mempool view" and the global cap.
 - **Package fee rates,** with each transaction's unconfirmed ancestors.

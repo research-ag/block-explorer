@@ -1,5 +1,5 @@
 // @testmode wasi
-// Tests for the mempool (Mempool.mo, step 2c) on synthetic worlds
+// Tests for the mempool (Mempool.mo, steps 2c and 2d) on synthetic worlds
 // (support/World) whose coins are P2WPKH outputs of one key, spent by
 // transactions signed for real (support/Sign), so that the checks the
 // interpreter collects pass or fail as a verifier would say (Check.verify,
@@ -18,7 +18,13 @@
 //     /mempool/recent;
 //   - the Mempool page: the summary (count, vsize, fees, the oldest, the
 //     fee-rate bands, the admissions per minute) and the sorted pages, as
-//     admission, a block applied and an undo leave them.
+//     admission, a block applied and an undo leave them;
+//   - conflicts kept (2d): a fee bump and a double-spend, told apart by
+//     their outputs, each version's status and the group's ranking, Core's
+//     rules as a label, the per-group cap and its eviction, the conflicts
+//     still refused, versions lost to a mined one and kept 24 hours (or
+//     the cap's slack), a version beside a journaled conflict, and the
+//     routes and the typed query that show them.
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
@@ -50,7 +56,8 @@ let KEY = 0x5eed_1234_5678;
 let SCRIPT = Sign.p2wpkh(KEY);
 let AMOUNT = 1_000_000;
 
-type Setup = { w : W.World; pool : Mempool.State; coins : [W.Coin] };
+// `clock`: the time the block engine's applies are reported at (ns).
+type Setup = { w : W.World; pool : Mempool.State; coins : [W.Coin]; clock : { var ns : Int } };
 
 // A world with `n` coins of AMOUNT paid to SCRIPT (not a coinbase's), and
 // an empty mempool that the raw upload's spends reach.
@@ -63,8 +70,9 @@ func setup(n : Nat) : Setup {
   w.notHalted();
   let coins = w.takeWhere(func(c) = c.txid == fan.0.txid, n);
   let pool = Mempool.new();
-  w.onApply := func(a) = pool.applied(w.chain, a);
-  { w; pool; coins };
+  let clock = { var ns : Int = 0 };
+  w.onApply := func(a) = pool.applied(w.chain, w.raw, a, clock.ns);
+  { w; pool; coins; clock };
 };
 
 func inOf(c : W.Coin) : (Blob, Nat, Nat) = (c.txid, c.vout, c.amount);
@@ -182,16 +190,16 @@ suite(
       },
     );
     test(
-      "first seen: a conflicting transaction is rejected, in the mempool or the batch",
+      "a conflicting transaction is kept (2d), but not two versions in one batch",
       func() {
         let s = setup(2);
         let a = pay([inOf(s.coins[0])], 1_000);
         let a2 = pay([inOf(s.coins[0])], 2_000);
         expectOutcomes(upload(s, [a.full]), ["admitted"]);
-        expectOutcomes(upload(s, [a2.full]), ["txn-mempool-conflict"]);
+        expectOutcomes(upload(s, [a2.full]), ["admitted"]);
         let c = pay([inOf(s.coins[1])], 1_000);
         let c2 = pay([inOf(s.coins[1])], 2_000);
-        expectOutcomes(upload(s, [c.full, c2.full]), ["admitted", "txn-mempool-conflict"]);
+        expectOutcomes(upload(s, [c.full, c2.full]), ["admitted", "conflicts with an earlier transaction of the batch"]);
       },
     );
     test(
@@ -364,9 +372,12 @@ suite(
         let st = s.pool.status();
         assert st.count == 1 and st.removed == 1 and st.dropped == 0 and st.bytes == b.full.size();
         assert s.pool.spender(s.coins[0].txid, s.coins[0].vout) == null;
-        // The child is still admissible as it stands: its input is in the
-        // set now.
-        assert s.pool.prevoutsOf(s.w.chain, s.w.eng(), switch (BitcoinTx.parse(b.full)) { case (#ok t) t; case (#err e) Runtime.trap(e) }) == [?{ value = AMOUNT - 1_000; script = SCRIPT }];
+        // The child keeps its prevout as it was admitted: A's output, in
+        // the set now.
+        switch (s.pool.get(b.txid)) {
+          case (?e) assert e.spent == [{ value = (AMOUNT - 1_000 : Nat).toNat64(); script = SCRIPT }];
+          case null assert false;
+        };
       },
     );
     test(
@@ -423,9 +434,8 @@ suite(
         assert sum1.bands.all(func(b : Mempool.Band) : Bool = b.count == 0 and b.vsize == 0);
         assert s.pool.page(s.w.chain, #vsize, true, 0, 10).rows.size() == 0;
         // C's other outpoint stays reserved for it while the block is in
-        // progress: an upload spending it is a conflict.
-        let z = pay([inOf(s.coins[3])], 9_000);
-        expectOutcomes(upload(s, [z.full]), ["txn-mempool-conflict"]);
+        // progress: not the mempool's spender of it (an upload spending it
+        // is its conflict, kept: "conflicts kept").
         assert s.pool.spender(s.coins[3].txid, s.coins[3].vout) == null;
         // An output of the block in progress (C2's) isn't spendable yet.
         expectOutcomes(upload(s, [pay([out0(c2, AMOUNT - 5_000)], 1_000).full]), ["bad-txns-inputs-missingorspent"]);
@@ -558,13 +568,11 @@ suite(
         ignore s.w.upload(e2, 10, 10_000_000);
         s.w.notHalted();
         assert s.w.raw.newest == ?(e2.hash, parent.1 + 2);
-        // The typed query: B waits, its prevout nowhere, its fee known.
+        // The typed query: B waits, its prevout as it was admitted (2d
+        // keeps it with the entry), its fee known.
         let waiting = Query.tx(reads(s, Query.REPLY_BYTES), b.txid);
-        switch (waiting.prevouts_missing) {
-          case (?(#unavailable _)) {};
-          case _ assert false;
-        };
-        assert waiting.fee == ?1_000 and bodyOf(waiting).inputs[0].prevout == null;
+        assert waiting.prevouts_missing == null and waiting.fee == ?1_000;
+        assert bodyOf(waiting).inputs[0].prevout == ?{ value = (AMOUNT - 1_000 : Nat).toNat64(); script = SCRIPT };
         expectOutcomes(upload(s, [a.full]), ["admitted"]);
         let back = Query.tx(reads(s, Query.REPLY_BYTES), b.txid);
         assert back.prevouts_missing == null and bodyOf(back).inputs[0].prevout != null;
@@ -1139,6 +1147,388 @@ suite(
         assert n == 3;
         // The admissions per minute stay: they were admitted.
         assert sum.incoming[0].count == 2;
+      },
+    );
+  },
+);
+
+// --- Conflicts kept (step 2d) --------------------------------------------
+
+let OTHER = Sign.p2wpkh(0x5eed_9999);
+let SEC : Int = 1_000_000_000;
+
+// A version spending `ins` to OTHER, `fee` left over: a double-spend of
+// one that pays SCRIPT.
+func payOther(ins : [(Blob, Nat, Nat)], fee : Nat) : B.Tx {
+  var sum = 0;
+  for ((_, _, a) in ins.values()) sum += a;
+  Sign.spendP2wpkh(SHA, KEY, ins, [(sum - fee : Nat, OTHER)]);
+};
+
+func conflictsOf(s : Setup, txid : Blob) : ?Esplora.Conflicts = s.pool.conflicts(s.w.chain, txid);
+
+func statusOf(s : Setup, txid : Blob) : ?Esplora.ConflictStatus = do ? { conflictsOf(s, txid)!.status };
+
+func entryOf2(s : Setup, txid : Blob) : Mempool.Entry = switch (s.pool.get(txid)) {
+  case (?e) e;
+  case null Runtime.trap("not in the mempool");
+};
+
+func outs(l : [(Nat, Blob)]) : [BitcoinTx.Output] = l.map<(Nat, Blob), BitcoinTx.Output>(func((v, script)) = { value = v.toNat64(); script });
+
+// The block engine's pause in a block of `txs` (with a last transaction
+// `fan`, to pause in): stored, then applied up to `fan`'s input.
+func pauseIn(s : Setup, txs : [W.Paid], steps : Nat, applied : Nat) : B.Blk {
+  let blk = s.w.blockOf(txs, W.p2wpkh(60 + txs.size()), true);
+  B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), blk);
+  ignore B.get(B.pushStep(SHA, s.w.raw, s.w.chain, s.w.eng(), blk.hash, 0, blk.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(0)));
+  assert s.w.raw.step(s.w.chain, SHA, s.w.eng(), B.steps(steps)) == null;
+  switch (BlockEngine.status(s.w.eng()).in_progress) {
+    case (?p) assert p.applied == applied;
+    case null Runtime.trap("nothing in progress");
+  };
+  blk;
+};
+
+// Two headers on `parent`: the block in progress is undone.
+func undoBy(s : Setup, parent : (Blob, Nat), seed : Nat) {
+  var prev = parent.0;
+  for (i in Nat.range(0, 2)) {
+    let h = B.mkBlock(SHA, prev, parent.1 + 1 + i, [(1 + i, W.p2wpkh(seed + i))], [], false);
+    B.addHeader(SHA, s.w.chain, h);
+    s.w.raw.syncSet(s.w.chain, ?s.w.eng());
+    prev := h.hash;
+  };
+  ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+  assert BlockEngine.status(s.w.eng()).in_progress == null;
+};
+
+suite(
+  "conflicts kept",
+  func() {
+    test(
+      "a fee bump: kept beside the version it replaces, which is outranked",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let a2 = pay([inOf(s.coins[0])], 2_000);
+        let b = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(uploadAt(s, [a.full, b.full], 10 * SEC), ["admitted", "admitted"]);
+        // Not a conflict yet: nothing to tell.
+        assert conflictsOf(s, a.txid) == null;
+        expectOutcomes(uploadAt(s, [a2.full], 70 * SEC), ["admitted"]);
+        assert has(s, a.txid) and has(s, a2.txid) and s.pool.status().count == 3;
+        // The mempool's spender of the coin: the version ranked first.
+        assert s.pool.spender(s.coins[0].txid, s.coins[0].vout) == ?(a2.txid, 0);
+        let e2 = entryOf2(s, a2.txid);
+        assert e2.replaces == [a.txid] and not e2.coreRefuses;
+        let ea = entryOf2(s, a.txid);
+        switch (conflictsOf(s, a.txid)) {
+          case (?c) {
+            assert c.status == #replaced { by = a2.txid; height = null; via = null };
+            assert c.replaced_by == ?a2.txid and c.replaces == [] and not c.core_would_refuse;
+            assert c.versions == [{ txid = a2.txid; first_seen = 70 * SEC; fee = 2_000; vsize = e2.vsize; value = AMOUNT - 2_000; relation = #fee_bump; state = #pending }];
+          };
+          case null assert false;
+        };
+        switch (conflictsOf(s, a2.txid)) {
+          case (?c) {
+            assert c.status == #pending and c.replaces == [a.txid] and c.replaced_by == null;
+            assert c.versions == [{ txid = a.txid; first_seen = 10 * SEC; fee = 1_000; vsize = ea.vsize; value = AMOUNT - 1_000; relation = #fee_bump; state = #outranked }];
+          };
+          case null assert false;
+        };
+        // The routes.
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/conflicts", 200, "\"status\":\"replaced\",\"by\":\"" # hex(a2.txid) # "\",\"block_height\":null,\"via\":null");
+        expectRoute(s, "/api/tx/" # hex(a2.txid) # "/conflicts", 200, "\"status\":\"pending\"");
+        expectRoute(s, "/api/tx/" # hex(a2.txid) # "/conflicts", 200, "\"replaces\":[\"" # hex(a.txid) # "\"]");
+        expectRoute(s, "/api/tx/" # hex(a2.txid) # "/conflicts", 200, "\"relation\":\"fee-bump\",\"status\":\"outranked\"");
+        // A mempool transaction without conflicts, a confirmed one, an
+        // unknown one.
+        expectRoute(s, "/api/tx/" # hex(b.txid) # "/conflicts", 200, "\"status\":\"pending\",\"by\":null");
+        expectRoute(s, "/api/tx/" # hex(s.coins[0].txid) # "/conflicts", 200, "\"status\":\"confirmed\"");
+        expectRoute(s, "/api/tx/" # hex(Sha256.fromBlob(#sha256, "nothing")) # "/conflicts", 404, "");
+        // mempool.space's: the tree from the latest version, and the list.
+        let tree = "{\"replacements\":{\"tx\":{\"txid\":\"" # hex(a2.txid) # "\",\"fee\":2000";
+        expectRoute(s, "/api/v1/tx/" # hex(a.txid) # "/rbf", 200, tree);
+        expectRoute(s, "/api/v1/tx/" # hex(a.txid) # "/rbf", 200, "\"replaces\":null}");
+        expectRoute(s, "/api/v1/tx/" # hex(a2.txid) # "/rbf", 200, tree);
+        expectRoute(s, "/api/v1/tx/" # hex(a2.txid) # "/rbf", 200, "\"interval\":60,");
+        expectRoute(s, "/api/v1/tx/" # hex(a2.txid) # "/rbf", 200, "\"replaces\":[\"" # hex(a.txid) # "\"]}");
+        expectRoute(s, "/api/v1/tx/" # hex(b.txid) # "/rbf", 200, "{\"replacements\":null,\"replaces\":null}");
+        expectRoute(s, "/api/v1/replacements", 200, "[{\"tx\":{\"txid\":\"" # hex(a2.txid) # "\"");
+        expectRoute(s, "/api/mempool/replacements", 200, "[{\"txid\":\"" # hex(a2.txid) # "\",\"replaces\":[\"" # hex(a.txid) # "\"],\"double_spend\":false,\"core_would_refuse\":false,\"first_seen\":70,");
+        // Both are in the routes' view; /mempool/txids lists both.
+        expectRoute(s, "/api/tx/" # hex(a.txid), 200, "\"confirmed\":false");
+        let (_, txids) = route(s, "/api/mempool/txids");
+        assert occurrences(txids, hex(a.txid)) == 1 and occurrences(txids, hex(a2.txid)) == 1;
+        // The typed query.
+        switch (Query.tx(reads(s, Query.REPLY_BYTES), a.txid).conflicts) {
+          case (?c) assert c.status == #replaced { by = a2.txid; height = null; via = null };
+          case null assert false;
+        };
+        assert Query.tx(reads(s, Query.REPLY_BYTES), b.txid).conflicts == null;
+      },
+    );
+    test(
+      "a double-spend, told by its outputs; one at a lower fee rate is outranked, labeled",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let d = payOther([inOf(s.coins[0])], 3_000);
+        let low = payOther([inOf(s.coins[0])], 500);
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        expectOutcomes(upload(s, [d.full]), ["admitted"]);
+        expectOutcomes(upload(s, [low.full]), ["admitted"]);
+        assert statusOf(s, a.txid) == ?#double_spent { by = d.txid; height = null; via = null };
+        assert statusOf(s, d.txid) == ?#pending;
+        // Low pays OTHER, as D does, more: D is a fee bump of it, as the
+        // outputs tell it.
+        assert statusOf(s, low.txid) == ?#replaced { by = d.txid; height = null; via = null };
+        let el = entryOf2(s, low.txid);
+        assert el.replaces == [] and el.coreRefuses;
+        assert entryOf2(s, d.txid).replaces == [a.txid];
+        switch (conflictsOf(s, d.txid)) {
+          case (?c) assert c.versions.map<Esplora.Version, (Blob, Esplora.Relation, Esplora.VersionState)>(func v = (v.txid, v.relation, v.state)) == [(a.txid, #double_spend, #outranked), (low.txid, #fee_bump, #outranked)];
+          case null assert false;
+        };
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/conflicts", 200, "\"status\":\"double-spent\"");
+        expectRoute(s, "/api/tx/" # hex(low.txid) # "/conflicts", 200, "\"core_would_refuse\":true");
+        expectRoute(s, "/api/mempool/replacements", 200, "\"double_spend\":true");
+        expectRoute(s, "/api/v1/tx/" # hex(a.txid) # "/rbf", 200, "\"doubleSpend\":true");
+      },
+    );
+    test(
+      "Core's rules, as a label: a higher fee rate that doesn't pay for the descendants",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let ac = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        let a2 = pay([inOf(s.coins[0])], 1_500);
+        expectOutcomes(upload(s, [a.full, ac.full]), ["admitted", "admitted"]);
+        expectOutcomes(upload(s, [a2.full]), ["admitted"]);
+        // It replaces A (its own rate is higher), and Core, which would
+        // evict A's child with it, would refuse it (rule 3).
+        let e2 = entryOf2(s, a2.txid);
+        assert e2.replaces == [a.txid] and e2.coreRefuses;
+        // A's child loses with A.
+        assert statusOf(s, ac.txid) == ?#replaced { by = a2.txid; height = null; via = ?a.txid };
+        assert has(s, ac.txid);
+      },
+    );
+    test(
+      "the group keeps 25 versions: a 26th ranked last is refused; ranked first, it evicts the last with its descendants",
+      func() {
+        let s = setup(1);
+        let vs = Array.tabulate<B.Tx>(25, func i = pay([inOf(s.coins[0])], 1_000 * (i + 1)));
+        for (v in vs.values()) expectOutcomes(upload(s, [v.full]), ["admitted"]);
+        let child = pay([out0(vs[0], AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [child.full]), ["admitted"]);
+        assert s.pool.status().count == 26;
+        // Each replaced the one before.
+        assert entryOf2(s, vs[24].txid).replaces == [vs[23].txid];
+        let low = pay([inOf(s.coins[0])], 500);
+        expectOutcomes(upload(s, [low.full]), ["its conflict group keeps 25 versions"]);
+        assert not inspect(s, [low.full]);
+        let high = pay([inOf(s.coins[0])], 30_000);
+        expectOutcomes(upload(s, [high.full]), ["admitted"]);
+        assert not has(s, vs[0].txid) and not has(s, child.txid) and has(s, vs[1].txid);
+        let st = s.pool.status();
+        assert st.count == 25 and st.evicted == 2;
+        assert s.pool.spender(s.coins[0].txid, s.coins[0].vout) == ?(high.txid, 0);
+        // Evicted: out of every view, its outpoint released.
+        assert conflictsOf(s, vs[0].txid) == null;
+        assert s.pool.spender(vs[0].txid, 0) == null;
+        // The list keeps the 25 latest, newest first.
+        let rs = s.pool.replacements();
+        assert rs.size() == 25 and rs[0].txid == high.txid and rs[0].replaces == [vs[24].txid];
+      },
+    );
+    test(
+      "conflicts refused: with a block's transaction, with an ancestor",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let c = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(upload(s, [a.full, c.full]), ["admitted", "admitted"]);
+        // A block whose txids are complete holds A: its input is spent.
+        ignore s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(62), true);
+        expectOutcomes(upload(s, [pay([inOf(s.coins[0])], 5_000).full]), ["a transaction a block holds spends an input"]);
+        // X spends C's output and C's input: it conflicts with its parent.
+        let x = pay([out0(c, AMOUNT - 1_000), inOf(s.coins[1])], 1_000);
+        expectOutcomes(upload(s, [x.full]), ["bad-txns-spends-conflicting-tx"]);
+      },
+    );
+    test(
+      "a block mines one version: the others are lost with their descendants, kept 24 hours",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let ac = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        let a2 = pay([inOf(s.coins[0])], 2_000);
+        let d = payOther([inOf(s.coins[0])], 500);
+        expectOutcomes(upload(s, [a.full, ac.full]), ["admitted", "admitted"]);
+        expectOutcomes(upload(s, [a2.full]), ["admitted"]);
+        expectOutcomes(upload(s, [d.full]), ["admitted"]);
+        let t0 = 1_000 * SEC;
+        s.clock.ns := t0;
+        let blk = s.w.blockOf([(a2, [(AMOUNT - 2_000 : Nat, SCRIPT)], 2_000)], W.p2wpkh(63), true);
+        ignore s.w.upload(blk, 10, 10_000_000);
+        s.w.notHalted();
+        assert s.pool.status().count == 0;
+        let st = s.pool.status();
+        assert st.removed == 1 and st.dropped == 3 and st.gone == 4 and st.bytes == 0;
+        assert st.gone_bytes == a.full.size() + ac.full.size() + a2.full.size() + d.full.size();
+        // Each lost version's status: to A2, at its height; A's child
+        // through A.
+        let h = ?blk.height;
+        assert statusOf(s, a.txid) == ?#replaced { by = a2.txid; height = h; via = null };
+        assert statusOf(s, d.txid) == ?#double_spent { by = a2.txid; height = h; via = null };
+        assert statusOf(s, ac.txid) == ?#replaced { by = a2.txid; height = h; via = ?a.txid };
+        switch (conflictsOf(s, a.txid)) {
+          case (?c) assert c.versions.map<Esplora.Version, (Blob, Esplora.VersionState)>(func v = (v.txid, v.state)) == [(a2.txid, #confirmed { height = blk.height }), (d.txid, #lost)];
+          case null assert false;
+        };
+        // A2, mined: confirmed, with the versions it beat.
+        switch (conflictsOf(s, a2.txid)) {
+          case (?c) {
+            assert c.status == #confirmed { height = blk.height } and c.replaces == [a.txid];
+            assert c.versions.map<Esplora.Version, (Blob, Esplora.VersionState)>(func v = (v.txid, v.state)) == [(a.txid, #lost), (d.txid, #lost)];
+          };
+          case null assert false;
+        };
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/conflicts", 200, "\"status\":\"replaced\",\"by\":\"" # hex(a2.txid) # "\",\"block_height\":" # blk.height.toText());
+        expectRoute(s, "/api/v1/tx/" # hex(a.txid) # "/rbf", 200, "\"mined\":true");
+        // Not in the routes' view of the mempool: it never was mined.
+        expectRoute(s, "/api/tx/" # hex(a.txid), 404, "");
+        // The typed query: its body and prevouts, its outputs never made.
+        let q = Query.tx(reads(s, Query.REPLY_BYTES), a.txid);
+        assert q.fee == ?1_000 and bodyOf(q).inputs[0].prevout != null and q.mempool != null;
+        switch (q.spent_missing, q.conflicts) {
+          case (?#not_found _, ?c) assert c.status == #replaced { by = a2.txid; height = h; via = null };
+          case _ assert false;
+        };
+        // 24 hours on, they go (with A2's record).
+        let b = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(uploadAt(s, [b.full], t0 + Mempool.LOST_KEPT - 1), ["admitted"]);
+        assert s.pool.status().gone == 4;
+        expectOutcomes(uploadAt(s, [pay([out0(b, AMOUNT - 1_000)], 1_000).full], t0 + Mempool.LOST_KEPT), ["admitted"]);
+        assert s.pool.status().gone == 0 and s.pool.status().expired == 4 and s.pool.status().gone_bytes == 0;
+        assert conflictsOf(s, a.txid) == null and conflictsOf(s, a2.txid) == null;
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/conflicts", 404, "");
+      },
+    );
+    test(
+      "a lost version comes again: admitted, its first-seen time kept",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let a2 = pay([inOf(s.coins[0])], 2_000);
+        expectOutcomes(uploadAt(s, [a.full], 5 * SEC), ["admitted"]);
+        expectOutcomes(uploadAt(s, [a2.full], 6 * SEC), ["admitted"]);
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(a2, [(AMOUNT - 2_000 : Nat, SCRIPT)], 2_000)], W.p2wpkh(64), true), 10, 10_000_000);
+        s.w.notHalted();
+        // A branch without A2: the block undone whole, A2's input free.
+        // A is still lost (a documented limit), till it comes again.
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(65), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(66), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        // Kept: A, lost, and A2, mined.
+        assert not has(s, a.txid) and s.pool.status().gone == 2;
+        expectOutcomes(uploadAt(s, [a.full], 9 * SEC), ["admitted"]);
+        assert entryOf2(s, a.txid).time == 5 * SEC and s.pool.status().gone == 1;
+      },
+    );
+    test(
+      "lost versions keep only the cap's slack",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let a2 = pay([inOf(s.coins[0])], 2_000);
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        expectOutcomes(upload(s, [a2.full]), ["admitted"]);
+        ignore s.w.upload(s.w.blockOf([(a2, [(AMOUNT - 2_000 : Nat, SCRIPT)], 2_000)], W.p2wpkh(67), true), 10, 10_000_000);
+        s.w.notHalted();
+        assert s.pool.status().gone == 2;
+        // A transaction that fills the cap: the kept ones make room.
+        let b = pay([inOf(s.coins[1])], 1_000);
+        s.pool.cap := b.full.size();
+        expectOutcomes(upload(s, [b.full]), ["admitted"]);
+        assert s.pool.status().gone == 0 and s.pool.status().expired == 2;
+      },
+    );
+    test(
+      "a version that comes while its conflict waits in the journal",
+      func() {
+        for (finish in [false, true].values()) {
+          let s = setup(3);
+          // C spends coins 0 and 1; a block's C2 spends coin 0, to OTHER.
+          let c = pay([inOf(s.coins[0]), inOf(s.coins[1])], 1_000);
+          expectOutcomes(upload(s, [c.full]), ["admitted"]);
+          let parent = (s.w.tip, s.w.height);
+          let c2 = payOther([inOf(s.coins[0])], 5_000);
+          let fan = pay([inOf(s.coins[2])], 1_000);
+          ignore pauseIn(s, [(c2, [(AMOUNT - 5_000 : Nat, OTHER)], 5_000), (fan, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], 5, 2);
+          assert not has(s, c.txid);
+          // Z spends coin 1, which C reserves: admitted.
+          let z = pay([inOf(s.coins[1])], 9_000);
+          expectOutcomes(upload(s, [z.full]), ["admitted"]);
+          assert s.pool.spender(s.coins[1].txid, s.coins[1].vout) == ?(z.txid, 0);
+          if (finish) {
+            // Applied whole: C is lost to C2, read from the raw buffer.
+            ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+            assert BlockEngine.status(s.w.eng()).in_progress == null;
+            assert not has(s, c.txid) and has(s, z.txid);
+            assert statusOf(s, c.txid) == ?#double_spent { by = c2.txid; height = ?(parent.1 + 1); via = null };
+            assert conflictsOf(s, z.txid) == null;
+          } else {
+            // Undone: C is back, beside Z, which outranks it.
+            undoBy(s, parent, 930);
+            assert has(s, c.txid) and has(s, z.txid) and s.pool.status().count == 2;
+            assert statusOf(s, c.txid) == ?#replaced { by = z.txid; height = null; via = null };
+            assert s.pool.spender(s.coins[0].txid, s.coins[0].vout) == ?(c.txid, 0);
+            assert s.pool.spender(s.coins[1].txid, s.coins[1].vout) == ?(z.txid, 0);
+          };
+        };
+      },
+    );
+    test(
+      "relation: a fee bump pays every script as much, but one, still paid",
+      func() {
+        let (p, q, ch) : (Blob, Blob, Blob) = ("\01", "\02", "\03");
+        assert Mempool.relation(outs([(1_000, p)]), outs([(900, p)])) == #fee_bump;
+        assert Mempool.relation(outs([(1_000, p)]), outs([(900, q)])) == #double_spend;
+        assert Mempool.relation(outs([(500, p), (500, ch)]), outs([(500, p), (400, ch)])) == #fee_bump;
+        assert Mempool.relation(outs([(500, p), (500, ch)]), outs([(500, p), (300, ch), (100, q)])) == #fee_bump;
+        assert Mempool.relation(outs([(500, p), (500, ch)]), outs([(400, p), (400, ch)])) == #double_spend;
+        assert Mempool.relation(outs([(500, p), (500, ch)]), outs([(1_000, ch)])) == #double_spend;
+        // Two outputs to one script count as one.
+        assert Mempool.relation(outs([(300, p), (300, p)]), outs([(550, p)])) == #fee_bump;
+        // Nothing paid: nothing to keep.
+        assert Mempool.relation(outs([(0, p)]), outs([(900, q)])) == #fee_bump;
+      },
+    );
+    test(
+      "coreRefuses: rules 3 and 4, and the fee rate",
+      func() {
+        assert not Mempool.coreRefuses(2_000, 110, [], 0);
+        assert not Mempool.coreRefuses(2_000, 110, [(1_000, 110)], 0);
+        // Rule 4: 1_000 + 11 at 100 sat/kvB.
+        assert not Mempool.coreRefuses(1_011, 110, [(1_000, 110)], 0);
+        assert Mempool.coreRefuses(1_010, 110, [(1_000, 110)], 0);
+        // Rule 3: the descendants' fees too.
+        assert Mempool.coreRefuses(2_000, 110, [(1_000, 110)], 1_000);
+        assert not Mempool.coreRefuses(2_100, 110, [(1_000, 110)], 1_000);
+        // A lower fee rate than one displaced, though it pays more.
+        assert Mempool.coreRefuses(5_000, 600, [(1_000, 110)], 0);
+        // Two displaced: their sum.
+        assert Mempool.coreRefuses(2_000, 110, [(1_000, 110), (1_000, 110)], 0);
+        assert not Mempool.coreRefuses(2_011, 110, [(1_000, 110), (1_000, 110)], 0);
       },
     );
   },

@@ -15,6 +15,13 @@
 // 200 children of one mempool transaction with 2,000 outputs (each child
 // spends one; 24 pass the descendant limit): the work that grew with
 // children times outputs before the family lookups were kept per batch.
+// And step 2d's conflicts kept: 100 replacements (fee bumps) of 100
+// mempool transactions, filtered, inspected and admitted; a 26th version
+// of a coin that 25 versions spend (its group full), filtered, and
+// admitted ranked first, evicting the last; a version's conflicts and
+// its replacement tree in that group; and the sync, a block mining the
+// first of the 25 (24 lost), against a block of one transaction and an
+// empty mempool.
 //
 //   mops toolchain use pocket-ic 15.0.0   # not pinned, so CI doesn't fetch it;
 //   mops bench mempool                     # leave it out of the commit
@@ -58,6 +65,16 @@ module {
     rows.add("inspect, a single tx");
     rows.add("filter, 200 children of a 2,000-output parent");
     rows.add("admit, 200 children of a 2,000-output parent");
+    rows.add("filter, 100 replacements");
+    rows.add("inspect, 100 replacements");
+    rows.add("admit, 100 replacements");
+    rows.add("filter, a 26th version of 25");
+    rows.add("admit, a 26th version of 25, evicting the last");
+    rows.add("conflicts, a version of 25");
+    rows.add("rbf, a tree of 25 versions");
+    // Last: they add blocks to the world.
+    rows.add("a block of 1 tx, an empty mempool");
+    rows.add("a block mining 1 of 25 versions");
     bench.rows(rows.toArray());
     bench.cols(["instructions"]);
 
@@ -70,15 +87,17 @@ module {
     let txs = 300;
     // 4 in 5 transactions spend two coins, 1 in 5 three.
     func inputsOf(i : Nat) : Nat = if (i % 5 == 4) 3 else 2;
-    var coins = 1; // the last: the parent's
+    var coins = 3; // the last three: a block's, the group's, the parent's
     for (i in Nat.range(0, txs + 1)) coins += inputsOf(i);
     let fan = w.pay([seed], Array.tabulate<B.Out>(coins, func(_) = (1_000_000, script)), null, 0);
     ignore w.upload(w.blockOf([fan], W.p2wpkh(3), false), 10, 10_000_000);
     w.notHalted();
     let cs = w.takeWhere(func(c) = c.txid == fan.0.txid, coins);
 
-    // Transaction i: its coins, paid to two outputs less a fee of 2,000.
+    // Transaction i: its coins, paid to two outputs less a fee of 2,000;
+    // for the first 100, a replacement: the change less 2,000 more.
     let raws = List.empty<Blob>();
+    let bumps = List.empty<Blob>();
     var next = 0;
     for (i in Nat.range(0, txs + 1)) {
       let ins = Array.tabulate<(Blob, Nat, Nat)>(inputsOf(i), func(k) = (cs[next + k].txid, cs[next + k].vout, cs[next + k].amount));
@@ -86,8 +105,15 @@ module {
       let total = 1_000_000 * ins.size();
       let outs : [B.Out] = [(total / 2, W.p2wpkh(10 + i)), (total - total / 2 - 2_000 : Nat, script)];
       raws.add(Sign.spendP2wpkh(d, KEY, ins, outs).full);
+      if (i < 100) bumps.add(Sign.spendP2wpkh(d, KEY, ins, [(total / 2, W.p2wpkh(10 + i)), (total - total / 2 - 4_000 : Nat, script)]).full);
     };
     let all = raws.toArray();
+    let repl = bumps.toArray();
+    // 25 versions of one coin, the fee 1,000 more each; a 26th above them.
+    let gc = cs[coins - 2 : Nat];
+    let vs = Array.tabulate<B.Tx>(26, func(i) = Sign.spendP2wpkh(d, KEY, [(gc.txid, gc.vout, gc.amount)], [(gc.amount - 1_000 * (i + 1) : Nat, script)]));
+    let bc = cs[coins - 3 : Nat];
+    let lone = Sign.spendP2wpkh(d, KEY, [(bc.txid, bc.vout, bc.amount)], [(bc.amount - 2_000 : Nat, script)]);
     // The parent: 2,000 outputs of 450, from the last coin; its children.
     let pc = cs[coins - 1 : Nat];
     let parent = Sign.spendP2wpkh(d, KEY, [(pc.txid, pc.vout, pc.amount)], Array.tabulate<B.Out>(2_000, func(_) = (450, script)));
@@ -149,8 +175,82 @@ module {
       Debug.print("children passing the filter: " # passed.toText());
     };
 
+    // Admitted as one batch, every check passing.
+    func admitAll(m : Mempool.State, raws : [Blob]) : Nat64 {
+      let items = m.filter(base, d, raws, true, func() = false);
+      let col = Mempool.collect(items);
+      let verdicts = Array.tabulate<Bool>(col.checks.size(), func(_) = true);
+      let start = Prim.performanceCounter(0);
+      for (v in m.admit(base, base, d, items, col, verdicts, 0, func() = false).values()) switch (v.outcome) {
+        case (#admitted) {};
+        case _ Runtime.trap("not admitted: " # debug_show v.outcome);
+      };
+      Prim.performanceCounter(0) - start;
+    };
+    // The 100 transactions the replacements replace; the 25 versions.
+    let rep = Mempool.new();
+    ignore admitAll(rep, batch(100));
+    func group() : Mempool.State {
+      let g = Mempool.new();
+      for (i in Nat.range(0, 25)) ignore admitAll(g, [vs[i].full]);
+      g;
+    };
+    let grp = group();
+    switch (grp.get(vs[24].txid)) {
+      case (?e) if (e.replaces != [vs[23].txid]) Runtime.trap("the 25th replaces " # debug_show e.replaces);
+      case null Runtime.trap("the 25th");
+    };
+
     bench.runner(
       func(row, _col) {
+        if (row == "filter, 100 replacements") return ignore rep.filter(base, d, repl, true, func() = false);
+        if (row == "inspect, 100 replacements") {
+          if (not rep.inspect(base, d, repl)) Runtime.trap("inspect rejects the replacements");
+          return;
+        };
+        if (row == "admit, 100 replacements") {
+          let m = Mempool.new();
+          ignore admitAll(m, batch(100));
+          Debug.print("admit 100 replacements: " # admitAll(m, repl).toText());
+          if (m.status().count != 200) Runtime.trap("not 200");
+          return;
+        };
+        if (row == "filter, a 26th version of 25") return ignore grp.filter(base, d, [vs[25].full], true, func() = false);
+        if (row == "admit, a 26th version of 25, evicting the last") {
+          let g = group();
+          Debug.print("admit a 26th version: " # admitAll(g, [vs[25].full]).toText());
+          if (g.status().evicted != 1) Runtime.trap("not evicted");
+          return;
+        };
+        if (row == "conflicts, a version of 25") {
+          switch (grp.conflicts(w.chain, vs[0].txid)) {
+            case (?c) if (c.versions.size() != 24) Runtime.trap("versions: " # c.versions.size().toText());
+            case null Runtime.trap("no conflicts");
+          };
+          return;
+        };
+        if (row == "rbf, a tree of 25 versions") return ignore grp.rbf(w.chain, vs[0].txid);
+        if (row == "a block of 1 tx, an empty mempool") {
+          let empty = Mempool.new();
+          w.onApply := func(a) = empty.applied(w.chain, w.raw, a, 0);
+          let blk = w.blockOf([(lone, [(bc.amount - 2_000 : Nat, script)], 2_000)], W.p2wpkh(4), true);
+          let start = Prim.performanceCounter(0);
+          ignore w.upload(blk, 10, 10_000_000);
+          Debug.print("a block of 1 tx: " # (Prim.performanceCounter(0) - start).toText());
+          w.notHalted();
+          return;
+        };
+        if (row == "a block mining 1 of 25 versions") {
+          w.onApply := func(a) = grp.applied(w.chain, w.raw, a, 0);
+          let blk = w.blockOf([(vs[24], [(gc.amount - 25_000 : Nat, script)], 25_000)], W.p2wpkh(5), true);
+          let start = Prim.performanceCounter(0);
+          ignore w.upload(blk, 10, 10_000_000);
+          Debug.print("a block mining 1 of 25: " # (Prim.performanceCounter(0) - start).toText());
+          w.notHalted();
+          let st = grp.status();
+          if (st.count != 0 or st.dropped != 24 or st.gone != 25) Runtime.trap(debug_show (st.count, st.dropped, st.gone));
+          return;
+        };
         if (row == "inspect, a single tx") return ignore pool.inspect(base, d, single);
         if (row == "filter, 200 children of a 2,000-output parent") return ignore family.filter(base, d, kids, true, func() = false);
         if (row == "admit, 200 children of a 2,000-output parent") {
