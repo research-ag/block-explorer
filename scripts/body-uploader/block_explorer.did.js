@@ -97,6 +97,11 @@ export const idlFactory = ({ IDL }) => {
     'occurrences' : IDL.Vec(TxOccurrence),
     'canonical_index' : IDL.Opt(IDL.Nat),
   });
+  const Sort = IDL.Variant({
+    'vsize' : IDL.Null,
+    'fee_rate' : IDL.Null,
+    'first_seen' : IDL.Null,
+  });
   const Outpoint = IDL.Record({
     'txid' : IDL.Vec(IDL.Nat8),
     'vout' : IDL.Nat32,
@@ -107,6 +112,14 @@ export const idlFactory = ({ IDL }) => {
     'hash' : IDL.Vec(IDL.Nat8),
   });
   const QueryRequest = IDL.Record({
+    'mempool_page' : IDL.Opt(
+      IDL.Record({
+        'descending' : IDL.Bool,
+        'sort' : Sort,
+        'offset' : IDL.Nat,
+        'limit' : IDL.Nat,
+      })
+    ),
     'txs' : IDL.Opt(IDL.Vec(IDL.Vec(IDL.Nat8))),
     'mempool' : IDL.Opt(IDL.Null),
     'chain' : IDL.Opt(IDL.Null),
@@ -122,12 +135,26 @@ export const idlFactory = ({ IDL }) => {
     'blocks' : IDL.Opt(
       IDL.Record({ 'from' : IDL.Opt(IDL.Nat), 'count' : IDL.Nat })
     ),
+    'mempool_summary' : IDL.Opt(IDL.Null),
     'block' : IDL.Opt(
       IDL.Record({
         'id' : BlockId,
         'txs' : IDL.Opt(IDL.Record({ 'max' : IDL.Nat, 'start' : IDL.Nat })),
       })
     ),
+  });
+  const Row = IDL.Record({
+    'fee' : IDL.Nat,
+    'value' : IDL.Nat,
+    'vsize' : IDL.Nat,
+    'txid' : IDL.Vec(IDL.Nat8),
+    'first_seen' : IDL.Int,
+    'block' : IDL.Opt(IDL.Nat),
+  });
+  const Page = IDL.Record({
+    'total' : IDL.Nat,
+    'rows' : IDL.Vec(Row),
+    'offset' : IDL.Nat,
   });
   const TxBlock = IDL.Record({
     'height' : IDL.Nat,
@@ -344,6 +371,25 @@ export const idlFactory = ({ IDL }) => {
     'time' : IDL.Nat32,
     'tx_count' : IDL.Opt(IDL.Nat),
   });
+  const Minute = IDL.Record({
+    'vsize' : IDL.Nat,
+    'count' : IDL.Nat,
+    'start' : IDL.Int,
+  });
+  const Band = IDL.Record({
+    'vsize' : IDL.Nat,
+    'count' : IDL.Nat,
+    'rate' : IDL.Nat,
+  });
+  const Summary = IDL.Record({
+    'incoming' : IDL.Vec(Minute),
+    'vsize' : IDL.Nat,
+    'fees' : IDL.Nat,
+    'count' : IDL.Nat,
+    'bands' : IDL.Vec(Band),
+    'bytes' : IDL.Nat,
+    'oldest' : IDL.Opt(IDL.Int),
+  });
   const TxPage = IDL.Record({
     'txs' : IDL.Vec(Tx),
     'next' : IDL.Opt(IDL.Nat),
@@ -357,6 +403,7 @@ export const idlFactory = ({ IDL }) => {
     'mediantime' : IDL.Nat32,
   });
   const QueryResponse = IDL.Record({
+    'mempool_page' : IDL.Opt(Page),
     'tip' : IDL.Record({
       'height' : IDL.Nat,
       'hash' : IDL.Vec(IDL.Nat8),
@@ -369,6 +416,7 @@ export const idlFactory = ({ IDL }) => {
     'sync' : IDL.Opt(SyncInfo),
     'uploaders' : IDL.Opt(IDL.Vec(UploaderEntry)),
     'blocks' : IDL.Opt(IDL.Vec(BlockSummary)),
+    'mempool_summary' : IDL.Opt(Summary),
     'block' : IDL.Opt(IDL.Variant({ 'ok' : BlockDetail, 'err' : Error })),
     'state_time' : IDL.Nat64,
   });

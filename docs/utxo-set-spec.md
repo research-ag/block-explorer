@@ -2966,6 +2966,8 @@ stay the public API; `get_view` and the other queries stay as they are.
   | `txs : ?[Blob]` | transactions by txid | each with where it is and what can be read of it, a mempool transaction too (step 2c); at most 100 txids, each of 32 bytes (else the part is `#invalid`) |
   | `script : ?{ script; after; max }` | a script's UTXOs | its unspent count and balance, and a page of its UTXOs newest first (at most 1,000), with the cursor for the next |
   | `mempool : ?()` | the mempool (step 2c) | its transaction count, and the last 10 it admitted that no block whose txids are complete holds, as `/mempool/recent`, with when each was first seen |
+  | `mempool_summary : ?()` | the mempool as a whole (step 2c) | its transaction count, raw bytes, vsize and fees, the oldest's first-seen time, each fee-rate band's count and vsize, and what it admitted per minute over the last 30 |
+  | `mempool_page : ?{ sort; descending; offset; limit }` | a page of the mempool's transactions (step 2c) | sorted by first seen, fee rate or vsize, either way, from `offset`, `limit` of them (at most 100): each one's txid, first-seen time, fee, vsize and value, and the block holding it once one whose txids are complete does; and the mempool's size |
 
   The reply always holds the tip's height, hash and time, and
   `state_time`: the time of the state it was read from (inside a query
@@ -3486,6 +3488,18 @@ word.
   transaction's parents are its inputs' txids in the mempool, its
   children the spenders of its outputs in the spent-by map, so they hold
   in whatever order transactions come and go.
+- **What the Mempool page reads,** kept where a transaction enters the
+  store and where it leaves (`add`, `removeAll`):
+  - **Three ordered maps** to its txid, by admission (first seen), by
+    its own fee rate (sat/kvB) and by vsize, ties in admission order.
+    An entry keeps its admission's number, so one an undo puts back is
+    in its place again. 2e can re-key the fee-rate map by package rate.
+  - **The fee-rate bands** (`Mempool.BANDS`): each one's count and
+    vsize. The bands are mempool.space's, 1 to 2,000 sat/vB; below
+    1 sat/vB, the same steps a tenth as large, down to the min relay
+    fee. A transaction is in its own fee rate's band.
+  - **The admissions per minute,** a ring of 30 minute slots
+    (`INCOMING_MINUTES`). An undo's restore isn't an admission.
 - **The global cap:** 100 MB of raw transactions (`Mempool.CAP_BYTES`),
   open. Full, its heap (a few times the raw bytes) costs under 0.01T
   cycles a day in storage, at 318K cycles a GiB a second.
@@ -3548,14 +3562,45 @@ word.
     asked for by txid has its spent flags left out (`spent_missing`).
   - **The `mempool` part:** the transaction count, and the last 10
     admitted, as `/mempool/recent`, with when each was first seen.
-  - **Not here:** the fee rates, packages, and the address's
-    `mempool_stats`. Those are 2e's.
+  - **`mempool_summary`:** the mempool as a whole, from what admission
+    and removal keep: the count, raw bytes, vsize and fees, the oldest's
+    first-seen time, each band's count and vsize, and the minutes of
+    the last 30 that admitted any (the current one, partial, last). Like
+    `count`, it's the store's: a block whose txids are complete may hold
+    some until it's applied.
+  - **`mempool_page`:** the store's transactions by first seen, fee rate
+    or vsize, either way, from `offset`, at most 100 (`PAGE_LIMIT`).
+    Each row has the txid, when it was first seen, the fee, the vsize,
+    what the outputs pay, and the block holding it once a block whose
+    txids are complete does. Such a transaction stays until that block
+    is applied, so a page doesn't change with the txid index. A page
+    costs the rows it skips and a lookup in the txid index per row. Like
+    the other fixed parts, the budget doesn't count it.
+  - **Not here:** package fee rates, fee advice, the Esplora `/mempool`
+    route and the address's `mempool_stats`. Those are 2e's.
 - **The frontend:**
   - **A transaction page** shows a mempool transaction as unconfirmed,
     with when it was first seen.
   - **An output spent in the mempool** names its spender, unconfirmed or
     in a block not applied yet.
-  - **Home** lists the last 10 in the mempool, with the count.
+  - **Home** lists the last 10 in the mempool, with the count, and links
+    to the Mempool page.
+  - **The Mempool page** (`#mempool`, in the nav), after mempool.space
+    and blockstream.info. Each fee rate is the transaction's own.
+    - **Tiles:** the count, the vsize (and how many blocks of 1 MvB it
+      fills), the fees and their average rate, the oldest, and the
+      incoming (vB/s and transactions a minute over the last 5 minutes,
+      and a bar per minute for 30). Incoming is what the canister
+      admitted, so after an upgrade the whole mempool arrives at once.
+    - **A histogram** of the vsize per fee-rate band, from the lowest
+      band that holds a transaction to the highest. Both charts have
+      their values as a table under them, collapsed.
+    - **A live list of the whole mempool,** 50 rows a page, newest first
+      or by fee rate or vsize, either way. On the first page of the
+      newest, new rows slide in at the top. A pause holds the list still
+      while the rest goes on. A row a block holds names it.
+    - **Polled every second** while it's shown (elsewhere every 2 s
+      between blocks): a query, so it costs no cycles.
 - **The uploader:**
   [mempool-uploader.ts](../scripts/body-uploader/src/mempool-uploader.ts).
   Each pass reads the node's `getrawmempool` and the canister's
@@ -3573,7 +3618,9 @@ word.
   test/Mempool.test.mo, on worlds whose coins are spent by transactions
   signed for real (test/support/Sign.mo): admission, first seen, a bad
   signature and its child, the fee and policy reasons, the cap, the
-  ancestor limit, `inspect`, the sync, the routes.
+  ancestor limit, `inspect`, the sync, the routes, and the Mempool
+  page's summary and pages, as admission, an applied block and an undo
+  leave them.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
   2c". Without the sample, `inspect` takes a batch of 300 on the bench
   at 157M.
@@ -4345,6 +4392,13 @@ checks take about 104M.
   the parent's family is looked up once, its 2,000 outputs not at all.
   Before, each child looked up the spender of each of the parent's
   outputs again.
+- **The Mempool page's indexes** (2026-12-10): admission keeps three
+  ordered maps, the fee-rate bands and the minute ring as well. That
+  adds about 25K instructions a transaction, 1% of the update and the
+  callback. On the same bench, with and without them:
+  - a batch of 300 took 594.6M to admit, against 586.9M;
+  - a batch of 100 took 194.5M, against 192.1M;
+  - collect, which the indexes don't touch, stayed at 501.5M.
 
 ### Calibration, storing apart from applying (2026-12-09)
 
