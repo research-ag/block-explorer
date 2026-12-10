@@ -1,0 +1,164 @@
+/**
+ * One send to block_explorer's `push_mempool` (step 2c of
+ * docs/utxo-set-spec.md), as the uploader's pass and stream make it: the
+ * call, its retry, and what follows a refusal. Apart from
+ * mempool-uploader.ts so that the self-test can drive it against a fake
+ * canister.
+ *
+ * - **inspect refuses** a batch in which any transaction fails the filter
+ *   (it answers false). The batch is tried once more after `retryMs`: the
+ *   replica that took it may lag behind the previous call. Refused again,
+ *   it goes to the free `mempool_precheck`, which says which transactions
+ *   fail and why. Those wait like any rejection, and the rest go in one
+ *   call. What inspect refuses of that is left unsent, to the pass.
+ *   Splitting in halves instead took about four calls a transaction (a
+ *   refusal and its retry at each level). After block 979,538 the
+ *   stream's batches of 100 took 375 calls each, minutes apiece with one
+ *   call out.
+ * - **inspect traps** on its 200M instructions: a batch too large for it,
+ *   or a transaction too large even alone. The precheck, a query, can't
+ *   see that, so the batch is split in halves. A single transaction
+ *   refused twice waits like a rejected one.
+ * - **The update's #err for a batch over its limit:** split in halves at
+ *   once.
+ */
+import { secondHalf } from "./mempool-stream.js";
+// Why transactions were rejected, by reason without the input.
+export class Tally {
+    counts = new Map();
+    add(reason) {
+        const key = reason.replace(/, input \d+$/, "").replace(/\(.*\)/, "(…)");
+        this.counts.set(key, (this.counts.get(key) ?? 0) + 1);
+    }
+    toString() {
+        return [...this.counts].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${n} ${k}`).join("; ");
+    }
+}
+export const newStats = () => ({ sent: 0, calls: 0, admitted: 0, known: 0, rejected: new Tally(), refused: 0, sifted: 0 });
+const message = (e) => (e instanceof Error ? e.message : String(e));
+// inspect refuses a message by answering false, or by trapping on its 200M
+// instructions: a batch too large for it, or a transaction too large even
+// alone (spec, "A large single transaction"). Both are free.
+export const INSPECT_INSTRUCTION_LIMIT = "exceeded the limit of 200000000 instructions";
+export function refusedInInspect(e) {
+    const m = message(e);
+    return m.includes("canister_inspect_message explicitly refused") || m.includes(INSPECT_INSTRUCTION_LIMIT);
+}
+const trappedInInspect = (e) => message(e).includes(INSPECT_INSTRUCTION_LIMIT);
+// The update's #err for a batch over Mempool.BATCH_LIMIT (Mempool.sizeError).
+export const OVER_BATCH_LIMIT = "over the batch limit";
+// Txids: the node's are display hex, the canister's internal byte order.
+export function displayHex(b) {
+    return Buffer.from(Uint8Array.from(b)).reverse().toString("hex");
+}
+function record(deps, v, stats, outcomes) {
+    const txid = displayHex(v.txid);
+    const o = v.outcome;
+    if ("admitted" in o) {
+        stats.admitted++;
+        outcomes.set(txid, "admitted");
+    }
+    else if ("known" in o) {
+        stats.known++;
+        outcomes.set(txid, "known");
+    }
+    else if ("rejected" in o) {
+        deps.reject(txid, o.rejected);
+        stats.rejected.add(o.rejected);
+        outcomes.set(txid, "rejected");
+    }
+}
+// One send: an outcome per txid in `outcomes` (one missing is unsent).
+// `sifted`: the precheck has passed the batch already.
+export async function push(deps, batch, stats, outcomes, sifted = false) {
+    for (let attempt = 0;; attempt++) {
+        try {
+            stats.calls++;
+            const r = await deps.push(batch.map((t) => t.raw));
+            if ("err" in r) {
+                // The update adds its filter's instructions to the batch's estimate
+                // (Mempool.sizeError), which inspect and the precheck don't, so a
+                // batch cut at BATCH_COST can be over the limit there. Nothing was
+                // admitted: its halves go instead. A single transaction is never
+                // over it.
+                if (batch.length > 1 && r.err.includes(OVER_BATCH_LIMIT)) {
+                    await halves(deps, batch, stats, outcomes);
+                    return;
+                }
+                throw new Error(`push_mempool: ${r.err}`);
+            }
+            for (const v of r.ok)
+                record(deps, v, stats, outcomes);
+            stats.sent += batch.length;
+            return;
+        }
+        catch (e) {
+            if (!refusedInInspect(e))
+                throw e;
+            if (attempt === 0) {
+                await deps.sleep(deps.retryMs);
+                continue;
+            }
+            if (trappedInInspect(e)) {
+                if (batch.length > 1) {
+                    await halves(deps, batch, stats, outcomes);
+                    return;
+                }
+                stats.refused++;
+                deps.reject(batch[0].txid, "refused in inspect");
+                outcomes.set(batch[0].txid, "rejected");
+                return;
+            }
+            // Refused by the filter, though the precheck passed it: the canister
+            // moved on between the two. Left unsent, to the pass.
+            if (sifted) {
+                stats.refused += batch.length;
+                return;
+            }
+            await sift(deps, batch, stats, outcomes);
+            return;
+        }
+    }
+}
+// A batch inspect refused twice, by the precheck's verdicts: the rejected
+// wait, the known are in, and the rest go in one call. The precheck sees
+// the batch in order, as inspect does, so a child of a rejected
+// transaction is rejected too (its inputs missing). #err (the set can't be
+// read): all left unsent.
+async function sift(deps, batch, stats, outcomes) {
+    stats.sifted++;
+    const pre = await deps.precheck(batch.map((t) => t.raw));
+    if ("err" in pre) {
+        stats.refused += batch.length;
+        return;
+    }
+    const ok = [];
+    pre.ok.forEach((v, k) => {
+        const t = batch[k];
+        const o = v.outcome;
+        if ("ok" in o)
+            ok.push(t);
+        else if ("known" in o) {
+            stats.known++;
+            outcomes.set(t.txid, "known");
+        }
+        else if ("rejected" in o) {
+            deps.reject(t.txid, o.rejected);
+            stats.rejected.add(o.rejected);
+            outcomes.set(t.txid, "rejected");
+        }
+    });
+    if (ok.length > 0)
+        await push(deps, ok, stats, outcomes, true);
+}
+// A batch's first half, then its second: parents still go first. The
+// second half's children of what the first didn't get in aren't sent
+// (left unsent, to the pass).
+async function halves(deps, batch, stats, outcomes) {
+    const half = Math.ceil(batch.length / 2);
+    const first = batch.slice(0, half);
+    await push(deps, first, stats, outcomes);
+    const rest = secondHalf(first, batch.slice(half), outcomes);
+    if (rest.length > 0)
+        await push(deps, rest, stats, outcomes);
+}

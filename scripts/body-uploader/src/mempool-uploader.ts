@@ -31,10 +31,14 @@
  * what passes it goes in the update, cut again where the canister's cost
  * estimate would pass BATCH_COST (a single transaction over it goes
  * alone). An update that inspect refuses is tried once more after
- * RETRY_MS (the replica that took it may lag behind the previous batch),
- * then split in halves; a single transaction refused twice waits like a
- * rejected one. inspect refuses by trapping too, on its instruction limit. A batch the update finds over its limit (its estimate
- * plus the filter's instructions) is split in halves at once.
+ * RETRY_MS (the replica that took it may lag behind the previous batch).
+ * Refused again, the precheck says which of its transactions fail: those
+ * wait like rejected ones, and the rest go in one call. inspect refuses by
+ * trapping too, on its instruction limit: then the batch is split in
+ * halves, and a single transaction refused twice waits like a rejected
+ * one. A batch the update finds over its limit (its estimate plus the
+ * filter's instructions) is split in halves at once. All of this is
+ * mempool-push.ts.
  *
  * Rejections: one for a failing script is final for the process's life
  * (sending it again would cost the verification again). Any other (inputs
@@ -87,9 +91,10 @@ import { HttpAgent, Actor, AnonymousIdentity } from "@icp-sdk/core/agent";
 import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 
 import { idlFactory } from "../block_explorer.did.js";
-import type { _SERVICE, Verdict } from "../block_explorer.did.js";
-import { Stream, parseTx, passTodo, secondHalf } from "./mempool-stream.js";
-import type { Outcome } from "./mempool-stream.js";
+import type { _SERVICE } from "../block_explorer.did.js";
+import { Stream, parseTx, passTodo } from "./mempool-stream.js";
+import { Tally, displayHex, newStats, push } from "./mempool-push.js";
+import type { Outcomes, PushDeps } from "./mempool-push.js";
 import { ZmqSub } from "./zmq-sub.js";
 
 // ---------------------------------------------------------------------------
@@ -175,15 +180,6 @@ function errText(e: unknown): string {
   const lines = (e instanceof Error ? e.message : String(e)).split("\n").map((l) => l.trim()).filter((l) => l !== "");
   return [lines[0], ...lines.filter((l) => /^(Reject text|Error code):/.test(l))].join(" ");
 }
-
-// inspect refuses a message by answering false, or by trapping on its 200M
-// instructions: a batch too large for it, or a transaction too large even
-// alone (spec, "A large single transaction"). Both are free.
-function refusedInInspect(e: unknown): boolean {
-  const m = e instanceof Error ? e.message : String(e);
-  return m.includes("canister_inspect_message explicitly refused") || m.includes(INSPECT_INSTRUCTION_LIMIT);
-}
-const INSPECT_INSTRUCTION_LIMIT = "exceeded the limit of 200000000 instructions";
 
 // ---------------------------------------------------------------------------
 // Bitcoin Core JSON-RPC
@@ -305,11 +301,6 @@ async function makeActor(): Promise<_SERVICE> {
   return Actor.createActor<_SERVICE>(idlFactory, { agent, canisterId: CANISTER_ID });
 }
 
-// Txids: the node's are display hex, the canister's internal byte order.
-function displayHex(b: Uint8Array | number[]): string {
-  return Buffer.from(Uint8Array.from(b)).reverse().toString("hex");
-}
-
 async function canisterTxids(actor: _SERVICE): Promise<Set<string>> {
   const out = new Set<string>();
   let start: [] | [Uint8Array] = [];
@@ -339,23 +330,9 @@ function reject(txid: string, reason: string): void {
   else staleAt.set(txid, { at: Date.now() + RETRY_AFTER_S * 1000, reason });
 }
 
-// Why transactions were rejected this pass, by reason without the input.
-class Tally {
-  counts = new Map<string, number>();
-  add(reason: string): void {
-    const key = reason.replace(/, input \d+$/, "").replace(/\(.*\)/, "(…)");
-    this.counts.set(key, (this.counts.get(key) ?? 0) + 1);
-  }
-  toString(): string {
-    return [...this.counts].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${n} ${k}`).join("; ");
-  }
-}
-
 // ---------------------------------------------------------------------------
 // One pass
 // ---------------------------------------------------------------------------
-
-type Stats = { sent: number; calls: number; admitted: number; known: number; rejected: Tally; refused: number };
 
 function cutByCost(txs: { txid: string; raw: Uint8Array; cost: bigint }[]): { txid: string; raw: Uint8Array }[][] {
   const out: { txid: string; raw: Uint8Array }[][] = [];
@@ -370,66 +347,21 @@ function cutByCost(txs: { txid: string; raw: Uint8Array; cost: bigint }[]): { tx
   return out;
 }
 
-const newStats = (): Stats => ({ sent: 0, calls: 0, admitted: 0, known: 0, rejected: new Tally(), refused: 0 });
 
 // Each transaction's outcome, in `outcomes` too: the stream's view.
-type Outcomes = Map<string, Outcome>;
-
-function record(v: Verdict, stats: Stats, outcomes: Outcomes): void {
-  const txid = displayHex(v.txid);
-  const o = v.outcome;
-  if ("admitted" in o) { stats.admitted++; outcomes.set(txid, "admitted"); }
-  else if ("known" in o) { stats.known++; outcomes.set(txid, "known"); }
-  else if ("rejected" in o) { reject(txid, o.rejected); stats.rejected.add(o.rejected); outcomes.set(txid, "rejected"); }
-}
-
-async function push(actor: _SERVICE, batch: { txid: string; raw: Uint8Array }[], stats: Stats, outcomes: Outcomes): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      stats.calls++;
-      const r = await actor.push_mempool(batch.map((t) => t.raw));
-      if ("err" in r) {
-        // The update adds its filter's instructions to the batch's estimate
-        // (Mempool.sizeError), which inspect and the precheck don't, so a
-        // batch cut at BATCH_COST can be over the limit there. Nothing was
-        // admitted: its halves go instead. A single transaction is never
-        // over it.
-        if (batch.length > 1 && r.err.includes(OVER_BATCH_LIMIT)) { await halves(actor, batch, stats, outcomes); return; }
-        throw new Error(`push_mempool: ${r.err}`);
-      }
-      for (const v of r.ok) record(v, stats, outcomes);
-      stats.sent += batch.length;
-      return;
-    } catch (e) {
-      if (!refusedInInspect(e)) throw e;
-      if (attempt === 0) { await sleep(RETRY_MS); continue; }
-      if (batch.length === 1) {
-        stats.refused++;
-        reject(batch[0].txid, "refused in inspect");
-        outcomes.set(batch[0].txid, "rejected");
-        return;
-      }
-      await halves(actor, batch, stats, outcomes);
-      return;
-    }
-  }
-}
-
-// A batch's first half, then its second: parents still go first. The
-// second half's children of what the first didn't get in aren't sent
-// (left unsent, to the pass).
-async function halves(actor: _SERVICE, batch: { txid: string; raw: Uint8Array }[], stats: Stats, outcomes: Outcomes): Promise<void> {
-  const half = Math.ceil(batch.length / 2);
-  const first = batch.slice(0, half);
-  await push(actor, first, stats, outcomes);
-  const rest = secondHalf(first, batch.slice(half), outcomes);
-  if (rest.length > 0) await push(actor, rest, stats, outcomes);
-}
-
-// The update's #err for a batch over Mempool.BATCH_LIMIT (Mempool.sizeError).
-const OVER_BATCH_LIMIT = "over the batch limit";
-
 const RETRY_MS = 1_000;
+
+// The canister's two mempool calls and the uploader's rejections, for a
+// send (mempool-push.ts).
+function pushDeps(actor: _SERVICE): PushDeps {
+  return {
+    push: (raws) => actor.push_mempool(raws),
+    precheck: (raws) => actor.mempool_precheck(raws),
+    reject,
+    sleep,
+    retryMs: RETRY_MS,
+  };
+}
 
 async function pass(actor: _SERVICE, stream: Stream | null): Promise<void> {
   stream?.beginRead();
@@ -487,7 +419,7 @@ async function send(actor: _SERVICE, todo: string[], stream: Stream | null, node
     for (const part of cutByCost(ok)) {
       const outcomes: Outcomes = new Map();
       try {
-        await push(actor, part, stats, outcomes);
+        await push(pushDeps(actor), part, stats, outcomes);
       } finally {
         stream?.settle(outcomes, part.map((t) => t.txid));
       }
@@ -507,6 +439,7 @@ async function send(actor: _SERVICE, todo: string[], stream: Stream | null, node
 // ---------------------------------------------------------------------------
 
 function makeStream(actor: _SERVICE): Stream {
+  const deps = pushDeps(actor);
   return new Stream(
     {
       // getmempoolentry's `depends` are its parents in the mempool, and
@@ -521,7 +454,7 @@ function makeStream(actor: _SERVICE): Stream {
         const stats = newStats();
         const outcomes: Outcomes = new Map();
         try {
-          await push(actor, batch, stats, outcomes);
+          await push(deps, batch, stats, outcomes);
         } catch (e) {
           logErr(`stream: ${errText(e)}`);
         }

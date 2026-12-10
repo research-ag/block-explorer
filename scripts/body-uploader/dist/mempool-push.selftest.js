@@ -1,0 +1,150 @@
+/**
+ * Offline self-test of mempool-push.ts: one send to `push_mempool`, its
+ * retry, and what follows a refusal, against a fake canister. Run:
+ * node dist/mempool-push.selftest.js
+ */
+import { INSPECT_INSTRUCTION_LIMIT, OVER_BATCH_LIMIT, newStats, push } from "./mempool-push.js";
+import { parseTx } from "./mempool-stream.js";
+let failures = 0;
+let passed = 0;
+function check(name, ok, detail = "") {
+    if (ok)
+        passed++;
+    else {
+        failures++;
+        console.error(`FAIL ${name}${detail ? `: ${detail}` : ""}`);
+    }
+}
+// A transaction spending a confirmed output, made unique by `n` (as in
+// mempool-stream.selftest.ts): halves parse it for its parents.
+const txOf = (n) => {
+    const value = Buffer.alloc(8);
+    value.writeUInt32LE(n);
+    const raw = Buffer.concat([
+        Buffer.from([1, 0, 0, 0, 1]),
+        Buffer.alloc(32, n % 256),
+        Buffer.alloc(4),
+        Buffer.from([0, 0xff, 0xff, 0xff, 0xff, 1]),
+        value,
+        Buffer.from([0]),
+        Buffer.alloc(4),
+    ]);
+    return { txid: parseTx(raw).txid, raw };
+};
+const txidOf = (raw) => parseTx(raw).txid;
+// The canister's txid: internal byte order.
+const internal = (txid) => Buffer.from(txid, "hex").reverse();
+const REFUSED = "Call was rejected: Reject code: 4 Reject text: Canister 5alk6 rejected the message: canister_inspect_message explicitly refused message";
+const TRAPPED = `Reject text: Canister 5alk6 trapped: ${INSPECT_INSTRUCTION_LIMIT}`;
+// A fake canister: the filter rejects what's in `bad` (inspect refuses a
+// batch with any), and inspect traps on a batch over `trapOver`. With
+// `refuseAll`, inspect refuses every call, though the precheck passes.
+function canister(opts) {
+    const bad = opts.bad ?? new Map();
+    const log = { pushes: [], prechecks: 0, sleeps: 0, rejected: new Map() };
+    const deps = {
+        push: async (raws) => {
+            log.pushes.push(raws.length);
+            if (opts.trapOver !== undefined && raws.length > opts.trapOver)
+                throw new Error(TRAPPED);
+            if (opts.refuseAll || raws.some((r) => bad.has(txidOf(r))))
+                throw new Error(REFUSED);
+            if (opts.overLimit !== undefined && raws.length > opts.overLimit)
+                return { err: `${OVER_BATCH_LIMIT}: send a smaller batch` };
+            return { ok: raws.map((r) => ({ txid: internal(txidOf(r)), outcome: { admitted: null } })) };
+        },
+        precheck: async (raws) => {
+            log.prechecks++;
+            if (opts.precheckErr)
+                return { err: opts.precheckErr };
+            return {
+                ok: raws.map((r) => {
+                    const why = bad.get(txidOf(r));
+                    return { txid: internal(txidOf(r)), outcome: why ? { rejected: why } : { ok: 1000000n } };
+                }),
+            };
+        },
+        reject: (txid, reason) => void log.rejected.set(txid, reason),
+        sleep: async () => void log.sleeps++,
+        retryMs: 1_000,
+    };
+    return { deps, log };
+}
+const count = (o, k) => [...o.values()].filter((v) => v === k).length;
+const sum = (xs) => xs.reduce((a, b) => a + b, 0);
+{
+    // A clean batch: one call.
+    const c = canister({});
+    const batch = Array.from({ length: 100 }, (_, i) => txOf(i + 1));
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, batch, stats, out);
+    check("clean: one call", stats.calls === 1 && c.log.prechecks === 0 && count(out, "admitted") === 100, JSON.stringify(c.log.pushes));
+}
+{
+    // Three of 100 fail the filter (a block confirmed them): the refusal,
+    // its retry, the precheck, then one call with the 97 others. Halves took
+    // about four calls a transaction.
+    const bad = new Map([[txOf(5).txid, "txn-already-known: in a block"], [txOf(50).txid, "txn-already-known: in a block"], [txOf(99).txid, "bad-txns-inputs-missingorspent"]]);
+    const c = canister({ bad });
+    const batch = Array.from({ length: 100 }, (_, i) => txOf(i + 1));
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, batch, stats, out);
+    check("refused: three calls and a precheck", stats.calls === 3 && c.log.prechecks === 1 && c.log.sleeps === 1, `calls ${stats.calls}, prechecks ${c.log.prechecks}, pushes ${JSON.stringify(c.log.pushes)}`);
+    check("refused: the 97 others admitted", count(out, "admitted") === 97 && stats.admitted === 97 && stats.sent === 97);
+    check("refused: the three wait with the precheck's reasons", count(out, "rejected") === 3 && c.log.rejected.get(txOf(5).txid) === "txn-already-known: in a block" && c.log.rejected.get(txOf(99).txid) === "bad-txns-inputs-missingorspent");
+    check("refused: none unexplained", stats.refused === 0 && stats.sifted === 1);
+}
+{
+    // Refused, and the precheck passes them all (the canister moved on
+    // between the two): one more call and its retry, then they're left
+    // unsent, to the pass.
+    const c = canister({ refuseAll: true });
+    const batch = Array.from({ length: 10 }, (_, i) => txOf(i + 200));
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, batch, stats, out);
+    check("refused, then passed by the precheck: four calls", stats.calls === 4 && c.log.prechecks === 1, `calls ${stats.calls}`);
+    check("refused, then passed by the precheck: left unsent", out.size === 0 && stats.refused === 10 && c.log.rejected.size === 0);
+}
+{
+    // The precheck can't read the set: all left unsent.
+    const bad = new Map([[txOf(301).txid, "x"]]);
+    const c = canister({ bad, precheckErr: "the UTXO set is in transition after a reorg" });
+    const batch = Array.from({ length: 4 }, (_, i) => txOf(i + 300));
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, batch, stats, out);
+    check("precheck #err: left unsent", stats.calls === 2 && out.size === 0 && stats.refused === 4);
+}
+{
+    // A trap on inspect's instructions: halves, no precheck, until the
+    // halves fit.
+    const c = canister({ trapOver: 25 });
+    const batch = Array.from({ length: 100 }, (_, i) => txOf(i + 400));
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, batch, stats, out);
+    check("trap: halves until they fit", count(out, "admitted") === 100 && c.log.prechecks === 0, `pushes ${JSON.stringify(c.log.pushes)}`);
+    check("trap: each half that fits in one call", sum(c.log.pushes.filter((n) => n <= 25)) === 100);
+}
+{
+    // A single transaction trapped twice waits as refused.
+    const c = canister({ trapOver: 0 });
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, [txOf(500)], stats, out);
+    check("trap, alone: refused", stats.calls === 2 && out.get(txOf(500).txid) === "rejected" && c.log.rejected.get(txOf(500).txid) === "refused in inspect" && stats.refused === 1);
+}
+{
+    // The update's #err for a batch over its limit: halves at once.
+    const c = canister({ overLimit: 30 });
+    const batch = Array.from({ length: 60 }, (_, i) => txOf(i + 600));
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, batch, stats, out);
+    check("over the batch limit: halves", count(out, "admitted") === 60 && stats.calls === 3 && c.log.sleeps === 0, `pushes ${JSON.stringify(c.log.pushes)}`);
+}
+console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
+process.exit(failures ? 1 : 0);
