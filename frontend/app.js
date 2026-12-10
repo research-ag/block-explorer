@@ -1579,7 +1579,7 @@ function renderNextBlock(m, order) {
   const range = (lo, hi) => (lo === hi ? `${fmtRate(lo)} sat/vB` : `${fmtRate(lo)}–${fmtRate(hi)} sat/vB`);
   const [b1, b2, b3] = m.blocks;
   if (!b1) {
-    tileValue("nb-rate", `≥ ${fmtRate(MIN_RELAY_KVB)} sat/vB`, "the mempool is empty");
+    tileValue("nb-rate", `≥ ${fmtRate(MIN_RELAY_KVB)} sat/vB`, "no transactions left to project");
     tileValue("nb-vsize", "—");
     tileValue("nb-fees", "—");
   } else {

@@ -698,9 +698,13 @@ module {
     }, not lost);
   };
 
+  // A transaction read, its place not yet (`placed`): with whether to
+  // read it.
+  public type Unplaced = (Tx, Bool);
+
   // A mempool transaction's place, where `unconfirmed` said to read it,
   // unless the budget ran out while it was read (Mempool.viewer's `stop`).
-  func placed(r : Reads, (t, place) : (Tx, Bool)) : Tx {
+  public func placed(r : Reads, (t, place) : Unplaced) : Tx {
     if (not place) return t;
     let ?pool = r.pool else return t;
     let ?m = t.mempool else return t;
@@ -735,7 +739,7 @@ module {
   public func tx(r : Reads, txid : Blob) : Tx = placed(r, txOf(r, txid));
 
   // `tx`, its place not read yet (`placed`): with whether to read it.
-  func txOf(r : Reads, txid : Blob) : (Tx, Bool) {
+  func txOf(r : Reads, txid : Blob) : Unplaced {
     func none(e : Error, forks : [TxBlock]) : (Tx, Bool) = ({
       txid;
       block = null;
@@ -776,11 +780,17 @@ module {
   // more than TXS_LIMIT, or one that isn't 32 bytes, is #invalid (so no
   // answer echoes a txid the budget didn't count). Their places are read
   // after all of them (`placed`).
-  public func txs(r : Reads, txids : [Blob]) : { #ok : [Tx]; #err : Error } {
+  public func txs(r : Reads, txids : [Blob]) : { #ok : [Tx]; #err : Error } = switch (txsUnplaced(r, txids)) {
+    case (#ok read) #ok(read.map<Unplaced, Tx>(func(x) = placed(r, x)));
+    case (#err e) #err e;
+  };
+
+  // `txs`, their places not read yet: main.mo's `get` reads them after
+  // every other part asked for.
+  public func txsUnplaced(r : Reads, txids : [Blob]) : { #ok : [Unplaced]; #err : Error } {
     if (txids.size() > TXS_LIMIT) return #err(#invalid("at most " # TXS_LIMIT.toText() # " txids a query, " # txids.size().toText() # " given"));
     for (k in txids.keys()) if (txids[k].size() != 32) return #err(#invalid("txid " # k.toText() # ": a txid is 32 bytes, " # txids[k].size().toText() # " given"));
-    let read = txids.map<Blob, (Tx, Bool)>(func(t) = txOf(r, t));
-    #ok(read.map<(Tx, Bool), Tx>(func(x) = placed(r, x)));
+    #ok(txids.map<Blob, Unplaced>(func(t) = txOf(r, t)));
   };
 
   // A page of canonical block `b`'s transactions from `start`: `max` of
@@ -813,8 +823,28 @@ module {
 
   // `script`'s unspent outputs: their count and sum, and a page of `max`
   // (at most UTXO_LIMIT), newest first, after the UTXO `after` (the last
-  // of the page before), as `/address/:address/utxo` pages them.
-  public func utxos(r : Reads, sha : Sha256.Digest, script : Blob, after : ?Outpoint, max : Nat) : { #ok : ScriptUtxos; #err : Error } {
+  // of the page before), as `/address/:address/utxo` pages them; then its
+  // mempool (`scriptMempool`).
+  public func utxos(r : Reads, sha : Sha256.Digest, script : Blob, after : ?Outpoint, max : Nat) : { #ok : ScriptUtxos; #err : Error } = switch (utxosOnly(r, sha, script, after, max)) {
+    case (#ok u) #ok({ u with mempool = scriptMempool(r, sha, script) });
+    case (#err e) #err e;
+  };
+
+  // `script`'s mempool, unless the budget ran out while it was read
+  // (Mempool.viewer's `stop`).
+  public func scriptMempool(r : Reads, sha : Sha256.Digest, script : Blob) : ?Esplora.ScriptMempool = do ? {
+    let pool = r.pool!;
+    sha.reset();
+    sha.writeBlob(script);
+    let hash = sha.sum();
+    let m = pool.script(hash);
+    if (pool.stopped()) null!;
+    m;
+  };
+
+  // `utxos`, its mempool not read yet (null): main.mo's `get` reads it
+  // after every other part asked for.
+  public func utxosOnly(r : Reads, sha : Sha256.Digest, script : Blob, after : ?Outpoint, max : Nat) : { #ok : ScriptUtxos; #err : Error } {
     let en = switch (r.ready()) {
       case (#ok en) en;
       case (#err e) return #err e;
@@ -861,17 +891,7 @@ module {
       next = if (listed.size() > limit and shown > 0) ?{ txid = page[shown - 1].txid; vout = page[shown - 1].vout } else null;
       height = switch (r.raw.newest) { case (?(_, h)) h; case null 0 };
       in_progress = do ? { en.state.block!.height };
-      // Unless the budget ran out while it was read (Mempool.viewer's
-      // `stop`).
-      mempool = do ? {
-        let pool = r.pool!;
-        sha.reset();
-        sha.writeBlob(script);
-        let hash = sha.sum();
-        let m = pool.script(hash);
-        if (pool.stopped()) null!;
-        m;
-      };
+      mempool = null;
     };
   };
 

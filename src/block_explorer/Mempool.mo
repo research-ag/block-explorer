@@ -813,6 +813,12 @@ module {
     // transactions (`roomFor`), descendants included, and their bytes.
     victims : Map.Map<Blob, ()>;
     var freed : Nat;
+    // Whether `settle` will count a transaction of the batch that isn't
+    // in the store yet (`batchCounted`), once asked.
+    counted : Map.Map<Blob, Bool>;
+    // Admission's: the batch's transactions admitted so far, which a later
+    // one of it doesn't evict (`roomFor`), as the filter's plan doesn't.
+    admitted : Map.Map<Blob, ()>;
   };
 
   func emptyBatch() : Batch = {
@@ -827,6 +833,8 @@ module {
     kids = Map.empty();
     victims = Map.empty();
     var freed = 0;
+    counted = Map.empty();
+    admitted = Map.empty();
   };
 
   func listed(m : Map.Map<Blob, [Blob]>, k : Blob) : [Blob] = switch (m.get(Blob.compare, k)) {
@@ -1184,12 +1192,17 @@ module {
   // Where a transaction that isn't in the store yet would rank: counted
   // unless an ancestor isn't, or its conflict group with it doesn't count
   // it (`counted`, by package, as `settle` ranks the group once it's in).
-  func newcomerKey(self : State, txid : Blob, fee : Nat, vsize : Nat, prevouts : [Blob], conflicts : [Blob], ancestors : [Blob]) : Key {
+  // An ancestor of the batch counts as it will once it's in
+  // (`batchCounted`).
+  func newcomerKey(self : State, batch : Batch, txid : Blob, fee : Nat, vsize : Nat, prevouts : [Blob], conflicts : [Blob], ancestors : [Blob]) : Key {
     let seq = seqFor(self, txid);
     var c = true;
-    for (a in ancestors.values()) switch (self.txs.get(Blob.compare, a)) {
-      case (?e) if (not e.view.counted) c := false;
-      case null {};
+    label up for (a in ancestors.values()) {
+      let counts = switch (self.txs.get(Blob.compare, a)) {
+        case (?e) e.view.counted;
+        case null batchCounted(self, batch, a);
+      };
+      if (not counts) { c := false; break up };
     };
     if (c and conflicts.size() > 0) {
       let me : Member = { txid; fee; vsize; seq; prevouts; held = false };
@@ -1197,6 +1210,23 @@ module {
       c := counted(group.map<Entry, Member>(memberNow).concat([me]).sort(rankOrder)).containsKey(Blob.compare, txid);
     };
     (if c 1 else 0, rateKey(fee, vsize), seq);
+  };
+
+  // Whether `settle` will count `t`, a transaction of the batch that
+  // isn't in the store yet: where it ranks as a newcomer, by its package
+  // (it and its ancestors, the store's and the batch's). One that isn't
+  // in the batch (the journal's) counts.
+  func batchCounted(self : State, batch : Batch, t : Blob) : Bool {
+    switch (batch.counted.get(Blob.compare, t)) { case (?c) return c; case null {} };
+    let c = switch (batch.passed.get(Blob.compare, t)) {
+      case (?ok) {
+        let (f, v) = packageWith(self, batch, ok.ancestors, ok.fee, ok.vsize);
+        newcomerKey(self, batch, t, f, v, ok.prevouts, ok.conflicts, ok.ancestors).0 == 1;
+      };
+      case null true;
+    };
+    batch.counted.add(Blob.compare, t, c);
+    c;
   };
 
   // Room under the global cap for a transaction of `size` bytes whose
@@ -1208,7 +1238,7 @@ module {
     if (ancestors.any(func(a : Blob) : Bool = batch.victims.containsKey(Blob.compare, a))) return #err ROOM_TAKES_ANCESTOR;
     let used = self.bytes + self.journalBytes + batch.bytes + size;
     if (used <= self.cap + batch.freed) return #ok([]);
-    let key = newcomerKey(self, txid, fee, vsize, prevouts, conflicts, ancestors);
+    let key = newcomerKey(self, batch, txid, fee, vsize, prevouts, conflicts, ancestors);
     switch (roomFor(self, chain, ?batch, batch.victims, used - self.cap - batch.freed : Nat, key, ancestors.concat(below))) {
       case (?(roots, freed, covered)) {
         for (t in covered.values()) batch.victims.add(Blob.compare, t, ());
@@ -1229,8 +1259,11 @@ module {
   // Kept: one a block whose txids are complete holds, which keeps its
   // inputs until the block is applied (CONFLICT_IN_BLOCK); and one with a
   // descendant in the journal (an undo puts it back) or in the batch (it
-  // isn't ranked yet), so that the filter plans what admission does.
+  // isn't ranked yet), so that the filter plans what admission does; and,
+  // in admission, the batch's transactions admitted so far, with what
+  // they descend from, which the filter's plan can't evict either.
   func roomFor(self : State, chain : Chain.State, batch : ?Batch, taken : Map.Map<Blob, ()>, needed : Nat, key : Key, protect : [Blob]) : ?([Blob], Nat, [Blob]) {
+    let admitted = switch batch { case (?bt) bt.admitted; case null Map.empty<Blob, ()>() };
     let roots = List.empty<Blob>();
     let covered = Map.empty<Blob, ()>();
     var freed = 0;
@@ -1238,12 +1271,12 @@ module {
     label scan for ((k, (t, _, _)) in self.ranking.entries()) {
       if (compareKey(k, key) != #less or looked >= ROOM_WALK) break scan;
       looked += 1;
-      if (covered.containsKey(Blob.compare, t) or taken.containsKey(Blob.compare, t) or isIn(protect, t)) continue scan;
+      if (covered.containsKey(Blob.compare, t) or taken.containsKey(Blob.compare, t) or isIn(protect, t) or admitted.containsKey(Blob.compare, t)) continue scan;
       let sub = [t].concat(linkedDescendants(self, batch, t, GROUP_WALK));
       var bytes = 0;
       for (d in sub.values()) switch (self.txs.get(Blob.compare, d)) {
         case (?de) {
-          if (isIn(protect, d) or taken.containsKey(Blob.compare, d) or chain.indexedTxLocation(d) != null) continue scan;
+          if (isIn(protect, d) or taken.containsKey(Blob.compare, d) or admitted.containsKey(Blob.compare, d) or chain.indexedTxLocation(d) != null) continue scan;
           switch (de.view.key) {
             case (?dk) if (compareKey(dk, key) != #less) continue scan;
             case null {};
@@ -1798,6 +1831,7 @@ module {
               case (#rejected r) rejected r;
               case (#ok now_) {
                 let evicted = insert(self, b.chain, d, it.raw, it.txid, now_, now);
+                memo.admitted.add(Blob.compare, it.txid, ());
                 // What the global cap evicted for it is out of the store
                 // now: the next transaction's room is planned afresh.
                 memo.victims.clear();
@@ -2632,7 +2666,10 @@ module {
   // newest applied and the txid upload's tip while there are at most
   // HELD_BLOCKS; otherwise (the catch-up, a reorg) each transaction the
   // view reads is looked up in the txid index (`lookup`), and its
-  // conflicts aren't left out. With the held transactions' descendants in
+  // conflicts aren't left out. Only the blocks' txids are read, not their
+  // inputs: a version that conflicts with a transaction of theirs the
+  // mempool never had stays in the view until the raw upload applies the
+  // block. With the held transactions' descendants in
   // the store (`kids`), which the projection starts at the rate of what's
   // left.
   type Held = { lookup : Bool; held : Map.Map<Blob, ()>; out : Map.Map<Blob, ()>; kids : [Blob] };

@@ -4066,9 +4066,12 @@ mempool.space's first projected block) wait for the user's word.
 - **What a block holds is left out when read** (`heldOf`): the
   transactions of the blocks between the newest applied and the txid
   upload's tip, read from their txids while there are at most two, and
-  the versions that conflict with them, with their descendants. Further
-  behind (the catch-up, a reorg), each transaction is looked up in the
-  txid index, and its conflicts stay. A child of a held transaction that
+  the versions that conflict with them, with their descendants. Only
+  txids are read, not inputs: a version that conflicts with a
+  transaction of those blocks that the mempool never had stays until
+  the raw upload applies the block. Further behind (the catch-up, a
+  reorg), each transaction is looked up in the txid index, and its
+  conflicts stay. A child of a held transaction that
   its conflict group didn't count stays out until the block is applied
   (the stored ranking doesn't know what a block holds); one it counted
   starts the projection at the rate of what's left (`kids`, read with
@@ -4083,9 +4086,9 @@ mempool.space's first projected block) wait for the user's word.
   for the next block too. A block closes after 1,000 misses in a row
   within 4,000 WU of full (Core's rule), after 2,000 misses in all
   however full (`MAX_MISSES`, ours, so that a read is bounded: a
-  package misses only where it's larger than the room left, and none is
-  over 404,000 WU, so the block is 90% full), or once nothing is left to
-  try. The sigop limit isn't applied. Each block has its vsize, count,
+  package misses only where it's larger than the room left; admission
+  limits a package's count, 25, not its size, so such a block can close
+  less full than Core's would), or once nothing is left to try. The sigop limit isn't applied. Each block has its vsize, count,
   fees, lowest and highest package rate, and the highest rate it left
   out.
 - **The estimates** (`estimatesOf`), for 4 and up: the depth is read
@@ -4113,9 +4116,13 @@ mempool.space's first projected block) wait for the user's word.
     the plan evicts; admission evicts. The plan evicts only the
     store's: a transaction of the batch that a later one outranks
     stays, and the later one may be refused where, sent apart, it would
-    evict it.
-  - `trimmed` counts them (metric `mempool_trimmed`); a transaction of
-    the batch evicted for a later one says so. An undo's return over
+    evict it. Admission keeps to that: what it admitted of the batch
+    isn't evicted for a later one of it (a later upload may evict it).
+    A transaction of the batch that isn't in the store yet ranks as
+    `settle` will rank it once it is, so its child plans room as
+    counted only where it will be.
+  - `trimmed` counts them (metric `mempool_trimmed`); one the batch
+    sent that the store had, evicted for a later one of it, says so. An undo's return over
     the cap is trimmed the same way.
 - **The address index** (`byScript`): each scripthash's transactions, by
   admission; an entry keeps what it does to each script it pays or
@@ -5008,7 +5015,7 @@ signing):
 | admission only, the 26th of 25, evicting the last | 1.73M | 2.90M |
 | a block of 1 transaction, an empty mempool | 4.11M | 4.14M |
 | a block mining 1 of 25 versions (24 lost) | 6.77M | 6.74M |
-| admission only, 100, the cap full (each evicting one) | | 84.6M |
+| admission only, 100, the cap full (each evicting one) | | 85.7M |
 | the projected blocks, 300 | | 38.6M |
 | the fee estimates, 300 (with the projected blocks) | | 39.6M |
 | `/mempool`, 300 | | 3.5M |
@@ -5031,7 +5038,7 @@ signing):
   built the 36-byte key of output 0 (`Policy.outpoint`) for each.
 - **A replacement** costs 0.4M more to admit: its group is ranked by
   package, and the versions it displaces leave the ranking.
-- **The cap:** a newcomer that evicts one costs 0.35M more than one
+- **The cap:** a newcomer that evicts one costs 0.36M more than one
   admitted under the cap: the walk up the ranking, the victim and its
   descendants out, the room planned again by admission.
 - **The projected blocks are computed when read:** 0.14M a

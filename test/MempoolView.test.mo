@@ -241,6 +241,45 @@ suite(
       },
     );
     test(
+      "the global cap in a batch: admission doesn't evict what it admitted of the batch for a later one of it",
+      func() {
+        let s = setup(5);
+        // P and Q in the store, room for one more of their size. L ranks
+        // below P, H between P and Q, L and its child C above Q.
+        let pp = pay([inOf(s.coins[0])], 2_000);
+        let q = pay([inOf(s.coins[1])], 6_000);
+        expectOutcomes(upload(s, [pp.full, q.full]), ["admitted", "admitted"]);
+        let l = pay([inOf(s.coins[2])], 1_000);
+        let h = pay([inOf(s.coins[3])], 4_000);
+        let c = pay([out0(l, AMOUNT - 1_000)], 20_000);
+        // (A signature's length varies by a byte: 2 bytes of slack.)
+        s.pool.cap := s.pool.status().bytes + l.full.size() + 2;
+        // The plan: L fits, H evicts P, C evicts Q. Admission keeps it:
+        // H doesn't evict L, the lowest once it's in.
+        assert inspect(s, [l.full, h.full, c.full]);
+        expectOutcomes(upload(s, [l.full, h.full, c.full]), ["admitted", "admitted", "admitted"]);
+        assert has(s, l.txid) and has(s, h.txid) and has(s, c.txid) and not has(s, pp.txid) and not has(s, q.txid);
+      },
+    );
+    test(
+      "the global cap in a batch: a parent of the batch ranks as it will once it's in",
+      func() {
+        let s = setup(3);
+        // S spends X; R, the lowest counted.
+        let sx = pay([inOf(s.coins[0])], 5_000);
+        let r = pay([inOf(s.coins[1])], 300);
+        expectOutcomes(upload(s, [sx.full, r.full]), ["admitted", "admitted"]);
+        // L, a version of S at a lower rate, won't count: nor will its
+        // child C, however much C pays, so C can't evict R.
+        let l = pay([inOf(s.coins[0])], 1_000);
+        let c = pay([out0(l, AMOUNT - 1_000)], 50_000);
+        s.pool.cap := s.pool.status().bytes + l.full.size() + 10;
+        assert not inspect(s, [l.full, c.full]);
+        expectOutcomes(upload(s, [l.full, c.full]), ["admitted", "mempool full"]);
+        assert has(s, r.txid) and has(s, l.txid) and not viewIn(poolOf(s), l.txid).counted;
+      },
+    );
+    test(
       "the global cap keeps a transaction a block holds: its inputs stay taken",
       func() {
         let s = setup(3);
