@@ -4046,7 +4046,8 @@ mempool.space's first projected block) wait for the user's word.
   **They stop where the budget runs out** (`Mempool.viewer`'s `stop`,
   asked every 16 steps: a transaction of what a block holds, a pick or a
   skip of the projection, a package that waited or a descendant keyed
-  again, an entry walked), and are then null,
+  again, an input its ancestor walk reads, an entry walked), and are
+  then null,
   as is every read of the view after it in the call; `mempool_entry`'s
   view stops at the same 4B. An up-front estimate can't bound them
   soundly and stay useful: how many transactions three blocks take

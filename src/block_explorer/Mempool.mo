@@ -2051,15 +2051,18 @@ module {
   // in progress applied is confirmed), up to GROUP_WALK.
   // Each prevTxid is looked up in the store first: a confirmed input
   // costs one lookup, and only what's found is kept in a set, so the walk
-  // is linear in the inputs (a child may have some 2,400).
-  func ancestorEntries(self : State, e : Entry) : [Entry] {
+  // is linear in the inputs (a child may have some 2,400, and a family of
+  // 25 tens of thousands). `spent`, asked for each input read: where it
+  // says so, the walk stops there (the view's reads, Mempool.viewer;
+  // admission never stops).
+  func ancestorEntries(self : State, e : Entry, spent : () -> Bool) : [Entry] {
     let found = List.empty<Entry>();
     let seen = Map.empty<Blob, ()>();
     let queue = List.empty<Entry>();
     queue.add(e);
     var i = 0;
     while (i < queue.size() and found.size() < GROUP_WALK) {
-      for (p in queue.at(i).prevTxids.values()) switch (self.txs.get(Blob.compare, p)) {
+      for (p in queue.at(i).prevTxids.values()) if (spent()) return found.toArray() else switch (self.txs.get(Blob.compare, p)) {
         case (?pe) if (not seen.containsKey(Blob.compare, p)) {
           seen.add(Blob.compare, p, ());
           found.add(pe);
@@ -2104,7 +2107,7 @@ module {
     func above(e : Entry) : [Entry] = switch (ups.get(Blob.compare, e.txid)) {
       case (?a) a;
       case null {
-        let a = ancestorEntries(self, e);
+        let a = ancestorEntries(self, e, func() = false);
         ups.add(Blob.compare, e.txid, a);
         a;
       };
@@ -2605,7 +2608,7 @@ module {
       let out = List.empty<Entry>();
       var f = e.fee;
       var v = e.vsize;
-      for (a in ancestorEntries(self, e).values()) if (not taken(a.txid)) {
+      for (a in ancestorEntries(self, e, spent).values()) if (not taken(a.txid)) {
         out.add(a);
         f += a.fee;
         v += a.vsize;

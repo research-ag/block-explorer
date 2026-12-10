@@ -2283,6 +2283,25 @@ suite(
       },
     );
     test(
+      "the typed query's budget: an ancestor walk asks it for each input it reads",
+      func() {
+        // P, and its child C spending P and `more` confirmed coins: how
+        // many times the projection asks the budget.
+        func asks(more : Nat) : Nat {
+          let s = setup(1 + more);
+          let pp = pay([inOf(s.coins[0])], 1_000);
+          let c = pay([out0(pp, AMOUNT - 1_000)].concat(Array.tabulate<(Blob, Nat, Nat)>(more, func(i) = inOf(s.coins[1 + i]))), 50_000);
+          expectOutcomes(upload(s, [pp.full, c.full]), ["admitted", "admitted"]);
+          s.pool.stopEvery := 1;
+          var asked = 0;
+          let p = poolOfStopping(s, func() { asked += 1; false });
+          assert p.blocks()[0].count == 2 and not p.stopped();
+          asked;
+        };
+        assert asks(4) >= asks(1) + 3;
+      },
+    );
+    test(
       "an empty mempool: /mempool and /fee-estimates",
       func() {
         let s = setup(1);
