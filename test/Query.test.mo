@@ -309,7 +309,7 @@ suite(
         // Paused in transaction 2: 4 steps are the coinbase's output and
         // transaction 1's input and output, and transaction 2's input.
         let entries = b.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full));
-        ignore B.get(B.pushBoth(SHA, w.raw, w.chain, w.eng(), b.hash, 0, entries, B.steps(4)));
+        ignore B.get(B.pushStep(SHA, w.raw, w.chain, w.eng(), b.hash, 0, entries, B.steps(4)));
         expectTx(w, Query.tx(reads(w), ts[0].0.txid), ts[0].0, 1, coinsSpent([cs[0]]), b);
         let later = #unavailable("the UTXO set hasn't applied this transaction yet (block 4; the newest applied block is 3)");
         let q = Query.tx(reads(w), ts[1].0.txid);

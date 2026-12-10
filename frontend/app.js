@@ -167,8 +167,19 @@ const idlFactory = ({ IDL }) => {
     addressesOther: IDL.Nat,
     allocPages: IDL.Nat,
   });
+  // The chain that applies (main.mo's Applying).
+  const Event = IDL.Record({ time: IDL.Int, message: IDL.Text });
+  const Applying = IDL.Record({
+    running_since: IDL.Opt(IDL.Int),
+    steps: IDL.Nat,
+    last_step: IDL.Opt(IDL.Int),
+    last_error: IDL.Opt(Event),
+    last_failed_check: IDL.Opt(Event),
+  });
+  // Optional here: a canister from before it leaves it out (null).
   const SetStatus = IDL.Record({
     pin: Pin,
+    applying: IDL.Opt(Applying),
     lag: IDL.Nat,
     log: LogStatus,
     loading: IDL.Opt(IDL.Record({ next: IDL.Nat, count: IDL.Nat })),
@@ -192,6 +203,7 @@ const idlFactory = ({ IDL }) => {
   const Status = IDL.Record({
     start_height: IDL.Nat,
     newest: IDL.Opt(IDL.Record({ hash: Blob, height: IDL.Nat })),
+    stored: IDL.Opt(IDL.Record({ hash: Blob, height: IDL.Nat })),
     in_progress: IDL.Opt(
       IDL.Record({ hash: Blob, height: IDL.Nat, pos: IDL.Nat, piece: IDL.Opt(IDL.Nat), tx_count: IDL.Nat }),
     ),
@@ -214,7 +226,6 @@ const idlFactory = ({ IDL }) => {
   });
   const RawNext = IDL.Variant({
     raw: IDL.Record({ hash: Blob, pos: IDL.Nat, piece: IDL.Opt(IDL.Nat) }),
-    continue: IDL.Null,
     undo: IDL.Record({ hash: Blob }),
     waiting: IDL.Record({
       reason: IDL.Variant({
@@ -223,6 +234,7 @@ const idlFactory = ({ IDL }) => {
         coinbase: IDL.Null,
         wtxids: IDL.Null,
         depth: IDL.Null,
+        applying: IDL.Null,
       }),
     }),
     invalidBlock: IDL.Record({ hash: Blob }),
@@ -779,14 +791,16 @@ setupAgeTicker();
 
 // What the uploads wait for, in words, with the heights they wait on.
 // `ctx`: the header tip (`tip`), the txid height (`txidHeight`, null if
-// unknown), the raw upload's newest block (`newest`, null before the
-// start), its start height, the set's `lag` and whether a block is being
-// undone. The canister's `#waiting #txids` covers the idle state too: the
+// unknown), the newest applied block (`newest`, null before the start;
+// without the set, the newest stored), the newest stored whole
+// (`stored`), the raw upload's start height, the set's `lag` and whether
+// a block is being undone. The canister's `#waiting #txids` covers the idle state too: the
 // next block not mined yet. So the tip says which it is.
 
-// The wtxid upload runs up to this many blocks ahead of the raw upload
-// (RawBlocks.AHEAD).
+// The wtxid upload runs up to this many blocks ahead of the newest
+// applied block (RawBlocks.AHEAD), the raw upload up to RAW_AHEAD.
 const AHEAD = 6n;
+const RAW_AHEAD = 2n;
 
 // The set's check against Bitcoin Core (deployed/MANIFEST.md, the e66dd27
 // deploy): built from the snapshot pinned at `pin`, its coins were Core's
@@ -814,7 +828,7 @@ function waitStart(ctx) {
 
 function describeWtxids(w, ctx) {
   const [k, v] = variant(w);
-  // The wtxid upload's first block: above the raw upload's newest.
+  // The wtxid upload's first block: above the newest applied one.
   const next = ctx.newest !== null ? ctx.newest + 1n : ctx.startHeight + 1n;
   switch (k) {
     case "wtxids":
@@ -833,8 +847,8 @@ function describeWtxids(w, ctx) {
           return [`waiting for the coinbase of a block from ${fmtNat(next)} on (it's stored with the block's body), to read its witness commitment`];
         case "ahead":
           return ctx.undoing
-            ? ["waiting while the raw upload undoes a block (a reorg)"]
-            : [`waiting: ${AHEAD} blocks ahead of the raw upload (blocks ${fmtNat(next)} to ${fmtNat(next + AHEAD - 1n)} are done), which applies block ${fmtNat(next)} next`];
+            ? ["waiting while the set undoes a block (a reorg)"]
+            : [`waiting: ${AHEAD} blocks ahead of the set (blocks ${fmtNat(next)} to ${fmtNat(next + AHEAD - 1n)} are done), which applies block ${fmtNat(next)} next`];
         default:
           return ["waiting"];
       }
@@ -847,18 +861,22 @@ function describeWtxids(w, ctx) {
 
 function describeRaw(r, ctx) {
   const [k, v] = variant(r);
-  const next = ctx.newest !== null ? ctx.newest + 1n : ctx.startHeight + 1n;
+  // The raw upload's next block: above the newest stored whole.
+  const top = ctx.stored ?? ctx.newest;
+  const next = top !== null ? top + 1n : ctx.startHeight + 1n;
   switch (k) {
     case "raw": {
       const piece = opt(v.piece);
       return ["block ", blockLink(v.hash), `, transaction ${fmtNat(v.pos)}`, piece !== null ? `, piece ${fmtNat(piece)}` : ""];
     }
-    case "continue":
-      return ["a continue_raw() call: frees, or the rest of a transaction over the apply limit"];
     case "undo":
-      return ["a continue_raw() call: undoing block ", blockLink(v.hash)];
+      return ["waiting while the set undoes block ", blockLink(v.hash)];
     case "waiting":
       switch (variant(v.reason)[0]) {
+        case "applying": {
+          const a = ctx.newest !== null ? ctx.newest + 1n : ctx.startHeight + 1n;
+          return [`waiting: ${RAW_AHEAD} blocks stored ahead of the set (blocks ${fmtNat(a)} to ${fmtNat(next - 1n)}), which applies block ${fmtNat(a)} next`];
+        }
         case "start":
           return waitStart(ctx);
         case "txids":
@@ -884,6 +902,23 @@ function describeRaw(r, ctx) {
   }
 }
 
+// The chain of self-calls that applies what's stored (set.applying): it
+// runs, or it stopped, with the last trap and the last failed check.
+function describeChain(a) {
+  const since = opt(a.running_since);
+  const last = opt(a.last_step);
+  const err = opt(a.last_error);
+  const failed = opt(a.last_failed_check);
+  const at = (t) => fmtAgo(t / 1_000_000_000n);
+  return [
+    since !== null ? `running, since ${at(since)}` : "not running",
+    `; ${plural(a.steps, "step")} since the canister started`,
+    last !== null ? `, the last ${at(last)}` : "",
+    err !== null ? ["; ", el("span", { class: "warn" }, `a chain stopped early ${at(err.time)}: ${err.message}`)] : "",
+    failed !== null ? ["; the last failed check ", at(failed.time), `: ${failed.message}`] : "",
+  ];
+}
+
 function kvTable(rows) {
   return el(
     "table",
@@ -900,10 +935,13 @@ function renderSync(s, tip, txidHeight) {
   const st = s.status;
   const set = opt(st.set);
   const newest = opt(st.newest);
+  // A canister from before `stored` stored and applied as one.
+  const stored = opt(st.stored) ?? newest;
   const waitCtx = {
     tip,
     txidHeight,
     newest: newest ? newest.height : null,
+    stored: stored ? stored.height : null,
     startHeight: st.start_height,
     lag: set ? set.lag : 0n,
     undoing: set ? opt(set.log.undoing) !== null : false,
@@ -955,6 +993,7 @@ function renderSync(s, tip, txidHeight) {
             ? `, inside the next at input ${opt(applying.input) ?? "—"}, output ${opt(applying.output) ?? "—"}`
             : "",
         ],
+        opt(set.applying) && ["The chain that applies", ...describeChain(opt(set.applying))],
         set.lag > 0n && ["Lag", `a block is applied once ${fmtNat(set.lag)} headers are above it`],
       ]),
       el("h3", {}, "The undo log"),
@@ -974,7 +1013,8 @@ function renderSync(s, tip, txidHeight) {
     el("h3", {}, "Raw blocks"),
     kvTable([
       ["Start height", fmtNat(st.start_height), el("span", { class: "muted" }, " (raw blocks are uploaded from the next height on)")],
-      ["Newest stored", ...(newest ? [heightLink(newest.height), " ", blockLink(newest.hash)] : ["—"])],
+      ["Newest stored", ...(stored ? [heightLink(stored.height), " ", blockLink(stored.hash)] : ["—"])],
+      set && ["Newest applied", ...(newest ? [heightLink(newest.height), " ", blockLink(newest.hash)] : ["—"])],
       rawProgress && [
         "Uploading",
         "block ",
@@ -2115,16 +2155,18 @@ async function loadUploaderPage(principalText, panelTr) {
 
 // ---------------------------------------------------------------------------
 // Near the tip: the newest blocks, a bar each, filled by the three uploads
-// in turn, a third each: the txids, the wtxids, the raw transactions. The
-// bar is empty while the canister has only the header. Polled.
+// in turn and then by the set, a quarter each: the txids, the wtxids, the
+// raw transactions stored, the block applied (without the set, a third
+// each, the last segment hidden). The bar is empty while the canister has
+// only the header. Polled.
 // ---------------------------------------------------------------------------
 
 const STRIP_BLOCKS = 6;
 
 const pct = (f) => `${Math.floor(f * 100)}%`;
 
-// A block's three stages (stages.js), each with its text for the bar's
-// title. `ctx` is the poll's view of the uploads.
+// A block's stages (stages.js), each with its text for the bar's title.
+// `ctx` is the poll's view of the uploads.
 function stagesOf(b, ctx) {
   const n = opt(b.tx_count);
   const st = blockStages({ height: b.height, txCount: n }, ctx);
@@ -2132,16 +2174,20 @@ function stagesOf(b, ctx) {
   st.txids.text = text(st.txids, n !== null ? `all ${fmtNat(n)}` : "all", st.txids.low ? `${fmtNat(st.txids.offset ?? 0n)} so far, at least ${pct(st.txids.f)}` : "");
   st.wtxids.text = text(st.wtxids, "all", st.wtxids.offset !== undefined && n !== null ? `${fmtNat(st.wtxids.offset)} of ${fmtNat(n)}` : "");
   st.raw.text = text(st.raw, "all", st.raw.pos !== undefined ? `${fmtNat(st.raw.pos)} of ${fmtNat(st.raw.txCount)}` : "");
+  if (st.applied) st.applied.text = text(st.applied, "all", st.applied.applied !== undefined ? `${fmtNat(st.applied.applied)} of ${fmtNat(st.applied.txCount)}` : "");
   return { ...st, n, size: opt(b.size) };
 }
 
 // The bar's short line: the furthest stage under way. While a reorg is
 // undone, the wtxid upload waits (#waiting #ahead) until the undo is done.
 function stageLine(st, undoing) {
-  if (st.raw.f === 1) {
+  const last = st.applied ?? st.raw;
+  if (last.f === 1) {
     const parts = [st.n !== null ? plural(st.n, "tx", "txs") : null, st.size !== null ? fmtBytesShort(st.size) : null].filter(Boolean);
     return el("span", { class: "done" }, "✓ ", parts.join(", "));
   }
+  if (st.applied && st.applied.f > 0) return `applying: ${st.applied.text} transactions (${pct(st.applied.f)})`;
+  if (st.applied && st.raw.f === 1) return `stored; applied ${undoing ? "after the reorg's undo" : "next"}`;
   if (st.raw.f > 0) return `raw transactions ${st.raw.text} (${pct(st.raw.f)})`;
   if (st.wtxids.f === 1) return `wtxids done; raw transactions next`;
   if (st.wtxids.f > 0) return `wtxids ${st.wtxids.text} (${pct(st.wtxids.f)})`;
@@ -2170,11 +2216,13 @@ function stripRow(b) {
   const [s1, f1] = seg("txids");
   const [s2, f2] = seg("wtxids");
   const [s3, f3] = seg("raw");
-  const bar = el("a", { class: "bar", href: `#hash=${hex}` }, s1, s2, s3);
+  const [s4, f4] = seg("applied");
+  const bar = el("a", { class: "bar", href: `#hash=${hex}` }, s1, s2, s3, s4);
   row = {
     cells: [el("span", { class: "height" }, link(`#hash=${hex}`, "View block", fmtNat(b.height))), bar, el("span", { class: "what" }), el("span", { class: "age" })],
     bar,
-    fills: [f1, f2, f3],
+    fills: [f1, f2, f3, f4],
+    applied: s4,
   };
   stripRows.set(hex, row);
   return row;
@@ -2188,12 +2236,17 @@ function renderStrip(r) {
   const st = s.status;
   const set = opt(st.set);
   const newest = opt(st.newest);
+  const stored = opt(st.stored);
   const [wk, wv] = variant(s.expected.wtxids);
   const inProgress = opt(st.in_progress);
+  const applying = set ? opt(set.in_progress) : null;
   // A halted raw upload's records no longer follow the header chain: no
   // block counts as stored then (the note says why).
   const ctx = {
     newest: newest && !st.halted ? newest.height : null,
+    stored: stored && !st.halted ? stored.height : null,
+    hasSet: set !== null,
+    applying: applying && !st.halted ? { height: applying.height, applied: applying.applied, txCount: applying.tx_count } : null,
     txidHeight: opt(chain.txids.txid_height),
     txidTip: opt(chain.txid_tip),
     wtxids:
@@ -2214,15 +2267,18 @@ function renderStrip(r) {
     const row = stripRow(b);
     shown.add(hashToHex(b.hash));
     const stg = stagesOf(b, ctx);
-    sig.push(hashToHex(b.hash), stg.txids.f, stg.wtxids.f, stg.raw.f);
-    if (stg.raw.f < 1) incomplete = true;
-    [stg.txids, stg.wtxids, stg.raw].forEach((x, i) => {
+    const segs = [stg.txids, stg.wtxids, stg.raw, stg.applied ?? { f: 0 }];
+    sig.push(hashToHex(b.hash), ...segs.map((x) => x.f));
+    if ((stg.applied ?? stg.raw).f < 1) incomplete = true;
+    segs.forEach((x, i) => {
       row.fills[i].style.width = `${(x.f * 100).toFixed(1)}%`;
       row.fills[i].classList.toggle("partial", (x.f > 0 && x.f < 1) || Boolean(x.low));
     });
+    row.applied.hidden = stg.applied === null;
     row.bar.title =
       `Block ${fmtNat(b.height)} ${hashToHex(b.hash)}\n` +
-      `txids: ${stg.txids.text}\nwtxids: ${stg.wtxids.text}\nraw transactions: ${stg.raw.text}`;
+      `txids: ${stg.txids.text}\nwtxids: ${stg.wtxids.text}\nraw transactions: ${stg.raw.text}` +
+      (stg.applied ? `\napplied: ${stg.applied.text}` : "");
     row.cells[2].replaceChildren(stageLine(stg, ctx.undoing));
     row.cells[3].textContent = fmtAgo(b.time);
     cells.push(...row.cells);
@@ -2240,7 +2296,7 @@ function renderStrip(r) {
   // reorg's undo, `get` already rolls `newest` back to the fork point (the
   // records of the displaced blocks are left out), so the bars above are
   // the best chain's; the note names the block the set is taking off, one
-  // continue_raw() call after another.
+  // step of the chain that applies after another.
   const note = $("strip-note");
   const lowest = blocks.length ? blocks[blocks.length - 1].height : null;
   const undoing = set ? opt(set.log.undoing) : null;
@@ -2255,8 +2311,9 @@ function renderStrip(r) {
     // meanwhile: the note says what the set does, not where the block is.
     note.replaceChildren("reorg: the UTXO set is undoing block ", blockLink(undoing, shortHex(hashToHex(undoing))));
     note.className = "warn";
-  } else if (ctx.newest !== null && lowest !== null && ctx.newest + 1n < lowest) {
-    note.textContent = `the raw upload is at ${fmtNat(ctx.newest)}, ${plural(r.tip.height - ctx.newest, "block")} behind`;
+  } else if ((ctx.stored ?? ctx.newest) !== null && lowest !== null && (ctx.stored ?? ctx.newest) + 1n < lowest) {
+    const top = ctx.stored ?? ctx.newest;
+    note.textContent = `the raw upload is at ${fmtNat(top)}, ${plural(r.tip.height - top, "block")} behind`;
     note.className = "warn";
   } else {
     // The time of the state shown (the browser's clock without it).

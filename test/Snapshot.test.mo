@@ -524,7 +524,7 @@ suite(
         // Block 7 needs 4 headers above it; the tip, 10, is one short.
         assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #waiting { reason = #depth };
         let b7 = above[0].0;
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b7.hash, 0, b7.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000))) == "the raw upload is waiting: #depth";
+        assert B.errText(B.pushStep(D, w.raw, w.chain, w.eng(), b7.hash, 0, b7.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000))) == "the raw upload is waiting: #depth";
         let more = historyBlocks(w, rng, pool, 1); // 11
         assert w.raw.expectedSet(w.chain, ?w.eng()).raw == #raw { hash = b7.hash; pos = 0; piece = null };
         ignore w.upload(b7, 3, 5);

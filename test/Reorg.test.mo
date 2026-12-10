@@ -1,7 +1,8 @@
 // @testmode wasi
 // Reorgs through the raw upload, with the undo log (step 1e of
 // docs/utxo-set-spec.md, "Undo log" and its "Reorgs"): the mark, the undo
-// in continue_raw() steps, the halt below the window, and late frees.
+// in the steps of the chain that applies, the halt below the window, and
+// late frees.
 //
 // Property tests: a block applied and then undone gives back the set's
 // full dump, links resolved to keys; applied again, the same dump as
@@ -128,6 +129,24 @@ func newestIs(w : W.World, b : (Blob, Nat)) {
   if (w.raw.newest != ?b) Runtime.trap("the newest applied block is " # debug_show w.raw.newest # ", not " # debug_show ?b);
 };
 
+// The newest block stored whole is `b` (status `stored`).
+func storedIs(w : W.World, b : (Blob, Nat)) {
+  switch (w.raw.statusSet(w.chain, ?w.eng()).stored) {
+    case (?s) if (s.hash != b.0 or s.height != b.1) Runtime.trap("the newest block stored whole is " # s.height.toText() # ", not " # b.1.toText());
+    case null Runtime.trap("nothing stored");
+  };
+};
+
+// Store block `b` (the next), its wtxids then its transactions in one
+// chunk, without a step.
+func storeAll(w : W.World, b : B.Blk) {
+  B.uploadWtxids(D, w.raw, w.chain, w.eng(), b);
+  let ok = B.get(B.pushBoth(D, w.raw, w.chain, w.eng(), b.hash, 0, b.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full))));
+  assert ok.complete;
+};
+
+func unwrap<A>(x : ?A) : A = switch x { case (?a) a; case null Runtime.trap("null") };
+
 // ---------------------------------------------------------------------------
 // The undo.
 // ---------------------------------------------------------------------------
@@ -172,18 +191,18 @@ func checkPause(w : W.World, ends : Map.Map<Blob, Nat64>) {
 // Where the undo stands: the number of logs, and the newest one's end.
 func undoAt(w : W.World) : (Nat, Nat64) = (w.log.count, switch (UndoLog.newest(w.log)) { case (?l) l.end; case null 0 });
 
-// One continue_raw() call of an undo, `perCall` steps: it must pop a log
-// or move the marked log's end down.
+// One step of an undo, `perCall` units: it must pop a log or move the
+// marked log's end down.
 func undoCall(w : W.World, perCall : Nat) {
   let marked = w.log.undoing;
   let (n, end) = undoAt(w);
-  ignore B.get(w.raw.continueRaw(w.chain, D, w.eng(), B.steps(perCall)));
+  assert w.raw.step(w.chain, D, w.eng(), B.steps(perCall)) == null;
   let (n2, end2) = undoAt(w);
   if (not (n2 < n or (n2 == n and end2 < end))) Runtime.trap("an undo call made no progress: mark " # debug_show marked # ", end " # end.toText());
 };
 
-// continue_raw() while the raw upload says #undo, `perCall` steps a call,
-// each pause checked (checkPause) with the set's invariants. The calls.
+// Steps while the raw upload says #undo, `perCall` units a step, each pause
+// checked (checkPause) with the set's invariants. The steps.
 func undo(w : W.World, perCall : Nat) : Nat {
   let ends = endsOf(w.log);
   var calls = 0;
@@ -312,7 +331,7 @@ suite(
         expectRaw(w, #undo { hash = a.at(2).hash });
         // While the set is in transition, raw chunks are refused, by
         // inspect and the update alike.
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), bs.at(0).hash, 0, [#whole(bs.at(0).txs[0].full)], B.steps(10))) == "a block is being undone: continue_raw() work is pending";
+        assert B.errText(B.pushStep(D, w.raw, w.chain, w.eng(), bs.at(0).hash, 0, [#whole(bs.at(0).txs[0].full)], B.steps(10))) == "a block is being undone";
         let calls = undo(w, 3);
         assert calls >= 3;
         M.expectSameDump(w.dump(), atFork);
@@ -523,8 +542,8 @@ suite(
         let b3 = w.blockOf([t2], p2wpkh(2), true);
         let m3 = w.mark();
         B.uploadWtxids(D, w.raw, w.chain, w.eng(), b3);
-        ignore B.get(B.pushBoth(D, w.raw, w.chain, w.eng(), b3.hash, 0, b3.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(40)));
-        ignore B.get(w.raw.continueRaw(w.chain, D, w.eng(), B.steps(50)));
+        ignore B.get(B.pushStep(D, w.raw, w.chain, w.eng(), b3.hash, 0, b3.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(40)));
+        assert w.raw.step(w.chain, D, w.eng(), B.steps(50)) == null;
         switch (BlockEngine.status(w.eng()).in_progress) {
           case (?p) switch (p.input) {
             case (?i) assert p.applied == 1 and i > 0 and i < 300;
@@ -577,7 +596,7 @@ suite(
             case null Runtime.trap("not halted");
           };
           assert w.raw.expectedSet(w.chain, ?w.eng()).wtxids == #halted;
-          assert B.errText(w.raw.continueRaw(w.chain, D, w.eng(), B.steps(10))) == "no continue_raw() work is pending";
+          assert not w.raw.workPending(w.chain, w.eng());
         };
 
         // A fork point below the floor: halted at once, nothing undone.
@@ -636,7 +655,7 @@ suite(
         w.height += 1;
         let b2 = B.mkBlockWith(D, w.tip, w.height, [(BlockEngine.subsidy(2), p2wpkh(2))], [bad], false, null);
         B.add(D, w.chain, b2);
-        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b2.hash, 0, b2.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000))).contains(#text "pays out more than its inputs");
+        assert B.errText(B.pushStep(D, w.raw, w.chain, w.eng(), b2.hash, 0, b2.txs.map<B.Tx, RawBlocks.Entry>(func(t) = #whole(t.full)), B.steps(1_000))).contains(#text "pays out more than its inputs");
         ignore undo(w, 1);
         expectRaw(w, #invalidBlock { hash = b2.hash });
         M.expectSameDump(w.dump(), before);
@@ -657,7 +676,7 @@ suite(
     );
 
     test(
-      "late frees: queued when a log leaves the window, done by the completing call and continue_raw; dropped by an undo",
+      "late frees: queued when a log leaves the window, done by the steps without holding the upload; dropped by an undo",
       func() {
         let rng = M.Rng(60);
         let w = W.World(12, 0);
@@ -697,12 +716,13 @@ suite(
         M.expectSameDump(w.dump(), after3);
         upload(w, b4, rng);
         assert w.log.floor == 2;
-        // Block 5: one output in its push, then 4 frees, and continue_raw
-        // for the rest.
-        ignore B.get(B.pushBoth(D, w.raw, w.chain, w.eng(), b5.hash, 0, [#whole(b5.txs[0].full)], B.steps(5)));
+        // Block 5: one output in the step after its push, then 4 frees, and
+        // later steps the rest. The raw upload goes on meanwhile.
+        ignore B.get(B.pushStep(D, w.raw, w.chain, w.eng(), b5.hash, 0, [#whole(b5.txs[0].full)], B.steps(5)));
         assert w.log.floor == 3;
         assert UndoLog.pendingFrees(w.log) == 36;
-        expectRaw(w, #continue_);
+        assert w.raw.workPending(w.chain, w.eng());
+        expectRaw(w, #raw { hash = b6.hash; pos = 0; piece = null });
         checkAllocs(w);
         assert B.drain(D, w.raw, w.chain, w.eng(), 10) == 4;
         assert UndoLog.pendingFrees(w.log) == 0;
@@ -781,6 +801,137 @@ suite(
         undoOne();
         M.expectSameDump(w.dump(), atFork);
         w.checkInvariants();
+      },
+    );
+
+    test(
+      "storing runs RAW_AHEAD blocks ahead of applying, and the steps catch up",
+      func() {
+        let w = W.World(12, 0);
+        ignore w.fund(p2wpkh(1));
+        let c = w.take(0);
+        let t = w.pay([c], [(c.amount - 1_000 : Nat, p2wpkh(3))], ?10, 0);
+        let b2 = w.blockOf([t], p2wpkh(2), true);
+        let b3 = w.blockOf([], p2wpkh(4), false);
+        let b4 = w.blockOf([], p2wpkh(5), false);
+        // Blocks 2 and 3 stored, nothing applied: block 4 waits.
+        storeAll(w, b2);
+        expectRaw(w, #raw { hash = b3.hash; pos = 0; piece = null });
+        storeAll(w, b3);
+        expectRaw(w, #waiting { reason = #applying });
+        assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b4.hash, 0, [#whole(b4.txs[0].full)])) == "the raw upload is waiting: #applying";
+        storedIs(w, (b3.hash, 3));
+        newestIs(w, (w.chain.canonicalAt(1) |> unwrap(_).hash, 1));
+        assert w.ahead.size() == 1;
+        // A step of 4 units applies block 2 (its coinbase's two outputs,
+        // the payout and the witness commitment, then the transaction's
+        // input and output) and pauses before block 3, which becomes the
+        // block in progress: block 4 may be stored.
+        assert w.raw.workPending(w.chain, w.eng());
+        assert w.raw.step(w.chain, D, w.eng(), B.steps(4)) == null;
+        newestIs(w, (b2.hash, 2));
+        assert w.ahead.size() == 0;
+        expectRaw(w, #raw { hash = b4.hash; pos = 0; piece = null });
+        storeAll(w, b4);
+        expectRaw(w, #waiting { reason = #applying });
+        storedIs(w, (b4.hash, 4));
+        // The steps catch up.
+        assert B.drain(D, w.raw, w.chain, w.eng(), 1_000) == 1;
+        newestIs(w, (b4.hash, 4));
+        storedIs(w, (b4.hash, 4));
+        expectRaw(w, #waiting { reason = #txids });
+        assert w.raw.statusSet(w.chain, ?w.eng()).in_progress == null;
+        w.checkSet();
+        assert w.record(2).fees == 1_000;
+        assert w.record(4).outputsTotal == w.record(3).outputsTotal + 1;
+      },
+    );
+
+    test(
+      "blocks stored ahead: dropped by a reorg that displaces them, or with the block below them",
+      func() {
+        // A reorg above the block in progress: only block 3 goes.
+        do {
+          let w = W.World(12, 0);
+          ignore w.fund(p2wpkh(1));
+          let b2 = w.blockOf([], p2wpkh(2), false);
+          let b3 = w.blockOf([], p2wpkh(3), false);
+          storeAll(w, b2);
+          storeAll(w, b3);
+          ignore headers(w, b2.hash, 2, 2, 1);
+          assert w.ahead.size() == 0;
+          assert w.log.undoing == null;
+          storedIs(w, (b2.hash, 2));
+          expectRaw(w, #waiting { reason = #txids });
+          ignore B.drain(D, w.raw, w.chain, w.eng(), 1_000);
+          newestIs(w, (b2.hash, 2));
+        };
+        // A reorg that displaces the block being applied, begun: it is
+        // undone, and block 3 goes with it.
+        do {
+          let w = W.World(12, 0);
+          let b1 = w.fund(p2wpkh(1));
+          let before = w.dump();
+          let b2 = w.blockOf([], p2wpkh(2), false);
+          let b3 = w.blockOf([], p2wpkh(3), false);
+          storeAll(w, b2);
+          storeAll(w, b3);
+          assert w.raw.step(w.chain, D, w.eng(), B.steps(0)) == null; // begun, nothing applied
+          ignore headers(w, b1.hash, 1, 3, 2);
+          assert w.ahead.size() == 0;
+          expectRaw(w, #undo { hash = b2.hash });
+          ignore B.drain(D, w.raw, w.chain, w.eng(), 1_000);
+          newestIs(w, (b1.hash, 1));
+          storedIs(w, (b1.hash, 1));
+          M.expectSameDump(w.dump(), before);
+        };
+        // A failed check while block 2 is applied: block 3 goes with it.
+        do {
+          let w = W.World(12, 0);
+          ignore w.fund(p2wpkh(1));
+          let before = w.dump();
+          let c = w.take(0);
+          let t = B.tx(D, [(c.txid, 0)], [(c.amount + 1, p2wpkh(3))], null, 0);
+          w.height += 1;
+          let b2 = B.mkBlockWith(D, w.tip, w.height, [(BlockEngine.subsidy(w.height), p2wpkh(2))], [t], false, null);
+          B.add(D, w.chain, b2);
+          w.tip := b2.hash;
+          w.nextF += 2;
+          let b3 = w.blockOf([], p2wpkh(4), false);
+          storeAll(w, b2);
+          storeAll(w, b3);
+          assert w.raw.step(w.chain, D, w.eng(), func() = true) == ?"block 2 failed a check: transaction 1 pays out more than its inputs";
+          assert w.ahead.size() == 0;
+          expectRaw(w, #undo { hash = b2.hash });
+          ignore B.drain(D, w.raw, w.chain, w.eng(), 1_000);
+          expectRaw(w, #invalidBlock { hash = b2.hash });
+          assert not w.raw.workPending(w.chain, w.eng());
+          M.expectSameDump(w.dump(), before);
+        };
+        // A block stored ahead that fails a second check in its second
+        // chunk: it alone is dropped and flagged; block 2 is still applied.
+        do {
+          let w = W.World(12, 0);
+          ignore w.fund(p2wpkh(1));
+          let b2 = w.blockOf([], p2wpkh(2), false);
+          let c = w.take(0);
+          let t = B.tx(D, [(c.txid, 0)], [(c.amount, p2wpkh(3))], ?10, 0);
+          w.height += 1;
+          let b3 = B.mkBlockWith(D, w.tip, w.height, [(BlockEngine.subsidy(w.height), p2wpkh(5))], [t], true, ?1);
+          B.add(D, w.chain, b3);
+          w.tip := b3.hash;
+          storeAll(w, b2);
+          B.uploadWtxids(D, w.raw, w.chain, w.eng(), b3);
+          ignore B.get(B.pushBoth(D, w.raw, w.chain, w.eng(), b3.hash, 0, [#whole(b3.txs[0].full)]));
+          assert w.ahead.size() == 1;
+          assert B.errText(B.pushBoth(D, w.raw, w.chain, w.eng(), b3.hash, 1, [#whole(b3.txs[1].full)])).contains(#text "block 3 failed a check: the txid of transaction 1 doesn't match");
+          assert w.ahead.size() == 0;
+          assert w.log.undoing == null;
+          expectRaw(w, #invalidBlock { hash = b3.hash });
+          ignore B.drain(D, w.raw, w.chain, w.eng(), 1_000);
+          newestIs(w, (b2.hash, 2));
+          expectRaw(w, #invalidBlock { hash = b3.hash });
+        };
       },
     );
   },

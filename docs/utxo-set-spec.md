@@ -423,12 +423,11 @@ canonical blocks made:
   - **Drops are budgeted:** a free is one page write, about 160K
     instructions. A block that empties many bare-multisig addresses
     (Stamps and Counterparty use them heavily) can leave up to about 24K
-    frees, about 3.8B. So frees run from a cursor:
-    - the call that completes a block does as many as fit under 1.8B, by
-      the instruction counter, not by an estimate;
-    - while any are left, uploads are rejected and "expected next" is
-      `#continue`; `continue_raw()` calls do the rest (see "Calls that
-      bring no bytes"). Normally there are few frees and none are left.
+    frees, about 3.8B. So frees run from a cursor, in the steps of the
+    chain that applies (see "Storing apart from applying" under "Block
+    uploads"): after the undo steps, before applying, as many as fit the
+    step's 1.8B, by the instruction counter, not by an estimate. The
+    uploads don't wait for them. Normally there are few frees.
 
     Header pushes never drop logs.
   - **As built (1e):** the log keeps `floor` and its block's hash
@@ -436,8 +435,7 @@ canonical blocks made:
     and a queue of the frees of dropped logs with a cursor into it. The
     block in progress has a log too, the newest. When a block completes,
     the logs beyond 100 are dropped, so with a block in progress there
-    are 101. A `continue_raw()` that completes a block does frees after
-    it, as `push_raw` does.
+    are 101. The step that completes a block does frees after it.
 - **Per-block counters** (fees, sizes) are stored per block and are simply
   dropped on undo.
 - **Spent outputs of recent transactions.** `/tx/:txid` and
@@ -529,10 +527,10 @@ canonical blocks made:
     log is gone (c is at `floor`), the call sets `halted` (see below).
   - **Undo runs in steps:** undoing a block touches about 150K pages
     (Appendix B), several messages' worth. It runs from a cursor inside
-    the log, in `continue_raw()` calls (see "Calls that bring no
-    bytes" under "Block uploads"). A step ends only between two inputs or
-    outputs, never between an Address deleted record and its Removed
-    record.
+    the log, in the steps of the chain that applies (see "Storing apart
+    from applying" under "Block uploads"), started by the header push
+    that sets the mark. A step ends only between two inputs or outputs,
+    never between an Address deleted record and its Removed record.
   - **In transition** means: the mark is set, or the newest applied
     block's hash isn't canonical. Then every route that reads the UTXO
     set, the address maps, the per-block records or the undo log answers
@@ -740,7 +738,8 @@ kept, except implicitly in the raw buffer for 100 blocks.
     transactions dearer: what fits is about 1.03 MB of 521-byte
     transactions, 0.80 MB of 223-byte ones or 0.47 MB of 82-byte ones.
     (First assumed: 1.4 MB of hashed bytes.)
-  - **Counting stops early (decided 2026-12-06).** `inspect` counts
+  - **Counting stops early (decided 2026-12-06; gone since "Storing
+    apart from applying", which counts nothing).** `inspect` counted
     inputs and outputs only up to the end of the outputs
     (`Tx.scanHead`). It stops counting a transaction once that
     transaction's own estimate is over the chunk limit, since such a
@@ -750,8 +749,10 @@ kept, except implicitly in the raw buffer for 100 blocks.
     111,000.
   - **The pieces of a big transaction** are 1 MiB each (see "Big
     transactions" below). A middle piece or a tail costs 142.5M.
-  - **Ordinary chunks** stay far below the limit: applying limits them
-    to about 180 KB (see "One round per call" below).
+  - **Ordinary chunks** stayed far below the limit while applying
+    limited them to about 180 KB (see "One round per call" below). Since
+    "Storing apart from applying" they fill it: about 0.84 MB at the
+    uploader's 150M.
   - **Open:** reusing one `Digest` for all entries would cut the
     per-entry cost and let more small transactions fit.
 - **The uploads stay separate, and the txid upload may run ahead.**
@@ -821,6 +822,11 @@ instructions, and chunks are sized for 1.8B, leaving 10% headroom.
   inputs and 7,500 outputs (Appendix A, "Address churn"), takes about 10
   calls, so about 1,400 calls a day. Step 1c's replay took 12.7 calls a
   block, for blocks of about 8,400 inputs and 10,900 outputs.
+- **History since "Storing apart from applying" (2026-12-10):** this
+  item and the next three. `push_raw` applies nothing, so a chunk is
+  limited by `inspect`'s hashing alone, and the chain's steps apply by
+  the instruction counter: a transaction over 1.8B from a cursor inside
+  it, across steps.
 - **The chunk limit is an estimated cost:** at most 1.8B, at
   - 1.42M per input;
   - 0.8M per output;
@@ -909,14 +915,15 @@ instructions, and chunks are sized for 1.8B, leaving 10% headroom.
   - **Together:** about 820T, about $1,100, once.
   - **After that:** about 5.6T a day, about $8.
 
-**Storing apart from applying (proposed 2026-12-09, not decided).**
-Today `push_raw` stores a chunk and applies it in the same call, so the
-estimate of applying limits a chunk to about 300 transactions, and a
-block takes about 13 calls in sequence. The proposal: `push_raw` only
-stores, and the canister applies what's stored by itself, in a chain of
-short self-calls. Nothing here is built. What it rests on was measured
-on PocketIC on 2026-12-09 (see "Measured" below, and Appendix A,
-"Calibration, storing apart from applying").
+**Storing apart from applying (decided 2026-12-10, built in #76).**
+Before it, `push_raw` stored a chunk and applied it in the same call, so
+the estimate of applying limited a chunk to about 300 transactions, and
+a block took about 13 calls in sequence. Now `push_raw` only stores, and
+the canister applies what's stored by itself, in a chain of short
+self-calls. What it rests on was measured on PocketIC on 2026-12-09
+(see "Measured" below, and Appendix A, "Calibration, storing apart from
+applying"). How it was built is under "As built" at the end of this
+part; where a passage below says "today", it means before it.
 - **`push_raw` only stores.**
   - **The checks stay:** each transaction is checked against its stored
     wtxid (or txid) and written to the raw buffer, and the update makes
@@ -1100,12 +1107,13 @@ on PocketIC on 2026-12-09 (see "Measured" below, and Appendix A,
   fields: older clients decode the
   reply as before. `#waiting #applying` is a new variant case, so the
   uploader and the frontend's `expected_next` types must learn it first.
-- **What changes elsewhere if this is decided:** "Verification in
-  `inspect`" (ordinary chunks no longer stay far below its limit), "The
-  chunk limit is an estimated cost", "A transaction over the limit",
-  "Per call", "Calls that bring no bytes", "What's expected next", the
-  undo log's "Drops are budgeted" and "Undo runs in steps", and the raw
-  uploader of steps 1d and 1e.
+- **What changed elsewhere:** "Verification in `inspect`" (ordinary
+  chunks no longer stay far below its limit), "The chunk limit is an
+  estimated cost", "A transaction over the limit", "Per call" (all three
+  now history: the chain's steps apply), "Calls that bring no bytes"
+  (there are none), "What's expected next", the undo log's "Drops are
+  budgeted" and "Undo runs in steps", and the raw uploader of steps 1d
+  and 1e.
 - **Measured** (2026-12-09, PocketIC on Linux, so with mainnet's 4 KiB
   pages; Appendix A, "Calibration, storing apart from applying"):
   1. **An upgrade while the chain runs:** `stop_canister` ended the chain
@@ -1137,6 +1145,43 @@ on PocketIC on 2026-12-09 (see "Measured" below, and Appendix A,
      350K: each message pays again for the pages its operations share,
      about 60M to 80M. So larger steps cost less and take fewer rounds,
      and the step's budget is 1.8B, not 0.5B to 1B.
+
+- **As built (2026-12-10, #76):**
+  - **`RawBlocks`:** `pushRawSet` stores and checks, with no budget;
+    `step` does a step (undo, frees, applying, block after block, while
+    `budget()` allows) and returns the reason of a check that failed in
+    it; `workPending` says whether one is due. `RAW_AHEAD` is 2.
+    `RawOk.complete` now means "stored whole".
+  - **What's stored where:** `progress` stays c + 1, the block being
+    applied, which may still be being stored. The blocks stored above it
+    are the engine's `ahead`, a new top-level stable value (`rawAhead` in
+    `main.mo`, a list of `RawProgress.Progress`) that `live()` pairs into
+    `BlockEngine.Engine` with the other three. A field of
+    `RawBlocks.State` would have needed a migration; this needs none, so
+    the upgrade starts with `ahead` empty and `progress` as it was. When
+    `progress` completes, the lowest block of `ahead` takes its place.
+    The types moved to `RawProgress.mo`, unchanged.
+  - **Dropping:** a sync keeps the part of `ahead` that chains above
+    `progress` and is canonical. A reorg that displaces `progress`, or a
+    check that fails while applying, drops all of `ahead` with it. A
+    second check that fails in `push_raw` for a block stored ahead drops
+    that block and those above it and flags it; applying goes on below.
+  - **`main.mo`:** the flag is `chainStarted`; `resume()` is new and
+    `continue_raw()` is gone; `status` gains `stored` (the newest block
+    stored whole; `in_progress` is the block being stored) and
+    `set.applying` (`running_since`, `steps`, `last_step`, `last_error`,
+    `last_failed_check`). The metrics `set_apply_chain_running` and
+    `set_apply_steps` are new; the gauge `apply_step_insns` replaces
+    `continue_raw_insns`.
+  - **The uploader** never calls the canister for applying: on `#undo`
+    and `#waiting #applying` it asks again every 2 s while the chain
+    runs. A chain that doesn't run while work is left is an error in its
+    log, with the chain's last error, until someone calls `resume()`.
+  - **The frontend** shows four segments, the applied one only with the
+    set, and the chain in the Canister page's set table.
+  - **The e2e harness** (`test/e2e/SetHarness.mo`) runs the same chain,
+    with a `hold` switch so that set-e2e's reorg run can see the mark
+    before the undo.
 
 **Big transactions, uploaded back to front.** Consensus allows a single
 transaction of nearly 4 MB, and one has been mined: the "Taproot Wizards"
@@ -1241,18 +1286,18 @@ call of its own.
   applied is undone from its partial log (see "Reorgs" under the undo
   log).
 
-**Calls that bring no bytes.** Some of the raw upload's work needs no
-bytes:
+**Calls that bring no bytes** (history: gone since "Storing apart from
+applying", whose chain of self-calls does this work). Some of the raw
+upload's work needs no bytes:
 - undo steps after a reorg, or of a block that failed a check;
 - pending long-script frees of logs leaving the window;
 - the rest of a transaction over the apply limit, whose bytes are
   already in the raw buffer.
 
-A `continue_raw()` update does them, in that order, up to 1.8B by the
-instruction counter. It's accepted only when such work is pending. While
-any is pending, raw chunks are rejected, and "expected next" says
-`#undo` or `#continue`. Anyone can call it, since it only does work the
-state already demands.
+A `continue_raw()` update did them, in that order, up to 1.8B by the
+instruction counter. It was accepted only when such work was pending.
+While any was pending, raw chunks were rejected, and "expected next"
+said `#undo` or `#continue`.
 
 **What's expected next.** A query answers with a record of two fields,
 because the wtxid upload may run up to 6 blocks ahead of the raw upload
@@ -1261,15 +1306,17 @@ and both can have work at once:
 | `wtxids` | Meaning |
 |---|---|
 | `#wtxids { hash; offset }` | block `hash`, from wtxid `offset` |
-| `#waiting { reason }` | `#txids`: the next block's txids aren't complete; `#coinbase`: its coinbase isn't stored yet; `#ahead`: 6 blocks ahead of the raw upload, or the raw upload is undoing a block (1e: the newest stored block moves down to the fork point, and the uploads above it wait) |
+| `#waiting { reason }` | `#txids`: the next block's txids aren't complete; `#coinbase`: its coinbase isn't stored yet; `#ahead`: 6 blocks ahead of the newest applied block, or the set is undoing a block (1e: the newest applied block moves down to the fork point, and the uploads above it wait) |
 | `#loading`, `#halted` | as for `raw` |
 
 | `raw` | Meaning |
 |---|---|
 | `#raw { hash; pos; piece : ?Nat }` | block `hash`: transaction `pos`, whole, or piece number `piece` of it |
-| `#continue` | a `continue_raw()` call: frees, or the rest of a transaction (`#continue_` in Motoko, where `continue` is a keyword; `continue` in Candid) |
-| `#undo { hash }` | a `continue_raw()` call: block `hash` is being undone |
-| `#waiting { reason }` | `#txids` or `#wtxids`: the next block's txids or wtxids aren't complete |
+| `#undo { hash }` | wait: the chain that applies undoes block `hash` |
+| `#waiting { reason }` | `#txids` or `#wtxids`: the next block's txids or wtxids aren't complete; `#applying`: `RAW_AHEAD` blocks are stored above the newest applied one |
+
+Until "Storing apart from applying", `#continue` (`#continue_` in
+Motoko) asked for a `continue_raw()` call, and so did `#undo`.
 | `#invalidBlock { hash }` | the raw upload stands before block `hash`, which failed a check (see Stage 1's "Checks that come free") |
 | `#loading { chunk; count }` | the snapshot load expects chunk number `chunk` of `count` |
 | `#halted` | a reorg went below the window (see the undo log) |

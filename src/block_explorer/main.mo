@@ -25,6 +25,7 @@ import Principal "mo:core/Principal";
 import Result "mo:core/Result";
 import Runtime "mo:core/Runtime";
 import Time "mo:core/Time";
+import Timer "mo:core/Timer";
 
 import Prim "mo:⛔";
 
@@ -45,6 +46,7 @@ import Esplora "Esplora";
 import Mempool "Mempool";
 import Query "Query";
 import RawBlocks "RawBlocks";
+import RawProgress "RawProgress";
 import SnapshotPin "SnapshotPin";
 import UndoLog "UndoLog";
 import UtxoSet "UtxoSet";
@@ -106,13 +108,14 @@ actor BlockExplorer {
   transient let pushBodyChunkTxids = tracker.newGauge("push_body_chunk_txids", [], []);
 
   // Step 1d: the instructions of each accepted load_chunk (with its coins
-  // and bytes, to read the per-coin term off the full set as it loads), and
-  // of each push_raw and continue_raw with the set.
+  // and bytes, to read the per-coin term off the full set as it loads), of
+  // each push_raw with the set, and (storing apart from applying) of each
+  // step of the chain that applies.
   transient let loadChunkInsns = tracker.newGauge("load_chunk_insns", [], []);
   transient let loadChunkCoins = tracker.newGauge("load_chunk_coins", [], []);
   transient let loadChunkBytes = tracker.newGauge("load_chunk_bytes", [], []);
   transient let pushRawInsns = tracker.newGauge("push_raw_insns", [], []);
-  transient let continueRawInsns = tracker.newGauge("continue_raw_insns", [], []);
+  transient let applyStepInsns = tracker.newGauge("apply_step_insns", [], []);
 
   // Stop processing further batch entries once the heap reaches this size.
   // Headroom below the 4 GB wasm32 ceiling for the response, the GC and the
@@ -205,6 +208,13 @@ actor BlockExplorer {
   // dropped, so that it begins again with its log.
   var undoLog : ?UndoLog.State = null;
 
+  // "Storing apart from applying" (spec): the raw upload's blocks stored
+  // above the block being applied (RawBlocks; at most RAW_AHEAD - 1), in
+  // height order. A stable value of its own, as the log is, since
+  // RawBlocks.State can't gain a field without a migration; `live()`
+  // pairs it with the engine. Cleared when the raw upload restarts.
+  let rawAhead : List.List<RawProgress.Progress> = List.empty();
+
   // Until the undo log (1e), the raw upload took a block only once this
   // many headers were above it. Set on every start: 0 since 1e, whose log
   // makes every applied block undoable.
@@ -214,6 +224,7 @@ actor BlockExplorer {
     case (null, ?pin) if (chain.tipHeight() >= pin.height) {
       switch (raw.restartAt(chain, pin.height, pin.hash)) {
         case (#ok) {
+          rawAhead.clear();
           engine := ?BlockEngine.new(UtxoSet.MAINNET, pin);
           undoLog := ?UndoLog.new(UndoLog.WINDOW, UndoLog.RING_BYTES, pin.height, pin.hash);
         };
@@ -294,16 +305,98 @@ actor BlockExplorer {
   func mempoolApplied(a : BlockEngine.Apply) = mempool.applied(chain, a);
 
   // The engine with its undo log and its deletion index, for the raw
-  // upload (step 1e) and the routes (1f, 1g); and the mempool's hook on
-  // what the raw upload spends (2c).
+  // upload (step 1e) and the routes (1f, 1g); the mempool's hook on what
+  // the raw upload spends (2c); and the blocks stored ahead.
   func live() : ?BlockEngine.Engine = switch (engine, undoLog, spentIndex, ratesFrom) {
-    case (?state, ?log, ?index, ?from) ?{ state; log; index; ratesFrom = from; onApply = mempoolApplied };
+    case (?state, ?log, ?index, ?from) ?{ state; log; index; ratesFrom = from; onApply = mempoolApplied; ahead = rawAhead };
     case _ null;
   };
 
-  // A raw call's budget for applying: the instructions of the message so
-  // far, against BlockEngine.APPLY_LIMIT.
+  // A step's budget for applying: the instructions of the message so far,
+  // against BlockEngine.APPLY_LIMIT.
   func budget() : Bool = Prim.performanceCounter(0) < BlockEngine.APPLY_LIMIT.toNat64();
+
+  // ---------------------------------------------------------------------
+  // Applying (spec "Storing apart from applying"): `push_raw` only
+  // stores, and one chain of self-calls applies what's stored. The chain
+  // is a loop that awaits one self-call per step (`async { applyStep() }`),
+  // so each step is a message of its own, with its own instruction counter
+  // and BlockEngine.APPLY_LIMIT as its budget; the loop's own messages only
+  // check for work and send the next step. The `try` wraps the whole loop:
+  // a step that traps comes back rejected, with its changes rolled back,
+  // the `catch` keeps its message and the chain ends (caught in each pass,
+  // the loop would send the same step again, and trap again, for good).
+  //
+  // One transient flag, `chainStarted`: null, or the time the running
+  // chain started. Set by the starter, cleared only by the chain's
+  // `finally`, null after an upgrade, so at most one chain runs. The
+  // starters, each only when the flag is null and work is pending:
+  // `push_raw`, at its end; a header push that sets the mark (it displaced
+  // the newest applied block or the block being applied); the 0-second
+  // timer set at every start; and `resume`. No fallbacks: a chain that
+  // stops shows in `status` (`set.applying`), and is fixed by hand.
+  // ---------------------------------------------------------------------
+
+  transient var chainStarted : ?Int = null;
+  transient var chainSteps : Nat = 0; // steps since the last start of the canister
+  transient var lastStep : ?Int = null;
+  // Why the last chain ended early: a step's trap, or a failed send.
+  transient var lastError : ?{ time : Int; message : Text } = null;
+  // The last failed check a step found (the block is flagged and undone).
+  transient var lastFailedCheck : ?{ time : Int; message : Text } = null;
+
+  func workPending() : Bool = switch (live()) {
+    case (?en) raw.workPending(chain, en);
+    case null false;
+  };
+
+  // One step, in a self-call of its own.
+  func applyStep() {
+    let ?en = live() else return;
+    switch (raw.step(chain, sha, en, budget)) {
+      case (?why) lastFailedCheck := ?{ time = Time.now(); message = why };
+      case null {};
+    };
+    chainSteps += 1;
+    lastStep := ?Time.now();
+    applyStepInsns.update(Prim.performanceCounter(0).toNat());
+  };
+
+  func runChain() : async () {
+    try {
+      while (workPending()) { await async { applyStep() } };
+    } catch e {
+      lastError := ?{ time = Time.now(); message = e.message() };
+    } finally {
+      chainStarted := null;
+    };
+  };
+
+  // Start the chain, without awaiting it, if the flag is null and work is
+  // pending. If the send fails, the flag is cleared again. Whether it
+  // started.
+  func startChain() : async* Bool {
+    if (chainStarted != null or not workPending()) return false;
+    chainStarted := ?Time.now();
+    try {
+      ignore runChain();
+      true;
+    } catch e {
+      chainStarted := null;
+      lastError := ?{ time = Time.now(); message = "the chain's send failed: " # e.message() };
+      false;
+    };
+  };
+
+  // Every start (the upgrade can't make calls itself): start the chain if
+  // work is left.
+  ignore Timer.setTimer<system>(#seconds 0, func() : async () { ignore await* startChain() });
+
+  // Whether a block is being undone (the mark).
+  func marked() : Bool = switch undoLog {
+    case (?l) l.undoing != null;
+    case null false;
+  };
 
   // Chain-level pull values, read from `chain` directly so the metric output
   // is always consistent with what the canister currently sees.
@@ -328,6 +421,10 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("set_utxos", [], engineValue(func(e) = e.set.utxos.size() + e.set.utxosHigh.size())));
   renderer.addValue(PT.newValue("set_blocks_applied", [], engineValue(func(e) = e.blocks)));
   renderer.addValue(PT.newValue("set_halted", [], engineValue(func(e) = if (e.halted == null) 0 else 1)));
+  // The chain that applies (storing apart from applying): whether one
+  // runs, and its steps since the canister's last start.
+  renderer.addValue(PT.newValue("set_apply_chain_running", [], func() = if (chainStarted == null) 0 else 1));
+  renderer.addValue(PT.newValue("set_apply_steps", [], func() = chainSteps));
   // The mempool (step 2c): its transactions and bytes, and what came and
   // went since the last upgrade.
   renderer.addValue(PT.newValue("mempool_txs", [], func() = mempool.status().count));
@@ -467,10 +564,20 @@ actor BlockExplorer {
   // nothing keeps.
   func syncAfterHeaders() = raw.syncSet(chain, live());
 
+  // A header push that sets the mark (it displaced the newest applied
+  // block or the block being applied) starts the chain that applies, to
+  // undo it ("Storing apart from applying"). `was`: whether the mark was
+  // set before the push.
+  func startOnMark(was : Bool) : async* () {
+    if (not was and marked()) ignore await* startChain();
+  };
+
   // Standard single push: raw 80-byte header in, raw hash out.
   public shared ({ caller }) func push_header(raw_header : Blob) : async Result.Result<Chain.PushOk, Text> {
+    let was = marked();
     let r = chain.push(sha, raw_header, nowSecs(), caller);
     syncAfterHeaders();
+    await* startOnMark(was);
     r;
   };
 
@@ -483,6 +590,7 @@ actor BlockExplorer {
   };
 
   public shared ({ caller }) func push_header_hex(raw_hex : Text) : async Result.Result<PushOkHex, Text> {
+    let was = marked();
     let r = chain.push(sha, Header.hexToBlob(raw_hex), nowSecs(), caller).mapOk(func(ok) = {
         height = ok.height;
         hash_be_hex = Header.bytesToHex(Header.reverse32(ok.hash));
@@ -490,6 +598,7 @@ actor BlockExplorer {
         reorg_depth = ok.reorg_depth;
       }, );
     syncAfterHeaders();
+    await* startOnMark(was);
     r;
   };
 
@@ -527,8 +636,10 @@ actor BlockExplorer {
   // rejection and reports how many were accepted plus the error message.
   public shared ({ caller }) func push_headers(headers : [Blob]) : async Result.Result<BatchPushResult, Text> {
     if (headers.size() > MAX_PUSH_BATCH) return #err("batch too large: max " # debug_show MAX_PUSH_BATCH # " headers per call");
+    let was = marked();
     let r = pushHeadersImpl(headers, caller);
     syncAfterHeaders();
+    await* startOnMark(was);
     #ok(r);
   };
 
@@ -836,31 +947,24 @@ actor BlockExplorer {
   // The next raw chunk of the block `expected_next` names in `raw`, from
   // transaction `pos`: whole transactions, or the pieces of one over 1 MiB
   // (see RawBlocks.Entry). A chunk is at most RawBlocks.INSPECT_LIMIT by
-  // RawBlocks.chunkCost, and, with the UTXO set, at most
-  // BlockEngine.APPLY_LIMIT by the cost of applying it. The call applies
-  // what fits its budget; `continue_raw` does the rest.
+  // RawBlocks.chunkCost. The call only stores (with the UTXO set, up to
+  // RawBlocks.RAW_AHEAD blocks above the newest applied one); at its end
+  // it starts the chain that applies, if none runs.
   public func push_raw(
     block_hash_internal : Blob,
     pos : Nat,
     entries : [RawBlocks.Entry],
   ) : async Result.Result<RawBlocks.RawOk, Text> {
-    let r = raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, live(), budget);
+    let r = raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, live());
     switch engine { case (?_) pushRawInsns.update(Prim.performanceCounter(0).toNat()); case null {} };
+    ignore await* startChain();
     r;
   };
 
-  // Step 1d: work the raw upload has pending that needs no bytes, while
-  // `expected_next` says #continue or (step 1e) #undo, up to the call's
-  // budget, in this order: undo steps of a block a reorg displaced or that
-  // failed a check, the long-script frees of logs leaving the window, the
-  // rest of a block or a transaction whose bytes are stored but not
-  // applied.
-  public func continue_raw() : async Result.Result<RawBlocks.RawOk, Text> {
-    let ?en = live() else return #err("no UTXO set");
-    let r = raw.continueRaw(chain, sha, en, budget);
-    continueRawInsns.update(Prim.performanceCounter(0).toNat());
-    r;
-  };
+  // Start the chain that applies by hand, when none runs and work is
+  // pending (`inspect` accepts the call only then): for a chain that
+  // stopped, which `status` shows (`set.applying`). Whether it started.
+  public func resume() : async Bool { await* startChain() };
 
   // Step 1d: snapshot chunk `index`, the next one (`expected_next` says
   // #loading), with its proof against the pinned root (Snapshot.verify).
@@ -892,11 +996,27 @@ actor BlockExplorer {
   // whether it halted and why, the block being applied and its cursor, and
   // the maps' sizes; and (step 1e) its undo log: the floor, the window,
   // the pending frees, and the block being undone, if any (`undoing`: the
-  // set is in transition). With the set, the newest stored block is the
-  // newest applied one, in transition or not.
+  // set is in transition). With the set, `newest` is the newest applied
+  // block, in transition or not, `stored` the newest stored whole, and
+  // `in_progress` the block being stored; `set.applying` is the chain that
+  // applies (see `Applying`).
   // `mempool` is optional so that clients built against this interface
   // still decode the status of a canister without the mempool (a rollback).
-  public type Status = RawBlocks.Status and { set : ?BlockEngine.Status; mempool : ?Mempool.Status };
+  public type Status = RawBlocks.Status and { set : ?SetStatus; mempool : ?Mempool.Status };
+
+  // The chain that applies, since the canister's last start (times in ns
+  // since the epoch): `running_since`, the flag (null: no chain runs); its
+  // steps and the time of the last one; why the last chain ended early (a
+  // step's trap); and the last failed check a step found.
+  public type Applying = {
+    running_since : ?Int;
+    steps : Nat;
+    last_step : ?Int;
+    last_error : ?{ time : Int; message : Text };
+    last_failed_check : ?{ time : Int; message : Text };
+  };
+
+  public type SetStatus = BlockEngine.Status and { applying : Applying };
 
   public query func status() : async Status = statusNow();
 
@@ -904,7 +1024,15 @@ actor BlockExplorer {
     let en = live();
     {
       raw.statusSet(chain, en) with set = switch en {
-        case (?x) ?BlockEngine.status(x);
+        case (?x) ?{
+          BlockEngine.status(x) with applying = {
+            running_since = chainStarted;
+            steps = chainSteps;
+            last_step = lastStep;
+            last_error = lastError;
+            last_failed_check = lastFailedCheck;
+          }
+        };
         case null null;
       };
       mempool = ?mempool.status()
@@ -1008,11 +1136,10 @@ actor BlockExplorer {
   //                                    discarded.
   //   push_raw                       — RawBlocks.pushRawSet without `full`:
   //                                    one hash per transaction (or piece)
-  //                                    and the cost limits, with the set
-  //                                    counting inputs and outputs, no
-  //                                    parse.
-  //   continue_raw                   — `expected_next` says #continue or
-  //                                    #undo.
+  //                                    and the cost limit, no parse.
+  //   resume                         — only when it would start the chain
+  //                                    that applies: none runs and work is
+  //                                    pending.
   //   load_chunk                     — accept, no check (step 1d). The
   //                                    update refuses a wrong index, size
   //                                    or proof length before it hashes
@@ -1036,7 +1163,6 @@ actor BlockExplorer {
       #check_page : () -> (other : Bool, from : Nat, n : Nat, walk : ?UtxoSet.Walk);
       #check_totals : () -> (listed : Nat, flagged : Nat);
       #coinbase_backfill_status : () -> ();
-      #continue_raw : () -> ();
       #cycles_balance : () -> ();
       #dump_page : () -> (high : Bool, from : Nat, to : Nat, max_bytes : Nat);
       #expected_next : () -> ();
@@ -1062,6 +1188,7 @@ actor BlockExplorer {
       #push_headers : () -> (headers : [Blob]);
       #push_raw : () -> (block_hash_internal : Blob, pos : Nat, entries : [RawBlocks.Entry]);
       #push_wtxids : () -> (block_hash_internal : Blob, start : RawBlocks.WtxidStart, wtxids : [Blob], proof : [Blob]);
+      #resume : () -> ();
       #push_mempool : () -> (txs : [Blob]);
       #mempool_precheck : () -> (txs : [Blob]);
       #mempool_txids : () -> (start : ?Blob, max : Nat);
@@ -1119,12 +1246,9 @@ actor BlockExplorer {
       };
       case (#push_raw fetch) {
         let (hash, pos, entries) = fetch();
-        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, live(), func() = true));
+        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, live()));
       };
-      case (#continue_raw _) switch (raw.expectedSet(chain, live()).raw) {
-        case (#continue_ or #undo _) true;
-        case _ false;
-      };
+      case (#resume _) chainStarted == null and workPending();
       case (#load_chunk _) true;
       // Step 2c: the mempool's filter, without the signatures
       // (Mempool.inspect).

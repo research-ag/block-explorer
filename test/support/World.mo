@@ -62,7 +62,11 @@ module {
     // its tests).
     public var onApply : BlockEngine.Apply -> () = BlockEngine.noApply;
 
-    public func eng() : BlockEngine.Engine = { state = engine; log; index; ratesFrom; onApply };
+    // The raw upload's blocks stored ahead of the block being applied
+    // (main.mo's `rawAhead`). Cleared with `raw` when a test re-seats it.
+    public let ahead = List.empty<RawBlocks.Progress>();
+
+    public func eng() : BlockEngine.Engine = { state = engine; log; index; ratesFrom; onApply; ahead };
 
     // A new engine, its log's floor at `height` and `hash` (the snapshot's
     // block), with the window and ring of the log before.

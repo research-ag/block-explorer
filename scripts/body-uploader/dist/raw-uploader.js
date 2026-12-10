@@ -30,17 +30,19 @@
  * alone (the canister isn't where they say: another uploader, or a reorg
  * that names the block again), so --until-idle's last try does too.
  *
- * With the UTXO set (step 1d of docs/utxo-set-spec.md), the canister
- * applies each block as its raw transactions come in: chunks are cut so
- * that applying them fits a call too (rawChunk's `withSet`), a block that
- * a call's budget leaves unfinished goes on with `continue_raw` (expected
- * next: #continue), and both uploads wait while the snapshot loads
- * (#loading). With the undo log (step 1e), a reorg that displaces applied
- * blocks, or a block that fails a check, is undone through `continue_raw`
- * too (expected next: #undo, with the hash of the block being undone),
- * before the winning branch's blocks are sent; the canister no longer
- * waits for 6 headers above a block (#waiting #depth, which only a 1d
- * canister answers).
+ * With the UTXO set (docs/utxo-set-spec.md, "Storing apart from
+ * applying"), push_raw only stores, and a chain of self-calls in the
+ * canister applies what's stored, started by push_raw itself: chunks are
+ * bounded by inspect's hashing alone, storing runs up to RawBlocks'
+ * RAW_AHEAD blocks above the newest applied one and then waits for the
+ * chain (#waiting #applying), and both uploads wait while the snapshot
+ * loads (#loading). A reorg that displaces applied blocks, or a block that
+ * fails a check, is undone by the chain too (#undo, with the hash of the
+ * block being undone), before the winning branch's blocks are sent. The
+ * uploader only waits for the chain, WAIT_MS at a time: it never starts
+ * it. A chain that stopped with work left (status: set.applying, no
+ * running_since) is an error, logged with the chain's last error, until
+ * someone calls `resume` by hand.
  *
  * Bitcoin Core's RPC is plain HTTP with the password in every request, so
  * the node must be local: a BTC_RPC_HOST other than a loopback address
@@ -64,12 +66,14 @@
  *                                         # block above it (to compare the
  *                                         # set with a node's dump there, or
  *                                         # to stop at a block boundary for
- *                                         # an upgrade); undo work still runs
+ *                                         # an upgrade); the chain still
+ *                                         # applies and undoes
  *
  * Flags:
  *   --once         one step of each loop, then exit
  *   --until-idle   take turns, each upload as long as it has work, and exit
- *                  once neither has any (0), or on the first error (1)
+ *                  once neither has any and the chain that applies has
+ *                  stopped (0), or on the first error (1)
  *   --dry-run      build and check the next chunk of each, log it, send nothing
  */
 import * as fs from "node:fs";
@@ -162,6 +166,9 @@ async function makeActor() {
         await agent.fetchRootKey();
     return Actor.createActor(idlFactory, { agent, canisterId: CANISTER_ID });
 }
+// How often the raw upload asks again while the chain applies or undoes:
+// a step is a round, a large block about 30 of them.
+const WAIT_MS = 2_000;
 // The agent's first line, and the replica's reject text and error code.
 function errText(e) {
     const lines = (e instanceof Error ? e.message : String(e)).split("\n").map((l) => l.trim()).filter((l) => l !== "");
@@ -197,7 +204,6 @@ function rawAfter(a, b) {
         return a.pos > b.pos;
     return (a.piece ?? Infinity) < (b.piece ?? Infinity);
 }
-// With the block's height, which continue_raw's answer names (not its hash).
 let rawAnswered = null;
 let rawDone = null;
 let wtxidsAnswered = null;
@@ -211,31 +217,30 @@ function waiting(loop, what) {
     return "idle";
 }
 let wtxidBlocks = 0;
-let rawBlocks = 0;
-// The height of the block last counted complete, so that a continue_raw
-// that only frees (and answers the newest block, complete) isn't counted
-// again; cleared by an undo, after which a height comes again.
-let lastComplete = null;
-function countComplete(ok) {
-    if (!ok.complete || ok.height === lastComplete)
-        return;
-    rawBlocks += 1;
-    lastComplete = ok.height;
+let rawBlocks = 0; // stored whole
+// The chain that applies (status: set.applying): whether it runs, and its
+// last error.
+async function chainState(actor) {
+    const set = (await actor.status()).set[0];
+    if (set === undefined)
+        return { running: false, error: null };
+    const a = set.applying;
+    return { running: a.running_since.length > 0, error: a.last_error[0]?.message ?? null };
 }
-let continues = 0;
-let undos = 0;
-// Whether the canister has the UTXO set (status().set), asked again every
-// 10 minutes: with it, raw chunks must fit the cost of applying too.
-const SET_RECHECK_MS = 10 * 60_000;
-let setKnown = null;
-async function hasSet(actor) {
-    if (setKnown === null || Date.now() - setKnown.at > SET_RECHECK_MS) {
-        const has = (await actor.status()).set.length > 0;
-        if (setKnown === null || setKnown.has !== has)
-            log(`raw: the canister ${has ? "has" : "has no"} UTXO set`);
-        setKnown = { has, at: Date.now() };
+// The raw upload waits for the chain (`what` it does): "wait" while it
+// runs. One that doesn't run may have just finished (the query's replica
+// lags), so "retry", and after RETRIES of those an error: the chain
+// stopped with work left, and waits for `resume` by hand.
+async function waitForChain(actor, what) {
+    const c = await chainState(actor);
+    if (c.running) {
+        waiting("raw", what);
+        return "wait";
     }
-    return setKnown.has;
+    if (!queryOnly("raw"))
+        return "retry";
+    logErr(`raw: ${what}, but the chain that applies doesn't run${c.error === null ? "" : ` (its last error: ${c.error})`}; call resume() by hand`);
+    return "error";
 }
 async function stepWtxids(actor) {
     if (queryOnly("wtxids")) {
@@ -307,64 +312,27 @@ async function stepRaw(actor) {
         logErr(`raw: block ${displayHex(Uint8Array.from(next.invalidBlock.hash))} failed a check on the canister; waiting for a reorg`);
         return "error";
     }
+    if ("undo" in next) {
+        // A block a reorg displaced, or one that failed a check, is undone by
+        // the chain: back to its start, then the next one the reorg displaced,
+        // if any. Not held by STOP_AT, which only keeps new blocks out.
+        rawDone = null;
+        return waitForChain(actor, `the chain undoes block ${displayHex(Uint8Array.from(next.undo.hash))}`);
+    }
+    if ("waiting" in next && "applying" in next.waiting.reason && answered === null) {
+        // RAW_AHEAD blocks stored above the newest applied one (with a recent
+        // answer to go on from, the query lags).
+        return waitForChain(actor, "the chain applies the blocks stored ahead");
+    }
     if ("waiting" in next && answered === null) {
         const reason = Object.keys(next.waiting.reason)[0];
+        // --until-idle ends only once the chain has applied what's stored.
+        if (UNTIL_IDLE && (await chainState(actor)).running)
+            return waitForChain(actor, `${reason}, and the chain applies what's stored`);
         return waiting("raw", reason === "depth" ? "depth (fewer than 6 headers above the next block)" : reason);
     }
     if ("loading" in next)
         return waiting("raw", `the UTXO snapshot loads (chunk ${next.loading.chunk} of ${next.loading.count})`);
-    if ("undo" in next) {
-        // A block a reorg displaced, or one that failed a check, is undone
-        // (step 1e): continue_raw takes it back to its start, then the next
-        // one the reorg displaced, if any. Not held by STOP_AT, which only
-        // keeps new blocks out.
-        lastWait.delete("raw");
-        const what = `block ${displayHex(Uint8Array.from(next.undo.hash))}`;
-        if (DRY_RUN) {
-            log(`raw: dry run: would call continue_raw to undo ${what}`);
-            return "work";
-        }
-        const t0 = Date.now();
-        const r = await actor.continue_raw();
-        const ms = Date.now() - t0;
-        if ("err" in r) {
-            logErr(`raw: continue_raw undoing ${what} (${ms} ms): ${r.err}`);
-            return "error";
-        }
-        undos += 1;
-        lastComplete = null;
-        rawDone = null;
-        log(`raw: continue_raw undoing ${what}: newest applied height=${r.ok.height} (${ms} ms) | undo calls: ${undos}`);
-        return "work";
-    }
-    if ("continue" in next) {
-        // The block's bytes are stored; applying it goes on (step 1d), or the
-        // long-script frees of logs leaving the window (step 1e).
-        lastWait.delete("raw");
-        if (DRY_RUN) {
-            log("raw: dry run: would call continue_raw");
-            return "work";
-        }
-        const t0 = Date.now();
-        const r = await actor.continue_raw();
-        const ms = Date.now() - t0;
-        if ("err" in r) {
-            logErr(`raw: continue_raw (${ms} ms): ${r.err}`);
-            return "error";
-        }
-        continues += 1;
-        countComplete(r.ok);
-        if (r.ok.complete) {
-            // The answered block is done only if the call names its height: the
-            // call may have done other work (an undo the query didn't show yet).
-            const a = recent(rawAnswered);
-            if (a !== null && a.height === r.ok.height)
-                rawDone = { hash: displayHex(a.hash), at: Date.now() };
-            rawAnswered = null;
-        }
-        log(`raw: continue_raw height=${r.ok.height}${r.ok.complete ? " complete" : ""} (${ms} ms) | blocks since start: ${rawBlocks}, continue_raw calls: ${continues}`);
-        return "work";
-    }
     // The higher of the query's position and the last answer's (a query that
     // still waits, or names an earlier position in the same block, lags).
     let at;
@@ -380,18 +348,22 @@ async function stepRaw(actor) {
     }
     const { hash, pos, piece } = at;
     if (STOP_AT !== null && pos === 0 && piece === null) {
-        const newest = (await actor.status()).newest[0];
-        if (newest !== undefined && Number(newest.height) >= STOP_AT)
+        const st = await actor.status();
+        const stored = st.stored[0] ?? st.newest[0];
+        if (stored !== undefined && Number(stored.height) >= STOP_AT) {
+            if (UNTIL_IDLE && (await chainState(actor)).running)
+                return waitForChain(actor, `STOP_AT: block ${STOP_AT} is stored, and the chain applies`);
             return waiting("raw", `STOP_AT: block ${STOP_AT} is stored`);
+        }
     }
     lastWait.delete("raw");
     const block = await loadBlock(hash);
     const n = block.txs.length;
-    // Every transaction stored, the block not yet applied: the canister
-    // answers #continue, and a query that names a position lags.
+    // Every transaction stored: the canister names the next block, and a
+    // query that names a position past the end lags.
     if (pos >= n && piece === null)
         return "retry";
-    const chunk = rawChunk(block, pos, piece, CHUNK_COST_TARGET, await hasSet(actor));
+    const chunk = rawChunk(block, pos, piece, CHUNK_COST_TARGET);
     const kinds = chunk.entries.map((e) => Object.keys(e)[0]);
     const shape = kinds.every((k) => k === "whole") ? `${kinds.length} whole` : kinds.join(",");
     const what = `block ${displayHex(hash)} txs from ${pos}${piece === null ? "" : ` piece ${piece}`} of ${n}: ` +
@@ -408,15 +380,15 @@ async function stepRaw(actor) {
         logErr(`raw: ${what} (${ms} ms): ${r.err}`);
         return "error";
     }
-    countComplete(r.ok);
     if (r.ok.complete) {
+        rawBlocks += 1;
         rawAnswered = null;
         rawDone = { hash: displayHex(hash), at: Date.now() };
     }
     else {
-        rawAnswered = { hash, pos: Number(r.ok.pos), piece: r.ok.piece.length === 0 ? null : Number(r.ok.piece[0]), height: r.ok.height, at: Date.now() };
+        rawAnswered = { hash, pos: Number(r.ok.pos), piece: r.ok.piece.length === 0 ? null : Number(r.ok.piece[0]), at: Date.now() };
     }
-    log(`raw: accepted ${what} height=${r.ok.height}${r.ok.complete ? " complete" : ""} (${ms} ms) | blocks since start: ${rawBlocks}`);
+    log(`raw: accepted ${what} height=${r.ok.height}${r.ok.complete ? " stored" : ""} (${ms} ms) | blocks stored since start: ${rawBlocks}`);
     return "work";
 }
 // ---------------------------------------------------------------------------
@@ -467,12 +439,15 @@ async function run(name, step, actor) {
         retries = outcome === "retry" ? retries + 1 : 0;
         if (outcome === "retry" && retries <= RETRIES)
             await sleep(RETRY_MS);
+        else if (outcome === "wait")
+            await sleep(WAIT_MS);
         else if (outcome !== "work")
             await sleep(POLL_INTERVAL_S * 1000);
     }
 }
 // --until-idle: the uploads take turns, each as long as it has work (the
-// raw upload waits for the wtxids of the block it's at).
+// raw upload waits for the wtxids of the block it's at, and for the chain
+// that applies).
 async function untilIdle(steps, actor) {
     while (!shuttingDown) {
         let worked = false;
@@ -489,6 +464,12 @@ async function untilIdle(steps, actor) {
                         return 1;
                     await sleep(RETRY_MS);
                     continue;
+                }
+                if (outcome === "wait") {
+                    // The chain works: the other upload's turn, then this one again.
+                    worked = true;
+                    await sleep(WAIT_MS);
+                    break;
                 }
                 retries = 0;
                 worked = true;
