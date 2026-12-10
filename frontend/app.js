@@ -1497,13 +1497,15 @@ function renderHistogram(bands) {
 // oldest first, and come in one at a time, spread over about the next
 // poll's interval: each grows in at the top while the last row leaves.
 // The queue holds while the list is paused or the pointer is over it.
-// Past MP_TRICKLE_MAX waiting (the uploader's full send after an upgrade,
-// or a long pause), they come in at once.
+// Past MP_TRICKLE_MAX waiting, about two seconds of rows at the shortest
+// gap, they come in at once: after the uploader's full send, a long pause
+// or a long hover. It's below MP_PAGE, since only the reply's page can
+// wait.
 const mpRows = new Map(); // hex -> { hex, tr, seenNs, block, txCell, ageCell }
 let mpQueue = []; // [{ t, hex }], oldest first
 let mpTimer = null;
 let mpHover = false;
-const MP_TRICKLE_MAX = 60;
+const MP_TRICKLE_MAX = 25;
 
 // A cell's content sits in a div, so that a new row can grow from nothing.
 const mpCell = (props, ...kids) => el("td", props, el("div", {}, ...kids));
@@ -1522,6 +1524,12 @@ function mpRecord({ t, hex }) {
     if (had.block !== block) {
       had.block = block;
       had.txCell.firstChild.replaceChildren(...mpTxKids(t, hex, block));
+    }
+    // A new first seen: the mempool was dropped (an upgrade) and the
+    // transaction sent again.
+    if (had.seenNs !== t.first_seen) {
+      had.seenNs = t.first_seen;
+      had.ageCell.title = `${fmtTime(nsToSecs(t.first_seen))} UTC`;
     }
     return had;
   }
@@ -1620,8 +1628,10 @@ function mpSchedule() {
 // at once. Rows pushed off the page by rows still waiting stay at the
 // bottom until those come in.
 function mpTrickle(rows) {
-  const inPage = new Set(rows.map((r) => r.hex));
-  mpQueue = mpQueue.filter((q) => inPage.has(q.hex));
+  // What still waits takes the reply's data (a block badge, say), in its
+  // place in the queue.
+  const byHex = new Map(rows.map((r) => [r.hex, r]));
+  mpQueue = mpQueue.filter((q) => byHex.has(q.hex)).map((q) => byHex.get(q.hex));
   const queued = new Set(mpQueue.map((q) => q.hex));
   let head = null; // the newest first-seen on screen or waiting
   for (const r of mpRows.values()) if (head === null || r.seenNs > head) head = r.seenNs;
@@ -1637,7 +1647,7 @@ function mpTrickle(rows) {
   for (const tr of $("mp-body").children) {
     if (settled.length >= MP_PAGE) break;
     const r = mpRows.get(tr.dataset.hex);
-    if (r && !inPage.has(r.hex) && last !== null && r.seenNs < last) settled.push(r);
+    if (r && !byHex.has(r.hex) && last !== null && r.seenNs < last) settled.push(r);
   }
   mpPlace(settled);
   mpQueue.push(...fresh.reverse());
