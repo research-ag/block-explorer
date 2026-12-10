@@ -3247,7 +3247,9 @@ word.
   `mempool_txids`, and sends what only the node has, parents first: so
   it sends the whole mempool at its start and after an upgrade that
   dropped it, without a restart. Batches of 100 (BATCH_SIZE), prechecked;
-  a batch `inspect` refuses goes again once, then in halves. A rejection
+  a batch `inspect` refuses goes again once, then in halves. A batch the
+  update finds over 1.8B, its estimate plus its filter's instructions
+  (which `inspect` doesn't count), goes in halves at once. A rejection
   for a failing script is final; any other is asked about again after 10
   minutes. `--compare` is the check against `getrawmempool`. The RPC
   password goes in clear text, so a host other than a loopback address
