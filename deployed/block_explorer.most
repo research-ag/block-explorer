@@ -45,6 +45,23 @@ type Cursor__676792028 =
   {inSum : Nat; input : Nat; outSum : Nat; output : Nat};
 type Data__788600287<K, V> =
   {var count : Nat__402453670; kvs : [var ?(K, V)]};
+type DoubleSpent__836356689 =
+  {
+    at : Int;
+    by : Blob;
+    core_refuses : Bool;
+    fee : Nat;
+    first_seen : Int;
+    height : Nat;
+    n : Nat;
+    prevouts : [{script : Blob; value : Nat}];
+    raw : Blob;
+    replaced_by : ?Blob;
+    replaces : [Blob];
+    value : Nat;
+    vsize : Nat;
+    winner : ?{fee : Nat; first_seen : Int; value : Nat; vsize : Nat}
+  };
 type Enumeration__1026939120 = StableTrie__784178577;
 type Fill__614425832 = {#copy; #skip; #zeros : {depth : Nat; table : [Blob]}};
 type ForkBlock__550065393 =
@@ -113,7 +130,7 @@ type Progress__107011179 =
     w : Blob
   };
 type Progress__583268544 = Progress__107011179;
-type Ptr__340853396 = Nat32;
+type Ptr__715087400 = Nat32;
 type Region__387902757 = Region;
 type Region__649326705 = Region__387902757;
 type Reject__205435406 =
@@ -172,6 +189,14 @@ type StableTrie__101096711 =
     zero_leaf : Blob
   };
 type StableTrie__784178577 = StableTrie__101096711;
+type State__1037993854 =
+  {
+    freeBlocks : [var Nat];
+    heads : [var Ptr__715087400];
+    liveBlocks : [var Nat];
+    var liveRunPages : Nat;
+    region : Region__649326705
+  };
 type State__211981919 =
   {
     var count : Nat;
@@ -205,19 +230,11 @@ type State__517055984 =
   };
 type State__524092873 = {#done; #failed : Reject__205435406; #idle; #running};
 type State__615330200 = [var Nat32];
-type State__83723398 =
-  {
-    freeBlocks : [var Nat];
-    heads : [var Ptr__340853396];
-    liveBlocks : [var Nat];
-    var liveRunPages : Nat;
-    region : Region__649326705
-  };
 type State__850245689 =
   {
     addr20 : Map__390128411;
     addrOther : Map__390128411;
-    alloc : State__83723398;
+    alloc : State__1037993854;
     keyBytes : Nat;
     large : Map__390128411;
     utxos : Map__390128411;
@@ -273,6 +290,14 @@ actor {
       txTrie : Enumeration__1026939120;
       uploaders : Uploaders__952700464;
       var workMemo : WorkMemo__1019139925
+    };
+  stable doubleSpends :
+    {
+      var bytes : Nat;
+      var dropped : Nat;
+      var n : Nat;
+      order : Map__708614415<Nat, Blob>;
+      txs : Map__708614415<Blob, DoubleSpent__836356689>
     };
   stable var engine : ?State__517055984;
   stable var ratesFrom : ?Nat;
