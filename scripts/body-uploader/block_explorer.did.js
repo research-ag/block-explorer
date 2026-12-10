@@ -239,6 +239,7 @@ export const idlFactory = ({ IDL }) => {
     ),
     'running_since' : IDL.Opt(IDL.Int),
     'steps' : IDL.Nat,
+    'work_pending' : IDL.Bool,
     'last_failed_check' : IDL.Opt(
       IDL.Record({ 'time' : IDL.Int, 'message' : IDL.Text })
     ),

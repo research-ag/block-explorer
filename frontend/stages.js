@@ -81,8 +81,10 @@ export function blockStages(b, ctx) {
   let applied = null;
   if (ctx.hasSet) {
     const a = ctx.applying ?? null;
+    // While a block is undone, the engine's counter may still be the
+    // displaced block's, at the height of the block shown: none is shown.
     if (ctx.newest !== null && h <= ctx.newest) applied = { f: 1 };
-    else if (a !== null && a.height === h && a.txCount > 0n) {
+    else if (a !== null && !ctx.undoing && a.height === h && a.txCount > 0n) {
       applied = { f: Number(a.applied) / Number(a.txCount), applied: a.applied, txCount: a.txCount };
     } else applied = { f: 0 };
   }

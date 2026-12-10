@@ -129,6 +129,9 @@ await test("with the set: stored ahead of applying, the block being applied", ()
   assert.equal(s101.applied.applied, 1000n);
   assert.deepEqual(fs4(blockStages(block(102n), c)), [1, 1, 1, 0]);
   assert.deepEqual(fs4(blockStages(block(103n), c)), [1, 1, 10 / 4000, 0]);
+  // While a block is undone, the engine's counter may be the displaced
+  // block's: no progress shown at its height.
+  assert.equal(blockStages(block(101n), { ...c, undoing: true }).applied.f, 0);
   // Without the set: no applied stage.
   assert.equal(blockStages(block(100n), ctx()).applied, null);
   // `stored` left out: the newest applied block is the newest stored.

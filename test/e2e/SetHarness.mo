@@ -103,6 +103,7 @@ actor SetHarness {
     log := null;
     index := null;
     ahead.clear();
+    held := false;
     costs.clear();
   };
 

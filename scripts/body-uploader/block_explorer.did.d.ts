@@ -6,6 +6,7 @@ export interface Applying {
   'last_error' : [] | [{ 'time' : bigint, 'message' : string }],
   'running_since' : [] | [bigint],
   'steps' : bigint,
+  'work_pending' : boolean,
   'last_failed_check' : [] | [{ 'time' : bigint, 'message' : string }],
   'last_step' : [] | [bigint],
 }

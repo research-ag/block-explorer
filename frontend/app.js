@@ -171,6 +171,7 @@ const idlFactory = ({ IDL }) => {
   const Event = IDL.Record({ time: IDL.Int, message: IDL.Text });
   const Applying = IDL.Record({
     running_since: IDL.Opt(IDL.Int),
+    work_pending: IDL.Bool,
     steps: IDL.Nat,
     last_step: IDL.Opt(IDL.Int),
     last_error: IDL.Opt(Event),
@@ -911,7 +912,11 @@ function describeChain(a) {
   const failed = opt(a.last_failed_check);
   const at = (t) => fmtAgo(t / 1_000_000_000n);
   return [
-    since !== null ? `running, since ${at(since)}` : "not running",
+    since !== null
+      ? `running, since ${at(since)}`
+      : a.work_pending
+        ? el("span", { class: "warn" }, "stopped with work left (resume() starts it again)")
+        : "not running (nothing to apply)",
     `; ${plural(a.steps, "step")} since the canister started`,
     last !== null ? `, the last ${at(last)}` : "",
     err !== null ? ["; ", el("span", { class: "warn" }, `a chain stopped early ${at(err.time)}: ${err.message}`)] : "",

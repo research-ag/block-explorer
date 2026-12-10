@@ -1010,6 +1010,10 @@ actor BlockExplorer {
   // step's trap); and the last failed check a step found.
   public type Applying = {
     running_since : ?Int;
+    // Whether the chain has work (RawBlocks.workPending): with
+    // `running_since` null, a chain that stopped with work left, which
+    // `resume` starts again.
+    work_pending : Bool;
     steps : Nat;
     last_step : ?Int;
     last_error : ?{ time : Int; message : Text };
@@ -1027,6 +1031,7 @@ actor BlockExplorer {
         case (?x) ?{
           BlockEngine.status(x) with applying = {
             running_since = chainStarted;
+            work_pending = workPending();
             steps = chainSteps;
             last_step = lastStep;
             last_error = lastError;

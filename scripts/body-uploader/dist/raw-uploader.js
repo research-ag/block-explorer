@@ -218,14 +218,27 @@ function waiting(loop, what) {
 }
 let wtxidBlocks = 0;
 let rawBlocks = 0; // stored whole
-// The chain that applies (status: set.applying): whether it runs, and its
-// last error.
+// The chain that applies (status: set.applying): whether it runs, whether
+// it has work left, and its last error.
 async function chainState(actor) {
     const set = (await actor.status()).set[0];
     if (set === undefined)
-        return { running: false, error: null };
+        return { running: false, pending: false, error: null };
     const a = set.applying;
-    return { running: a.running_since.length > 0, error: a.last_error[0]?.message ?? null };
+    return { running: a.running_since.length > 0, pending: a.work_pending, error: a.last_error[0]?.message ?? null };
+}
+// Whether the raw upload, waiting for something else (`what`), must wait
+// for the chain too: a chain that stopped with work left (stored blocks
+// not applied, say, while the next block's txids aren't in) is reported
+// as by waitForChain, and with --until-idle a running chain is waited
+// for. Null: it needn't.
+async function chainHolds(actor, what) {
+    const c = await chainState(actor);
+    if (!c.running && c.pending)
+        return waitForChain(actor, `${what}, with work left for the chain`);
+    if (UNTIL_IDLE && c.running)
+        return waitForChain(actor, `${what}, and the chain applies what's stored`);
+    return null;
 }
 // The raw upload waits for the chain (`what` it does): "wait" while it
 // runs. One that doesn't run may have just finished (the query's replica
@@ -326,9 +339,9 @@ async function stepRaw(actor) {
     }
     if ("waiting" in next && answered === null) {
         const reason = Object.keys(next.waiting.reason)[0];
-        // --until-idle ends only once the chain has applied what's stored.
-        if (UNTIL_IDLE && (await chainState(actor)).running)
-            return waitForChain(actor, `${reason}, and the chain applies what's stored`);
+        const held = await chainHolds(actor, reason);
+        if (held !== null)
+            return held;
         return waiting("raw", reason === "depth" ? "depth (fewer than 6 headers above the next block)" : reason);
     }
     if ("loading" in next)
@@ -351,8 +364,9 @@ async function stepRaw(actor) {
         const st = await actor.status();
         const stored = st.stored[0] ?? st.newest[0];
         if (stored !== undefined && Number(stored.height) >= STOP_AT) {
-            if (UNTIL_IDLE && (await chainState(actor)).running)
-                return waitForChain(actor, `STOP_AT: block ${STOP_AT} is stored, and the chain applies`);
+            const held = await chainHolds(actor, `STOP_AT: block ${STOP_AT} is stored`);
+            if (held !== null)
+                return held;
             return waiting("raw", `STOP_AT: block ${STOP_AT} is stored`);
         }
     }

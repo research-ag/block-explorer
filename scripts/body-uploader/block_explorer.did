@@ -769,6 +769,7 @@ type Applying =
    last_step: opt int;
    running_since: opt int;
    steps: nat;
+   work_pending: bool;
  };
 service : {
   block_txids: (block_hash_be_hex: text, offset: nat, limit: nat) ->

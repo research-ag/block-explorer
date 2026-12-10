@@ -1169,14 +1169,16 @@ part; where a passage below says "today", it means before it.
   - **`main.mo`:** the flag is `chainStarted`; `resume()` is new and
     `continue_raw()` is gone; `status` gains `stored` (the newest block
     stored whole; `in_progress` is the block being stored) and
-    `set.applying` (`running_since`, `steps`, `last_step`, `last_error`,
-    `last_failed_check`). The metrics `set_apply_chain_running` and
+    `set.applying` (`running_since`, `work_pending`, `steps`,
+    `last_step`, `last_error`, `last_failed_check`). The metrics `set_apply_chain_running` and
     `set_apply_steps` are new; the gauge `apply_step_insns` replaces
     `continue_raw_insns`.
   - **The uploader** never calls the canister for applying: on `#undo`
     and `#waiting #applying` it asks again every 2 s while the chain
-    runs. A chain that doesn't run while work is left is an error in its
-    log, with the chain's last error, until someone calls `resume()`.
+    runs. A chain that doesn't run while `work_pending` says work is left
+    is an error in its log, whatever `expected_next` waits for, with the
+    chain's last error, until someone calls `resume()`; `--until-idle`
+    then exits 1.
   - **The frontend** shows four segments, the applied one only with the
     set, and the chain in the Canister page's set table.
   - **The e2e harness** (`test/e2e/SetHarness.mo`) runs the same chain,
