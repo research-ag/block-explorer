@@ -161,22 +161,27 @@ module {
   public let COST_HELD : Nat = 500_000_000;
   public let COST_SCRIPT_ENTRY : Nat = 50_000;
 
-  // The walks of the ranking that a read may take within a band, each
-  // entry COST_RANK_ENTRY at most (measured 10.5K: the entry carries its
-  // vsize and fee, so it's an iterator's step and what a block holds
-  // checked); a band
-  // can hold the whole mempool (100 MB, about 400,000 transactions at
-  // the smallest), so each walk is bounded:
+  // The walks of the ranking that a read may take within a band (the
+  // entry carries its vsize and fee, so no entry is read); a band can hold
+  // the whole mempool (100 MB, about 400,000 transactions at the
+  // smallest), so each walk is bounded, and charged at most (measured in
+  // bench/mempool-view.bench.mo):
   //   - "in front" (`inFront`) sums the bands above a transaction's, and
   //     walks its own band above it: at most IN_FRONT_WALK entries
-  //     (State's `frontWalk`; past them, not answered), and COST_VIEW for
-  //     the rest of a transaction's place;
-  //   - the estimates (`estimatesOf`) skip the bands by their sums and
-  //     walk those where a target ends: ESTIMATE_WALK entries in all
-  //     (past them, a target gets its band's lowest rate).
+  //     (State's `frontWalk`; past them, not answered), COST_RANK_ENTRY
+  //     each (measured 10.5K: an iterator's step), and COST_VIEW for the
+  //     rest of a transaction's place;
+  //   - the estimates (`estimatesOf`) skip the bands by their sums
+  //     (COST_ESTIMATES, measured 0.95M) and walk those where a target
+  //     ends: ESTIMATE_WALK entries in all (past them, a target gets its
+  //     band's lowest rate), COST_ESTIMATE_ENTRY each (measured 22K with
+  //     what a block holds checked, 100 of them; room for the deeper map
+  //     of two mainnet blocks).
   public let IN_FRONT_WALK : Nat = 20_000;
   public let ESTIMATE_WALK : Nat = 10_000;
   public let COST_RANK_ENTRY : Nat = 20_000;
+  public let COST_ESTIMATES : Nat = 2_000_000;
+  public let COST_ESTIMATE_ENTRY : Nat = 50_000;
   public let COST_VIEW : Nat = 1_000_000;
 
   // The per-group cap (decided 2026-12-10): a conflict group keeps the
@@ -3038,7 +3043,7 @@ module {
       view = func(txid : Blob) : ?Esplora.TxView = viewOf(self, chain, held(), both().1, projection, txid);
       script = func(hash : Blob) : Esplora.ScriptMempool = scriptIn(self, chain, held(), hash);
       // The projection and the estimates' walk (if not read yet).
-      blocksCost = func() : Nat = projected() + (switch es { case (?_) 0; case null COST_RANK_ENTRY * Nat.min(self.countedN, self.estimateWalk) });
+      blocksCost = func() : Nat = projected() + (switch es { case (?_) 0; case null COST_ESTIMATES + COST_ESTIMATE_ENTRY * Nat.min(self.countedN, self.estimateWalk) });
       viewCost = func(txid : Blob) : Nat = projected() + frontCost(self, txid);
       scriptCost = func(hash : Blob) : Nat = heldCost() + COST_SCRIPT_ENTRY * (switch (self.byScript.get(Blob.compare, hash)) { case (?m) m.size(); case null 0 });
     };

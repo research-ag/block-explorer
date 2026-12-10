@@ -4872,7 +4872,10 @@ signing):
   place; a script that all 300 pay and spend from; a place read again
   (the projection read), at the top and the bottom of a band of 240;
 - a block mining the first 100 of the 300: its header and txids, what
-  it holds read from them (`heldOf`), then its apply.
+  it holds read from them (`heldOf`), the projected blocks (three of
+  10,000 vB) and the estimates with it (target 4 ending at the band of
+  240's end, so that it's walked whole, the 100 the block holds checked
+  on the way), then its apply.
 
 | Row | main | 2e |
 |---|---|---|
@@ -4896,6 +4899,8 @@ signing):
 | a place read again, the lowest of that band | | 2.56M |
 | a block of 100 of 300: its header and txids | | 8.2M |
 | what that block holds (`heldOf`) | | 8.9M |
+| the projected blocks, 3 of 10,000 vB, that block holding 100 | | 32.2M |
+| the estimates read again, the band of 240 walked to its end and the 60 below, that block holding 100 | | 7.43M |
 | a block mining 100 of 300 (its apply) | | 108.3M |
 
 - **Admission** costs 0.27M more a transaction: its package (the
@@ -4927,14 +4932,19 @@ signing):
   blocks of 4,000 transactions: about 0.7B. The typed query charges it
   by the waiting blocks' txid counts (`COST_HELD_TX`, 150K a txid), or
   0.5B where it looks each transaction up (`COST_HELD`).
-- **The walks within a band** cost 10.5K an entry (2.56M for "in front"
-  of the lowest of 240). A band can hold the whole mempool, so both are
-  bounded and charged at `COST_RANK_ENTRY`, 20K an entry: "in front"
-  stops at 20,000 entries (`IN_FRONT_WALK`; past them, not answered), a
-  place charged its band's count; the estimates walk 10,000 in all
-  (`ESTIMATE_WALK`), charged with `mempool_blocks`. What a block holds
-  is taken off by a search in a list sorted once per read, not a walk
-  per transaction.
+- **The walks within a band:** a band can hold the whole mempool, so
+  both are bounded and charged.
+  - "In front" costs 10.5K an entry (2.56M for the lowest of 240): it
+    stops at 20,000 entries (`IN_FRONT_WALK`; past them, not answered),
+    and a place is charged its band's count at `COST_RANK_ENTRY`, 20K
+    an entry. What a block holds is taken off by a search in a list
+    sorted once per read, not a walk per transaction.
+  - The estimates cost 0.95M for the bands' sums, and 22K an entry
+    walked where a block holds 100 (7.43M for about 300 entries): each
+    entry is checked against what the block holds. They walk 10,000 in
+    all (`ESTIMATE_WALK`), charged with `mempool_blocks` at
+    `COST_ESTIMATES` (2M) and `COST_ESTIMATE_ENTRY` (50K an entry, room
+    for the deeper map of two mainnet blocks): 0.5B at most.
 - **The sync:** a block mining 100 of the 300, 1.1M a transaction in
   the synthetic world, the block's apply (its header and txids apart,
   8.2M): each mined

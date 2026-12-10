@@ -13,7 +13,9 @@
 //     read), at the top and the bottom of a band of 240: "in front"'s
 //     walk;
 //   - the sync: a block mining the first 100 of the 300, its txids first
-//     (read as what it holds, `heldOf`), then applied.
+//     (read as what it holds, `heldOf`; the projected blocks and the
+//     estimates with it, these walking the band of 240 to its end, the
+//     100 it holds checked on the way), then applied.
 // A file of its own: bench/mempool.bench.mo's init is near the 40B of a
 // message, mostly signing.
 //
@@ -24,6 +26,7 @@
 // stable memory is a few pages.
 
 import Array "mo:core/Array";
+import Blob "mo:core/Blob";
 import List "mo:core/List";
 import Map "mo:core/Map";
 import Nat "mo:core/Nat";
@@ -56,6 +59,8 @@ module {
       // Last: they add a block to the world.
       "a block of 100 of 300 txs: its header and txids",
       "what that block holds, 100 of 300 txs",
+      "projected blocks, 3 of 10,000 vB, that block holding 100 of 300 txs",
+      "fee estimates read again, a band of 240 walked, that block holding 100",
       "a block mining 100 of 300 txs",
     ]);
     bench.cols(["instructions"]);
@@ -155,6 +160,16 @@ module {
     };
     if (inBand != 240) Runtime.trap("the band: " # inBand.toText());
     var heldBlock : ?B.Blk = null;
+    var heldView : ?Mempool.Viewer = null;
+    // The band of 240's vsize less the 100 the block holds: where the
+    // estimates' 4th target ends, so that it walks the band to its end.
+    let bandLeft = do {
+      let minedIds = Map.empty<Blob, ()>();
+      for ((t, _, _) in mined.values()) minedIds.add(Blob.compare, t.txid, ());
+      var v = 0;
+      for ((k, (t, x, _)) in view.ranking.entries()) if (Mempool.perKvb(k.1) >= 8_000 and Mempool.perKvb(k.1) < 10_000 and not minedIds.containsKey(Blob.compare, t)) v += x;
+      v;
+    };
     let scripthash = do {
       d.reset();
       d.writeBlob(script);
@@ -202,8 +217,26 @@ module {
           return;
         };
         if (row == "what that block holds, 100 of 300 txs") {
-          let n = viewed().held().held.size();
+          let v = viewed();
+          let n = v.held().held.size();
           if (n != 100) Runtime.trap("held: " # n.toText());
+          heldView := ?v;
+          return;
+        };
+        if (row == "projected blocks, 3 of 10,000 vB, that block holding 100 of 300 txs") {
+          let ?v = heldView else Runtime.trap("no view");
+          // Three full blocks of the 200 left, so that the estimates' 1 to
+          // 3 don't cap the 4th at the min relay fee.
+          view.template := 4 * 10_000;
+          let bs = v.projection().blocks;
+          if (bs.size() != 3 or not bs[2].full) Runtime.trap("blocks: " # debug_show bs);
+          return;
+        };
+        if (row == "fee estimates read again, a band of 240 walked, that block holding 100") {
+          let ?v = heldView else Runtime.trap("no view");
+          view.blockVsize := bandLeft / 4;
+          let es = v.estimates();
+          if (es[3].rate < 8_000) Runtime.trap("target 4: " # es[3].rate.toText());
           return;
         };
         if (row == "a block mining 100 of 300 txs") {

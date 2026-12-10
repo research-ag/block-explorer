@@ -1893,7 +1893,7 @@ suite(
         // once the projection is read, nothing once both are.
         assert p.blocksCost() > 3 * Mempool.MAX_MISSES * Mempool.COST_PROJECT_MISS;
         let bs = p.blocks();
-        assert p.blocksCost() == 9 * Mempool.COST_RANK_ENTRY;
+        assert p.blocksCost() == Mempool.COST_ESTIMATES + 9 * Mempool.COST_ESTIMATE_ENTRY;
         assert bs.size() == 3;
         for (k in Nat.range(0, 3)) {
           assert bs[k].count == 2 and bs[k].vsize == 2 * v and bs[k].full;
@@ -2178,7 +2178,7 @@ suite(
         expectOutcomes(upload(s, [a.full, b.full, c.full]), ["admitted", "admitted", "admitted"]);
         let p = poolOf(s);
         ignore p.blocks();
-        assert p.blocksCost() == 3 * Mempool.COST_RANK_ENTRY;
+        assert p.blocksCost() == Mempool.COST_ESTIMATES + 3 * Mempool.COST_ESTIMATE_ENTRY;
         assert p.viewCost(a.txid) == Mempool.COST_VIEW + 3 * Mempool.COST_RANK_ENTRY;
         // A walk of one: B's is answered, A's (two ahead in its band) isn't.
         s.pool.frontWalk := 1;
