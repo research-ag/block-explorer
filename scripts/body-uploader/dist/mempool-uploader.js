@@ -19,7 +19,7 @@
  * alone). An update that inspect refuses is tried once more after
  * RETRY_MS (the replica that took it may lag behind the previous batch),
  * then split in halves; a single transaction refused twice waits like a
- * rejected one. A batch the update finds over its limit (its estimate
+ * rejected one. inspect refuses by trapping too, on its instruction limit. A batch the update finds over its limit (its estimate
  * plus the filter's instructions) is split in halves at once.
  *
  * Rejections: one for a failing script is final for the process's life
@@ -112,9 +112,14 @@ function errText(e) {
     const lines = (e instanceof Error ? e.message : String(e)).split("\n").map((l) => l.trim()).filter((l) => l !== "");
     return [lines[0], ...lines.filter((l) => /^(Reject text|Error code):/.test(l))].join(" ");
 }
+// inspect refuses a message by answering false, or by trapping: a large
+// transaction's checks after the filter's last stop can take it past its
+// 200M instructions (spec, "A large single transaction"). Both are free.
 function refusedInInspect(e) {
-    return (e instanceof Error ? e.message : String(e)).includes("canister_inspect_message explicitly refused");
+    const m = e instanceof Error ? e.message : String(e);
+    return m.includes("canister_inspect_message explicitly refused") || m.includes(INSPECT_INSTRUCTION_LIMIT);
 }
+const INSPECT_INSTRUCTION_LIMIT = "exceeded the limit of 200000000 instructions";
 // ---------------------------------------------------------------------------
 // Bitcoin Core JSON-RPC
 // ---------------------------------------------------------------------------
