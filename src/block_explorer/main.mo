@@ -289,8 +289,8 @@ actor BlockExplorer {
     case _ {};
   };
 
-  // Step 2c: the mempool (Mempool.mo), first-seen. On the heap and
-  // transient: an upgrade drops it (allowed through step 2e), and the
+  // Steps 2c and 2d: the mempool (Mempool.mo), conflicts kept. On the heap
+  // and transient: an upgrade drops it (allowed through step 2e), and the
   // mempool uploader sends the node's whole mempool again at its start.
   transient let mempool = Mempool.new();
 
@@ -301,8 +301,9 @@ actor BlockExplorer {
   transient let VERIFIER = "74vyd-jyaaa-aaaag-azlmq-cai";
   transient let verifier = actor (VERIFIER) : actor { verify : query [Checks.Check] -> async [Bool] };
 
-  // What the raw upload does, for the mempool's sync (Mempool.applied).
-  func mempoolApplied(a : BlockEngine.Apply) = mempool.applied(chain, a);
+  // What the raw upload does, for the mempool's sync (Mempool.applied):
+  // the time, for how long a lost version is kept (step 2d).
+  func mempoolApplied(a : BlockEngine.Apply) = mempool.applied(chain, raw, a, Time.now());
 
   // The engine with its undo log and its deletion index, for the raw
   // upload (step 1e) and the routes (1f, 1g); the mempool's hook on what
@@ -433,6 +434,11 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("mempool_rejected", [], func() = mempool.rejected));
   renderer.addValue(PT.newValue("mempool_removed", [], func() = mempool.removed));
   renderer.addValue(PT.newValue("mempool_dropped", [], func() = mempool.dropped));
+  // Step 2d: evicted by the per-group cap; lost versions kept, and dropped
+  // since.
+  renderer.addValue(PT.newValue("mempool_evicted", [], func() = mempool.evicted));
+  renderer.addValue(PT.newValue("mempool_gone", [], func() = mempool.status().gone));
+  renderer.addValue(PT.newValue("mempool_expired", [], func() = mempool.expired));
   // The undo log (step 1e): the floor, the logs in the window and their
   // bytes, whether a block is being undone, the pending frees, and the
   // blocks undone and dropped, ever.
@@ -1539,7 +1545,7 @@ actor BlockExplorer {
     syncForRecords();
     let en = live();
     let budget = Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = Prim.performanceCounter(0));
-    let pool = mempool.pool(chain, en);
+    let pool = mempool.pool(chain, en, Time.now());
     let reads = Query.Reads(chain, raw, en, budget, ?pool);
     let tipBlock = chain.tipBlock();
     let chainInfo = do ? {
@@ -1753,7 +1759,7 @@ actor BlockExplorer {
     // update would store, so the routes that read the set (step 1f) and the
     // metrics see it. In a query: kept for this response only.
     let set = live();
-    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, set), sha, renderer.renderExposition, req);
+    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, set, Time.now()), sha, renderer.renderExposition, req);
     // With the instructions so far (`x-instructions`), and for a body over
     // a reply the callback below.
     Esplora.toHttp(r, BlockExplorer.http_request_streaming_callback, Prim.performanceCounter(0));
