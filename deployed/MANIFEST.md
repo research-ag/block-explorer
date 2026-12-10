@@ -6,11 +6,11 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `704ced1` (#86's head; `main` has it as `a789620`, the squash of #86, after #76's `90195ce`, which is **not** deployed): step 2c's Mempool page (`get`'s `mempool_summary` and `mempool_page`, the store's indexes for them, the page in the frontend), on `adae343` (#85) |
-| date | 2026-12-10, 08:59 UTC |
-| canister upgraded | block_explorer, with identity `me` (stopped 08:59:42–08:59:43, upgraded 08:59:43–08:59:47, started 08:59:48), then the frontend synced; header_fetcher and the verifier unchanged |
-| frontend | assets of `704ced1` (#86's head) synced 2026-12-10 08:59:56–09:00:02 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `ca7220f1…fdc6`; before them, `5783db7`'s (#86's first head) synced 08:29:47–08:29:53 UTC, before the upgrade (until it, the Mempool page said "the canister didn't answer it"), state hash `0bdc4a22…1e11`; before them, `2384b57`'s (`main`, the squash of #83) synced 2026-12-10 07:45:52–07:45:59 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `f3c1d890…2289`; before them, `7d0e026`'s (`main`, the squash of #70) synced 2026-12-09 14:11:05–14:11:14 UTC (`icp sync frontend -e ic --identity me`, 7 assets), asset state hash `ee0f0d80…ff62`; before them, `e17a213`'s (`main`, the squash of #62) synced 2026-12-09 09:04:31–09:04:38 UTC (`icp sync frontend -e ic`), asset state hash `48d13856…4a58`; before them, `f84eaa5`'s (#62's head) from 22:36 UTC (state hash `e83a8780…a516`), `4cf9be6`'s from 22:28 UTC (state hash `0563c676…5432`), `434162b`'s from 22:17 UTC (state hash `4f656347…715a`), `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
-| module hash | `0xa4bb9d9874a3d732c0baac06dbcf6532fc736da140b7cd1af00a4b00ddedd11a` |
+| commit | `a789620` (`main`, the squash of #86, after #76's `90195ce`): #76, storing apart from applying (`push_raw` only stores, up to 2 blocks ahead; a chain of self-calls applies, in steps of up to 1.8B; `continue_raw` gone, `resume` new), on #86's Mempool page (`704ced1`, deployed before) |
+| date | 2026-12-10, 09:17 UTC |
+| canister upgraded | block_explorer, with identity `me` (stopped 09:17:01–09:17:03, upgraded 09:17:03–09:17:07, started 09:17:07–09:17:08), the raw uploader on the DAppNode stopped before it (09:16:53, at a block boundary: nothing in progress, `expected_next` waiting for txids) and its new build started after the frontend sync (09:17:30); header_fetcher and the verifier unchanged |
+| frontend | assets of `a789620` (`main`, the squash of #86) synced 2026-12-10 09:17:14–09:17:21 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `2ba36f55…558c`; before them, `704ced1`'s (#86's head) synced 2026-12-10 08:59:56–09:00:02 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `ca7220f1…fdc6`; before them, `5783db7`'s (#86's first head) synced 08:29:47–08:29:53 UTC, before the upgrade (until it, the Mempool page said "the canister didn't answer it"), state hash `0bdc4a22…1e11`; before them, `2384b57`'s (`main`, the squash of #83) synced 2026-12-10 07:45:52–07:45:59 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `f3c1d890…2289`; before them, `7d0e026`'s (`main`, the squash of #70) synced 2026-12-09 14:11:05–14:11:14 UTC (`icp sync frontend -e ic --identity me`, 7 assets), asset state hash `ee0f0d80…ff62`; before them, `e17a213`'s (`main`, the squash of #62) synced 2026-12-09 09:04:31–09:04:38 UTC (`icp sync frontend -e ic`), asset state hash `48d13856…4a58`; before them, `f84eaa5`'s (#62's head) from 22:36 UTC (state hash `e83a8780…a516`), `4cf9be6`'s from 22:28 UTC (state hash `0563c676…5432`), `434162b`'s from 22:17 UTC (state hash `4f656347…715a`), `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
+| module hash | `0x610a12ca6b0ac05eaf7e91b09256f66f354a0abf1dd3ee7eff8ed07d0588de98` |
 | moc | 2.2.8 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@b254c25` (#73), bitcoin (motoko-bitcoin) `main@43430a4`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
@@ -18,9 +18,64 @@ every deploy (the git history of this directory is the deploy log).
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
 | verifier | `74vyd-jyaaa-aaaag-azlmq-cai` (Rust, Wasm32, stateless: no `.most`), created 2026-12-09 on block_explorer's subnet `lspz2` with identity `mrr`, controllers `mrr` and `me`; module `0xbcee8d5d422034a6f3d0b855cdb538920a58805c014315d022c04f67ab462ad1` (`icp build verifier` of `a6492b5`) |
 | controllers | block_explorer: `mrr` (added 2026-12-09, before the `a6492b5` deploy), `me`, `cpbhu-5iaaa-aaaad-aalta-cai` |
-| snapshot before the upgrade | none taken: the stable layout is unchanged, so the back-out is an upgrade back to module `0x48316983…8fc8` (`2384b57`), and a sync of `2384b57`'s assets (the new frontend decodes the old canister's replies too, and its Mempool page then says "the canister didn't answer it"). The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
+| snapshot before the upgrade | none taken. The stable layout gained `rawAhead`, so a plain upgrade back to module `0xa4bb9d98…d11a` (`704ced1`) is refused (M0169: `rawAhead` can't be dropped implicitly). The back-out is `704ced1` with an explicit migration that drops it (`--stable-compatible` from this deploy's `.most` passes; the blocks stored ahead are sent again), a sync of `704ced1`'s assets, and the old raw uploader from `~/raw-uploader-backup-704ced1.tgz` on the DAppNode. The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
 
-> Stable layout **unchanged** from the previous deploy (`2384b57`, module
+> Stable layout **changed** from the previous deploy (`704ced1`, module
+> hash `0xa4bb9d98…d11a`): one new stable value, `rawAhead` (the blocks
+> stored ahead of the one being applied), which starts empty; no migration
+> ran. `RawBlocks.State`'s stable type is unchanged: its per-block types
+> moved to `RawProgress.mo`, which renames nothing in the signature. #76,
+> storing apart from applying:
+> - **`push_raw` only stores** (and checks), up to 2 blocks above the
+>   newest applied one; past that, `expected_next` answers `#waiting
+>   #applying`. A chunk is limited by `inspect`'s hashing alone.
+> - **A chain of self-calls applies,** in steps of up to 1.8B: undo, then
+>   pending frees, then the stored transactions, block after block. It is
+>   started by `push_raw`, by a header push that sets the mark, by a timer
+>   at every start, and by `resume()`; nothing restarts it otherwise.
+> - **The Candid interface breaks in two places, both meant:**
+>   `continue_raw` is gone, and `expected_next` may answer `#waiting
+>   #applying`. `didc check` against the live interface failed on just
+>   those, so the upgrade ran with `--yes`. Only the raw uploader and the
+>   frontend call `expected_next`; `status` gains `stored` and
+>   `set.applying` (`running_since`, `work_pending`, `steps`,
+>   `last_step`, `last_error`, `last_failed_check`).
+>
+> CI passed on #76's head and on main (`a789620`), including
+> `--stable-compatible` against this directory's previous `.most`
+> (`704ced1`'s). `icp build`'s `.most` of `a789620` is this directory's.
+> Before the upgrade, PocketIC replays of ten mainnet blocks (979,449 to
+> 979,458) passed: plain, 25 of 25 checks (the set equal to the node's
+> `dumptxoutset`), and with a reorg of 3 blocks, 38 of 38.
+>
+> - **Before and after the upgrade,** all 158 Esplora answers were byte
+>   for byte the same (no block fell in between). `status` was the same
+>   but for the new fields. Cycles: 219.0T.
+> - **The raw uploader** on the DAppNode was stopped at 09:16:53, while
+>   `expected_next` waited for txids with nothing in progress, so the
+>   chain started at a block boundary; the old build calls
+>   `continue_raw` and can't read `#waiting #applying`. The new build
+>   (`a789620`'s `dist/`: `raw-uploader.js`, `raw-upload.js`,
+>   `btc-rpc.js`, `chunk-proof.js`, `sha256-midstate.js`, and the
+>   bindings; `package-lock.json` unchanged, so no `npm ci`) started at
+>   09:17:30. The old one is in `~/raw-uploader-backup-704ced1.tgz`. The
+>   header relay, the chunk uploader and the mempool uploader were left
+>   running: none calls a method that changed.
+> - **The first block, 979,528** (3,801 transactions, 6,979 inputs,
+>   12,051 outputs), came at 09:50: wtxids in one call, then stored in 2
+>   `push_raw` calls (813 KB and 749 KB, 484M and 519M), with the chain
+>   applying from the first one on, in 8 steps of at most 1.816B (12.25B
+>   in all). It was applied at 09:50:26.55, 0.1 s after the second store
+>   came back; `set.applying` ended with `work_pending = false` and no
+>   error. Applying cost about 1.8 times the PocketIC fit (314K an input,
+>   305K an output, 133M a step), the set being 400 times larger.
+> - **The frontend, checked in a browser after the sync:** home's strip
+>   with four segments a block (txids, wtxids, raw, applied), the Canister
+>   page's "Newest stored" and "Newest applied" (979,527 then) and "The
+>   chain that applies: not running (nothing to apply)", and the Mempool
+>   page, without errors.
+
+> Before that, `704ced1`'s stable layout was **unchanged** from the previous deploy (`2384b57`, module
 > hash `0x48316983…8fc8`): `block_explorer.most` is identical, and no
 > migration ran. The mempool is `transient`, so the upgrade dropped it
 > (about 550 transactions: block 979,527 had just taken most of it).

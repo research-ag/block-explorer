@@ -1,5 +1,5 @@
 // Version: 1.0.0
-type Big__597455761 =
+type Big__44294357 =
   {length : Nat; locktime : Blob; next : Nat; slot : Nat64; trusted : Blob};
 type BlobEnum__494823798 = BlobEnumeration__57647759;
 type BlobEnumeration__57647759 =
@@ -38,7 +38,8 @@ type Block__313063440 =
   };
 type BodyChunks__525190424 =
   {coinbase : Blob; firstTxIndex : Nat; hash : Blob; height : Nat};
-type BufEntry__315061345 =
+type BufEntry__315061345 = BufEntry__949151475;
+type BufEntry__949151475 =
   {var complete : Nat; offsets : [var Nat32]; start : Nat64};
 type Cursor__676792028 =
   {inSum : Nat; input : Nat; outSum : Nat; output : Nat};
@@ -94,11 +95,11 @@ type Nat__920180692 = Nat;
 type Node__431649168<K, V> =
   {#internal : Internal__490304972<K, V>; #leaf : Leaf__980843946<K, V>};
 type Pin__899640091 = {count : Nat; hash : Blob; height : Nat; root : Blob};
-type Progress__583268544 =
+type Progress__107011179 =
   {
-    var big : ?Big__597455761;
+    var big : ?Big__44294357;
     committed : Bool;
-    entry : BufEntry__315061345;
+    entry : BufEntry__949151475;
     firstTx : Nat;
     hash : Blob;
     height : Nat;
@@ -111,6 +112,7 @@ type Progress__583268544 =
     txCount : Nat;
     w : Blob
   };
+type Progress__583268544 = Progress__107011179;
 type Ptr__340853396 = Nat32;
 type Region__387902757 = Region;
 type Region__649326705 = Region__387902757;
@@ -290,6 +292,12 @@ actor {
       verifier : Verifier__864857947;
       var w2 : ?Blob;
       wtxids : Map__708614415<Blob, Wtxids__163923539>
+    };
+  stable rawAhead :
+    {
+      var blockIndex : Nat__402453670;
+      var blocks : [var [var ?Progress__107011179]];
+      var elementIndex : Nat__402453670
     };
   stable var spentIndex : ?State__315104457;
   stable var undoLog : ?State__211981919
