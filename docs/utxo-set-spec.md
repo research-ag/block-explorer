@@ -4640,19 +4640,19 @@ main (73d7765) on the same toolchain for comparison.
 
 | Row | main | 2d |
 |---|---|---|
-| filter, 300 | 159.9M | 148.6M |
-| admit, 300 (with filter and collect) | 594.6M | 564.5M |
+| filter, 300 | 159.9M | 148.7M |
+| admit, 300 (with filter and collect) | 594.6M | 564.7M |
 | filter, 100 | 51.4M | 47.7M |
-| admit, 100 (with filter and collect) | 194.5M | 183.7M |
+| admit, 100 (with filter and collect) | 194.5M | 183.8M |
 | `inspect`, a single transaction | 0.43M | 0.40M |
-| admission only, 100 | | 22.0M |
+| admission only, 100 | | 22.1M |
 | filter, 100 replacements | | 60.3M |
 | `inspect`, 100 replacements | | 59.1M |
 | admission only, 100 replacements | | 47.5M |
-| filter, a 26th version of 25 | | 0.99M |
-| admission only, the 26th, evicting the last | | 1.68M |
+| filter, a 26th version of 25 | | 1.04M |
+| admission only, the 26th, evicting the last | | 1.73M |
 | conflicts of a version of 25 | | 1.01M |
-| the replacement tree of 25 versions | | 0.60M |
+| the replacement tree of 25 versions | | 0.59M |
 | a block of 1 transaction, an empty mempool | | 4.11M |
 | a block mining 1 of 25 versions (24 lost) | | 6.77M |
 
@@ -4668,8 +4668,9 @@ main (73d7765) on the same toolchain for comparison.
   transaction. A batch of replacements fits as one of new
   transactions does.
 - **A full group** (25 versions): a 26th costs 0.6M more to filter
-  than a transaction without conflicts, and 1.7M to admit, its 25
-  rivals ranked twice and the last evicted. The cap keeps that bounded:
+  than a transaction without conflicts (its group ranked, to find what
+  it would evict), and 1.7M to admit, its 25 rivals ranked twice and
+  the last evicted. The cap keeps that bounded:
   25 versions, a walk of at most 100.
 - **The reads:** a version's conflicts in a group of 25, 1.0M; the
   replacement tree, 0.6M. The typed query budgets 5M for the
