@@ -3639,6 +3639,13 @@ word.
       in aren't sent).
     - **No precheck:** it would cost a round trip, and fresh
       transactions pass it.
+    - **What left the node's mempool doesn't go:** at each pass's read,
+      a queued transaction that came before the read and that the node
+      no longer holds (a block confirmed it, or it was replaced or
+      evicted) is dropped, and its children are the pass's. Sent, it
+      would make `inspect` refuse its whole call. On 2026-12-10, after
+      blocks 979,537 and 979,538, such transactions stalled the stream
+      for 15 minutes until a restart.
   - **The pass,** every minute (every 10 s without the stream), reads
     the node's `getrawmempool` and the canister's `mempool_txids`, and
     sends what only the node has, parents first. It leaves what the
@@ -3651,9 +3658,14 @@ word.
     what the stream missed (a ZMQ gap, a failed call). The stream starts
     after the first pass's reads.
   - **Batches** of 100 (BATCH_SIZE), prechecked in the pass. A batch
-    `inspect` refuses goes again once, then in halves. A batch the update
-    finds over 1.8B, its estimate plus its filter's instructions (which
-    `inspect` doesn't count), goes in halves at once.
+    `inspect` refuses goes again once. Refused again, the precheck says
+    which of its transactions fail: those wait as rejections, and the
+    rest go in one call, whose refusal leaves them to the pass. Halves
+    took about four calls a transaction: 375 calls for a batch of 100,
+    minutes with one call out. A batch on which `inspect` traps, over
+    its 200M, goes in halves. So does a batch the update finds over
+    1.8B, its estimate plus its filter's instructions (which `inspect`
+    doesn't count), at once.
   - **Rejections:** one for a failing script is final. Any other is
     asked about again after 10 minutes.
   - **Checks:** `--compare` is the check against `getrawmempool`.

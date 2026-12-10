@@ -552,5 +552,34 @@ const admitted = (txids: string[]) => Object.fromEntries(txids.map((t) => [t, "a
   check("stopped: no room", h.stream.room() === 0);
 }
 
+{
+  // At a pass's read, what waits in the queue and has left the node's
+  // mempool since it arrived (a block confirmed it) is dropped, and its
+  // child is the pass's. What arrived after the read began stays, though
+  // the read didn't see it.
+  const h = harness(1);
+  const a = tx([], 131); // confirmed while queued
+  const b = tx([], 132);
+  const c = tx([a.txid], 133); // a's child
+  const d = tx([], 134); // arrives after the read began
+  h.mempool.set(a.txid, []).set(b.txid, []).set(c.txid, [a.txid]).set(d.txid, []);
+  for (const t of [a, b, c]) h.stream.arrive(t.raw);
+  await tick();
+  check("queued before the first pass", h.stream.queued === 3 && h.calls.length === 0, `queued ${h.stream.queued}`);
+  await sleep(2);
+  h.stream.beginRead();
+  h.stream.arrive(d.raw);
+  await tick();
+  h.stream.endRead(new Set([b.txid, c.txid]), new Set());
+  check("the gone one is dropped at the read", h.stream.stats.gone === 1 && !h.stream.busy().has(a.txid), `gone ${h.stream.stats.gone}`);
+  h.stream.go();
+  await tick();
+  check("then the rest go, without it or its child", h.calls.length === 1 && eq(h.calls[0].txids, [b.txid, d.txid]), JSON.stringify(h.calls.map((x) => x.txids)));
+  check("its child is the pass's", h.stream.stats.orphaned === 1 && !h.stream.busy().has(c.txid), `orphaned ${h.stream.stats.orphaned}`);
+  h.calls[0].land(admitted([b.txid, d.txid]));
+  await tick();
+  check("the summary counts it", /, 1 dropped as gone from the node's mempool;/.test(h.stream.summary()));
+}
+
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);

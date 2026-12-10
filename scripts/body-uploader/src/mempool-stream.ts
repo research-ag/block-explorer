@@ -21,6 +21,11 @@
  *   keep the stream's view current (`endRead`), and the stream waits for the
  *   first (`ready`). A transaction the pass is sending counts as a call out
  *   (`track`, `settle`).
+ * - **What left the node's mempool doesn't go:** at each pass's read, a
+ *   queued transaction that arrived before the read and that the node no
+ *   longer holds (a block confirmed it, or it was replaced or evicted) is
+ *   dropped. The canister would reject it, and inspect then refuses the
+ *   whole call it's in. Its children in the queue are the pass's.
  */
 
 import { createHash } from "node:crypto";
@@ -194,6 +199,7 @@ export class StreamStats {
   known = 0;
   rejected = 0;
   unsent = 0;
+  gone = 0; // queued, then dropped: the node's mempool no longer held it
   mostInFlight = 0;
   delays: number[] = []; // ms from arrival to the call's return, for each admitted
 }
@@ -229,6 +235,9 @@ export class Stream {
   private claimed = new Set<string>();
   private flying = 0;
   private stopped = false;
+  // When the pass's read began (`beginRead`): what arrived before it and
+  // isn't in the node's mempool the read found has left it.
+  private readAt = -Infinity;
   private drainers: (() => void)[] = [];
   ready = false;
   stats = new StreamStats();
@@ -468,9 +477,19 @@ export class Stream {
   // it sends (`track`), then lets the stream go.
   beginRead(): void {
     this.sinceRead = new Set();
+    this.readAt = this.deps.now();
   }
   endRead(node: Set<string>, canister: Set<string>): void {
     this.inCanister = new Set([...canister, ...this.sinceRead]);
+    // What waits and has left the node's mempool since it arrived. A later
+    // arrival the read may not have seen, so it stays.
+    const gone = this.queue.filter((p) => p.at < this.readAt && !node.has(p.txid));
+    if (gone.length > 0) {
+      const ids = new Set(gone.map((p) => p.txid));
+      this.queue = this.queue.filter((p) => !ids.has(p.txid));
+      for (const p of gone) this.unlog(p.raw);
+      this.stats.gone += gone.length;
+    }
     for (const t of node) this.seen.add(t);
     const holding = this.holding();
     for (const t of this.seen) if (!node.has(t) && !holding.has(t)) this.seen.delete(t);
@@ -504,7 +523,8 @@ export class Stream {
     return (
       `stream: arrived ${s.arrived} (${s.duplicate} seen, ${s.coinbase} coinbase, ${s.notInMempool} not in the node's mempool, ` +
       `${s.orphaned} left to the pass, ${s.otherBytes} not the node's bytes, ${s.overflow} over the backlog), sent ${s.sent} in ${s.sends} sends, ${s.calls} calls (at most ${s.mostInFlight} out at once), ` +
-      `admitted ${s.admitted}, known ${s.known}, rejected ${s.rejected}, unsent ${s.unsent}; queued ${this.queued}, out ${this.flying}` +
+      `admitted ${s.admitted}, known ${s.known}, rejected ${s.rejected}, unsent ${s.unsent}, ${s.gone} dropped as gone from the node's mempool; ` +
+      `queued ${this.queued}, out ${this.flying}` +
       delay
     );
   }
