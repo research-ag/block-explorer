@@ -3933,7 +3933,7 @@ upgrade can discard it.
     mempool had it (journaled, removed by the same block).
 
   A record is written at `#finish`, beside 2d's kept copy. One that comes
-  again and loses again is written again, in its new place.
+  again and loses again is written again, keeping its place in the list.
 - **The ceiling** (`LOG_CAP_BYTES`, decided 2026-12-10): 100 MB of the
   records' heap, as `recordBytes` estimates it (the bytes, the prevouts'
   scripts, the txids, 300 bytes for the fields and the maps). Past it,
@@ -3968,7 +3968,8 @@ upgrade can discard it.
   now: double-spent (`block_height`, the block holding the winner),
   confirmed (a block holds the transaction itself), or pending (no block
   holds the winner; `block_height` null). So a page reads 25 records at
-  most, and the cursor never skips any.
+  most, and the cursor never skips any. A record written again keeps its
+  place, so a cursor stays where it was (CodeRabbit's second review).
 - **The frontend's transaction page** says a double-spent version is
   "kept as a double-spend", not "kept 24 hours".
 - **The metrics:** `mempool_double_spends`,
@@ -3988,7 +3989,8 @@ upgrade can discard it.
   isn't shown while it's in the mempool again, nor once a block mines
   it; the list says pending, then confirmed. One whose winner's block is
   undone isn't shown until the winner is mined again, at its new height.
-  The ceiling drops the oldest, never the record just kept. CodeRabbit's
+  One written again keeps its place in the list. The ceiling drops the
+  oldest, never the record just kept. CodeRabbit's
   review of #98 asked for the ceiling, the winner's current block and
   the list's bound.
 - **Bench:** Appendix A, "Calibration, step 2d.1".

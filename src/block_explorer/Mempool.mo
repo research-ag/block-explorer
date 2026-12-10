@@ -1912,40 +1912,57 @@ module {
     log.bytes -= Nat.min(recordBytes(d), log.bytes);
   };
 
-  // `e`, lost to `l.by`, which double-spent it, into the log (in its place
-  // again if it's there: it came again and lost again), with the winner's
-  // figures where the mempool had it (journaled, removed by this block).
-  // Past the ceiling, the oldest records go, never this one.
+  // `e`, lost to `l.by`, which double-spent it, into the log, with the
+  // winner's figures where the mempool had it (journaled, removed by this
+  // block). One the log holds (it came again and lost again) keeps its
+  // place, so that a page's cursor stays where it was. Past the ceiling,
+  // the oldest records go, never this one.
   func keep(self : State, e : Entry, l : Lost, now : Int) {
     let log = self.log;
+    let n = switch (log.txs.get(Blob.compare, e.txid)) {
+      case (?old) old.n;
+      case null { log.n += 1; log.n - 1 : Nat };
+    };
     unlog(log, e.txid);
     let winner = do ? {
       let w = self.journaled.get(Blob.compare, l.by)!;
       { first_seen = w.time; fee = w.fee; vsize = w.vsize; value = valueOf(w) };
     };
     let d : DoubleSpent = {
-        raw = e.raw;
-        prevouts = prevoutsOf(e);
-        fee = e.fee;
-        vsize = e.vsize;
-        value = valueOf(e);
-        first_seen = e.time;
-        core_refuses = e.coreRefuses;
-        replaces = e.replaces;
-        replaced_by = self.replacedBy.get(Blob.compare, e.txid);
-        by = l.by;
-        height = l.height;
-        at = now;
-        winner;
-        n = log.n;
+      raw = e.raw;
+      prevouts = prevoutsOf(e);
+      fee = e.fee;
+      vsize = e.vsize;
+      value = valueOf(e);
+      first_seen = e.time;
+      core_refuses = e.coreRefuses;
+      replaces = e.replaces;
+      replaced_by = self.replacedBy.get(Blob.compare, e.txid);
+      by = l.by;
+      height = l.height;
+      at = now;
+      winner;
+      n;
     };
     log.txs.add(Blob.compare, e.txid, d);
-    log.order.add(Nat.compare, log.n, e.txid);
-    log.n += 1;
+    log.order.add(Nat.compare, n, e.txid);
     log.bytes += recordBytes(d);
-    label room while (log.bytes > self.logCap) {
-      let ?(_, t) = log.order.minEntry() else break room;
-      if (t == e.txid) break room;
+    if (log.bytes <= self.logCap) return;
+    // The oldest first, skipping this one, till what they hold brings the
+    // log within the ceiling.
+    var over : Nat = log.bytes - self.logCap;
+    let oldest = List.empty<Blob>();
+    label pick for ((_, t) in log.order.entries()) {
+      if (over == 0) break pick;
+      if (t != e.txid) switch (log.txs.get(Blob.compare, t)) {
+        case (?r) {
+          oldest.add(t);
+          over -= Nat.min(recordBytes(r), over);
+        };
+        case null {};
+      };
+    };
+    for (t in oldest.values()) {
       unlog(log, t);
       log.dropped += 1;
     };

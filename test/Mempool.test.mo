@@ -1560,6 +1560,41 @@ suite(
       },
     );
     test(
+      "a double-spend kept again keeps its place in the list, so a page's cursor stays where it was (2d.1)",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([inOf(s.coins[1])], 1_000);
+        let x = payOther([inOf(s.coins[0])], 3_000);
+        let y = payOther([inOf(s.coins[1])], 3_000);
+        expectOutcomes(uploadAt(s, [a.full, b.full], 5 * SEC), ["admitted", "admitted"]);
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(x, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(63), true), 10, 10_000_000);
+        ignore s.w.upload(s.w.blockOf([(y, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(64), true), 10, 10_000_000);
+        s.w.notHalted();
+        func listed(lastSeen : ?Blob) : ?[Blob] = do ? { s.pool.doubleSpends(s.w.chain, lastSeen)!.map<Esplora.DoubleSpend, Blob>(func r = r.txid) };
+        assert listed(null) == ?[b.txid, a.txid];
+        // A branch without X and Y; A comes again, and X, mined again,
+        // beats it again: A keeps its place, after B.
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(65), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(66), false);
+        let e3 = s.w.blockOf([], W.p2wpkh(67), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        ignore s.w.upload(e3, 10, 10_000_000);
+        s.w.notHalted();
+        expectOutcomes(uploadAt(s, [a.full], 9 * SEC), ["admitted"]);
+        let again = s.w.blockOf([(x, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(68), true);
+        ignore s.w.upload(again, 10, 10_000_000);
+        s.w.notHalted();
+        assert s.pool.status().double_spends == 2;
+        assert listed(null) == ?[b.txid, a.txid] and listed(?b.txid) == ?[a.txid];
+        expectRoute(s, "/api/mempool/double-spends/" # hex(b.txid), 200, "[{\"txid\":\"" # hex(a.txid) # "\",\"by\":\"" # hex(x.txid) # "\",\"block_height\":" # again.height.toText() # ",\"status\":\"double-spent\"");
+      },
+    );
+    test(
       "the log keeps to its ceiling: past it, the oldest double-spends go, never the one just kept (2d.1)",
       func() {
         let s = setup(4);

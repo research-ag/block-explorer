@@ -199,7 +199,9 @@
 //                                            pending (none holds its
 //                                            winner: block_height null)
 //   GET /api/mempool/double-spends/:last_seen_txid
-//                                         -> the 25 after that one
+//                                         -> the 25 after that one (a
+//                                            record kept again keeps its
+//                                            place)
 //
 // Not implemented (would require full tx / address history):
 //   /tx/:txid and /block/:hash/txs below the undo log's window (but
