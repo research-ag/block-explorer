@@ -4,9 +4,9 @@
 // The upload: `push_mempool` (main.mo) takes a batch of raw transactions,
 // parents first, or a single one. Three passes share one filter
 // (`filter`), so that the update repeats the checks of its `inspect`:
-//   - `inspect` rejects a batch when any transaction fails it, and verifies
-//     a sample of its signatures in Motoko (`inspect` below): a rejected
-//     message costs nothing, and gives no reason;
+//   - `inspect` rejects a batch when any transaction fails it (`inspect`
+//     below), without the signatures: a rejected message costs nothing, and
+//     gives no reason;
 //   - the precheck query (`mempool_precheck`) answers each transaction's
 //     outcome, so the uploader sends only what passes;
 //   - the update takes each transaction on its own: it collects every
@@ -102,13 +102,8 @@ module {
   // counts its keys): 3.9B instructions in the verifier.
   public let MAX_VERIFICATIONS : Nat = 2_500;
 
-  // The signature checks `inspect` verifies, at most, by their worst case.
-  public let SAMPLE : Nat = 3;
-
-  // What `inspect` leaves unspent of its 200M instructions, and a Motoko
-  // signature check's instructions: about 52M (step 2a).
+  // What `inspect` leaves unspent of its 200M instructions.
   public let INSPECT_LIMIT : Nat = 190_000_000;
-  public let COST_VERIFY : Nat = 55_000_000;
 
   // Where the update stops its filter, and the callback its admission:
   // the rest of the batch is rejected (OVER_UPDATE). The batch's estimate
@@ -663,9 +658,9 @@ module {
     #ok((ancestors.toArray(), below, gains.toArray()));
   };
 
-  // Why inspect stopped its filter: no room left for its sample. Why the
-  // update stopped its filter, or the callback its admission.
-  public let OVER_INSPECT = "over what inspect can check with its sample: send a smaller batch";
+  // Why inspect stopped its filter, the update its filter, or the callback
+  // its admission.
+  public let OVER_INSPECT = "over the instructions inspect can spend on a batch: send a smaller batch";
   public let OVER_UPDATE = "over the instructions the update can spend on a batch: send a smaller batch";
 
   // The batch's transactions, each checked against the mempool and the
@@ -749,92 +744,19 @@ module {
   // ------------------------------------------------------------------
 
   // `inspect`'s filter: every transaction passes or is in the mempool, at
-  // least one is new, the batch fits; then a sample of its signatures,
-  // verified in Motoko (`sample`). The filter stops, and the batch is
-  // rejected, where what is left of inspect's instructions (`counter`)
-  // would no longer hold the sample: SAMPLE checks for a batch, one for a
-  // single transaction.
-  public func inspect(self : State, b : Base, d : Sha256.Digest, raws : [Blob], seed : Nat64, counter : () -> Nat64) : Bool {
-    let need = if (raws.size() == 1) 1 else SAMPLE;
-    let items = filter(self, b, d, raws, false, func() = counter().toNat() + need * COST_VERIFY > INSPECT_LIMIT);
+  // least one is new, the batch fits. No signature is verified: the update
+  // verifies them all (spec, "`inspect` (Motoko) is the spam filter"). The
+  // filter stops, and the batch is rejected, where inspect's instructions
+  // (`counter`) pass INSPECT_LIMIT.
+  public func inspect(self : State, b : Base, d : Sha256.Digest, raws : [Blob], counter : () -> Nat64) : Bool {
+    let items = filter(self, b, d, raws, false, func() = counter().toNat() > INSPECT_LIMIT);
     for (it in items.values()) switch (it.outcome) {
       case (#rejected _) return false;
       case _ {};
     };
     if (sizeError(items, 0) != null) return false;
     let (_, fresh) = batchCost(items);
-    if (fresh == 0) return false;
-    sample(items, seed, counter);
-  };
-
-  // xorshift64: the sample's positions, from the node's time.
-  func xorshift(x : Nat64) : Nat64 {
-    var y = if (x == 0) 0x9e37_79b9_7f4a_7c15 : Nat64 else x;
-    y ^= y << 13;
-    y ^= y >> 7;
-    y ^= y << 17;
-    y;
-  };
-
-  // The sample (see `inspect`): inputs at random across the batch, seeded
-  // with `seed`, one at a time, each run in the interpreter, while the
-  // worst-case checks taken stay at SAMPLE or below; a single new
-  // transaction's inputs in order, its first SAMPLE checks. A failing
-  // script or check rejects the batch, and so does a batch whose sample
-  // the instructions left (`counter`) can't hold; a single transaction
-  // needs one check at least (none if it has none, as an anchor spend).
-  // An input whose worst case is over what is left of SAMPLE (a multisig
-  // of more keys) is skipped.
-  public func sample(items : [Item], seed : Nat64, counter : () -> Nat64) : Bool {
-    let oks = List.empty<Ok>();
-    for (it in items.values()) switch (it.outcome) {
-      case (#ok ok) oks.add(ok);
-      case _ {};
-    };
-    var total = 0;
-    for (ok in oks.values()) total += ok.tx.inputs.size();
-    if (total == 0) return true;
-    var random = seed;
-    let single = oks.size() == 1;
-    var taken = 0; // worst-case checks verified
-    var tries = 0;
-    var next = 0; // a single transaction's next input
-    let contexts = Map.empty<Nat, Interpreter.Context>();
-    while (taken < SAMPLE and tries < 2 * SAMPLE + 2 and (not single or next < total)) {
-      tries += 1;
-      let at = if (single) { next += 1; next - 1 : Nat } else {
-        random := xorshift(random);
-        (random % total.toNat64()).toNat();
-      };
-      // The transaction and its input.
-      var j = 0;
-      var k = at;
-      while (k >= oks.at(j).tx.inputs.size()) { k -= oks.at(j).tx.inputs.size(); j += 1 };
-      let ok = oks.at(j);
-      let estimate = Checks.estimate(ok.tx, k, ok.spent[k].script);
-      if (counter().toNat() + estimate + COST_VERIFY > INSPECT_LIMIT) return single and taken > 0;
-      let ctx = switch (contexts.get(Nat.compare, j)) {
-        case (?c) c;
-        case null {
-          let c = Interpreter.context(ok.tx, ok.spent);
-          contexts.add(Nat.compare, j, c);
-          c;
-        };
-      };
-      let out = List.empty<Check.Check>();
-      switch (Interpreter.verifyInput(ctx, k, FLAGS, out)) {
-        case (#err _) return false;
-        case (#ok) {};
-      };
-      var worst = 0;
-      for (c in out.values()) worst += Check.cost(c);
-      if (taken + worst <= SAMPLE) {
-        if (counter().toNat() + worst * COST_VERIFY > INSPECT_LIMIT) return single and taken > 0;
-        for (c in out.values()) if (not Check.verify(c)) return false;
-        taken += worst;
-      };
-    };
-    true;
+    fresh > 0;
   };
 
   // ------------------------------------------------------------------

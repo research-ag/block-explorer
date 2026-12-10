@@ -40,7 +40,7 @@
  *   IC_URL=https://icp0.io
  *   CANISTER_ID=                          # required
  *   IDENTITY_JSON=                        # path; if unset, anonymous identity
- *   BATCH_SIZE=20                         # transactions per update, 1..1000
+ *   BATCH_SIZE=100                        # transactions per update, 1..1000
  *   POLL_INTERVAL=10                      # seconds between passes
  *   RETRY_AFTER=600                       # seconds before a stale rejection
  *                                         # is asked about again
@@ -82,7 +82,7 @@ const MAX_BATCH_BYTES = 1_800_000;
 // mempool_txids answers at most this many txids a page.
 const TXIDS_PAGE      = 10_000;
 
-const BATCH_SIZE      = Number(process.env.BATCH_SIZE ?? 20);
+const BATCH_SIZE      = Number(process.env.BATCH_SIZE ?? 100);
 const POLL_INTERVAL_S = Number(process.env.POLL_INTERVAL ?? 10);
 const RETRY_AFTER_S   = Number(process.env.RETRY_AFTER ?? 600);
 const DRY_RUN         = process.argv.includes("--dry-run");

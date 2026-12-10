@@ -1126,13 +1126,13 @@ actor BlockExplorer {
         case _ false;
       };
       case (#load_chunk _) true;
-      // Step 2c: the mempool's filter and its sample of signatures
-      // (Mempool.inspect), seeded from this node's time.
+      // Step 2c: the mempool's filter, without the signatures
+      // (Mempool.inspect).
       case (#push_mempool fetch) {
         if (arg.size() > MEMPOOL_ARG_LIMIT) return false;
         let txs = fetch();
         switch (Mempool.base(chain, raw, live())) {
-          case (#ok b) mempool.inspect(b, sha, txs, Nat64.fromIntWrap(Time.now()), func() = Prim.performanceCounter(0));
+          case (#ok b) mempool.inspect(b, sha, txs, func() = Prim.performanceCounter(0));
           case (#err _) false;
         };
       };
@@ -1495,7 +1495,7 @@ actor BlockExplorer {
   // one's outcome in order: #admitted, #known (in the mempool already) or
   // #rejected with Core's reason where it has one. `inspect` rejects a
   // batch in which any transaction fails the filter (`mempool_precheck`
-  // says which), or whose sample of signatures fails. The update repeats
+  // says which); it verifies no signature. The update repeats
   // the filter, transaction by transaction, collects every input's checks
   // (the interpreter, under Mempool.FLAGS), has the verifier verify them,
   // at most Mempool.MAX_VERIFICATIONS a call, and admits in the callback,
