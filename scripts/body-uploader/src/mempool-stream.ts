@@ -360,6 +360,8 @@ export class Stream {
         this.stats.orphaned++;
         this.seen.delete(p.txid);
         this.unlog(p.raw);
+        // Its children later in the queue go with it, in this scan.
+        queued.delete(p.txid);
         continue;
       }
       const full = batch.length >= this.maxBatch || (batch.length > 0 && bytes + p.raw.length > this.maxBytes);
@@ -478,9 +480,10 @@ export class Stream {
     this.pump();
   }
 
-  // How many more arrivals the backlog takes.
+  // How many more arrivals the backlog takes (none once stopped).
   room(): number {
-    return this.backlogBytes >= this.maxBacklogBytes ? 0 : Math.max(0, this.maxBacklog - this.backlog);
+    if (this.stopped || this.backlogBytes >= this.maxBacklogBytes) return 0;
+    return Math.max(0, this.maxBacklog - this.backlog);
   }
 
   get queued(): number {

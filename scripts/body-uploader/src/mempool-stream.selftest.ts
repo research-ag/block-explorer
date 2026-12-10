@@ -534,5 +534,23 @@ const admitted = (txids: string[]) => Object.fromEntries(txids.map((t) => [t, "a
   check("stopped while resolving: no connection", conns === 0, `conns ${conns}`);
 }
 
+{
+  // A dropped parent (its own parent nowhere) takes its child along in the
+  // same scan: both are the pass's at once.
+  const h = harness(2);
+  h.stream.endRead(new Set(), new Set());
+  h.stream.go();
+  const x = tx([], 121); // neither in the canister nor the stream's
+  const p = tx([x.txid], 122);
+  const c = tx([p.txid], 123);
+  h.mempool.set(p.txid, [x.txid]).set(c.txid, [p.txid]);
+  h.stream.arrive(p.raw);
+  h.stream.arrive(c.raw);
+  await tick();
+  check("a dropped parent's child: dropped in the same scan", h.stream.stats.orphaned === 2 && !h.stream.busy().has(c.txid) && h.calls.length === 0, `orphaned ${h.stream.stats.orphaned}`);
+  h.stream.stop();
+  check("stopped: no room", h.stream.room() === 0);
+}
+
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);
