@@ -1467,6 +1467,11 @@ suite(
         assert s.pool.summary(10 * SEC).oldest == ?(5 * SEC);
         assert s.pool.page(s.w.chain, #first_seen, false, 0, 10).rows.map<Mempool.Row, Blob>(func r = r.txid) == [a.txid, b.txid, r.txid];
         assert entryOf2(s, a.txid).replaces == [r.txid];
+        // And what replaced it when it came, A2.
+        switch (conflictsOf(s, a.txid)) {
+          case (?c) assert c.replaced_by == ?a2.txid and c.replaces == [r.txid];
+          case null assert false;
+        };
         expectRoute(s, "/api/v1/tx/" # hex(r.txid) # "/rbf", 200, "\"time\":8,\"interval\":1,");
       },
     );
@@ -1491,6 +1496,9 @@ suite(
         s.w.notHalted();
         expectOutcomes(uploadAt(s, [a2.full], 7 * SEC), ["admitted"]);
         assert has(s, a2.txid) and s.pool.status().gone == 1;
+        // It keeps its history: it replaced A when it came.
+        assert entryOf2(s, a2.txid).replaces == [a.txid];
+        expectRoute(s, "/api/v1/tx/" # hex(a2.txid) # "/rbf", 200, "\"replaces\":[{\"tx\":{\"txid\":\"" # hex(a.txid) # "\"");
         switch (conflictsOf(s, a.txid)) {
           case (?c) {
             assert c.status == #replaced { by = a2.txid; height = ?blk.height; via = null };
@@ -1498,6 +1506,56 @@ suite(
           };
           case null assert false;
         };
+      },
+    );
+    test(
+      "a child of two versions of one coin is refused; of two compatible parents, admitted",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let a2 = pay([inOf(s.coins[0])], 2_000);
+        let p = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        expectOutcomes(upload(s, [a2.full]), ["admitted"]);
+        expectOutcomes(upload(s, [p.full]), ["admitted"]);
+        // C spends an output of each version: they can't both be mined.
+        let c = pay([out0(a, AMOUNT - 1_000), out0(a2, AMOUNT - 2_000)], 1_000);
+        assert not inspect(s, [c.full]);
+        expectOutcomes(upload(s, [c.full]), ["bad-txns-spends-conflicting-tx"]);
+        // D spends A's and P's: admitted.
+        let d = pay([out0(a, AMOUNT - 1_000), out0(p, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [d.full]), ["admitted"]);
+        assert not has(s, c.txid) and has(s, d.txid);
+      },
+    );
+    test(
+      "a parent back after an undo evicts a waiting descendant that spends its input",
+      func() {
+        let s = setup(2);
+        // A spends X and Y, mined; B spends A's output.
+        let a = pay([inOf(s.coins[0]), inOf(s.coins[1])], 1_000);
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(a, [(2 * AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(72), true), 10, 10_000_000);
+        s.w.notHalted();
+        let b = pay([out0(a, 2 * AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [b.full]), ["admitted"]);
+        // A's block undone: B waits for A, and Y is free.
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(73), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(74), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        assert has(s, b.txid);
+        // C spends B's output and Y: admitted while A is away.
+        let c = pay([out0(b, 2 * AMOUNT - 2_000), inOf(s.coins[1])], 1_000);
+        expectOutcomes(upload(s, [c.full]), ["admitted"]);
+        // A comes back: C, its descendant spending its input, goes.
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        assert has(s, a.txid) and has(s, b.txid) and not has(s, c.txid) and s.pool.status().evicted == 1;
+        assert conflictsOf(s, a.txid) == null;
+        assert s.pool.spender(s.w.chain, s.coins[1].txid, s.coins[1].vout) == ?(a.txid, 1);
       },
     );
     test(

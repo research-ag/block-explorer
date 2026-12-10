@@ -540,6 +540,10 @@ module {
     conflicts : [Blob];
     // Its inputs' outpoints (Policy.outpoint), the spent-by map's keys.
     prevouts : [Blob];
+    // Its descendants that spend an outpoint it or an ancestor spends:
+    // they can never be mined with it, and go when it's admitted
+    // (`familyCheck`).
+    doomed : [Blob];
   };
 
   // A transaction's outcome, as the precheck query and the update answer
@@ -819,7 +823,6 @@ module {
     let coins = List.empty<(Nat, Nat)>();
     let parents = List.empty<Blob>();
     let conflicts = List.empty<Blob>();
-    let rivals = List.empty<Blob>();
     let keys = List.empty<Blob>();
     var inSum = 0;
     for (input in tx.inputs.values()) {
@@ -830,7 +833,6 @@ module {
       // group would be the batch's and the store's at once.
       if (batch.spends.containsKey(Blob.compare, key)) return #rejected CONFLICT_IN_BATCH;
       for (s in liveSpenders(self, key).values()) if (not isIn(conflicts.toArray(), s)) conflicts.add(s);
-      for ((s, _) in spendersAt(self, key).values()) rivals.add(s);
       let ?c = coinOf(self, b, batch, input.prevTxid, input.prevVout, full) else return #rejected "bad-txns-inputs-missingorspent";
       if (c.coinbase and b.next < c.height + Policy.COINBASE_MATURITY) return #rejected "bad-txns-premature-spend-of-coinbase";
       spent.add(c.output);
@@ -872,9 +874,10 @@ module {
       case (#ok l) l;
       case (#err e) return #rejected e;
     };
-    // Its ancestors include the journal's: a conflict with one of them
-    // (which an undo puts back) can't be mined either.
-    if (rivals.any(func(c : Blob) : Bool = isIn(ancestors, c))) return #rejected SPENDS_CONFLICTING;
+    let doomed = switch (familyCheck(self, batch, prevouts, ancestors, below)) {
+      case (#ok d) d;
+      case (#err e) return #rejected e;
+    };
     // An evicted version takes its descendants: one of them would be an
     // ancestor (the store's ancestors are closed upward).
     if (evicts.any(func(e : Blob) : Bool = isIn(ancestors, e))) return #rejected EVICTS_ANCESTOR;
@@ -891,6 +894,39 @@ module {
       cost = costOf(tx, spentArr);
       conflicts = conflicts.toArray();
       prevouts;
+      doomed;
+    };
+  };
+
+  // Whether a transaction's family can be mined, as far as its inputs
+  // tell: no two of it and its ancestors (the journal's included, which
+  // an undo puts back) spend one outpoint, or `SPENDS_CONFLICTING`.
+  // Conflicts are kept, so two of its parents can be versions of one
+  // transaction. Its descendants that spend one of their outpoints (a
+  // parent back after an undo, its waiting descendant's other input)
+  // never can be mined with it: those are returned, for `insert` to
+  // evict.
+  func familyCheck(self : State, batch : Batch, prevouts : [Blob], ancestors : [Blob], below : [Blob]) : Result.Result<[Blob], Text> {
+    if (ancestors.size() == 0 and below.size() == 0) return #ok([]);
+    let spent = Map.empty<Blob, ()>();
+    for (k in prevouts.values()) spent.add(Blob.compare, k, ());
+    for (a in ancestors.values()) for (k in keysOf(self, batch, a).values()) {
+      if (spent.containsKey(Blob.compare, k)) return #err SPENDS_CONFLICTING;
+      spent.add(Blob.compare, k, ());
+    };
+    if (below.size() == 0) return #ok([]);
+    let doomed = List.empty<Blob>();
+    for (d in below.values()) if (keysOf(self, batch, d).any(func(k : Blob) : Bool = spent.containsKey(Blob.compare, k))) doomed.add(d);
+    #ok(doomed.toArray());
+  };
+
+  // The outpoints a transaction of the batch, the store or the journal
+  // spends.
+  func keysOf(self : State, batch : Batch, t : Blob) : [Blob] = switch (batch.passed.get(Blob.compare, t)) {
+    case (?ok) ok.prevouts;
+    case null switch (linked(self, t)) {
+      case (?e) e.prevouts;
+      case null [];
     };
   };
 
@@ -1285,20 +1321,19 @@ module {
     if (self.bytes + self.journalBytes + raw.size() > self.cap) return #rejected "mempool full";
     for (p in ok.parents.values()) if (not self.txs.containsKey(Blob.compare, p)) return #rejected "bad-txns-inputs-missingorspent";
     let conflicts = List.empty<Blob>();
-    let rivals = List.empty<Blob>();
-    for (k in ok.prevouts.values()) {
-      for (s in liveSpenders(self, k).values()) if (not isIn(conflicts.toArray(), s)) conflicts.add(s);
-      for ((s, _) in spendersAt(self, k).values()) rivals.add(s);
-    };
+    for (k in ok.prevouts.values()) for (s in liveSpenders(self, k).values()) if (not isIn(conflicts.toArray(), s)) conflicts.add(s);
     let evicts = switch (conflictCheck(self, b.chain, txid, ok.prevouts, conflicts.toArray(), ok.fee, ok.vsize)) {
       case (#ok e) e;
       case (#err e) return #rejected e;
     };
     switch (limits(self, batch, txid, ok.parents)) {
       case (#ok((ancestors, below, gains))) {
-        if (rivals.any(func(c : Blob) : Bool = isIn(ancestors, c))) return #rejected SPENDS_CONFLICTING;
+        let doomed = switch (familyCheck(self, batch, ok.prevouts, ancestors, below)) {
+          case (#ok d) d;
+          case (#err e) return #rejected e;
+        };
         if (evicts.any(func(e : Blob) : Bool = isIn(ancestors, e))) return #rejected EVICTS_ANCESTOR;
-        #ok { ok with ancestors; below; gains; conflicts = conflicts.toArray() };
+        #ok { ok with ancestors; below; gains; conflicts = conflicts.toArray(); doomed };
       };
       case (#err e) #rejected e;
     };
@@ -1399,16 +1434,23 @@ module {
     let prevouts = ok.prevouts;
     let seq = seqFor(self, txid);
     let me : Member = { txid; fee = ok.fee; vsize = ok.vsize; seq; prevouts; held = false };
+    // Its descendants that can never be mined with it go first, with
+    // theirs (`familyCheck`).
+    var dropped = false;
+    for (t in ok.doomed.values()) {
+      if ((self.txs.containsKey(Blob.compare, t) or self.journaled.containsKey(Blob.compare, t)) and evict(self, t, ?txid)) dropped := true;
+    };
+    let conflicts = if (dropped) ok.conflicts.filter(func(c : Blob) : Bool = self.txs.containsKey(Blob.compare, c)) else ok.conflicts;
     var group : [Member] = [];
     var replaces : [Blob] = [];
     var refuses = false;
-    if (ok.conflicts.size() > 0) {
+    if (conflicts.size() > 0) {
       // A group over GROUP_WALK was rejected (`conflictCheck`).
       let entries = switch (groupOf(self, txid, prevouts, GROUP_WALK)) { case (?g) g; case null [] };
       group := entries.map<Entry, Member>(func e = memberOf(chain, e)).sort(rankOrder);
       let before = counted(group);
       let displaced = List.empty<Entry>();
-      for (c in ok.conflicts.values()) if (before.containsKey(Blob.compare, c)) switch (self.txs.get(Blob.compare, c)) {
+      for (c in conflicts.values()) if (before.containsKey(Blob.compare, c)) switch (self.txs.get(Blob.compare, c)) {
         case (?e) displaced.add(e);
         case null {};
       };
@@ -1423,11 +1465,17 @@ module {
       let after = counted(group.concat([me]).sort(rankOrder));
       if (after.containsKey(Blob.compare, txid)) replaces := displaced.toArray().map<Entry, Blob>(func e = e.txid);
     };
-    // A lost version that comes again keeps when it was first seen, and
-    // its admission's number (`seqFor`).
-    let time = switch (self.gone.get(Blob.compare, txid)) {
-      case (?g) { forget(self, txid); g.entry.time };
-      case null now;
+    // A kept version that comes again keeps when it was first seen, its
+    // admission's number (`seqFor`), and its history: what it replaced
+    // and what replaced it, when it came.
+    let (time, history) = switch (self.gone.get(Blob.compare, txid)) {
+      case (?g) {
+        let by = self.replacedBy.get(Blob.compare, txid);
+        forget(self, txid);
+        switch by { case (?b) self.replacedBy.add(Blob.compare, txid, b); case null {} };
+        (g.entry.time, g.entry.replaces);
+      };
+      case null (now, []);
     };
     let e : Entry = {
       txid;
@@ -1444,7 +1492,7 @@ module {
       seq;
       spent = ok.spent;
       rbf = ok.tx.inputs.any(func(i : BitcoinTx.Input) : Bool = i.sequence < 0xffff_fffe);
-      replaces;
+      replaces = union(history, replaces);
       coreRefuses = refuses;
     };
     if (seq == self.seq) self.seq += 1;
@@ -1466,7 +1514,7 @@ module {
     // its ancestor, `conflictCheck`).
     let evicted = group.size() + 1 > GROUP_LIMIT and capGroup(self, group.concat([me]).sort(rankOrder), ?txid);
     expire(self, now);
-    evicted;
+    dropped or evicted;
   };
 
   // A group, `ranked`, keeps the GROUP_LIMIT that rank first; the rest

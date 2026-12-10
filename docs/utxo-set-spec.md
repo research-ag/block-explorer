@@ -3764,10 +3764,12 @@ frontend's sync and the mainnet check wait for the user's word.
   - **a group over 100** (`too many potential replacements`, Core's);
   - **a 26th version ranking below all 25** (`txn-mempool-conflict: its
     conflict group keeps 25 versions, all at a higher fee rate`);
-  - **a version spending an output of one it conflicts with**
-    (`bad-txns-spends-conflicting-tx`, Core's), the journal's included:
-    an ancestor that a block in progress took out conflicts with it too,
-    since an undo puts it back;
+  - **a transaction two of whose family spend one outpoint**
+    (`bad-txns-spends-conflicting-tx`, Core's): it and its ancestors,
+    the journal's included (an undo puts them back). So a version
+    spending an output of one it conflicts with, and a child of two
+    versions of one transaction, can't come in; a child of compatible
+    parents can;
   - **a version whose admission would evict one of its ancestors**
     (`txn-mempool-conflict: its conflict group's cap would evict one of
     its ancestors`): its group can reach, through another version, a
@@ -3804,12 +3806,16 @@ frontend's sync and the mainnet check wait for the user's word.
     count against admission. They're dropped at the next admission or
     block, and the reads don't see them past 24 hours meanwhile. `status`
     gains `gone`, `gone_bytes` and `expired`.
-  - **A lost version that comes again** (after an undo that freed its
+  - **A kept version that comes again** (after an undo that freed its
     inputs) is admitted with its first-seen time and its admission's
-    number, so it keeps its place in the first-seen order. What it
-    replaces then, it replaces when it came (the tree's `interval`). A
-    mined version that comes again after its block's undo is listed in
-    its lost versions' groups, pending.
+    number, so it keeps its place in the first-seen order, and with its
+    history: what it replaced and what replaced it. What it replaces
+    then, it replaces when it came (the tree's `interval`). A mined
+    version that comes again after its block's undo is listed in its
+    lost versions' groups, pending.
+  - **A parent back after an undo** evicts a waiting descendant that
+    spends an outpoint it or an ancestor spends: the two can never be
+    mined together, and the network's mempool has the parent.
   - **A block in progress undone** puts back what its spends took. An
     upload that spends a journaled version's outpoint meanwhile is
     admitted (2c rejected it), and the undo puts the journaled version
@@ -3868,7 +3874,9 @@ frontend's sync and the mainnet check wait for the user's word.
   (applied whole and undone), the cases CodeRabbit's reviews of #96
   found (an eviction of the version admitted, of a batch's earlier one,
   of journaled descendants; a conflict with a journaled ancestor; an
-  undo past 25 versions; an undone winner; reads past 24 hours), the
+  undo past 25 versions; an undone winner and its history; reads past
+  24 hours; a child of two versions; a returning parent's conflicting
+  descendant), the
   four routes and the typed query, and `relation` and `coreRefuses` on
   their own.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
@@ -4654,17 +4662,17 @@ main (73d7765) on the same toolchain for comparison.
 
 | Row | main | 2d |
 |---|---|---|
-| filter, 300 | 159.9M | 149.2M |
-| admit, 300 (with filter and collect) | 594.6M | 573.7M |
-| filter, 100 | 51.4M | 47.9M |
-| admit, 100 (with filter and collect) | 194.5M | 186.1M |
+| filter, 300 | 159.9M | 148.6M |
+| admit, 300 (with filter and collect) | 594.6M | 565.4M |
+| filter, 100 | 51.4M | 47.7M |
+| admit, 100 (with filter and collect) | 194.5M | 184.0M |
 | `inspect`, a single transaction | 0.43M | 0.40M |
-| admission only, 100 | | 24.2M |
-| filter, 100 replacements | | 63.3M |
-| `inspect`, 100 replacements | | 62.2M |
-| admission only, 100 replacements | | 50.6M |
-| filter, a 26th version of 25 | | 1.07M |
-| admission only, the 26th, evicting the last | | 1.76M |
+| admission only, 100 | | 22.3M |
+| filter, 100 replacements | | 60.2M |
+| `inspect`, 100 replacements | | 59.1M |
+| admission only, 100 replacements | | 47.9M |
+| filter, a 26th version of 25 | | 1.03M |
+| admission only, the 26th, evicting the last | | 1.73M |
 | conflicts of a version of 25 | | 1.01M |
 | the replacement tree of 25 versions | | 0.60M |
 | a block of 1 transaction, an empty mempool | | 4.11M |
@@ -4673,11 +4681,11 @@ main (73d7765) on the same toolchain for comparison.
 - **Without conflicts, 2d costs less than 2c:** the filter keeps each
   input's outpoint key for the recheck, the store and the batch, where
   2c built it again (`Policy.outpoint`, a 36-byte tabulate). That
-  saves more than the conflict lookups cost: 7% of the filter, 4% of
-  the update and callback together. The checks CodeRabbit's second
-  review added (a conflict with a journaled ancestor, the batch's
-  verdicts) cost about 20K a transaction.
-- **A replacement** adds 0.15M to the filter and to `inspect` (its
+  saves more than the conflict lookups cost: 7% of the filter, 5% of
+  the update and callback together. The family check (`familyCheck`,
+  each ancestor's outpoints) runs only for a transaction with
+  ancestors or descendants in the mempool.
+- **A replacement** adds 0.13M to the filter and to `inspect` (its
   spenders, its group's walk, the cap's check) and 0.26M to admission
   (the group ranked before and after, what it displaces and their
   descendants, the label), about 0.4M in all on 2c's 1.9M a
