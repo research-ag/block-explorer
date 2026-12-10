@@ -479,5 +479,34 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     const rest = secondHalf([p, q], [c, g, d, x], new Map([[p.txid, "rejected"], [q.txid, "known"]]));
     check("secondHalf", eq(rest.map((t) => t.txid), [d.txid, x.txid]), JSON.stringify(rest.map((t) => t.txid)));
 }
+{
+    // One the node's mempool doesn't hold isn't remembered: announced again,
+    // it's asked about again. Stopped, the stream takes no arrival.
+    const h = harness(2);
+    h.stream.endRead(new Set(), new Set());
+    h.stream.go();
+    const a = tx([], 111);
+    h.stream.arrive(a.raw);
+    await tick();
+    h.stream.arrive(a.raw);
+    await tick();
+    check("not in the mempool: not remembered", h.stream.stats.notInMempool === 2 && h.stream.stats.duplicate === 0, `not in ${h.stream.stats.notInMempool}, seen ${h.stream.stats.duplicate}`);
+    h.stream.stop();
+    h.stream.arrive(tx([], 112).raw);
+    await tick();
+    check("stopped: no arrival", h.stream.stats.arrived === 2, `arrived ${h.stream.stats.arrived}`);
+}
+{
+    // Stopped while the address resolves: no connection.
+    let conns = 0;
+    const server = await publisher(() => { conns++; });
+    const port = server.address().port;
+    const sub = new ZmqSub("tcp://127.0.0.1:1", ["rawtx"], { message: () => { }, status: () => { } }, async () => { await sleep(50); return `tcp://127.0.0.1:${port}`; }, 50);
+    sub.start();
+    sub.stop();
+    await sleep(150);
+    server.close();
+    check("stopped while resolving: no connection", conns === 0, `conns ${conns}`);
+}
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);

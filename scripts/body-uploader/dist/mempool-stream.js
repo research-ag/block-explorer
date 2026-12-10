@@ -191,7 +191,8 @@ export class Stream {
     inCanister = new Set();
     sinceRead = new Set();
     // Txids the stream has handled, so that a block's announcement of one
-    // isn't asked about again. Pruned at each pass to the node's mempool.
+    // isn't asked about again. Pruned at each pass to the node's mempool;
+    // one the node's mempool doesn't hold isn't kept.
     seen = new Set();
     arrivals = [];
     // What's arrived and not yet sent or set aside (arrivals, asked about,
@@ -228,6 +229,8 @@ export class Stream {
     }
     // A raw transaction from the node.
     arrive(raw) {
+        if (this.stopped)
+            return;
         let p;
         try {
             p = parseTx(raw);
@@ -292,8 +295,10 @@ export class Stream {
                 batch.forEach((a, i) => {
                     const e = entries[i];
                     const byPass = this.claimed.delete(a.txid);
-                    if (e === null)
+                    if (e === null) {
                         this.stats.notInMempool++;
+                        this.seen.delete(a.txid);
+                    }
                     // Not the bytes the node holds (its witness differs): the pass
                     // sends the node's, and a rejection of these isn't theirs.
                     else if (e.wtxid !== a.wtxid) {

@@ -63,6 +63,9 @@ export class ZmqSub {
             catch (e) {
                 this.on.status(`zmq: resolving the address failed (${e instanceof Error ? e.message : e}); trying ${this.url}`);
             }
+            // Stopped while resolving: no socket.
+            if (this.stopped)
+                return;
         }
         const m = /^tcp:\/\/(\[[^\]]+\]|[^:]+):(\d+)$/.exec(this.url);
         if (!m) {

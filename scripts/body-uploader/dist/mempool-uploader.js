@@ -110,6 +110,8 @@ const ZMQ_URL = process.env.ZMQ_URL ?? "";
 const ZMQ_URL_CMD = process.env.ZMQ_URL_CMD ?? "";
 const FAST_POLL_MS = Number(process.env.FAST_POLL_MS ?? 1000);
 const PASS_INTERVAL_S = Number(process.env.PASS_INTERVAL ?? (MAX_IN_FLIGHT > 0 ? 60 : 10));
+// The old name (before the stream), no longer read: said at startup.
+const OLD_POLL_INTERVAL = process.env.POLL_INTERVAL;
 const RETRY_AFTER_S = Number(process.env.RETRY_AFTER ?? 600);
 const DELAY_S = Number(process.env.DELAY_SECONDS ?? 300);
 const DRY_RUN = process.argv.includes("--dry-run");
@@ -741,6 +743,9 @@ async function main() {
         (streaming
             ? `the stream: ${MAX_IN_FLIGHT} calls out at most, from ${ZMQ_URL || ZMQ_URL_CMD ? `ZMQ (${ZMQ_URL || ZMQ_URL_CMD}), else ` : ""}a poll every ${FAST_POLL_MS} ms`
             : "no stream"));
+    if (OLD_POLL_INTERVAL !== undefined && process.env.PASS_INTERVAL === undefined) {
+        log(`  POLL_INTERVAL=${OLD_POLL_INTERVAL} isn't read any more: the pass runs every ${PASS_INTERVAL_S}s; set PASS_INTERVAL to change it`);
+    }
     installSignalHandlers();
     const actor = await makeActor();
     if (COMPARE) {
