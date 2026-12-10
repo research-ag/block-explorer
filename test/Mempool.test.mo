@@ -8,8 +8,8 @@
 //     child, the policy's and the fee's reasons, the cap, the ancestor
 //     limit;
 //   - inspect: a good batch passes, and so do bad signatures (the update
-//     rejects them); a missing input, a batch of known transactions, a
-//     budget used up, don't;
+//     rejects them) and known transactions beside a new one; a missing
+//     input, a batch of only known transactions, don't;
 //   - the sync: a transaction in a block whose txids are complete is
 //     confirmed and leaves the routes' view; applied by the raw upload it
 //     is removed, its child stays; a block spending an outpoint of a
@@ -106,7 +106,7 @@ func expectOutcomes(vs : [Mempool.Verdict], expected : [Text]) {
 
 func has(s : Setup, txid : Blob) : Bool = switch (s.pool.get(txid)) { case (?_) true; case null false };
 
-func inspect(s : Setup, raws : [Blob]) : Bool = s.pool.inspect(base(s.w), SHA, raws, func() = 0);
+func inspect(s : Setup, raws : [Blob]) : Bool = s.pool.inspect(base(s.w), SHA, raws);
 
 func hex(txid : Blob) : Text = Header.bytesToHex(Header.reverse32(txid));
 
@@ -297,7 +297,7 @@ suite(
       },
     );
     test(
-      "a missing input, known transactions, the budget used up",
+      "a missing input, known transactions",
       func() {
         let s = setup(2);
         let bad = Sign.spendP2wpkhBadSig(SHA, KEY, [inOf(s.coins[0])], [(AMOUNT - 1_000 : Nat, SCRIPT)]);
@@ -306,12 +306,11 @@ suite(
         assert not inspect(s, [good.full, orphan.full]);
         expectOutcomes(upload(s, [good.full]), ["admitted"]);
         assert not inspect(s, [good.full]);
-        // The filter stops once inspect's instructions pass INSPECT_LIMIT.
-        let fresh = setup(1);
-        let t = pay([inOf(fresh.coins[0])], 1_000);
-        let at = Mempool.INSPECT_LIMIT.toNat64();
-        assert not fresh.pool.inspect(base(fresh.w), SHA, [t.full], func() = at + 1);
-        assert fresh.pool.inspect(base(fresh.w), SHA, [t.full], func() = at);
+        // A known transaction beside a new one passes (`bad` never came, so
+        // its coin is unspent).
+        let next = pay([inOf(s.coins[0])], 1_000);
+        assert inspect(s, [good.full, next.full]);
+        expectOutcomes(upload(s, [good.full, next.full]), ["known", "admitted"]);
       },
     );
   },

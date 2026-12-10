@@ -1135,7 +1135,10 @@ mempool sync, or a single one through `POST /api/tx`.
     with 7 inputs and 20 with 21 were refused. The uploader's batches of
     20 were refused and halved down to pairs and singles: about one
     transaction a second, against Bitcoin's 3.5 to 6.
-  - **Now the filter has all of `inspect`'s 190M.** On 2c's bench it
+  - **Now the filter has all of `inspect`'s instructions,** the IC's
+    200M (no stop at 190M since 2026-12-10: past 200M the message
+    traps, a refusal at no cost just like a `false`, so the stop only
+    took 10M from it). On 2c's bench it
     takes about 0.5M a transaction, for two or three P2WPKH inputs, so a
     batch of 300 fits (Appendix A, "Calibration, step 2c"). On mainnet
     each input's lookup also reads stable pages. The uploader sends
@@ -1151,10 +1154,11 @@ mempool sync, or a single one through `POST /api/tx`.
   - **The per-call fees** (about 16.5M cycles: ingress, the update's
     base fee, the verifier's two message executions, the call fee) are
     shared by the batch: under 0.2M cycles a transaction at 100.
-  - **As built,** `inspect`'s filter stops, and rejects, past 190M. It
-    leaves the header reads (a coinbase's maturity, BIP68's time locks)
-    to the update. The update and the precheck query take up to 1,000
-    transactions and 1.8B.
+  - **As built,** `inspect`'s filter runs to the IC's 200M, and a batch
+    past it traps. Keeping batches to what fits is the uploader's job:
+    it halves a refused one. `inspect` leaves the header reads (a
+    coinbase's maturity, BIP68's time locks) to the update. The update
+    and the precheck query take up to 1,000 transactions and 1.8B.
 
 **`inspect` (Motoko) is the spam filter.**
 - **What it checks:**
@@ -3170,7 +3174,8 @@ word.
   limits checks, or in the callback its checks again) finishes past
   the stop.
 - **`inspect`:** the argument up to 1.9 MB; the filter as above, without
-  the header reads, stopped (a rejection) past 190M; every transaction
+  the header reads, up to the IC's 200M (past it a trap, a refusal
+  too); every transaction
   passing, at least one new, the batch within 1,000 and 1.8B. No
   signature is verified (2026-12-10; until then a sample of 3 checks,
   see "No sample in `inspect`").
@@ -3269,13 +3274,10 @@ word.
   2c". Without the sample, `inspect` takes a batch of 300 on the bench
   at 157M.
 - **Limits:**
-  - **A large single transaction** can't pass `inspect` once its filter
-    takes more than 190M: some hundreds of inputs on mainnet.
-    `POST /api/tx` (2g) and the uploader can't send it. Its checks after
-    the inputs' loop (`standardInputs`, the sigops, the estimate) go over
-    every input again, past the filter's last stop, so it can take
-    `inspect` past its 200M: a trap instead of a `false`, a refusal just
-    the same (683 inputs on mainnet).
+  - **A large single transaction** can't pass `inspect` once its checks
+    take more than the IC's 200M: some hundreds of inputs on mainnet
+    (one of 400 passed, one of 683 didn't). `POST /api/tx` (2g) and the
+    uploader can't send it, even alone.
   - **A call from another canister** skips `inspect`.
     The update checks the count and bytes first. After that, its work
     is bounded by the batch's 1.8B and the verifier's 2,500 checks a
