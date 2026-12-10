@@ -3813,9 +3813,10 @@ frontend's sync and the mainnet check wait for the user's word.
     then, it replaces when it came (the tree's `interval`). A mined
     version that comes again after its block's undo is listed in its
     lost versions' groups, pending.
-  - **A parent back after an undo** evicts a waiting descendant that
-    spends an outpoint it or an ancestor spends: the two can never be
-    mined together, and the network's mempool has the parent.
+  - **A parent back after an undo** evicts a waiting descendant whose
+    own ancestry (it and its other ancestors) spends an outpoint the
+    parent or an ancestor spends: the two can never be mined together,
+    and the network's mempool has the parent.
   - **A block in progress undone** puts back what its spends took. An
     upload that spends a journaled version's outpoint meanwhile is
     admitted (2c rejected it), and the undo puts the journaled version
@@ -3876,7 +3877,7 @@ frontend's sync and the mainnet check wait for the user's word.
   of journaled descendants; a conflict with a journaled ancestor; an
   undo past 25 versions; an undone winner and its history; reads past
   24 hours; a child of two versions; a returning parent's conflicting
-  descendant), the
+  descendants, directly or through another ancestor), the
   four routes and the typed query, and `relation` and `coreRefuses` on
   their own.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step

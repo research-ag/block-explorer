@@ -874,7 +874,7 @@ module {
       case (#ok l) l;
       case (#err e) return #rejected e;
     };
-    let doomed = switch (familyCheck(self, batch, prevouts, ancestors, below)) {
+    let doomed = switch (familyCheck(self, batch, txid, prevouts, ancestors, below)) {
       case (#ok d) d;
       case (#err e) return #rejected e;
     };
@@ -902,11 +902,11 @@ module {
   // tell: no two of it and its ancestors (the journal's included, which
   // an undo puts back) spend one outpoint, or `SPENDS_CONFLICTING`.
   // Conflicts are kept, so two of its parents can be versions of one
-  // transaction. Its descendants that spend one of their outpoints (a
-  // parent back after an undo, its waiting descendant's other input)
-  // never can be mined with it: those are returned, for `insert` to
-  // evict.
-  func familyCheck(self : State, batch : Batch, prevouts : [Blob], ancestors : [Blob], below : [Blob]) : Result.Result<[Blob], Text> {
+  // transaction. Its descendants (a parent back after an undo, its
+  // waiting descendants) whose own ancestry (them and their other
+  // ancestors) spends one of their outpoints, or one twice, never can be
+  // mined with it: those are returned, for `insert` to evict.
+  func familyCheck(self : State, batch : Batch, txid : Blob, prevouts : [Blob], ancestors : [Blob], below : [Blob]) : Result.Result<[Blob], Text> {
     if (ancestors.size() == 0 and below.size() == 0) return #ok([]);
     let spent = Map.empty<Blob, ()>();
     for (k in prevouts.values()) spent.add(Blob.compare, k, ());
@@ -915,8 +915,25 @@ module {
       spent.add(Blob.compare, k, ());
     };
     if (below.size() == 0) return #ok([]);
+    // Its family, whose outpoints `spent` holds.
+    let family = Map.empty<Blob, ()>();
+    family.add(Blob.compare, txid, ());
+    for (a in ancestors.values()) family.add(Blob.compare, a, ());
     let doomed = List.empty<Blob>();
-    for (d in below.values()) if (keysOf(self, batch, d).any(func(k : Blob) : Bool = spent.containsKey(Blob.compare, k))) doomed.add(d);
+    for (d in below.values()) {
+      let ups = switch (ancestorsOf(self, batch, d)) { case (?u) u; case null [] };
+      let more = Map.empty<Blob, ()>();
+      let clash = [d].concat(ups).any(
+        func(u : Blob) : Bool = not family.containsKey(Blob.compare, u) and keysOf(self, batch, u).any(
+          func(k : Blob) : Bool {
+            if (spent.containsKey(Blob.compare, k) or more.containsKey(Blob.compare, k)) return true;
+            more.add(Blob.compare, k, ());
+            false;
+          }
+        )
+      );
+      if (clash) doomed.add(d);
+    };
     #ok(doomed.toArray());
   };
 
@@ -1328,7 +1345,7 @@ module {
     };
     switch (limits(self, batch, txid, ok.parents)) {
       case (#ok((ancestors, below, gains))) {
-        let doomed = switch (familyCheck(self, batch, ok.prevouts, ancestors, below)) {
+        let doomed = switch (familyCheck(self, batch, txid, ok.prevouts, ancestors, below)) {
           case (#ok d) d;
           case (#err e) return #rejected e;
         };

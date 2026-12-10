@@ -1559,6 +1559,36 @@ suite(
       },
     );
     test(
+      "a parent back after an undo evicts a waiting descendant whose other ancestor spends its input",
+      func() {
+        let s = setup(1);
+        // A spends X, mined; B spends A's output.
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(75), true), 10, 10_000_000);
+        s.w.notHalted();
+        let b = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [b.full]), ["admitted"]);
+        // A's block undone: B waits for A, and X is free.
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(76), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(77), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        // P spends X; D spends B's output and P's: admitted while A is
+        // away.
+        let p = pay([inOf(s.coins[0])], 2_000);
+        let d = pay([out0(b, AMOUNT - 2_000), out0(p, AMOUNT - 2_000)], 1_000);
+        expectOutcomes(upload(s, [p.full]), ["admitted"]);
+        expectOutcomes(upload(s, [d.full]), ["admitted"]);
+        // A comes back, a version of P: D needs both, and goes; B stays.
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        assert has(s, a.txid) and has(s, b.txid) and has(s, p.txid) and not has(s, d.txid) and s.pool.status().evicted == 1;
+      },
+    );
+    test(
       "a conflict with a journaled ancestor is refused",
       func() {
         let s = setup(3);
