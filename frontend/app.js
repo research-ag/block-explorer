@@ -1643,15 +1643,29 @@ function mpTrickle(rows) {
     if (!mpRows.has(r.hex) && head !== null && r.t.first_seen > head) fresh.push(r);
     else settled.push(mpRecord(r));
   }
+  // Rows older than the reply's last stay at the bottom only as many as
+  // wait: those the waiting rows pushed off the page. With none waiting,
+  // the list is the reply's rows, so rows a block took leave.
   const last = rows.length ? rows[rows.length - 1].t.first_seen : null;
+  let room = mpQueue.length + fresh.length;
   for (const tr of $("mp-body").children) {
-    if (settled.length >= MP_PAGE) break;
+    if (room === 0 || settled.length >= MP_PAGE) break;
     const r = mpRows.get(tr.dataset.hex);
-    if (r && !byHex.has(r.hex) && last !== null && r.seenNs < last) settled.push(r);
+    if (r && !byHex.has(r.hex) && last !== null && r.seenNs < last) {
+      settled.push(r);
+      room--;
+    }
   }
   mpPlace(settled);
   mpQueue.push(...fresh.reverse());
-  if (mpQueue.length > MP_TRICKLE_MAX && !mpHover) mpFlush();
+  mpGo();
+}
+
+// What waits goes on: at once past MP_TRICKLE_MAX, else one at a time.
+// Nothing comes in while the list is paused or under the mouse.
+function mpGo() {
+  if (mp.paused || mpHover) return;
+  if (mpQueue.length > MP_TRICKLE_MAX) mpFlush();
   else mpSchedule();
 }
 
@@ -1733,7 +1747,7 @@ $("mp-pause").addEventListener("click", () => {
   $("mp-shown").textContent = mp.paused ? "paused" : "";
   if (!mp.paused) {
     poll();
-    mpSchedule();
+    mpGo();
   }
 });
 // A mouse over the list holds what waits, so that no row moves under it;
@@ -1744,8 +1758,7 @@ $("mp-body").addEventListener("pointerenter", (e) => {
 });
 $("mp-body").addEventListener("pointerleave", () => {
   mpHover = false;
-  if (mpQueue.length > MP_TRICKLE_MAX) mpFlush();
-  else mpSchedule();
+  mpGo();
 });
 
 // ---------------------------------------------------------------------------
