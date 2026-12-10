@@ -1660,6 +1660,16 @@ against it is open; it would make each new version raise the fee.
     counted with a higher package fee rate.
   - Fee advice is the fee rate at the boundary of the first 1M vbytes
     (one block), like mempool.space's projected blocks.
+  - **Projected blocks** are filled to what a miner's template takes:
+    - **The limit:** a block's weight is at most 4,000,000 WU (BIP141),
+      which is 1,000,000 vB. Since segwit there is no separate byte
+      limit; the old 1 MB lives on only as the non-witness part, which
+      counts four times.
+    - **The template:** Bitcoin Core's stops at 3,996,000 WU
+      (`-blockmaxweight`), keeping 4,000 for the coinbase.
+    - **The fill:** each block takes packages in ranking order, by weight.
+      A package that doesn't fit is skipped, and smaller ones after it can
+      still fill the gap, as in Core's template.
 - **Witness size:** with script checks, a third party can hardly change a
   transaction's witness size. The taproot annex is covered by the
   signature, segwit v0 witnesses must leave exactly one stack item, and
@@ -3671,6 +3681,18 @@ word.
     now (see "Address record"), and their `/txs/mempool`.
 - **The check:** the fee advice against mempool.space's first projected
   block.
+- **The frontend: a "Next block" panel on the Mempool page** (decided
+  2026-12-10). It waits for this step, not 2c, so that it ranks by
+  package fee rates:
+  - the lowest fee rate that still gets into the next projected block,
+    and the highest that drops out of it ("pay more than this to get
+    in");
+  - the block's vsize, transaction count and total fees;
+  - the same for projected blocks 2 and 3, each with its fee range;
+  - lines on the fee-rate histogram where one, two and three blocks'
+    worth end;
+  - on an unconfirmed transaction's page, its projected block: 1, 2, 3
+    or later.
 
 **2f. The per-transaction record.** As specified under "Per-transaction
 record".
