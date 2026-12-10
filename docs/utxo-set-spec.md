@@ -3690,9 +3690,10 @@ word.
     first seen and to a query's answer.
   - **The RPC password** goes in clear text, so a host other than a
     loopback address needs BTC_RPC_REMOTE=1.
-- **Tests:** test/Policy.test.mo (Core's rules and reasons) and
-  test/Mempool.test.mo, on worlds whose coins are spent by transactions
-  signed for real (test/support/Sign.mo): admission, first seen, a bad
+- **Tests:** test/Policy.test.mo (Core's rules and reasons),
+  test/Mempool.test.mo and test/MempoolSync.test.mo, on worlds whose
+  coins are spent by transactions signed for real (test/support/Sign.mo,
+  test/support/MempoolHarness.mo): admission, first seen, a bad
   signature and its child, the fee and policy reasons, the cap, the
   ancestor limit, `inspect`, the sync, the routes, and the Mempool
   page's summary and pages, as admission, an applied block and an undo
@@ -3887,7 +3888,7 @@ frontend's sync and the mainnet check wait for the user's word.
   versions, each a fee bump or a double-spend of it, with its status,
   first seen, fee and fee rate. Without `conflicts` (an older
   canister), the section stays hidden.
-- **Tests** (test/Mempool.test.mo, "conflicts kept"): a fee bump and a
+- **Tests** (test/MempoolConflicts.test.mo, "conflicts kept"): a fee bump and a
   double-spend, each version's status and the group's ranking, the
   label, the cap of 25 and its eviction, the conflicts still refused,
   versions lost to a mined one and kept 24 hours or the cap's slack, a
@@ -3986,7 +3987,7 @@ upgrade can discard it.
   hours after 2d's deploy, blocks double-spent 5 versions in the
   mempool, about 60 a day: some 20 MB a year, five years to the
   ceiling.
-- **Tests** (test/Mempool.test.mo, "conflicts kept"): a block whose
+- **Tests** (test/MempoolConflicts.test.mo, "conflicts kept"): a block whose
   transactions beat a fee bump, a double-spend and its child, and a
   version a block's transaction never in the mempool double-spends.
   Only the two double-spends are kept, and they're read past 24 hours
@@ -4161,7 +4162,7 @@ mempool.space's first projected block) wait for the user's word.
   26.2's default), so while mempool.space's first projected block
   reaches below that, ours isn't full and the advice is the min relay
   fee.
-- **Tests** (`test/Mempool.test.mo`, "the mempool view"): packages and
+- **Tests** (`test/MempoolView.test.mo`, "the mempool view"): packages and
   CPFP; the projected blocks with a small template, and the estimates; a
   child re-keyed once a block takes its parent; the cap's eviction
   (descendants along, a CPFP parent kept, "mempool full") and the cap in
