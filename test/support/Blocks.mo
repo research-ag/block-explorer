@@ -235,12 +235,12 @@ module {
 
   // A raw chunk as inspect and then the update see it. Parity: inspect
   // accepts what the update accepts and rejects what it rejects, except the
-  // second checks and the engine's checks, which only the update makes.
-  public func pushBoth(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, hash : Blob, pos : Nat, entries : [RawBlocks.Entry], budget : () -> Bool) : Result.Result<RawBlocks.RawOk, Text> {
-    let i = raw.pushRawSet(c, d, hash, pos, entries, false, ?e, budget);
-    let u = raw.pushRawSet(c, d, hash, pos, entries, true, ?e, budget);
+  // second checks, which only the update makes. Both only store.
+  public func pushBoth(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, hash : Blob, pos : Nat, entries : [RawBlocks.Entry]) : Result.Result<RawBlocks.RawOk, Text> {
+    let i = raw.pushRawSet(c, d, hash, pos, entries, false, ?e);
+    let u = raw.pushRawSet(c, d, hash, pos, entries, true, ?e);
     switch (i, u) {
-      case (#ok a, #ok b) assert a.height == b.height and a.pos == b.pos and a.piece == b.piece;
+      case (#ok a, #ok b) assert a.height == b.height and a.pos == b.pos and a.piece == b.piece and a.complete == b.complete;
       case (#err a, #err b) if (a != b) Runtime.trap("inspect says " # a # ", the update " # b);
       case (#ok _, #err e) if (not e.contains(#text "failed a check")) Runtime.trap("the update alone rejects: " # e);
       case (#err e, #ok _) Runtime.trap("inspect rejects what the update accepts: " # e);
@@ -248,25 +248,36 @@ module {
     u;
   };
 
-  // `continue_raw()` while expected (#continue, or #undo since step 1e),
-  // each call with a budget of `perCall`. The number of calls.
-  public func drain(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, perCall : Nat) : Nat {
-    var calls = 0;
-    loop {
-      switch (raw.expectedSet(c, ?e).raw) {
-        case (#continue_ or #undo _) {
-          ignore get(raw.continueRaw(c, d, e, steps(perCall)));
-          calls += 1;
-        };
-        case _ return calls;
-      };
+  // `pushBoth`, then one step of the chain that applies, with `budget`, as
+  // the chain's first step after a push_raw: #err with the push's error or
+  // the step's failed check; else the push's answer, `complete` whether
+  // the block is applied now.
+  public func pushStep(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, hash : Blob, pos : Nat, entries : [RawBlocks.Entry], budget : () -> Bool) : Result.Result<RawBlocks.RawOk, Text> {
+    let ok = switch (pushBoth(d, raw, c, e, hash, pos, entries)) {
+      case (#ok ok) ok;
+      case (#err why) return #err why;
     };
+    if (raw.workPending(c, e)) switch (raw.step(c, d, e, budget)) {
+      case (?why) return #err why;
+      case null {};
+    };
+    #ok { ok with complete = raw.newest == ?(hash, ok.height) };
   };
 
-  // Upload block `b`'s raw transactions, `perChunk` to a chunk (a
-  // transaction whose own estimate is over the limit ends its chunk), each
-  // call with a budget of `perCall` steps, draining continue_raw() work
-  // after each. The number of calls. The block must be next.
+  // Steps of the chain that applies while work is pending, each with a
+  // budget of `perCall`. The number of steps.
+  public func drain(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, perCall : Nat) : Nat {
+    var calls = 0;
+    while (raw.workPending(c, e)) {
+      ignore raw.step(c, d, e, steps(perCall));
+      calls += 1;
+    };
+    calls;
+  };
+
+  // Upload block `b`'s raw transactions, `perChunk` to a chunk, each push
+  // followed by steps with a budget of `perCall` until no work is pending.
+  // The number of pushes and steps. The block must be next.
   public func uploadRaw(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, b : Blk, perChunk : Nat, perCall : Nat) : Nat {
     uploadWtxids(d, raw, c, e, b);
     let n = b.txs.size();
@@ -275,23 +286,14 @@ module {
     while (pos < n) {
       var end = pos;
       var bytes = 0;
-      var apply = 0; // the chunk's estimate of applying, as RawBlocks sums it
       label cut while (end < n and end < pos + perChunk) {
         let t = b.txs[end].full;
         if (end > pos and bytes + t.size() > 900_000) break cut;
-        let (ins, outs) = switch (Tx.scanHead(t)) { case (#ok s) (s.inputs, s.outputs); case (#err _) (0, 0) };
-        let own = BlockEngine.cost(ins, outs, t.size());
-        // A transaction over the limit on its own ends its chunk and counts
-        // its bytes only.
-        let counted = if (own > BlockEngine.APPLY_LIMIT) BlockEngine.bytesCost(t.size()) else own;
-        if (end > pos and apply + counted > BlockEngine.APPLY_LIMIT) break cut;
-        apply += counted;
         bytes += t.size();
         end += 1;
-        if (own > BlockEngine.APPLY_LIMIT) break cut;
       };
       let entries = Array.tabulate<RawBlocks.Entry>(end - pos : Nat, func(i) = #whole(b.txs[pos + i].full));
-      let ok = get(pushBoth(d, raw, c, e, b.hash, pos, entries, steps(perCall)));
+      let ok = get(pushBoth(d, raw, c, e, b.hash, pos, entries));
       assert ok.pos == end;
       calls += 1 + drain(d, raw, c, e, perCall);
       pos := end;

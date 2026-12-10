@@ -34,8 +34,9 @@
  * h + 1 + d first, and the replay applies it; a branch of d + 1 headers
  * on h + 1 (the real headers above it with their nonces changed, no
  * bodies, no proof of work: the harness then keys headers by their full
- * hash, `reset_any_work`) then displaces the d blocks above h + 1, which the set undoes
- * through continue_raw (#undo). The set must then equal its own dump
+ * hash, `reset_any_work`) then displaces the d blocks above h + 1, which
+ * the harness's chain undoes (#undo; held until the mark is seen, then
+ * resumed). The set must then equal its own dump
  * taken at h + 1, record for record, and its invariants hold. The real
  * headers up to T win back, the replay applies h + 2 .. T (d of them a
  * second time), and the run ends as without REORG: the fee fields, the
@@ -46,10 +47,11 @@
  * the headers and bodies above it); the snapshot pinned and loaded, with
  * hostile chunks that the update must refuse before it hashes them or
  * by the proof (inspect makes no check of load_chunk); the replay, as the uploaders
- * would drive it from expected_next (wtxids, raw chunks sized with the
- * set's cost formula, continue_raw); each block's fee fields against the
- * node's; the instructions each call took,
- * fitted per coin, input, output and byte (WORK/e2e/costs.json); the set's
+ * would drive it from expected_next (wtxids, raw chunks bounded by
+ * inspect's hashing, waiting while the harness's chain of self-calls
+ * applies: "Storing apart from applying"); each block's fee fields
+ * against the node's; the instructions each call and step took, fitted
+ * per coin, input, output and byte (WORK/e2e/costs.json); the set's
  * invariants, checked in pages of records (a query each, since one call
  * can't check a set this size); and the comparison.
  */
@@ -111,9 +113,8 @@ const harnessIdl = ({ IDL }) => {
         }),
         raw: IDL.Variant({
             raw: IDL.Record({ hash: Bytes, pos: IDL.Nat, piece: IDL.Opt(IDL.Nat) }),
-            continue: IDL.Null,
             undo: IDL.Record({ hash: Bytes }),
-            waiting: IDL.Record({ reason: IDL.Variant({ start: IDL.Null, txids: IDL.Null, coinbase: IDL.Null, wtxids: IDL.Null, depth: IDL.Null }) }),
+            waiting: IDL.Record({ reason: IDL.Variant({ start: IDL.Null, txids: IDL.Null, coinbase: IDL.Null, wtxids: IDL.Null, depth: IDL.Null, applying: IDL.Null }) }),
             invalidBlock: IDL.Record({ hash: Bytes }),
             loading: Loading,
             halted: IDL.Null,
@@ -154,7 +155,9 @@ const harnessIdl = ({ IDL }) => {
         load_check_cost: IDL.Func([IDL.Nat, Bytes, IDL.Vec(Bytes)], [Res(IDL.Nat)], ["query"]),
         push_wtxids: IDL.Func([Bytes, IDL.Variant({ first: IDL.Record({ w: Bytes, reserved: Bytes }), offset: IDL.Nat }), IDL.Vec(Bytes), IDL.Vec(Bytes)], [Res(IDL.Record({ height: IDL.Nat, offset: IDL.Nat, complete: IDL.Bool }))], []),
         push_raw: IDL.Func([Bytes, IDL.Nat, IDL.Vec(Entry)], [Res(RawOk)], []),
-        continue_raw: IDL.Func([], [Res(RawOk)], []),
+        resume: IDL.Func([], [IDL.Bool], []),
+        hold: IDL.Func([IDL.Bool], [], []),
+        applying: IDL.Func([], [IDL.Record({ running: IDL.Bool, pending: IDL.Bool, steps: IDL.Nat, last_error: IDL.Opt(IDL.Text), last_failed_check: IDL.Opt(IDL.Text) })], ["query"]),
         expected_next: IDL.Func([], [Expected], ["query"]),
         set_status: IDL.Func([], [IDL.Opt(SetStatus)], ["query"]),
         costs_from: IDL.Func([IDL.Nat], [IDL.Vec(Cost)], ["query"]),
@@ -356,36 +359,44 @@ async function main() {
     check(s0.loading.length === 0 && s0.loaded_coins === BigInt(index.coins) && s0.set.utxos === BigInt(index.coins), `the set holds the snapshot's ${index.coins} coins (${show(s0.set)})`);
     // 3. The replay.
     const byHash = new Map([...blocks.values()].map((b) => [toHex(b.hash), b]));
-    let calls = 0;
-    let continues = 0;
-    let undos = 0;
-    // The calls that undid the reorg's blocks (REORG), apart from the fit.
+    let pushes = 0;
+    // The steps that undid the reorg's blocks (REORG), apart from the fit.
     let undoCosts = [];
     let hostile = false;
-    let idleContinue = false;
+    let idleResume = false;
+    // Until the harness's chain stops: its steps run on their own, a round
+    // or so each. A chain that stops with work left, or on a trap, fails
+    // the run.
+    const settle = async () => {
+        for (;;) {
+            const a = await h.applying();
+            if (!a.running) {
+                if (a.last_error.length)
+                    throw new Error(`the chain stopped: ${a.last_error[0]}`);
+                if (a.pending)
+                    throw new Error("the chain stopped with work left");
+                return;
+            }
+            await new Promise((r) => setTimeout(r, 50));
+        }
+    };
+    const forChain = (e) => "undo" in e.raw || ("waiting" in e.raw && "applying" in e.raw.waiting.reason);
     // As the uploaders drive it, from expected_next, until the raw upload
-    // waits.
+    // waits and the chain has applied what's stored.
     const replay = async () => {
         for (;;) {
             const e = await h.expected_next();
-            if ("continue" in e.raw || "undo" in e.raw) {
-                must(await h.continue_raw(), "continue_raw");
-                if ("undo" in e.raw)
-                    undos += 1;
-                else
-                    continues += 1;
-                calls += 1;
+            if (forChain(e)) {
+                await settle();
+                const again = await h.expected_next();
+                if (forChain(again))
+                    throw new Error(`the chain stopped, and expected_next still says ${show(again.raw)}`);
                 continue;
             }
             if ("raw" in e.raw) {
                 const b = byHash.get(toHex(Uint8Array.from(e.raw.raw.hash)));
                 const piece = e.raw.raw.piece.length ? Number(e.raw.raw.piece[0]) : null;
-                const c = rawChunk(b, Number(e.raw.raw.pos), piece, undefined, true);
-                if (!idleContinue) {
-                    // expected_next just said #raw: no continue_raw work is pending.
-                    idleContinue = true;
-                    check(await rejected(() => h.continue_raw()), "continue_raw without work pending is rejected");
-                }
+                const c = rawChunk(b, Number(e.raw.raw.pos), piece);
                 const k = c.entries.findIndex((x) => "whole" in x);
                 if (!hostile && k >= 0) {
                     // A byte changed in a transaction (a coinbase-only chunk's too):
@@ -396,9 +407,9 @@ async function main() {
                     check(await rejected(() => h.push_raw(b.hash, BigInt(c.pos), c.entries.map((e, i) => (i === k ? { whole: x } : e)))), "a raw chunk with a byte changed is rejected");
                 }
                 const ok = must(await h.push_raw(b.hash, BigInt(c.pos), c.entries), `push_raw at ${c.pos}`);
-                calls += 1;
+                pushes += 1;
                 if (ok.complete)
-                    console.log(`  block ${ok.height} applied (${calls} calls so far, ${continues} continue_raw)`);
+                    console.log(`  block ${ok.height} stored (${pushes} pushes so far)`);
                 continue;
             }
             if ("wtxids" in e.wtxids) {
@@ -408,19 +419,29 @@ async function main() {
                 must(await h.push_wtxids(b.hash, start, w.wtxids, w.proof), "push_wtxids");
                 continue;
             }
-            if ("waiting" in e.raw)
+            if ("waiting" in e.raw) {
+                if ((await h.applying()).running) {
+                    await settle();
+                    continue;
+                }
+                if (!idleResume) {
+                    // The chain stopped, nothing left: inspect refuses resume.
+                    idleResume = true;
+                    check(await rejected(() => h.resume()), "resume without work left is rejected");
+                }
                 break;
+            }
             throw new Error(`expected_next: ${show(e)}`);
         }
     };
     console.log(`\n=== the replay: ${height + 1}..${firstTop} ===`);
     const t1 = Date.now();
     await replay();
-    console.log(`  replayed in ${((Date.now() - t1) / 1000).toFixed(0)} s: ${calls} calls, ${continues} of them continue_raw`);
+    console.log(`  replayed in ${((Date.now() - t1) / 1000).toFixed(0)} s: ${pushes} pushes, ${(await h.applying()).steps} steps of the chain`);
     if (REORG > 0)
         await reorgRun();
     if (tip > height)
-        check(hostile && idleContinue, "the replay ran both rejection probes");
+        check(hostile && idleResume, "the replay ran both rejection probes");
     else
         console.log("  (a load-only run: no blocks above the snapshot to replay)");
     const s1 = (await h.set_status())[0];
@@ -428,8 +449,8 @@ async function main() {
     check(s1.blocks_applied === BigInt(tip - height + REORG), `${s1.blocks_applied} blocks applied${REORG ? `, ${REORG} of them twice` : ""}`);
     // The window keeps the last LOG_WINDOW (UndoLog.WINDOW) blocks: a longer
     // span drops the oldest logs, and the floor moves up with them. Their
-    // frees are worked before the replay stops (expected_next answers
-    // continue while any are pending).
+    // frees are worked before the replay stops (the chain runs while any
+    // are pending).
     const dropped = Math.max(0, tip - height - LOG_WINDOW);
     const inWindow = tip - height - dropped;
     check(s1.log.floor === BigInt(height + dropped) && s1.log.window === BigInt(inWindow) && s1.log.undoing.length === 0 &&
@@ -525,6 +546,8 @@ async function main() {
         // The competing branch: the real headers above h + 1, each linked to the
         // one before and its nonce changed. PoW and bodies aren't checked by the
         // harness's push_header; one header more than the applied branch wins.
+        // The chain held: the header that sets the mark would start it.
+        await h.hold(true);
         let prev = blocks.get(r1).hash;
         for (let k = 1; k <= REORG + 1; k += 1) {
             const x = Uint8Array.from(blocks.get(r1 + k).header);
@@ -538,17 +561,21 @@ async function main() {
         check("undo" in e.raw && equal(Uint8Array.from(e.raw.undo.hash), newest.hash), `expected_next: #undo of ${top}, the newest applied block (${show(e.raw)})`);
         const marked = (await h.set_status())[0].log.undoing;
         check(marked.length === 1 && equal(Uint8Array.from(marked[0]), newest.hash), `the mark is on ${top} at the header push`);
+        check(!(await h.applying()).running, "the held chain didn't start");
         const b2 = blocks.get(r1 + 1);
         check(await rejected(() => h.push_raw(b2.hash, 0n, [{ whole: b2.txs[0].raw }])), "a raw chunk is rejected while the set undoes");
-        // The undo, through continue_raw, until the raw upload waits for the
-        // competing branch's bodies (which never come).
+        // The undo, by the chain, resumed, until it stops; then the raw upload
+        // waits for the competing branch's bodies (which never come).
         const c0 = (await h.costs_from(0n)).length;
-        const u0 = undos;
+        const st0 = (await h.applying()).steps;
         const t0 = Date.now();
-        await replay();
+        await h.hold(false);
+        check(await h.resume(), "resume starts the chain that undoes");
+        await settle();
+        const stepsUndo = Number((await h.applying()).steps - st0);
         undoCosts = (await h.costs_from(BigInt(c0))).map((c, i) => ({ ...c, index: c0 + i }));
-        console.log(`  undone in ${((Date.now() - t0) / 1000).toFixed(1)} s: ${undos - u0} continue_raw calls, ${undoCosts.map((c) => (Number(c.instructions) / 1e6).toFixed(0) + "M").join(", ")}`);
-        check(undoCosts.length === undos - u0 && undoCosts.every((c) => c.method === "continue_raw"), `only continue_raw undid (${undoCosts.length} calls)`);
+        console.log(`  undone in ${((Date.now() - t0) / 1000).toFixed(1)} s: ${stepsUndo} steps, ${undoCosts.map((c) => (Number(c.instructions) / 1e6).toFixed(0) + "M").join(", ")}`);
+        check(undoCosts.length === stepsUndo && undoCosts.every((c) => c.method === "step"), `only the chain's steps undid (${undoCosts.length} steps)`);
         const eAfter = await h.expected_next();
         check("waiting" in eAfter.raw, `then the raw upload waits for the competing bodies (${show(eAfter.raw)})`);
         const sUndone = (await h.set_status())[0];
@@ -589,10 +616,12 @@ async function main() {
     const costs = await h.costs_from(0n);
     const load = costs.filter((c) => c.method === "load_chunk");
     const undoIndex = new Set(undoCosts.map((c) => c.index));
-    const apply = costs.filter((c, i) => (c.method === "push_raw" || c.method === "continue_raw") && !undoIndex.has(i));
+    const apply = costs.filter((c, i) => c.method === "step" && !undoIndex.has(i));
+    const store = costs.filter((c) => c.method === "push_raw");
     const num = (x) => Number(x);
     const lf = fit(load.map((c) => [num(c.coins), num(c.bytes), 1]), load.map((c) => num(c.instructions)));
-    const af = fit(apply.map((c) => [num(c.inputs), num(c.outputs), num(c.bytes), 1]), apply.map((c) => num(c.instructions)));
+    const af = fit(apply.map((c) => [num(c.inputs), num(c.outputs), 1]), apply.map((c) => num(c.instructions)));
+    const sf = fit(store.map((c) => [num(c.bytes), 1]), store.map((c) => num(c.instructions)));
     const max = (cs) => cs.reduce((m, c) => Math.max(m, num(c.instructions)), 0);
     const result = {
         load: {
@@ -600,8 +629,9 @@ async function main() {
             maxMs: Math.max(0, ...loadCalls.map((c) => c.ms)),
             ...(pocket ? { rounds: loadCalls.map((c) => c.rounds), idle: loadCalls.map((c) => c.idle), maxRounds: Math.max(...loadCalls.map((c) => c.rounds)) } : {}),
         },
-        apply: { calls: apply.length, maxInstructions: max(apply), perInput: af[0], perOutput: af[1], perByte: af[2], base: af[3] },
-        ...(REORG ? { undo: { blocks: REORG, calls: undoCosts.length, maxInstructions: max(undoCosts), total: undoCosts.reduce((a, c) => a + num(c.instructions), 0) } } : {}),
+        apply: { steps: apply.length, maxInstructions: max(apply), perInput: af[0], perOutput: af[1], base: af[2] },
+        store: { calls: store.length, maxInstructions: max(store), perByte: sf[0], base: sf[1] },
+        ...(REORG ? { undo: { blocks: REORG, steps: undoCosts.length, maxInstructions: max(undoCosts), total: undoCosts.reduce((a, c) => a + num(c.instructions), 0) } } : {}),
         status: s1,
     };
     writeFileSync(join(dir, "costs.json"), show({ ...result, costs }));
@@ -612,9 +642,10 @@ async function main() {
     // in normal operation stays within a round's 2B.
     check(max(load) < 40_000_000_000, `every load call stayed under the 40B update cap (the largest ${(max(load) / 1e9).toFixed(1)}B, ${Math.ceil(max(load) / 2e9)} rounds)`);
     check(Math.max(0, ...precheck) < 20_000_000, `the checks before any hash took under 20M (at most ${(Math.max(0, ...precheck) / 1e6).toFixed(1)}M)`);
-    check(max(apply) < 2_000_000_000, "every apply call stayed within a round's 2B instructions");
+    check(max(apply) < 2_000_000_000, `every step stayed within a round's 2B instructions (the largest ${(max(apply) / 1e6).toFixed(0)}M)`);
+    check(max(store) < 2_000_000_000, `every push_raw stayed within a round's 2B instructions (the largest ${(max(store) / 1e6).toFixed(0)}M)`);
     if (REORG)
-        check(max(undoCosts) < 2_000_000_000, `every undo call stayed within a round's 2B instructions (the largest ${(max(undoCosts) / 1e6).toFixed(0)}M)`);
+        check(max(undoCosts) < 2_000_000_000, `every undo step stayed within a round's 2B instructions (the largest ${(max(undoCosts) / 1e6).toFixed(0)}M)`);
     // 5. The invariants, paged, and the comparison.
     console.log("\n=== the set against dumptxoutset at the tip ===");
     const inv = await invariants();

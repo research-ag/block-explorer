@@ -1,7 +1,9 @@
-// The three uploads' progress for a block near the tip, for the bars of
+// The uploads' progress for a block near the tip, for the bars of
 // frontend/app.js's "Near the tip": the block's txids, then its wtxids,
-// then its raw transactions, each as the share done (0 to 1). No DOM and
-// no agent, so that it runs under node (test/frontend/stages.test.mjs).
+// then its raw transactions stored, then, with the UTXO set, the block
+// applied ("Storing apart from applying" in docs/utxo-set-spec.md), each
+// as the share done (0 to 1). No DOM and no agent, so that it runs under
+// node (test/frontend/stages.test.mjs).
 
 // The most transactions a block can hold: 4,000,000 WU over 240 WU, the
 // smallest transaction (60 bytes: one input and one output, both scripts
@@ -9,29 +11,36 @@
 // least the txids so far over this, or over 2^d for a tree of depth d.
 export const MAX_BLOCK_TXS = 16_666n;
 
-// How far the wtxid upload may run ahead of the newest stored block
+// How far the wtxid upload may run ahead of the newest applied block
 // (RawBlocks.AHEAD).
 export const AHEAD = 6n;
 
 // `b`: { height, txCount } (BigInts; txCount null until the txids are in).
 // `ctx`, the uploads as the canister reports them:
-//   newest      the raw upload's newest stored block's height, or null;
+//   newest      the newest applied block's height (without the set, the
+//               newest stored), or null;
+//   stored      the newest block stored whole (`newest` if left out);
+//   hasSet      whether the canister applies blocks to the UTXO set;
+//   applying    { height, applied, txCount }: the block being applied, or
+//               null;
 //   txidHeight  the newest block whose txids are all in, or null;
 //   txidTip     { height, offset, depth? }: where the txid upload goes
 //               next (offset > 0: part of that block is in), or null;
 //   wtxids      the wtxid upload's next: { kind: "wtxids", hashHex,
 //               offset }, { kind: "waiting", reason }, or { kind } of
 //               anything else (loading, halted);
-//   raw         { height, pos, txCount }: the block in progress, or null;
+//   raw         { height, pos, txCount }: the block being stored, or null;
 //   undoing     whether the set is undoing a block (a reorg);
 //   heightOf    a Map from block hash (hex) to height, for the blocks shown.
-// Returns { txids, wtxids, raw }, each { f }: txids with `low` (f is a
-// lower bound) and `offset` while part of it is in; wtxids with `offset`;
-// raw with `pos` and `txCount`.
+// Returns { txids, wtxids, raw, applied }, each { f }: txids with `low`
+// (f is a lower bound) and `offset` while part of it is in; wtxids with
+// `offset`; raw with `pos` and `txCount`; applied with `applied` and
+// `txCount`, and null without the set.
 export function blockStages(b, ctx) {
   const h = b.height;
   const n = b.txCount;
-  const stored = ctx.newest !== null && h <= ctx.newest;
+  const top = ctx.stored ?? ctx.newest;
+  const stored = top !== null && h <= top;
 
   let txids = { f: 0 };
   if (stored || (ctx.txidHeight !== null && h <= ctx.txidHeight)) txids = { f: 1 };
@@ -68,7 +77,18 @@ export function blockStages(b, ctx) {
   else if (ctx.raw && ctx.raw.height === h && ctx.raw.txCount > 0n) {
     raw = { f: Number(ctx.raw.pos) / Number(ctx.raw.txCount), pos: ctx.raw.pos, txCount: ctx.raw.txCount };
   }
-  return { txids, wtxids, raw };
+
+  let applied = null;
+  if (ctx.hasSet) {
+    const a = ctx.applying ?? null;
+    // While a block is undone, the engine's counter may still be the
+    // displaced block's, at the height of the block shown: none is shown.
+    if (ctx.newest !== null && h <= ctx.newest) applied = { f: 1 };
+    else if (a !== null && !ctx.undoing && a.height === h && a.txCount > 0n) {
+      applied = { f: Number(a.applied) / Number(a.txCount), applied: a.applied, txCount: a.txCount };
+    } else applied = { f: 0 };
+  }
+  return { txids, wtxids, raw, applied };
 }
 
 // The poll's pace (frontend/app.js): POLL_IDLE_MS between blocks, the

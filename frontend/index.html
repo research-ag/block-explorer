@@ -34,7 +34,7 @@
         <h2>Near the tip</h2>
         <span class="legend">
           <span class="key txids"></span>txids <span class="key wtxids"></span>wtxids
-          <span class="key raw"></span>raw transactions
+          <span class="key raw"></span>raw transactions <span class="key applied"></span>applied
         </span>
         <span class="spacer"></span>
         <span id="strip-note" class="muted"></span>
@@ -531,8 +531,8 @@
             <label class="muted"
               >sort:
               <select id="forks-sort">
-                <option value="length-desc">length ↓</option>
                 <option value="tipheight-desc">tip height ↓</option>
+                <option value="length-desc">length ↓</option>
                 <option value="branchheight-desc">branch height ↓</option>
                 <option value="branchheight-asc">branch height ↑ (deepest)</option>
               </select>

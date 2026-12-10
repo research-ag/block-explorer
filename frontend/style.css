@@ -479,6 +479,13 @@ details.more .block-table {
 .seg.raw .fill {
   background: #3fb950;
 }
+.key.applied,
+.seg.applied .fill {
+  background: #d29922;
+}
+.seg[hidden] {
+  display: none;
+}
 .strip {
   display: grid;
   grid-template-columns: max-content minmax(160px, 1fr) max-content max-content;
