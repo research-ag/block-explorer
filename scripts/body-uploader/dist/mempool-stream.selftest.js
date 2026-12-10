@@ -350,9 +350,11 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     h.stream.endRead(new Set([a.txid, c.txid]), new Set([a.txid]));
     h.stream.track([c.txid]);
     h.stream.arrive(b.raw);
+    // The pass's call for c comes back before the answer: rejected.
+    h.stream.settle(new Map([[c.txid, "rejected"]]));
     held[0]();
     await tick();
-    check("the pass's and the canister's dropped at the answer", h.calls.length === 1 && eq(h.calls[0].txids, [b.txid]), JSON.stringify(h.calls.map((x) => x.txids)));
+    check("the pass's (rejected since) and the canister's dropped at the answer", h.calls.length === 1 && eq(h.calls[0].txids, [b.txid]), JSON.stringify(h.calls.map((x) => x.txids)));
     check("a repeat during the ask", h.stream.stats.duplicate === 3 && h.stream.stats.arrived === 4, h.stream.summary());
 }
 {

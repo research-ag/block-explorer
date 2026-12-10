@@ -203,6 +203,9 @@ export class Stream {
   // most one, and only its owner releases it.
   private sending = new Set<string>();
   private passing = new Set<string>();
+  // Unchecked arrivals the pass claimed: the stream drops them at the
+  // answer, though the pass's claim may have ended (a rejection) by then.
+  private claimed = new Set<string>();
   private flying = 0;
   private stopped = false;
   private drainers: (() => void)[] = [];
@@ -265,6 +268,7 @@ export class Stream {
           this.deps.log(`stream: the node's mempool didn't answer (${e instanceof Error ? e.message : e}); ${batch.length} left to the pass`);
           for (const a of batch) {
             this.seen.delete(a.txid);
+            this.claimed.delete(a.txid);
             this.unlog(a.raw);
           }
           continue;
@@ -274,6 +278,7 @@ export class Stream {
         const held: Pending[] = [];
         batch.forEach((a, i) => {
           const e = entries[i];
+          const byPass = this.claimed.delete(a.txid);
           if (e === null) this.stats.notInMempool++;
           // Not the bytes the node holds (its witness differs): the pass
           // sends the node's, and a rejection of these isn't theirs.
@@ -282,7 +287,7 @@ export class Stream {
             this.seen.delete(a.txid);
           }
           // In the canister or the pass's already (a read since): not again.
-          else if (this.passing.has(a.txid) || this.inCanister.has(a.txid)) this.stats.duplicate++;
+          else if (byPass || this.passing.has(a.txid) || this.inCanister.has(a.txid)) this.stats.duplicate++;
           else {
             held.push({ txid: a.txid, raw: a.raw, at: a.at, parents: e.depends });
             return;
@@ -382,7 +387,11 @@ export class Stream {
   // The pass's claim on what it sends (the stream's children of those wait
   // for them), and what it found.
   track(txids: string[]): void {
-    for (const t of txids) if (!this.sending.has(t)) this.passing.add(t);
+    const unchecked = new Set([...this.arrivals.map((a) => a.txid), ...this.asking]);
+    for (const t of txids) {
+      if (!this.sending.has(t)) this.passing.add(t);
+      if (unchecked.has(t)) this.claimed.add(t);
+    }
   }
   settle(outcomes: Map<string, Outcome>, txids: string[] = [...outcomes.keys()]): void {
     this.release(this.passing, outcomes, txids);
