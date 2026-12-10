@@ -205,12 +205,14 @@ async function btcRpc<T = unknown>(method: string, params: unknown[] = []): Prom
 
 // One JSON-RPC batch: a result per call, null where the call failed (a
 // transaction that left the mempool in the meantime).
-async function btcRpcBatch<T = unknown>(method: string, params: unknown[][]): Promise<(T | null)[]> {
+// With `timeoutMs`, a node that doesn't answer in time is an error.
+async function btcRpcBatch<T = unknown>(method: string, params: unknown[][], timeoutMs?: number): Promise<(T | null)[]> {
   if (params.length === 0) return [];
   const res = await fetch(BTC_RPC_URL, {
     method: "POST",
     headers: { "content-type": "application/json", "authorization": BTC_RPC_AUTH },
     body: JSON.stringify(params.map((p, i) => ({ jsonrpc: "1.0", id: i, method, params: p }))),
+    signal: timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`bitcoind RPC batch ${method} HTTP ${res.status}: ${await res.text()}`);
   const body = await res.json() as { id: number; result: T; error: unknown }[];
@@ -219,7 +221,11 @@ async function btcRpcBatch<T = unknown>(method: string, params: unknown[][]): Pr
   return out;
 }
 
-type MempoolEntry = { time: number; depends: string[]; vsize: number; fees?: { base: number } };
+type MempoolEntry = { time: number; depends: string[]; vsize: number; wtxid: string; fees?: { base: number } };
+
+// How long the stream's question to the node may take: then its
+// transactions are the pass's.
+const LOOKUP_TIMEOUT_MS = 10_000;
 
 // The node's mempool, parents first (Kahn's order over `depends`; among
 // transactions free to go, the earlier seen first).
@@ -489,10 +495,11 @@ async function send(actor: _SERVICE, todo: string[], stream: Stream | null, node
 function makeStream(actor: _SERVICE): Stream {
   return new Stream(
     {
-      // getmempoolentry's `depends` are its parents in the mempool.
+      // getmempoolentry's `depends` are its parents in the mempool, and
+      // its wtxid says which bytes the node holds.
       inMempool: async (txids) => {
-        const es = await btcRpcBatch<MempoolEntry>("getmempoolentry", txids.map((t) => [t]));
-        return es.map((e) => (e ? e.depends : null));
+        const es = await btcRpcBatch<MempoolEntry>("getmempoolentry", txids.map((t) => [t]), LOOKUP_TIMEOUT_MS);
+        return es.map((e) => (e ? { depends: e.depends, wtxid: e.wtxid } : null));
       },
       // One call (its retries and halves), as the pass makes it. A failure
       // leaves what it hadn't sent to the pass.

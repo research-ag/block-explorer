@@ -187,13 +187,15 @@ async function btcRpc(method, params = []) {
 }
 // One JSON-RPC batch: a result per call, null where the call failed (a
 // transaction that left the mempool in the meantime).
-async function btcRpcBatch(method, params) {
+// With `timeoutMs`, a node that doesn't answer in time is an error.
+async function btcRpcBatch(method, params, timeoutMs) {
     if (params.length === 0)
         return [];
     const res = await fetch(BTC_RPC_URL, {
         method: "POST",
         headers: { "content-type": "application/json", "authorization": BTC_RPC_AUTH },
         body: JSON.stringify(params.map((p, i) => ({ jsonrpc: "1.0", id: i, method, params: p }))),
+        signal: timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok)
         throw new Error(`bitcoind RPC batch ${method} HTTP ${res.status}: ${await res.text()}`);
@@ -204,6 +206,9 @@ async function btcRpcBatch(method, params) {
             out[r.id] = r.result;
     return out;
 }
+// How long the stream's question to the node may take: then its
+// transactions are the pass's.
+const LOOKUP_TIMEOUT_MS = 10_000;
 // The node's mempool, parents first (Kahn's order over `depends`; among
 // transactions free to go, the earlier seen first).
 async function nodeMempool() {
@@ -494,10 +499,11 @@ async function send(actor, todo, stream, nodeCount, canisterCount) {
 // ---------------------------------------------------------------------------
 function makeStream(actor) {
     return new Stream({
-        // getmempoolentry's `depends` are its parents in the mempool.
+        // getmempoolentry's `depends` are its parents in the mempool, and
+        // its wtxid says which bytes the node holds.
         inMempool: async (txids) => {
-            const es = await btcRpcBatch("getmempoolentry", txids.map((t) => [t]));
-            return es.map((e) => (e ? e.depends : null));
+            const es = await btcRpcBatch("getmempoolentry", txids.map((t) => [t]), LOOKUP_TIMEOUT_MS);
+            return es.map((e) => (e ? { depends: e.depends, wtxid: e.wtxid } : null));
         },
         // One call (its retries and halves), as the pass makes it. A failure
         // leaves what it hadn't sent to the pass.

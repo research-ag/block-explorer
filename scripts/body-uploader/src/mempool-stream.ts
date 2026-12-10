@@ -29,7 +29,7 @@ import { createHash } from "node:crypto";
 // A raw transaction: its txid, its inputs' txids, whether it's a coinbase.
 // ---------------------------------------------------------------------------
 
-export type Parsed = { txid: string; parents: string[]; coinbase: boolean };
+export type Parsed = { txid: string; wtxid: string; parents: string[]; coinbase: boolean };
 
 function varint(b: Uint8Array, o: number): [number, number] {
   need(b, o + 1);
@@ -89,8 +89,9 @@ export function parseTx(raw: Uint8Array): Parsed {
   const stripped = segwit
     ? Buffer.concat([raw.subarray(0, 4), raw.subarray(vinStart, outsEnd), raw.subarray(p, p + 4)])
     : raw;
-  const h = createHash("sha256").update(createHash("sha256").update(stripped).digest()).digest();
-  return { txid: hexOf(h), parents: [...parents], coinbase };
+  const sha256d = (b: Uint8Array) => createHash("sha256").update(createHash("sha256").update(b).digest()).digest();
+  const txid = hexOf(sha256d(stripped));
+  return { txid, wtxid: segwit ? hexOf(sha256d(raw)) : txid, parents: [...parents], coinbase };
 }
 
 // ---------------------------------------------------------------------------
@@ -146,9 +147,9 @@ function parentsFirst<T extends { txid: string; parents: string[] }>(ps: T[]): T
 export type Outcome = "admitted" | "known" | "rejected" | "unsent";
 
 export type StreamDeps = {
-  // For each txid, its parents in the node's mempool, or null where the
-  // mempool doesn't hold it.
-  inMempool: (txids: string[]) => Promise<(string[] | null)[]>;
+  // For each txid, its parents in the node's mempool and the wtxid the
+  // mempool holds, or null where the mempool doesn't hold it.
+  inMempool: (txids: string[]) => Promise<({ depends: string[]; wtxid: string } | null)[]>;
   // One send (a call, with its retries and halves): an outcome per txid
   // (one missing is unsent), and how many calls it took.
   send: (batch: { txid: string; raw: Uint8Array }[]) => Promise<{ outcomes: Map<string, Outcome>; calls: number }>;
@@ -163,6 +164,8 @@ export class StreamStats {
   coinbase = 0;
   duplicate = 0;
   notInMempool = 0;
+  otherBytes = 0; // the txid in the node's mempool with another witness
+  overflow = 0; // over the backlog's budget
   orphaned = 0;
   sends = 0;
   calls = 0;
@@ -187,7 +190,11 @@ export class Stream {
   // Txids the stream has handled, so that a block's announcement of one
   // isn't asked about again. Pruned at each pass to the node's mempool.
   private seen = new Set<string>();
-  private arrivals: { txid: string; raw: Uint8Array; at: number }[] = [];
+  private arrivals: { txid: string; wtxid: string; raw: Uint8Array; at: number }[] = [];
+  // What's arrived and not yet sent or set aside (arrivals, asked about,
+  // queued): bounded by maxBacklog and maxBacklogBytes.
+  private backlog = 0;
+  private backlogBytes = 0;
   private checking = false;
   // The arrivals being asked about now.
   private asking = new Set<string>();
@@ -207,7 +214,14 @@ export class Stream {
     private maxInFlight: number,
     private maxBatch: number,
     private maxBytes: number,
+    private maxBacklog = 10_000,
+    private maxBacklogBytes = 64 * 1024 * 1024,
   ) {}
+
+  private unlog(raw: Uint8Array): void {
+    this.backlog--;
+    this.backlogBytes -= raw.length;
+  }
 
   // A raw transaction from the node.
   arrive(raw: Uint8Array): void {
@@ -221,8 +235,12 @@ export class Stream {
     this.stats.arrived++;
     if (p.coinbase) { this.stats.coinbase++; return; }
     if (this.seen.has(p.txid)) { this.stats.duplicate++; return; }
+    // Over the budget: the pass sends it.
+    if (this.backlog >= this.maxBacklog || this.backlogBytes + raw.length > this.maxBacklogBytes) { this.stats.overflow++; return; }
     this.seen.add(p.txid);
-    this.arrivals.push({ txid: p.txid, raw, at: this.deps.now() });
+    this.backlog++;
+    this.backlogBytes += raw.length;
+    this.arrivals.push({ txid: p.txid, wtxid: p.wtxid, raw, at: this.deps.now() });
     // Those that arrive in the same turn (a poll's) are asked about
     // together, and sorted parents first.
     if (!this.checking) {
@@ -240,23 +258,36 @@ export class Stream {
         this.arrivals = [];
         // Still the stream's while asked about: the pass leaves them.
         for (const a of batch) this.asking.add(a.txid);
-        let parents: (string[] | null)[];
+        let entries: ({ depends: string[]; wtxid: string } | null)[];
         try {
-          parents = await this.deps.inMempool(batch.map((a) => a.txid));
+          entries = await this.deps.inMempool(batch.map((a) => a.txid));
         } catch (e) {
           this.deps.log(`stream: the node's mempool didn't answer (${e instanceof Error ? e.message : e}); ${batch.length} left to the pass`);
-          for (const a of batch) this.seen.delete(a.txid);
+          for (const a of batch) {
+            this.seen.delete(a.txid);
+            this.unlog(a.raw);
+          }
           continue;
         } finally {
           for (const a of batch) this.asking.delete(a.txid);
         }
         const held: Pending[] = [];
         batch.forEach((a, i) => {
-          const ps = parents[i];
-          if (ps === null) this.stats.notInMempool++;
+          const e = entries[i];
+          if (e === null) this.stats.notInMempool++;
+          // Not the bytes the node holds (its witness differs): the pass
+          // sends the node's, and a rejection of these isn't theirs.
+          else if (e.wtxid !== a.wtxid) {
+            this.stats.otherBytes++;
+            this.seen.delete(a.txid);
+          }
           // In the canister or the pass's already (a read since): not again.
           else if (this.passing.has(a.txid) || this.inCanister.has(a.txid)) this.stats.duplicate++;
-          else held.push({ ...a, parents: ps });
+          else {
+            held.push({ txid: a.txid, raw: a.raw, at: a.at, parents: e.depends });
+            return;
+          }
+          this.unlog(a.raw);
         });
         this.queue.push(...parentsFirst(held));
         this.pump();
@@ -298,6 +329,7 @@ export class Stream {
       if (state === "drop") {
         this.stats.orphaned++;
         this.seen.delete(p.txid);
+        this.unlog(p.raw);
         continue;
       }
       const full = batch.length >= this.maxBatch || (batch.length > 0 && bytes + p.raw.length > this.maxBytes);
@@ -309,6 +341,7 @@ export class Stream {
       batch.push(p);
       inBatch.add(p.txid);
       bytes += p.raw.length;
+      this.unlog(p.raw);
     }
     this.queue = keep;
     return batch;
@@ -428,7 +461,7 @@ export class Stream {
       : "";
     return (
       `stream: arrived ${s.arrived} (${s.duplicate} seen, ${s.coinbase} coinbase, ${s.notInMempool} not in the node's mempool, ` +
-      `${s.orphaned} left to the pass), sent ${s.sent} in ${s.sends} sends, ${s.calls} calls (at most ${s.mostInFlight} out at once), ` +
+      `${s.orphaned} left to the pass, ${s.otherBytes} not the node's bytes, ${s.overflow} over the backlog), sent ${s.sent} in ${s.sends} sends, ${s.calls} calls (at most ${s.mostInFlight} out at once), ` +
       `admitted ${s.admitted}, known ${s.known}, rejected ${s.rejected}, unsent ${s.unsent}; queued ${this.queued}, out ${this.flying}` +
       delay
     );

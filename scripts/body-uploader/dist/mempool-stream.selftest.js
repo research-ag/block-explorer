@@ -154,19 +154,27 @@ function tx(parents, salt) {
     const raw = Buffer.concat(parts);
     return { raw, txid: parseTx(raw).txid };
 }
-// A fake node (its mempool: txid → its parents there) and canister (each
-// call held until the test lands it).
+// A fake node (its mempool: txid → its parents there; its wtxid is the
+// txid unless `wtxids` says otherwise) and canister (each call held until
+// the test lands it).
 // With `hold`, each mempool lookup waits until the test calls the
-// resolver it pushes there.
-function harness(maxInFlight, maxBatch = 100, hold = null) {
+// resolver it pushes there; with `fail`, it throws.
+function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000) {
     const mempool = new Map();
+    const wtxids = new Map();
     const calls = [];
     const logs = [];
+    const node = { fail: false };
     const deps = {
         inMempool: async (txids) => {
             if (hold)
                 await new Promise((r) => hold.push(r));
-            return txids.map((t) => mempool.get(t) ?? null);
+            if (node.fail)
+                throw new Error("timed out");
+            return txids.map((t) => {
+                const ps = mempool.get(t);
+                return ps === undefined ? null : { depends: ps, wtxid: wtxids.get(t) ?? t };
+            });
         },
         send: (batch) => new Promise((resolve) => {
             calls.push({
@@ -177,8 +185,8 @@ function harness(maxInFlight, maxBatch = 100, hold = null) {
         now: () => Date.now(),
         log: (m) => logs.push(m),
     };
-    const stream = new Stream(deps, maxInFlight, maxBatch, 1_000_000);
-    return { stream, mempool, calls, logs };
+    const stream = new Stream(deps, maxInFlight, maxBatch, 1_000_000, maxBacklog);
+    return { stream, mempool, wtxids, node, calls, logs };
 }
 const tick = () => sleep(5);
 const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"]));
@@ -205,7 +213,7 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     h.calls[0].land(admitted([a.txid, b.txid]));
     await tick();
     const s = h.stream.summary();
-    check("summary counts", /arrived 5 \(1 seen, 0 coinbase, 1 not in the node's mempool, 1 left to the pass\)/.test(s) && /admitted 2/.test(s), s);
+    check("summary counts", /arrived 5 \(1 seen, 0 coinbase, 1 not in the node's mempool, 1 left to the pass, 0 not the node's bytes, 0 over the backlog\)/.test(s) && /admitted 2/.test(s), s);
     check("in the canister after", h.stream.inCanister.has(a.txid) && h.stream.inCanister.has(b.txid));
 }
 {
@@ -403,6 +411,52 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     server.close();
     check("an oversized frame disconnects", statuses.some((m) => m.includes("a frame of 1000 bytes, over 500")), statuses.join(" | "));
     check("and the next connection goes on", got.length === 1 && got[0][1].length === 100 && conns === 2, `got ${got.length}, conns ${conns}`);
+}
+{
+    // The node holds the txid with other bytes (another witness): the
+    // stream doesn't send these, and leaves it to the pass.
+    const h = harness(2);
+    h.stream.endRead(new Set(), new Set());
+    h.stream.go();
+    const a = tx([], 81);
+    h.mempool.set(a.txid, []);
+    h.wtxids.set(a.txid, "00".repeat(32));
+    h.stream.arrive(a.raw);
+    await tick();
+    check("other bytes: not sent, the pass's", h.calls.length === 0 && !h.stream.busy().has(a.txid) && h.stream.stats.otherBytes === 1);
+}
+{
+    // A lookup that fails (or times out) leaves its transactions to the pass.
+    const h = harness(2);
+    h.stream.endRead(new Set(), new Set());
+    h.stream.go();
+    h.node.fail = true;
+    const a = tx([], 82);
+    h.mempool.set(a.txid, []);
+    h.stream.arrive(a.raw);
+    await tick();
+    check("a failed lookup: the pass's", h.calls.length === 0 && !h.stream.busy().has(a.txid) && h.logs.some((m) => m.includes("left to the pass")));
+}
+{
+    // The backlog's budget: what arrives over it is the pass's; sent, it's
+    // room again.
+    const held = [];
+    const h = harness(2, 100, held, 2);
+    h.stream.endRead(new Set(), new Set());
+    h.stream.go();
+    const [a, b, c, d] = [91, 92, 93, 94].map((n) => tx([], n));
+    for (const t of [a, b, c, d])
+        h.mempool.set(t.txid, []);
+    h.stream.arrive(a.raw);
+    h.stream.arrive(b.raw);
+    h.stream.arrive(c.raw);
+    await tick();
+    check("over the budget: the pass's", h.stream.stats.overflow === 1 && !h.stream.busy().has(c.txid) && h.stream.busy().has(b.txid));
+    held[0]();
+    await tick();
+    h.stream.arrive(d.raw);
+    await tick();
+    check("sent, it's room again", h.stream.stats.overflow === 1 && h.stream.busy().has(d.txid), `overflow ${h.stream.stats.overflow}`);
 }
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);

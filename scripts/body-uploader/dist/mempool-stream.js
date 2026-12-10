@@ -90,8 +90,9 @@ export function parseTx(raw) {
     const stripped = segwit
         ? Buffer.concat([raw.subarray(0, 4), raw.subarray(vinStart, outsEnd), raw.subarray(p, p + 4)])
         : raw;
-    const h = createHash("sha256").update(createHash("sha256").update(stripped).digest()).digest();
-    return { txid: hexOf(h), parents: [...parents], coinbase };
+    const sha256d = (b) => createHash("sha256").update(createHash("sha256").update(b).digest()).digest();
+    const txid = hexOf(sha256d(stripped));
+    return { txid, wtxid: segwit ? hexOf(sha256d(raw)) : txid, parents: [...parents], coinbase };
 }
 // ---------------------------------------------------------------------------
 // The stream
@@ -145,6 +146,8 @@ export class StreamStats {
     coinbase = 0;
     duplicate = 0;
     notInMempool = 0;
+    otherBytes = 0; // the txid in the node's mempool with another witness
+    overflow = 0; // over the backlog's budget
     orphaned = 0;
     sends = 0;
     calls = 0;
@@ -164,6 +167,8 @@ export class Stream {
     maxInFlight;
     maxBatch;
     maxBytes;
+    maxBacklog;
+    maxBacklogBytes;
     // The canister's transactions as the last pass read them, with what calls
     // admitted (or found known) since that read began.
     inCanister = new Set();
@@ -172,6 +177,10 @@ export class Stream {
     // isn't asked about again. Pruned at each pass to the node's mempool.
     seen = new Set();
     arrivals = [];
+    // What's arrived and not yet sent or set aside (arrivals, asked about,
+    // queued): bounded by maxBacklog and maxBacklogBytes.
+    backlog = 0;
+    backlogBytes = 0;
     checking = false;
     // The arrivals being asked about now.
     asking = new Set();
@@ -185,11 +194,17 @@ export class Stream {
     drainers = [];
     ready = false;
     stats = new StreamStats();
-    constructor(deps, maxInFlight, maxBatch, maxBytes) {
+    constructor(deps, maxInFlight, maxBatch, maxBytes, maxBacklog = 10_000, maxBacklogBytes = 64 * 1024 * 1024) {
         this.deps = deps;
         this.maxInFlight = maxInFlight;
         this.maxBatch = maxBatch;
         this.maxBytes = maxBytes;
+        this.maxBacklog = maxBacklog;
+        this.maxBacklogBytes = maxBacklogBytes;
+    }
+    unlog(raw) {
+        this.backlog--;
+        this.backlogBytes -= raw.length;
     }
     // A raw transaction from the node.
     arrive(raw) {
@@ -210,8 +225,15 @@ export class Stream {
             this.stats.duplicate++;
             return;
         }
+        // Over the budget: the pass sends it.
+        if (this.backlog >= this.maxBacklog || this.backlogBytes + raw.length > this.maxBacklogBytes) {
+            this.stats.overflow++;
+            return;
+        }
         this.seen.add(p.txid);
-        this.arrivals.push({ txid: p.txid, raw, at: this.deps.now() });
+        this.backlog++;
+        this.backlogBytes += raw.length;
+        this.arrivals.push({ txid: p.txid, wtxid: p.wtxid, raw, at: this.deps.now() });
         // Those that arrive in the same turn (a poll's) are asked about
         // together, and sorted parents first.
         if (!this.checking) {
@@ -229,14 +251,16 @@ export class Stream {
                 // Still the stream's while asked about: the pass leaves them.
                 for (const a of batch)
                     this.asking.add(a.txid);
-                let parents;
+                let entries;
                 try {
-                    parents = await this.deps.inMempool(batch.map((a) => a.txid));
+                    entries = await this.deps.inMempool(batch.map((a) => a.txid));
                 }
                 catch (e) {
                     this.deps.log(`stream: the node's mempool didn't answer (${e instanceof Error ? e.message : e}); ${batch.length} left to the pass`);
-                    for (const a of batch)
+                    for (const a of batch) {
                         this.seen.delete(a.txid);
+                        this.unlog(a.raw);
+                    }
                     continue;
                 }
                 finally {
@@ -245,14 +269,23 @@ export class Stream {
                 }
                 const held = [];
                 batch.forEach((a, i) => {
-                    const ps = parents[i];
-                    if (ps === null)
+                    const e = entries[i];
+                    if (e === null)
                         this.stats.notInMempool++;
+                    // Not the bytes the node holds (its witness differs): the pass
+                    // sends the node's, and a rejection of these isn't theirs.
+                    else if (e.wtxid !== a.wtxid) {
+                        this.stats.otherBytes++;
+                        this.seen.delete(a.txid);
+                    }
                     // In the canister or the pass's already (a read since): not again.
                     else if (this.passing.has(a.txid) || this.inCanister.has(a.txid))
                         this.stats.duplicate++;
-                    else
-                        held.push({ ...a, parents: ps });
+                    else {
+                        held.push({ txid: a.txid, raw: a.raw, at: a.at, parents: e.depends });
+                        return;
+                    }
+                    this.unlog(a.raw);
                 });
                 this.queue.push(...parentsFirst(held));
                 this.pump();
@@ -299,6 +332,7 @@ export class Stream {
             if (state === "drop") {
                 this.stats.orphaned++;
                 this.seen.delete(p.txid);
+                this.unlog(p.raw);
                 continue;
             }
             const full = batch.length >= this.maxBatch || (batch.length > 0 && bytes + p.raw.length > this.maxBytes);
@@ -310,6 +344,7 @@ export class Stream {
             batch.push(p);
             inBatch.add(p.txid);
             bytes += p.raw.length;
+            this.unlog(p.raw);
         }
         this.queue = keep;
         return batch;
@@ -426,7 +461,7 @@ export class Stream {
             ? `; arrival to admitted: median ${(percentile(d, 0.5) / 1000).toFixed(1)} s, 95% ${(percentile(d, 0.95) / 1000).toFixed(1)} s`
             : "";
         return (`stream: arrived ${s.arrived} (${s.duplicate} seen, ${s.coinbase} coinbase, ${s.notInMempool} not in the node's mempool, ` +
-            `${s.orphaned} left to the pass), sent ${s.sent} in ${s.sends} sends, ${s.calls} calls (at most ${s.mostInFlight} out at once), ` +
+            `${s.orphaned} left to the pass, ${s.otherBytes} not the node's bytes, ${s.overflow} over the backlog), sent ${s.sent} in ${s.sends} sends, ${s.calls} calls (at most ${s.mostInFlight} out at once), ` +
             `admitted ${s.admitted}, known ${s.known}, rejected ${s.rejected}, unsent ${s.unsent}; queued ${this.queued}, out ${this.flying}` +
             delay);
     }

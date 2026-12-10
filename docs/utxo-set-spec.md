@@ -3614,9 +3614,13 @@ word.
       of our own ([zmq-sub.ts](../scripts/body-uploader/src/zmq-sub.ts);
       libzmq isn't on the uploader's machine). `rawtx` also announces a
       connected block's transactions, so each new txid is asked about
-      with `getmempoolentry`. One the mempool doesn't hold is skipped;
-      one it holds comes with its parents there (`depends`). While ZMQ
-      is down or unset, `getrawmempool` every second takes its place.
+      with `getmempoolentry` (10 s at most, then the pass has them).
+      One the mempool doesn't hold is skipped, and so is one whose
+      bytes aren't the node's (its `wtxid` differs; the pass sends the
+      node's). One it holds comes with its parents there (`depends`).
+      What's arrived and not yet sent is bounded (10,000 transactions,
+      64 MiB); over that, the pass has it. While ZMQ is down or unset,
+      `getrawmempool` every second takes its place.
     - **Parents first:** a child goes in its parent's call, after it,
       or once the parent's call came back with it in. A rejected parent
       leaves its children to the pass.
