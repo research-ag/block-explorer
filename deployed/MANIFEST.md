@@ -63,7 +63,9 @@ every deploy (the git history of this directory is the deploy log).
 >   running: none calls a method that changed.
 > - **The first block, 979,528** (3,801 transactions, 6,979 inputs,
 >   12,051 outputs), came at 09:50: wtxids in one call, then stored in 2
->   `push_raw` calls (813 KB and 749 KB, 484M and 519M), with the chain
+>   `push_raw` calls (813 KB for 519M, then 749 KB for 484M: about 640
+>   instructions a byte, 3.46 times `inspect`'s estimate of 150M and
+>   140M), with the chain
 >   applying from the first one on, in 8 steps of at most 1.816B (12.25B
 >   in all). It was applied at 09:50:26.55, 0.1 s after the second store
 >   came back; `set.applying` ended with `work_pending = false` and no
