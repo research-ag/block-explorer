@@ -4070,8 +4070,10 @@ mempool.space's first projected block) wait for the user's word.
   txids are read, not inputs: a version that conflicts with a
   transaction of those blocks that the mempool never had stays until
   the raw upload applies the block. Further behind (the catch-up, a
-  reorg), each transaction is looked up in the txid index, and its
-  conflicts stay. A child of a held transaction that
+  reorg), each transaction is looked up in the txid index; its
+  conflicts stay, and its children keep their stored rate, so they may
+  be projected later than they'll be mined (as the estimates there
+  don't take off what the blocks hold). A child of a held transaction that
   its conflict group didn't count stays out until the block is applied
   (the stored ranking doesn't know what a block holds); one it counted
   starts the projection at the rate of what's left (`kids`, read with
@@ -4110,7 +4112,9 @@ mempool.space's first projected block) wait for the user's word.
   - **Kept:** what a block holds (its inputs stay taken until the block
     is applied), and one with a descendant in the journal (an undo puts
     it back) or in the batch (not ranked yet).
-  - **Not enough** among the 200 lowest (`ROOM_WALK`): "mempool full".
+  - **Not enough** among the 200 lowest (`ROOM_WALK`; in admission,
+    the batch's transactions admitted so far, which the filter didn't
+    see, not counted): "mempool full".
   - **The filter plans the room,** so `inspect` answers as admission
     will, and refuses a later transaction of the batch whose ancestor
     the plan evicts; admission evicts. The plan evicts only the
@@ -4119,8 +4123,9 @@ mempool.space's first projected block) wait for the user's word.
     evict it. Admission keeps to that: what it admitted of the batch
     isn't evicted for a later one of it (a later upload may evict it).
     A transaction of the batch that isn't in the store yet ranks as
-    `settle` will rank it once it is, so its child plans room as
-    counted only where it will be.
+    `settle` will rank it once it is (its conflict group with the
+    batch's earlier transactions, which a stored version can link), so
+    its child plans room as counted only where it will be.
   - `trimmed` counts them (metric `mempool_trimmed`); one the batch
     sent that the store had, evicted for a later one of it, says so. An undo's return over
     the cap is trimmed the same way.

@@ -280,6 +280,47 @@ suite(
       },
     );
     test(
+      "the global cap in a batch: a parent of the batch ranks in its group with the batch's earlier ones",
+      func() {
+        let s = setup(4);
+        let (x, y) = (inOf(s.coins[0]), inOf(s.coins[1]));
+        // S spends X and Y; R, the lowest counted.
+        let sxy = pay([x, y], 1_780);
+        let r = pay([inOf(s.coins[2])], 300);
+        expectOutcomes(upload(s, [sxy.full, r.full]), ["admitted", "admitted"]);
+        // B (Y) outranks S, so S won't count, and P (X), below S, will:
+        // its child C plans room as counted (the filter, R for it), and
+        // is admitted (where S, uncounted once B is in, goes first).
+        let b = pay([y], 2_200);
+        let p = pay([x], 550);
+        let c = pay([out0(p, AMOUNT - 550)], 50_000);
+        s.pool.cap := s.pool.status().bytes + b.full.size() + p.full.size() + 2;
+        assert inspect(s, [b.full, p.full, c.full]);
+        expectOutcomes(upload(s, [b.full, p.full, c.full]), ["admitted", "admitted", "admitted"]);
+        assert has(s, c.txid) and not has(s, sxy.txid) and has(s, r.txid) and viewIn(poolOf(s), p.txid).counted;
+      },
+    );
+    test(
+      "the global cap in a batch: admission's walk doesn't count what it admitted of the batch",
+      func() {
+        let s = setup(4);
+        // K, the lowest, a block holds (kept); P above it.
+        let k = pay([inOf(s.coins[0])], 200);
+        let pp = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(upload(s, [k.full, pp.full]), ["admitted", "admitted"]);
+        ignore s.w.blockOf([(k, [(AMOUNT - 200 : Nat, SCRIPT)], 200)], W.p2wpkh(91), true);
+        // A walk of 2: the filter sees K and P, and evicts P for H.
+        // Admission sees K, L (admitted, not counted) and P, as planned.
+        s.pool.roomWalk := 2;
+        let l = pay([inOf(s.coins[2])], 500);
+        let h = pay([inOf(s.coins[3])], 4_000);
+        s.pool.cap := s.pool.status().bytes + l.full.size() + 2;
+        assert inspect(s, [l.full, h.full]);
+        expectOutcomes(upload(s, [l.full, h.full]), ["admitted", "admitted"]);
+        assert has(s, k.txid) and has(s, l.txid) and not has(s, pp.txid);
+      },
+    );
+    test(
       "the global cap keeps a transaction a block holds: its inputs stay taken",
       func() {
         let s = setup(3);

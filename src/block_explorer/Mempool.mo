@@ -418,6 +418,7 @@ module {
     var template : Nat; // TEMPLATE_WEIGHT (`project`); tests set a smaller one
     var blockVsize : Nat; // BLOCK_VSIZE (`estimatesOf`); tests set a smaller one
     var frontWalk : Nat; // IN_FRONT_WALK (`inFront`); tests set a smaller one
+    var roomWalk : Nat; // ROOM_WALK (`roomFor`); tests set a smaller one
     var estimateWalk : Nat; // ESTIMATE_WALK (`estimatesOf`); tests set a smaller one
     var maxMisses : Nat; // MAX_MISSES (`project`); tests set a smaller one
     var stopEvery : Nat; // STOP_EVERY (`viewer`); tests set a smaller one
@@ -511,6 +512,7 @@ module {
     var template = TEMPLATE_WEIGHT;
     var blockVsize = BLOCK_VSIZE;
     var frontWalk = IN_FRONT_WALK;
+    var roomWalk = ROOM_WALK;
     var estimateWalk = ESTIMATE_WALK;
     var maxMisses = MAX_MISSES;
     var stopEvery = STOP_EVERY;
@@ -793,7 +795,12 @@ module {
   // its family again (`admit` keeps them up to date as it inserts).
   type Batch = {
     passed : Map.Map<Blob, Ok>;
-    spends : Map.Map<Blob, ()>;
+    // The outpoints the batch's transactions that passed spend: each to
+    // its spender.
+    spends : Map.Map<Blob, Blob>;
+    // Their places in the batch, from 0: the admission numbers they'll
+    // get, after `seq`.
+    order : Map.Map<Blob, Nat>;
     gains : Map.Map<Blob, Nat>;
     var bytes : Nat;
     ups : Map.Map<Blob, ?[Blob]>;
@@ -824,6 +831,7 @@ module {
   func emptyBatch() : Batch = {
     passed = Map.empty();
     spends = Map.empty();
+    order = Map.empty();
     gains = Map.empty();
     var bytes = 0;
     ups = Map.empty();
@@ -1195,7 +1203,7 @@ module {
   // An ancestor of the batch counts as it will once it's in
   // (`batchCounted`).
   func newcomerKey(self : State, batch : Batch, txid : Blob, fee : Nat, vsize : Nat, prevouts : [Blob], conflicts : [Blob], ancestors : [Blob]) : Key {
-    let seq = seqFor(self, txid);
+    let seq = batchSeq(self, batch, txid);
     var c = true;
     label up for (a in ancestors.values()) {
       let counts = switch (self.txs.get(Blob.compare, a)) {
@@ -1206,10 +1214,62 @@ module {
     };
     if (c and conflicts.size() > 0) {
       let me : Member = { txid; fee; vsize; seq; prevouts; held = false };
-      let group = switch (groupOf(self, txid, prevouts, GROUP_WALK)) { case (?g) g; case null [] };
-      c := counted(group.map<Entry, Member>(memberNow).concat([me]).sort(rankOrder)).containsKey(Blob.compare, txid);
+      let group = switch (groupWithBatch(self, batch, txid, prevouts, GROUP_WALK)) { case (?g) g; case null [] };
+      c := counted(group.concat([me]).sort(rankOrder)).containsKey(Blob.compare, txid);
     };
     (if c 1 else 0, rateKey(fee, vsize), seq);
+  };
+
+  // The admission number a transaction not in the store yet will get: a
+  // version back from the kept ones keeps its own; else `seq` and on,
+  // by its place in the batch (the one being checked is next).
+  func batchSeq(self : State, batch : Batch, txid : Blob) : Nat = switch (self.gone.get(Blob.compare, txid)) {
+    case (?g) g.entry.seq;
+    case null self.seq + (switch (batch.order.get(Blob.compare, txid)) { case (?n) n; case null batch.passed.size() });
+  };
+
+  // `groupOf` with the batch's transactions that passed, as `settle` will
+  // rank them once they're in (their packages, `batchSeq`): two of the
+  // batch never share an outpoint (CONFLICT_IN_BATCH), but a version in
+  // the store can link them. Members, null past `limit`.
+  func groupWithBatch(self : State, batch : Batch, txid : Blob, prevouts : [Blob], limit : Nat) : ?[Member] {
+    let seen = Map.empty<Blob, ()>();
+    let scanned = Map.empty<Blob, ()>();
+    let out = List.empty<Member>();
+    let queue = List.fromArray<Blob>(prevouts);
+    var i = 0;
+    while (i < queue.size()) {
+      let k = queue.at(i);
+      i += 1;
+      if (not scanned.containsKey(Blob.compare, k)) {
+        scanned.add(Blob.compare, k, ());
+        for ((s, _) in spendersAt(self, k).values()) {
+          if (s != txid and not seen.containsKey(Blob.compare, s)) switch (self.txs.get(Blob.compare, s)) {
+            case (?e) {
+              seen.add(Blob.compare, s, ());
+              out.add(memberNow(e));
+              if (out.size() > limit) return null;
+              for (p in e.prevouts.values()) queue.add(p);
+            };
+            case null {};
+          };
+        };
+        switch (batch.spends.get(Blob.compare, k)) {
+          case (?s) if (s != txid and not seen.containsKey(Blob.compare, s)) switch (batch.passed.get(Blob.compare, s)) {
+            case (?ok) {
+              seen.add(Blob.compare, s, ());
+              let (f, v) = packageWith(self, batch, ok.ancestors, ok.fee, ok.vsize);
+              out.add({ txid = s; fee = f; vsize = v; seq = batchSeq(self, batch, s); prevouts = ok.prevouts; held = false });
+              if (out.size() > limit) return null;
+              for (p in ok.prevouts.values()) queue.add(p);
+            };
+            case null {};
+          };
+          case _ {};
+        };
+      };
+    };
+    ?out.toArray();
   };
 
   // Whether `settle` will count `t`, a transaction of the batch that
@@ -1253,7 +1313,8 @@ module {
   // lowest key: each with its descendants, if all of them rank below
   // `key` and none is in `protect` or `taken` (already evicted for the
   // batch). The roots, the bytes freed, and every transaction they take.
-  // Null if those below `key` (of the ROOM_WALK lowest) don't free
+  // Null if those below `key` (of the ROOM_WALK lowest; the batch's
+  // admissions so far, which the filter didn't see, not counted) don't free
   // enough. So a parent with a child that pays for it (CPFP) goes only as
   // low as the child ranks. Uncounted versions rank lowest: they go first.
   // Kept: one a block whose txids are complete holds, which keeps its
@@ -1269,9 +1330,10 @@ module {
     var freed = 0;
     var looked = 0;
     label scan for ((k, (t, _, _)) in self.ranking.entries()) {
-      if (compareKey(k, key) != #less or looked >= ROOM_WALK) break scan;
+      if (compareKey(k, key) != #less or looked >= self.roomWalk) break scan;
+      if (admitted.containsKey(Blob.compare, t)) continue scan;
       looked += 1;
-      if (covered.containsKey(Blob.compare, t) or taken.containsKey(Blob.compare, t) or isIn(protect, t) or admitted.containsKey(Blob.compare, t)) continue scan;
+      if (covered.containsKey(Blob.compare, t) or taken.containsKey(Blob.compare, t) or isIn(protect, t)) continue scan;
       let sub = [t].concat(linkedDescendants(self, batch, t, GROUP_WALK));
       var bytes = 0;
       for (d in sub.values()) switch (self.txs.get(Blob.compare, d)) {
@@ -1591,8 +1653,9 @@ module {
         let outcome = checkOne(self, b, batch, raw, tx, txid, full, stop);
         switch outcome {
           case (#ok ok) {
+            batch.order.add(Blob.compare, txid, batch.passed.size());
             batch.passed.add(Blob.compare, txid, ok);
-            for (k in ok.prevouts.values()) batch.spends.add(Blob.compare, k, ());
+            for (k in ok.prevouts.values()) batch.spends.add(Blob.compare, k, txid);
             for (k in ok.ancestors.keys()) {
               let a = ok.ancestors[k];
               batch.gains.add(Blob.compare, a, ok.gains[k] + (switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 }));
@@ -2666,12 +2729,15 @@ module {
   // newest applied and the txid upload's tip while there are at most
   // HELD_BLOCKS; otherwise (the catch-up, a reorg) each transaction the
   // view reads is looked up in the txid index (`lookup`), and its
-  // conflicts aren't left out. Only the blocks' txids are read, not their
-  // inputs: a version that conflicts with a transaction of theirs the
-  // mempool never had stays in the view until the raw upload applies the
-  // block. With the held transactions' descendants in
-  // the store (`kids`), which the projection starts at the rate of what's
-  // left.
+  // conflicts aren't left out, nor its descendants re-keyed (`kids`):
+  // they keep their stored rate, which counts what the blocks hold, so
+  // they may be projected later than they will be mined (as the
+  // estimates there don't take off what the blocks hold). Only the
+  // blocks' txids are read, not their inputs: a version that conflicts
+  // with a transaction of theirs the mempool never had stays in the
+  // view until the raw upload applies the block. With the held
+  // transactions' descendants in the store (`kids`), which the
+  // projection starts at the rate of what's left.
   type Held = { lookup : Bool; held : Map.Map<Blob, ()>; out : Map.Map<Blob, ()>; kids : [Blob] };
 
   func heldOf(self : State, chain : Chain.State, raw : RawBlocks.State, spent : () -> Bool) : Held {
