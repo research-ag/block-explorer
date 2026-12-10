@@ -28,7 +28,9 @@
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
+import Blob "mo:core/Blob";
 import List "mo:core/List";
+import Map "mo:core/Map";
 import Nat "mo:core/Nat";
 import Nat16 "mo:core/Nat16";
 import Runtime "mo:core/Runtime";
@@ -1422,6 +1424,205 @@ suite(
         assert s.pool.status().gone == 0 and s.pool.status().expired == 4 and s.pool.status().gone_bytes == 0;
         assert conflictsOf(s, a.txid) == null and conflictsOf(s, a2.txid) == null;
         expectRoute(s, "/api/tx/" # hex(a.txid) # "/conflicts", 404, "");
+      },
+    );
+    test(
+      "a version a block double-spends is kept past 24 hours, and for a new mempool over the log; a fee bump's loss and a descendant aren't (2d.1)",
+      func() {
+        let s = setup(3);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let ac = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        let a2 = pay([inOf(s.coins[0])], 2_000);
+        let d = payOther([inOf(s.coins[0])], 500);
+        let e = pay([inOf(s.coins[1])], 1_000);
+        let ec = pay([out0(e, AMOUNT - 1_000)], 1_000);
+        // X, never in the mempool, double-spends E.
+        let x = payOther([inOf(s.coins[1])], 3_000);
+        expectOutcomes(uploadAt(s, [a.full, ac.full, e.full, ec.full], 5 * SEC), ["admitted", "admitted", "admitted", "admitted"]);
+        expectOutcomes(uploadAt(s, [a2.full], 6 * SEC), ["admitted"]);
+        expectOutcomes(uploadAt(s, [d.full], 7 * SEC), ["admitted"]);
+        let t0 = 1_000 * SEC;
+        s.clock.ns := t0;
+        let blk = s.w.blockOf([(a2, [(AMOUNT - 2_000 : Nat, SCRIPT)], 2_000), (x, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(63), true);
+        ignore s.w.upload(blk, 10, 10_000_000);
+        s.w.notHalted();
+        // D and E kept; A, which a fee bump replaced, and the children of A
+        // and E aren't.
+        let st = s.pool.status();
+        func listed(m : Mempool.State, lastSeen : ?Blob) : ?[Blob] = do ? { m.doubleSpends(s.w.chain, lastSeen)!.map<Esplora.DoubleSpend, Blob>(func r = r.txid) };
+        func recordOf(t : Blob) : Nat = switch (s.pool.log.txs.get(t)) { case (?r) Mempool.recordBytes(r); case null 0 };
+        assert st.dropped == 5 and st.double_spends == 2 and st.double_spends_dropped == 0;
+        assert st.double_spends_bytes == recordOf(d.txid) + recordOf(e.txid) and recordOf(d.txid) > d.full.size();
+        assert listed(s.pool, null) == ?[e.txid, d.txid];
+        // Past 24 hours, the kept versions swept: D and E from the log.
+        let later = t0 + Mempool.LOST_KEPT;
+        expectOutcomes(uploadAt(s, [pay([inOf(s.coins[2])], 1_000).full], later), ["admitted"]);
+        s.clock.ns := later;
+        assert s.pool.status().gone == 0 and s.pool.status().double_spends == 2;
+        let h = ?blk.height;
+        assert statusOf(s, d.txid) == ?#double_spent { by = a2.txid; height = h; via = null };
+        switch (conflictsOf(s, d.txid)) {
+          case (?c) assert c.versions.map<Esplora.Version, (Blob, Esplora.Relation, Esplora.VersionState, Nat, Int)>(func v = (v.txid, v.relation, v.state, v.fee, v.first_seen)) == [(a2.txid, #double_spend, #confirmed { height = blk.height }, 2_000, 6 * SEC)];
+          case null assert false;
+        };
+        switch (conflictsOf(s, e.txid)) {
+          case (?c) assert c.status == #double_spent { by = x.txid; height = h; via = null } and c.versions == [];
+          case null assert false;
+        };
+        assert conflictsOf(s, a.txid) == null and conflictsOf(s, ac.txid) == null and conflictsOf(s, ec.txid) == null;
+        expectRoute(s, "/api/tx/" # hex(d.txid) # "/conflicts", 200, "\"status\":\"double-spent\",\"by\":\"" # hex(a2.txid) # "\",\"block_height\":" # blk.height.toText());
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/conflicts", 404, "");
+        // The typed query: D's body, prevouts and fee, its outputs never made.
+        let q = Query.tx(reads(s, Query.REPLY_BYTES), d.txid);
+        assert q.fee == ?500 and bodyOf(q).inputs[0].prevout != null and (do ? { q.mempool!.first_seen }) == ?(7 * SEC);
+        switch (q.spent_missing, q.conflicts) {
+          case (?#not_found _, ?c) assert c.status == #double_spent { by = a2.txid; height = h; via = null };
+          case _ assert false;
+        };
+        // The list, newest first, a page after a txid of it.
+        expectRoute(s, "/api/mempool/double-spends", 200, "[{\"txid\":\"" # hex(e.txid) # "\",\"by\":\"" # hex(x.txid) # "\",\"block_height\":" # blk.height.toText() # ",\"status\":\"double-spent\",\"first_seen\":5,\"fee\":1000,");
+        expectRoute(s, "/api/mempool/double-spends/" # hex(e.txid), 200, "[{\"txid\":\"" # hex(d.txid) # "\",\"by\":\"" # hex(a2.txid) # "\"");
+        assert route(s, "/api/mempool/double-spends/" # hex(d.txid)) == (200, "[]");
+        expectRoute(s, "/api/mempool/double-spends/" # hex(a.txid), 400, "is not a double-spend the explorer keeps");
+        expectRoute(s, "/api/mempool/double-spends/xyz", 400, "");
+        // An upgrade: a new mempool over the same log answers the same.
+        let m2 = Mempool.keeping(s.pool.log);
+        assert m2.status().double_spends == 2 and listed(m2, null) == ?[e.txid, d.txid];
+        assert do ? { m2.conflicts(s.w.chain, d.txid, later)!.status } == ?#double_spent { by = a2.txid; height = h; via = null };
+        assert m2.pool(s.w.chain, ?s.w.eng(), later).gone(e.txid) != null;
+      },
+    );
+    test(
+      "a double-spend kept isn't shown while it's in the mempool again, nor once a block holds it; the list says pending, then confirmed (2d.1)",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let x = payOther([inOf(s.coins[0])], 3_000);
+        expectOutcomes(uploadAt(s, [a.full], 5 * SEC), ["admitted"]);
+        let m = s.w.mark();
+        let blk = s.w.blockOf([(x, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(64), true);
+        ignore s.w.upload(blk, 10, 10_000_000);
+        s.w.notHalted();
+        assert statusOf(s, a.txid) == ?#double_spent { by = x.txid; height = ?blk.height; via = null };
+        assert s.pool.status().double_spends == 1;
+        // A branch without X: its block undone whole. A comes again: the
+        // mempool's copy answers, and the list leaves it out.
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(65), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(66), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        expectOutcomes(uploadAt(s, [a.full], 9 * SEC), ["admitted"]);
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/conflicts", 200, "\"status\":\"pending\"");
+        expectRoute(s, "/api/mempool/double-spends", 200, "\"block_height\":null,\"status\":\"pending\"");
+        // A block mines A: confirmed, the log's record not shown (still kept).
+        let b = s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(67), true);
+        ignore s.w.upload(b, 10, 10_000_000);
+        s.w.notHalted();
+        assert not has(s, a.txid) and statusOf(s, a.txid) == null;
+        expectRoute(s, "/api/tx/" # hex(a.txid) # "/conflicts", 200, "\"status\":\"confirmed\"");
+        expectRoute(s, "/api/mempool/double-spends", 200, "\"block_height\":null,\"status\":\"confirmed\"");
+        assert s.pool.status().double_spends == 1;
+      },
+    );
+    test(
+      "a double-spend kept whose winner's block is undone isn't shown till a block holds the winner again, at that one's height (2d.1)",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let x = payOther([inOf(s.coins[0])], 3_000);
+        expectOutcomes(uploadAt(s, [a.full], 5 * SEC), ["admitted"]);
+        let m = s.w.mark();
+        let blk = s.w.blockOf([(x, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(64), true);
+        ignore s.w.upload(blk, 10, 10_000_000);
+        s.w.notHalted();
+        // A branch without X, past 24 hours: no block holds X, so A isn't
+        // shown as double-spent; the list says pending.
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(65), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(66), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        s.clock.ns := Mempool.LOST_KEPT;
+        assert statusOf(s, a.txid) == null and s.pool.status().double_spends == 1;
+        expectRoute(s, "/api/mempool/double-spends", 200, "\"by\":\"" # hex(x.txid) # "\",\"block_height\":null,\"status\":\"pending\"");
+        // X mined again, higher: A double-spent at that block's height.
+        let again = s.w.blockOf([(x, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(67), true);
+        ignore s.w.upload(again, 10, 10_000_000);
+        s.w.notHalted();
+        assert again.height > blk.height;
+        assert statusOf(s, a.txid) == ?#double_spent { by = x.txid; height = ?again.height; via = null };
+        expectRoute(s, "/api/mempool/double-spends", 200, "\"block_height\":" # again.height.toText() # ",\"status\":\"double-spent\"");
+      },
+    );
+    test(
+      "a double-spend kept again keeps its place in the list, so a page's cursor stays where it was (2d.1)",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([inOf(s.coins[1])], 1_000);
+        let x = payOther([inOf(s.coins[0])], 3_000);
+        let y = payOther([inOf(s.coins[1])], 3_000);
+        expectOutcomes(uploadAt(s, [a.full, b.full], 5 * SEC), ["admitted", "admitted"]);
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(x, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(63), true), 10, 10_000_000);
+        ignore s.w.upload(s.w.blockOf([(y, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(64), true), 10, 10_000_000);
+        s.w.notHalted();
+        func listed(lastSeen : ?Blob) : ?[Blob] = do ? { s.pool.doubleSpends(s.w.chain, lastSeen)!.map<Esplora.DoubleSpend, Blob>(func r = r.txid) };
+        assert listed(null) == ?[b.txid, a.txid];
+        // A branch without X and Y; A comes again, and X, mined again,
+        // beats it again: A keeps its place, after B.
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(65), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(66), false);
+        let e3 = s.w.blockOf([], W.p2wpkh(67), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        ignore s.w.upload(e3, 10, 10_000_000);
+        s.w.notHalted();
+        expectOutcomes(uploadAt(s, [a.full], 9 * SEC), ["admitted"]);
+        let again = s.w.blockOf([(x, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(68), true);
+        ignore s.w.upload(again, 10, 10_000_000);
+        s.w.notHalted();
+        assert s.pool.status().double_spends == 2;
+        assert listed(null) == ?[b.txid, a.txid] and listed(?b.txid) == ?[a.txid];
+        expectRoute(s, "/api/mempool/double-spends/" # hex(b.txid), 200, "[{\"txid\":\"" # hex(a.txid) # "\",\"by\":\"" # hex(x.txid) # "\",\"block_height\":" # again.height.toText() # ",\"status\":\"double-spent\"");
+      },
+    );
+    test(
+      "the log keeps to its ceiling: past it, the oldest double-spends go, never the one just kept (2d.1)",
+      func() {
+        let s = setup(4);
+        let a = Array.tabulate<B.Tx>(4, func i = pay([inOf(s.coins[i])], 1_000));
+        let x = Array.tabulate<B.Tx>(4, func i = payOther([inOf(s.coins[i])], 3_000));
+        expectOutcomes(uploadAt(s, a.map<B.Tx, Blob>(func t = t.full), 5 * SEC), ["admitted", "admitted", "admitted", "admitted"]);
+        func mine(i : Nat, n : Nat) {
+          ignore s.w.upload(s.w.blockOf([(x[i], [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(n), true), 10, 10_000_000);
+          s.w.notHalted();
+        };
+        func listed() : ?[Blob] = do ? { s.pool.doubleSpends(s.w.chain, null)!.map<Esplora.DoubleSpend, Blob>(func r = r.txid) };
+        mine(0, 63);
+        mine(1, 64);
+        let two = s.pool.status().double_spends_bytes;
+        // Room for two and a half records: A0's goes for A2's.
+        s.pool.logCap := two + two / 4;
+        mine(2, 65);
+        let st = s.pool.status();
+        assert st.double_spends == 2 and st.double_spends_dropped == 1 and st.double_spends_bytes <= s.pool.logCap;
+        assert listed() == ?[a[2].txid, a[1].txid];
+        // Past 24 hours, nothing answers for A0, and it's no cursor.
+        s.clock.ns := Mempool.LOST_KEPT;
+        assert statusOf(s, a[0].txid) == null and statusOf(s, a[1].txid) != null;
+        expectRoute(s, "/api/mempool/double-spends/" # hex(a[0].txid), 400, "");
+        // A ceiling below one record: the one just kept stays alone.
+        s.pool.logCap := 1;
+        mine(3, 66);
+        assert listed() == ?[a[3].txid] and s.pool.status().double_spends_dropped == 3;
       },
     );
     test(

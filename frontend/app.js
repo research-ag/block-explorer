@@ -1119,7 +1119,7 @@ function renderSync(s, tip, txidHeight) {
           : "every canonical coinbase",
       ],
       ["Spent or unspent", "while the set can be read; not which confirmed transaction spent an output, only a spender in the mempool"],
-      ["Mempool", "what the mempool uploader sent and the canister admitted; unconfirmed transactions, their spends, the last admitted; conflicting versions side by side, 25 a group, and those lost to a mined one for 24 hours"],
+      ["Mempool", "what the mempool uploader sent and the canister admitted; unconfirmed transactions, their spends, the last admitted; conflicting versions side by side, 25 a group, and those lost to a mined one for 24 hours (those it double-spent for good)"],
       ["Address balances", "unspent outputs only: no history, no mempool"],
       ["Block size and weight", `canonical blocks above height ${fmtNat(st.start_height)}`],
       ["Block fees", ...(ratesFrom !== null ? ["blocks ", heightLink(ratesFrom), " and up, as the set applies them"] : ["none yet"])],
@@ -2325,7 +2325,10 @@ function renderConflicts(c, ck, loss) {
     const h = opt(loss.height);
     const via = opt(loss.via);
     const how = ck === "replaced" ? "Replaced by " : "Double-spent by ";
-    const at = h !== null ? [" in block ", heightLink(h), ": lost, and kept 24 hours from that block"] : [", which a miner takes in its place: outranked"];
+    // Step 2d.1: a version a block double-spent is kept for good (till an
+    // upgrade discards the log); a replaced one, or a descendant, 24 hours.
+    const kept = ck === "double_spent" && !via ? "kept as a double-spend" : "kept 24 hours from that block";
+    const at = h !== null ? [" in block ", heightLink(h), ": lost, and ", kept] : [", which a miner takes in its place: outranked"];
     if (via) notes.push(el("div", {}, "Its ancestor ", txLink(via, shortHex(hashToHex(via))), " lost: ", how.toLowerCase(), txLink(loss.by, shortHex(hashToHex(loss.by))), ...at, "."));
     else notes.push(el("div", {}, how, txLink(loss.by, shortHex(hashToHex(loss.by))), ...at, "."));
   }
