@@ -1889,10 +1889,11 @@ suite(
         s.pool.blockVsize := 2 * v;
         func rate(i : Nat) : Nat = kvb(10_000 - 1_000 * i, v);
         let p = poolOf(s);
-        // What the typed query's budget is asked for: nothing once read.
-        assert p.blocksCost() > Mempool.COST_HELD;
+        // What the typed query's budget is asked for: the estimates' walk
+        // once the projection is read, nothing once both are.
+        assert p.blocksCost() > 3 * Mempool.MAX_MISSES * Mempool.COST_PROJECT_MISS;
         let bs = p.blocks();
-        assert p.blocksCost() == 0;
+        assert p.blocksCost() == 9 * Mempool.COST_RANK_ENTRY;
         assert bs.size() == 3;
         for (k in Nat.range(0, 3)) {
           assert bs[k].count == 2 and bs[k].vsize == 2 * v and bs[k].full;
@@ -1907,9 +1908,18 @@ suite(
         // 1 to 3: the projected blocks' lowest; 4: where 4 blocks' worth
         // ends (the 8th); past the mempool's depth, the min relay fee.
         let es = p.estimates();
+        assert p.blocksCost() == 0;
         assert es[0] == { target = 1; rate = rate(1) } and es[1].rate == rate(3) and es[2].rate == rate(5);
         assert es[3] == { target = 4; rate = rate(7) };
         assert es[4] == { target = 5; rate = Mempool.MIN_RELAY_FEE };
+        // No walk within a band: the band's lowest rate (each transaction
+        // has a band of its own; the 8th's is 20 to 30 sat/vB).
+        s.pool.estimateWalk := 0;
+        let es0 = poolOf(s).estimates();
+        assert Mempool.bandOf(rate(7)) == Mempool.bandOf(20_000) and rate(7) > 20_000;
+        assert es0[3] == { target = 4; rate = 20_000 } and es0[4].rate == Mempool.MIN_RELAY_FEE;
+        assert es0[0] == es[0] and es0[2] == es[2];
+        s.pool.estimateWalk := Mempool.ESTIMATE_WALK;
         assert es[27] == { target = 1008; rate = Mempool.MIN_RELAY_FEE };
         expectRoute(s, "/api/fee-estimates", 200, "{\"1\":" # Esplora.decimal(rate(1), 1000, 3) # ",\"2\":" # Esplora.decimal(rate(3), 1000, 3) # ",");
         switch (Query.mempoolBlocks(reads(s, Query.REPLY_BYTES))) {
@@ -2168,15 +2178,56 @@ suite(
         expectOutcomes(upload(s, [a.full, b.full, c.full]), ["admitted", "admitted", "admitted"]);
         let p = poolOf(s);
         ignore p.blocks();
-        assert p.blocksCost() == 0;
-        assert p.viewCost(a.txid) == Mempool.COST_VIEW + 3 * Mempool.COST_FRONT_ENTRY;
+        assert p.blocksCost() == 3 * Mempool.COST_RANK_ENTRY;
+        assert p.viewCost(a.txid) == Mempool.COST_VIEW + 3 * Mempool.COST_RANK_ENTRY;
         // A walk of one: B's is answered, A's (two ahead in its band) isn't.
         s.pool.frontWalk := 1;
-        assert p.viewCost(a.txid) == Mempool.COST_VIEW + Mempool.COST_FRONT_ENTRY;
+        assert p.viewCost(a.txid) == Mempool.COST_VIEW + Mempool.COST_RANK_ENTRY;
         assert viewIn(p, c.txid).in_front == ?0;
         assert viewIn(p, b.txid).in_front == ?entryOf(s, c.txid).vsize;
         let xa = viewIn(p, a.txid);
         assert xa.counted and xa.in_front == null and xa.projected == ?1;
+      },
+    );
+    test(
+      "projected blocks: a held parent's child starts at the rate of what's left",
+      func() {
+        let s = setup(4);
+        // P (1 sat/vB), which a block holds; its child C (19 sat/vB alone,
+        // 10 with P); R (15).
+        let pp = pay([inOf(s.coins[0])], 110);
+        let c = pay([out0(pp, AMOUNT - 110)], 2_090);
+        let r = pay([inOf(s.coins[1])], 1_650);
+        expectOutcomes(upload(s, [pp.full, c.full, r.full]), ["admitted", "admitted", "admitted"]);
+        ignore s.w.blockOf([(pp, [(AMOUNT - 110 : Nat, SCRIPT)], 110)], W.p2wpkh(95), true);
+        let v = entryOf(s, r.txid).vsize;
+        // One transaction a block: C first, at its own rate.
+        s.pool.template := 4 * v + 100;
+        let p = poolOf(s);
+        // The held block's two txids are charged, before they're read.
+        let before = p.blocksCost();
+        assert before >= 2 * Mempool.COST_HELD_TX;
+        assert viewIn(p, c.txid).projected == ?1 and viewIn(p, r.txid).projected == ?2;
+        assert p.blocks()[0].max_rate == kvb(2_090, entryOf(s, c.txid).vsize);
+        assert p.blocksCost() < before - 2 * Mempool.COST_HELD_TX + 1;
+      },
+    );
+    test(
+      "projected blocks: a block closes after maxMisses packages didn't fit, however full",
+      func() {
+        let s = setup(4);
+        // X; A, two inputs, too large for what X leaves; Y, which fits.
+        let x = pay([inOf(s.coins[0])], 9_000);
+        let a = pay([inOf(s.coins[1]), inOf(s.coins[2])], 8_000);
+        let y = pay([inOf(s.coins[3])], 1_000);
+        expectOutcomes(upload(s, [x.full, a.full, y.full]), ["admitted", "admitted", "admitted"]);
+        let v = entryOf(s, x.txid).vsize;
+        s.pool.template := 4 * (2 * v + 10);
+        assert viewIn(poolOf(s), y.txid).projected == ?1;
+        s.pool.maxMisses := 1;
+        let p = poolOf(s);
+        // A misses in the first block, which closes; Y in the second.
+        assert viewIn(p, x.txid).projected == ?1 and viewIn(p, a.txid).projected == ?2 and viewIn(p, y.txid).projected == ?3;
       },
     );
     test(

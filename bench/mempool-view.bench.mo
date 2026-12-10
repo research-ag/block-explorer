@@ -12,7 +12,8 @@
 //     all 300 pay and spend from; a place read again (the projection
 //     read), at the top and the bottom of a band of 240: "in front"'s
 //     walk;
-//   - the sync: a block mining the first 100 of the 300.
+//   - the sync: a block mining the first 100 of the 300, its txids first
+//     (read as what it holds, `heldOf`), then applied.
 // A file of its own: bench/mempool.bench.mo's init is near the 40B of a
 // message, mostly signing.
 //
@@ -52,7 +53,9 @@ module {
       "a script's mempool, 300 txs",
       "a tx's place read again, the top of a band of 240",
       "a tx's place read again, the lowest of a band of 240",
-      // Last: it adds a block to the world.
+      // Last: they add a block to the world.
+      "a block of 100 of 300 txs: its header and txids",
+      "what that block holds, 100 of 300 txs",
       "a block mining 100 of 300 txs",
     ]);
     bench.cols(["instructions"]);
@@ -134,7 +137,7 @@ module {
     if (view.countedN != txs) Runtime.trap("counted: " # view.countedN.toText());
     let viewed = func() : Mempool.Viewer = Mempool.viewer(view, w.chain, w.raw);
     let lowest = switch (view.ranking.minEntry()) {
-      case (?(_, t)) t;
+      case (?(_, (t, _, _))) t;
       case null Runtime.trap("no ranking");
     };
     // The view read once: a transaction's place again costs its band's
@@ -145,12 +148,13 @@ module {
     var low : ?Blob = null;
     var top : ?Blob = null;
     var inBand = 0;
-    for ((k, t) in view.ranking.entries()) if (Mempool.perKvb(k.1) >= 8_000 and Mempool.perKvb(k.1) < 10_000) {
+    for ((k, (t, _, _)) in view.ranking.entries()) if (Mempool.perKvb(k.1) >= 8_000 and Mempool.perKvb(k.1) < 10_000) {
       if (low == null) low := ?t;
       top := ?t;
       inBand += 1;
     };
     if (inBand != 240) Runtime.trap("the band: " # inBand.toText());
+    var heldBlock : ?B.Blk = null;
     let scripthash = do {
       d.reset();
       d.writeBlob(script);
@@ -193,9 +197,19 @@ module {
           if (v.in_front == null) Runtime.trap("not in front");
           return;
         };
+        if (row == "a block of 100 of 300 txs: its header and txids") {
+          heldBlock := ?w.blockOf(mined.toArray(), W.p2wpkh(6), true);
+          return;
+        };
+        if (row == "what that block holds, 100 of 300 txs") {
+          let n = viewed().held().held.size();
+          if (n != 100) Runtime.trap("held: " # n.toText());
+          return;
+        };
         if (row == "a block mining 100 of 300 txs") {
           w.onApply := func(a) = view.applied(w.chain, w.raw, a, 0);
-          ignore w.upload(w.blockOf(mined.toArray(), W.p2wpkh(6), true), 10, 10_000_000);
+          let ?b = heldBlock else Runtime.trap("no block");
+          ignore w.upload(b, 10, 10_000_000);
           w.notHalted();
           if (view.status().count != 200) Runtime.trap("left: " # view.status().count.toText());
           return;

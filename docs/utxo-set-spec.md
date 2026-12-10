@@ -3965,8 +3965,9 @@ mempool.space's first projected block) wait for the user's word.
   is. A child of a low-fee parent can so lose to a version its own rate
   beats, and win once a block takes the parent.
 - **The ranking** (`ranking`): the store's transactions by counted, then
-  package rate (to six places of sat/vB), then the first seen, with the
-  counted ones' totals and their vsize per band (`BANDS`) of package
+  package rate (to six places of sat/vB), then the first seen, each
+  with its vsize and fee (a walk of the ranking reads no entry), with
+  the counted ones' totals and their vsize per band (`BANDS`) of package
   rate.
 - **What a block holds is left out when read** (`heldOf`): the
   transactions of the blocks between the newest applied and the txid
@@ -3975,7 +3976,9 @@ mempool.space's first projected block) wait for the user's word.
   behind (the catch-up, a reorg), each transaction is looked up in the
   txid index, and its conflicts stay. A child of a held transaction that
   its conflict group didn't count stays out until the block is applied
-  (the stored ranking doesn't know what a block holds).
+  (the stored ranking doesn't know what a block holds); one it counted
+  starts the projection at the rate of what's left (`kids`, read with
+  what a block holds).
 - **Projected blocks** (`project`), three, computed when read, as Core's
   BlockAssembler fills one: packages in ranking order, a package being a
   transaction with its ancestors that no block took yet, by weight (4
@@ -3983,11 +3986,20 @@ mempool.space's first projected block) wait for the user's word.
   for the next block, and smaller ones after it fill the gap. Once a
   block takes part of a transaction's ancestors, the transaction moves
   to the rate of what's left (Core's `mapModifiedTx`), one that waits
-  for the next block too. A block closes
-  after 1,000 misses in a row within 4,000 WU of full (Core's rule), or
-  once nothing is left to try. The sigop limit isn't applied. Each block
-  has its vsize, count, fees, lowest and highest package rate, and the
-  highest rate it left out.
+  for the next block too. A block closes after 1,000 misses in a row
+  within 4,000 WU of full (Core's rule), after 2,000 misses in all
+  however full (`MAX_MISSES`, ours, so that a read is bounded: a
+  package misses only where it's larger than the room left, and none is
+  over 404,000 WU, so the block is 90% full), or once nothing is left to
+  try. The sigop limit isn't applied. Each block has its vsize, count,
+  fees, lowest and highest package rate, and the highest rate it left
+  out.
+- **The estimates** (`estimatesOf`), for 4 and up: the depth is read
+  from the bands' sums, less what a block holds, and a band is walked
+  only where a target ends in it, 10,000 entries in all
+  (`ESTIMATE_WALK`; past them, a target gets its band's lowest rate).
+  While more than two blocks wait to be applied, what they hold isn't
+  taken off.
 - **"How many are in front":** the vsize counted at a higher package rate
   (the bands above its own, and a walk within it), less what a block
   holds; not answered while more than two blocks wait to be applied,
@@ -4028,9 +4040,13 @@ mempool.space's first projected block) wait for the user's word.
 - **The typed query:** `mempool_blocks` (the projected blocks and the
   estimates); a mempool transaction's `view` (its package, counted, the
   vsize in front, its projected block), also in `mempool_entry`; a
-  script's `mempool` beside its UTXOs. The view and a script's mempool
-  are answered where the query's budget fits their estimate
-  (`viewCost`, `scriptCost`), after what it was asked for; else null. Metrics `mempool_trimmed`,
+  script's `mempool` beside its UTXOs. Each is answered where the
+  query's budget fits its estimate, after what it was asked for; else
+  null: `mempool_blocks` the projection and the estimates' walk
+  (`blocksCost`), the view the projection and its band's walk
+  (`viewCost`), a script's mempool its entries (`scriptCost`); what a
+  block holds is charged with the first by its txids, what a read
+  computed already is charged once. Metrics `mempool_trimmed`,
   `mempool_counted`, `mempool_counted_vsize`.
 - **The frontend:** the Mempool page's "Next block" card (the rate to get
   in, from the lowest taken to the highest left out; the block's vsize,
@@ -4853,8 +4869,10 @@ signing):
   mempool), each evicting the lowest ranked;
 - the reads of a mempool of the 300, with a template of 20,000 vB so
   that three projected blocks fill; the lowest ranked transaction's
-  place; a script that all 300 pay and spend from;
-- a block mining the first 100 of the 300.
+  place; a script that all 300 pay and spend from; a place read again
+  (the projection read), at the top and the bottom of a band of 240;
+- a block mining the first 100 of the 300: its header and txids, what
+  it holds read from them (`heldOf`), then its apply.
 
 | Row | main | 2e |
 |---|---|---|
@@ -4869,14 +4887,16 @@ signing):
 | a block of 1 transaction, an empty mempool | 4.11M | 4.14M |
 | a block mining 1 of 25 versions (24 lost) | 6.77M | 6.74M |
 | admission only, 100, the cap full (each evicting one) | | 84.5M |
-| the projected blocks, 300 | | 38.2M |
-| the fee estimates, 300 | | 38.3M |
-| `/mempool`, 300 | | 4.8M |
-| a transaction's place, 300 | | 39.2M |
+| the projected blocks, 300 | | 38.4M |
+| the fee estimates, 300 (with the projected blocks) | | 39.3M |
+| `/mempool`, 300 | | 3.4M |
+| a transaction's place, 300 | | 39.1M |
 | a script's mempool, 300 | | 2.6M |
 | a place read again (the projection read), the top of a band of 240 | | 0.04M |
-| a place read again, the lowest of that band | | 3.66M |
-| a block mining 100 of 300 | | 116.5M |
+| a place read again, the lowest of that band | | 2.56M |
+| a block of 100 of 300: its header and txids | | 8.2M |
+| what that block holds (`heldOf`) | | 8.9M |
+| a block mining 100 of 300 (its apply) | | 108.3M |
 
 - **Admission** costs 0.27M more a transaction: its package (the
   ancestors' lookups), its scripthashes (two SHA-256 here) and their
@@ -4897,19 +4917,27 @@ signing):
   at each close), computed once per read and shared by the estimates
   and a transaction's place. A mainnet mempool of 10,000 transactions
   within three blocks: about 1.4B, in a query's 5B. The typed query
-  answers the view only where its budget fits an estimate
-  (`Mempool.COST_PROJECT_TX`, 0.2M a transaction within three
-  templates by the bands, and 50K for each of 1,000 misses a block).
-- **"In front"** walks a transaction's band above it: 15K an entry
-  (3.66M for 239). A band can hold the whole mempool, so the walk stops
-  at 20,000 entries (`IN_FRONT_WALK`; past them, not answered), and
-  each place read in the typed query is charged its band
-  (`COST_FRONT_ENTRY`, 30K an entry, up to 0.6B). What a block holds is
-  taken off by a search in a list sorted once per read, not a walk per
-  transaction. `/mempool` costs 16K a transaction (its histogram), a script's
-  mempool its transactions' lookups.
-- **The sync:** a block mining 100 of the 300, 1.2M a transaction in
-  the synthetic world, the block's apply included: each mined
+  charges it `Mempool.COST_PROJECT_TX`, 0.2M a transaction within three
+  templates by the bands, and `COST_PROJECT_MISS`, 50K for each of
+  2,000 misses a block (`MAX_MISSES`). `/mempool` costs 11K a
+  transaction (its histogram; the ranking carries each one's vsize and
+  fee), a script's mempool its transactions' lookups.
+- **What a block holds** (`heldOf`): 89K a transaction it holds, its
+  txids read, its conflicts and its descendants walked. Two mainnet
+  blocks of 4,000 transactions: about 0.7B. The typed query charges it
+  by the waiting blocks' txid counts (`COST_HELD_TX`, 150K a txid), or
+  0.5B where it looks each transaction up (`COST_HELD`).
+- **The walks within a band** cost 10.5K an entry (2.56M for "in front"
+  of the lowest of 240). A band can hold the whole mempool, so both are
+  bounded and charged at `COST_RANK_ENTRY`, 20K an entry: "in front"
+  stops at 20,000 entries (`IN_FRONT_WALK`; past them, not answered), a
+  place charged its band's count; the estimates walk 10,000 in all
+  (`ESTIMATE_WALK`), charged with `mempool_blocks`. What a block holds
+  is taken off by a search in a list sorted once per read, not a walk
+  per transaction.
+- **The sync:** a block mining 100 of the 300, 1.1M a transaction in
+  the synthetic world, the block's apply (its header and txids apart,
+  8.2M): each mined
   transaction out of the store, its descendants' packages and its
   groups again.
 - **Storage:** each entry keeps its view (package, place) and its

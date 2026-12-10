@@ -120,9 +120,12 @@ module {
   // coinbase), a package's weight being 4 times its vsize (the sigops'
   // where larger), as Core's TestPackage counts it. A block closes once a
   // package doesn't fit and it's within 4,000 WU of full, or after
-  // MAX_FAILURES packages in a row didn't fit.
+  // MAX_FAILURES packages in a row didn't fit. Ours, to bound a read: a
+  // block also closes after MAX_MISSES packages in all didn't fit, however
+  // full (Core tries on).
   public let TEMPLATE_WEIGHT : Nat = 3_996_000;
   public let MAX_FAILURES : Nat = 1_000;
+  public let MAX_MISSES : Nat = 2_000;
   public let PROJECTED : Nat = 3;
 
   // `/fee-estimates`' targets (decided 2026-12-10: Esplora's keys): 1 to 3
@@ -148,24 +151,32 @@ module {
   // What the view's reads cost at most, for the typed query's budget
   // (bench/mempool-view.bench.mo with room; Appendix A, "Calibration, step
   // 2e"): the projection, each transaction it takes and each it tries
-  // that doesn't fit (MAX_FAILURES a block at most); reading what the
-  // blocks hold (`heldOf`, two blocks' txids); a script's mempool, each of
-  // its entries.
+  // that doesn't fit (MAX_MISSES a block at most); reading what the
+  // blocks hold (`heldOf`), each txid of the blocks waiting (measured 89K
+  // where the store has them all), or where they're looked up one by one,
+  // COST_HELD; a script's mempool, each of its entries.
   public let COST_PROJECT_TX : Nat = 200_000;
   public let COST_PROJECT_MISS : Nat = 50_000;
+  public let COST_HELD_TX : Nat = 150_000;
   public let COST_HELD : Nat = 500_000_000;
   public let COST_SCRIPT_ENTRY : Nat = 50_000;
 
-  // "In front" (`inFront`) sums the bands above a transaction's, and
-  // walks its own band above it: at most this many entries (State's
-  // `frontWalk`; past them, not answered), each COST_FRONT_ENTRY at
-  // most, and COST_VIEW for the rest of a transaction's place. Measured
-  // (bench/mempool-view.bench.mo): 15K an entry in a mempool of 300,
-  // 41K the rest; room for the deeper maps of a full mempool. A band
+  // The walks of the ranking that a read may take within a band, each
+  // entry COST_RANK_ENTRY at most (measured 10.5K: the entry carries its
+  // vsize and fee, so it's an iterator's step and what a block holds
+  // checked); a band
   // can hold the whole mempool (100 MB, about 400,000 transactions at
-  // the smallest), so the walk is bounded: 0.6B at most.
+  // the smallest), so each walk is bounded:
+  //   - "in front" (`inFront`) sums the bands above a transaction's, and
+  //     walks its own band above it: at most IN_FRONT_WALK entries
+  //     (State's `frontWalk`; past them, not answered), and COST_VIEW for
+  //     the rest of a transaction's place;
+  //   - the estimates (`estimatesOf`) skip the bands by their sums and
+  //     walk those where a target ends: ESTIMATE_WALK entries in all
+  //     (past them, a target gets its band's lowest rate).
   public let IN_FRONT_WALK : Nat = 20_000;
-  public let COST_FRONT_ENTRY : Nat = 30_000;
+  public let ESTIMATE_WALK : Nat = 10_000;
+  public let COST_RANK_ENTRY : Nat = 20_000;
   public let COST_VIEW : Nat = 1_000_000;
 
   // The per-group cap (decided 2026-12-10): a conflict group keeps the
@@ -306,6 +317,10 @@ module {
   //   - `key`: where the ranking has it.
   public type View = { var own : Bool; var fee : Nat; var vsize : Nat; var counted : Bool; var key : ?Key };
 
+  // A ranking entry's value: the txid, its own vsize and fee, so that a
+  // walk of the ranking reads no entry.
+  public type Ranked = (Blob, Nat, Nat);
+
   // A ranking key: counted (1) or not (0), the package's rate (times
   // RATE_SCALE), and the admission's number. In key order the uncounted
   // come first, then the lowest rates; among equal rates the last
@@ -348,6 +363,8 @@ module {
     var template : Nat; // TEMPLATE_WEIGHT (`project`); tests set a smaller one
     var blockVsize : Nat; // BLOCK_VSIZE (`estimatesOf`); tests set a smaller one
     var frontWalk : Nat; // IN_FRONT_WALK (`inFront`); tests set a smaller one
+    var estimateWalk : Nat; // ESTIMATE_WALK (`estimatesOf`); tests set a smaller one
+    var maxMisses : Nat; // MAX_MISSES (`project`); tests set a smaller one
     var admitted : Nat;
     var rejected : Nat;
     var removed : Nat; // applied by the raw upload
@@ -400,7 +417,7 @@ module {
     // Step 2e, the ranking: every transaction of the store by its `Key`
     // (`View`); the counted ones' count, vsize and fees, and their vsize
     // and count per band (BANDS) of their package's rate.
-    ranking : Map.Map<Key, Blob>;
+    ranking : Map.Map<Key, Ranked>;
     var countedN : Nat;
     var countedVsize : Nat;
     var countedFees : Nat;
@@ -431,6 +448,8 @@ module {
     var template = TEMPLATE_WEIGHT;
     var blockVsize = BLOCK_VSIZE;
     var frontWalk = IN_FRONT_WALK;
+    var estimateWalk = ESTIMATE_WALK;
+    var maxMisses = MAX_MISSES;
     var admitted = 0;
     var rejected = 0;
     var removed = 0;
@@ -1144,7 +1163,7 @@ module {
     let covered = Map.empty<Blob, ()>();
     var freed = 0;
     var looked = 0;
-    label scan for ((k, t) in self.ranking.entries()) {
+    label scan for ((k, (t, _, _)) in self.ranking.entries()) {
       if (compareKey(k, key) != #less or looked >= ROOM_WALK) break scan;
       looked += 1;
       if (covered.containsKey(Blob.compare, t) or taken.containsKey(Blob.compare, t) or isIn(protect, t)) continue scan;
@@ -2014,7 +2033,7 @@ module {
     let k : Key = (if (e.view.counted) 1 else 0, rateKey(e.view.fee, e.view.vsize), e.seq);
     switch (e.view.key) { case (?old) if (old == k) return; case null {} };
     unplace(self, e);
-    self.ranking.add(compareKey, k, e.txid);
+    self.ranking.add(compareKey, k, (e.txid, e.vsize, e.fee));
     if (k.0 == 1) tally(self, e, k.1, true);
     e.view.key := ?k;
   };
@@ -2458,16 +2477,18 @@ module {
   // newest applied and the txid upload's tip while there are at most
   // HELD_BLOCKS; otherwise (the catch-up, a reorg) each transaction the
   // view reads is looked up in the txid index (`lookup`), and its
-  // conflicts aren't left out.
-  type Held = { lookup : Bool; held : Map.Map<Blob, ()>; out : Map.Map<Blob, ()> };
+  // conflicts aren't left out. With the held transactions' descendants in
+  // the store (`kids`), which the projection starts at the rate of what's
+  // left.
+  type Held = { lookup : Bool; held : Map.Map<Blob, ()>; out : Map.Map<Blob, ()>; kids : [Blob] };
 
   func heldOf(self : State, chain : Chain.State, raw : RawBlocks.State) : Held {
     let held = Map.empty<Blob, ()>();
     let out = Map.empty<Blob, ()>();
-    let lookup = { lookup = true; held; out };
+    let lookup = { lookup = true; held; out; kids = [] : [Blob] };
     let ?(hash, applied) = raw.newest else return lookup;
     let next = chain.bodiesNextHeight;
-    if (next <= applied + 1) return { lookup = false; held; out };
+    if (next <= applied + 1) return { lookup = false; held; out; kids = [] };
     if (next > applied + 1 + HELD_BLOCKS) return lookup;
     switch (chain.canonicalAt(applied)) {
       case (?b) if (b.hash != hash) return lookup;
@@ -2480,19 +2501,49 @@ module {
       for (t in chain.blockTxidsOf(b, 0, n).values()) if (self.txs.containsKey(Blob.compare, t)) held.add(Blob.compare, t, ());
       h += 1;
     };
+    let kids = Map.empty<Blob, ()>();
     for (t in held.keys()) switch (self.txs.get(Blob.compare, t)) {
-      case (?e) for (k in e.prevouts.values()) for (s in liveSpenders(self, k).values()) {
-        if (s != t and not held.containsKey(Blob.compare, s) and not out.containsKey(Blob.compare, s)) {
-          out.add(Blob.compare, s, ());
-          for (d in descendantsIn(self, s, GROUP_WALK).values()) if (not held.containsKey(Blob.compare, d)) out.add(Blob.compare, d, ());
+      case (?e) {
+        for (k in e.prevouts.values()) for (s in liveSpenders(self, k).values()) {
+          if (s != t and not held.containsKey(Blob.compare, s) and not out.containsKey(Blob.compare, s)) {
+            out.add(Blob.compare, s, ());
+            for (d in descendantsIn(self, s, GROUP_WALK).values()) if (not held.containsKey(Blob.compare, d)) out.add(Blob.compare, d, ());
+          };
         };
+        for (c in descendantsIn(self, t, GROUP_WALK).values()) if (not held.containsKey(Blob.compare, c)) kids.add(Blob.compare, c, ());
       };
       case null {};
     };
-    { lookup = false; held; out };
+    { lookup = false; held; out; kids = kids.keys().toArray() };
+  };
+
+  // What `heldOf` costs at most, by the txids of the blocks it reads
+  // (their counts only), or COST_HELD where each transaction is looked up.
+  func heldCostOf(chain : Chain.State, raw : RawBlocks.State) : Nat {
+    let ?(hash, applied) = raw.newest else return COST_HELD;
+    let next = chain.bodiesNextHeight;
+    if (next <= applied + 1) return 0;
+    if (next > applied + 1 + HELD_BLOCKS) return COST_HELD;
+    switch (chain.canonicalAt(applied)) {
+      case (?b) if (b.hash != hash) return COST_HELD;
+      case null return COST_HELD;
+    };
+    var n = 0;
+    var h = applied + 1;
+    while (h < next) {
+      let ?b = chain.canonicalAt(h) else return COST_HELD;
+      let ?c = chain.txCountOf(b) else return COST_HELD;
+      n += c;
+      h += 1;
+    };
+    COST_HELD_TX * n;
   };
 
   func isOut(chain : Chain.State, h : Held, t : Blob) : Bool = h.held.containsKey(Blob.compare, t) or h.out.containsKey(Blob.compare, t) or (h.lookup and chain.indexedTxLocation(t) != null);
+
+  // Left out as listed (`held`, `out`), not looked up: what the bands'
+  // sums take off (`aheadOf`).
+  func isListed(h : Held, t : Blob) : Bool = h.held.containsKey(Blob.compare, t) or h.out.containsKey(Blob.compare, t);
 
   func isHeld(chain : Chain.State, h : Held, t : Blob) : Bool = h.held.containsKey(Blob.compare, t) or (h.lookup and chain.indexedTxLocation(t) != null);
 
@@ -2509,6 +2560,7 @@ module {
     var max : Nat;
     var dropped : ?Nat;
     var failures : Nat;
+    var misses : Nat;
   };
 
   func opened() : Open = {
@@ -2520,6 +2572,7 @@ module {
     var max = 0;
     var dropped = null;
     var failures = 0;
+    var misses = 0;
   };
 
   // The next `n` blocks a miner's template would take ("Projected
@@ -2540,7 +2593,7 @@ module {
     let modified = Map.empty<Key, Blob>();
     let modKey = Map.empty<Blob, Key>();
     let deferred = List.empty<(Key, Blob)>();
-    let main = self.ranking.reverseEntries();
+    let main = Iter.map<(Key, Ranked), (Key, Blob)>(self.ranking.reverseEntries(), func((k, (t, _, _))) = (k, t));
     var next = main.next();
     var cur = opened();
     func close() {
@@ -2591,6 +2644,22 @@ module {
       modified.add(compareKey, k, t);
       modKey.add(Blob.compare, t, k);
     };
+    // What a block holds is taken already: its counted descendants start
+    // at the rate of what's left (not in lookup mode, which can't list
+    // what's held). Moved, their stored keys are skipped (`modKey`).
+    for (c in h.kids.values()) {
+      if (not modKey.containsKey(Blob.compare, c) and not isOut(chain, h, c)) switch (self.txs.get(Blob.compare, c)) {
+        case (?ce) switch (ce.view.key) {
+          case (?ck) if (ck.0 == 1) {
+            let (_, f, v) = remaining(ce);
+            let r = rateKey(f, v);
+            if (r != ck.1) rekey(c, (1, r, ce.seq));
+          };
+          case null {};
+        };
+        case null {};
+      };
+    };
     label fill while (blocks.size() < n) {
       // The ranking's next: counted, not taken, not left out, not moved.
       label skip loop {
@@ -2637,9 +2706,10 @@ module {
       if (cur.weight + 4 * v > self.template) {
         cur.dropped := ?(switch (cur.dropped) { case (?d) Nat.max(d, r); case null r });
         cur.failures += 1;
+        cur.misses += 1;
         deferred.add((k, t));
         modKey.add(Blob.compare, t, k);
-        if (cur.failures > MAX_FAILURES and cur.weight + 4_000 > self.template) close();
+        if ((cur.failures > MAX_FAILURES and cur.weight + 4_000 > self.template) or cur.misses >= self.maxMisses) close();
         continue fill;
       };
       for (x in pkg.values()) {
@@ -2725,12 +2795,12 @@ module {
     };
     let upper = if (band + 1 < BANDS.size()) ?BANDS[band + 1] else null;
     var walked = 0;
-    label scan for ((k2, t) in self.ranking.entriesFrom(compareKey, k)) {
+    label scan for ((k2, (_, v, _)) in self.ranking.entriesFrom(compareKey, k)) {
       if (k2 == k) continue scan;
       switch upper { case (?u) if (perKvb(k2.1) >= u) break scan; case null {} };
       if (walked >= self.frontWalk) return null;
       walked += 1;
-      switch (self.txs.get(Blob.compare, t)) { case (?x) sum += x.vsize; case null {} };
+      sum += v;
     };
     ?(sum - Nat.min(aheadAbove(a, k), sum));
   };
@@ -2740,7 +2810,7 @@ module {
   func frontCost(self : State, txid : Blob) : Nat = COST_VIEW + (
     switch (self.txs.get(Blob.compare, txid)) {
       case (?e) switch (e.view.key) {
-        case (?k) if (k.0 == 1) COST_FRONT_ENTRY * Nat.min(self.rankCount[bandOf(perKvb(k.1))], self.frontWalk) else 0;
+        case (?k) if (k.0 == 1) COST_RANK_ENTRY * Nat.min(self.rankCount[bandOf(perKvb(k.1))], self.frontWalk) else 0;
         case null 0;
       };
       case null 0;
@@ -2766,38 +2836,79 @@ module {
   // others where that many blocks of BLOCK_VSIZE end in the ranking. Past
   // what the mempool holds, MIN_RELAY_FEE; never above a nearer target's.
   // A snapshot, not a forecast: what arrives meanwhile isn't foreseen.
-  func estimatesOf(self : State, chain : Chain.State, h : Held, proj : Projection) : [Esplora.Estimate] {
+  // The depth is read from the bands' sums (less what a block holds,
+  // `aheadAbove`; while more than two blocks wait, what they hold isn't
+  // taken off), a band walked only where a target ends in it, and no
+  // more than ESTIMATE_WALK entries in all: past them, a target gets its
+  // band's lowest rate.
+  func estimatesOf(self : State, h : Held, a : Ahead, proj : Projection) : [Esplora.Estimate] {
     let out = List.empty<Esplora.Estimate>();
     var prev : ?Nat = null;
-    let walk = self.ranking.reverseEntries();
+    // What's counted (and not left out) above the bands not entered yet
+    // (those below `b`); in the band walked, above the walk.
     var depth = 0;
+    var b = BANDS.size();
+    var walk : ?Iter.Iter<(Key, Ranked)> = null;
+    var bandStart = 0; // `depth` where the walked band starts
+    var walked = 0;
     var last = 0;
-    var ended = false;
+    // A band's counted vsize, less what a block holds.
+    func inBand(x : Nat) : Nat {
+      let above = if (x + 1 < BANDS.size()) aheadAbove(a, floorKey(x + 1)) else 0;
+      let held = aheadAbove(a, floorKey(x)) - above : Nat;
+      self.rankVsize[x] - Nat.min(held, self.rankVsize[x]);
+    };
+    // The rate where `want` ends, or null past the mempool's depth.
+    func rateAt(want : Nat) : ?Nat {
+      if (depth >= want) return ?last;
+      loop {
+        switch walk {
+          case (?it) {
+            let ended = switch (it.next()) {
+              case (?(k, (t, v, _))) {
+                if (k.0 == 0 or (b > 0 and perKvb(k.1) < BANDS[b])) true else if (walked >= self.estimateWalk) {
+                  // Past the walk: what's left of the band at once, at
+                  // its lowest rate.
+                  depth := bandStart + inBand(b);
+                  walk := null;
+                  last := BANDS[b];
+                  if (depth >= want) return ?last;
+                  false;
+                } else {
+                  walked += 1;
+                  if (not isListed(h, t)) {
+                    depth += v;
+                    last := perKvb(k.1);
+                    if (depth >= want) return ?last;
+                  };
+                  false;
+                };
+              };
+              case null true;
+            };
+            if (ended) {
+              depth := bandStart + inBand(b);
+              walk := null;
+            };
+          };
+          case null {
+            if (b == 0) return null;
+            b -= 1;
+            let v = inBand(b);
+            if (depth + v < want) depth += v else {
+              bandStart := depth;
+              walk := ?self.ranking.reverseEntriesFrom(compareKey, if (b + 1 < BANDS.size()) floorKey(b + 1) else (2, 0, 0));
+            };
+          };
+        };
+      };
+    };
     for (n in TARGETS.values()) {
       let r = if (n <= PROJECTED) {
         if (n <= proj.blocks.size() and proj.blocks[n - 1].full) proj.blocks[n - 1].min_rate else MIN_RELAY_FEE;
-      } else {
-        let want = n * self.blockVsize;
-        if (want > self.countedVsize) ended := true;
-        label deeper while (not ended and depth < want) {
-          switch (walk.next()) {
-            case (?(k, t)) {
-              if (k.0 == 0) {
-                ended := true;
-                break deeper;
-              };
-              if (not isOut(chain, h, t)) switch (self.txs.get(Blob.compare, t)) {
-                case (?e) {
-                  depth += e.vsize;
-                  last := perKvb(k.1);
-                };
-                case null {};
-              };
-            };
-            case null ended := true;
-          };
-        };
-        if (ended) MIN_RELAY_FEE else last;
+      } else switch (rateAt(n * self.blockVsize)) {
+        case (?x) x;
+        case null MIN_RELAY_FEE;
       };
       let floored = Nat.max(r, MIN_RELAY_FEE);
       let rate = switch prev { case (?p) Nat.min(floored, p); case null floored };
@@ -2805,6 +2916,15 @@ module {
       prev := ?rate;
     };
     out.toArray();
+  };
+
+  // The greatest key below band `x` (counted, at a lower rate): what
+  // `aheadAbove` and a reverse walk start from. Band 0 takes every rate
+  // below band 1's.
+  func floorKey(x : Nat) : Key {
+    if (x == 0) return (0, 0, 0);
+    let lo = (BANDS[x] * RATE_SCALE + 999) / 1000;
+    (1, lo - 1 : Nat, 0);
   };
 
   // `/mempool`: the counted transactions, what a block holds left out,
@@ -2818,27 +2938,27 @@ module {
     let hist = List.empty<(Nat, Nat)>();
     var bin = 0;
     var last = 0;
-    label walk for ((k, t) in self.ranking.reverseEntries()) {
+    label walk for ((k, (t, v, f)) in self.ranking.reverseEntries()) {
       if (k.0 == 0) break walk;
       if (isOut(chain, h, t)) continue walk;
-      let ?e = self.txs.get(Blob.compare, t) else continue walk;
       let r = perKvb(k.1);
       if (bin > HISTOGRAM_BIN and last != r) {
         hist.add((last, bin));
         bin := 0;
       };
       last := r;
-      bin += e.vsize;
+      bin += v;
       count += 1;
-      vsize += e.vsize;
-      fees += e.fee;
+      vsize += v;
+      fees += f;
     };
     if (bin > 0) hist.add((last, bin));
     { count; vsize; fees; histogram = hist.toArray() };
   };
 
   // The view's reads, each computing what it needs once: what a block
-  // holds (`heldOf`, with `aheadOf`) and the projection. What they would
+  // holds (`heldOf`, with `aheadOf`), the projection and the estimates.
+  // What they would
   // cost now, at most: the projected blocks and the estimates
   // (`blocksCost`), a transaction's place (`viewCost`: the projection's,
   // and its band's walk), a script's mempool (`scriptCost`); nothing for
@@ -2857,7 +2977,7 @@ module {
 
   // The projection's cost, at most: the counted transactions in the
   // highest bands that fill PROJECTED templates (the last band's by its
-  // average vsize), and MAX_FAILURES tries a block.
+  // average vsize), and MAX_MISSES tries a block that don't fit.
   func projectionCost(self : State) : Nat {
     let want = PROJECTED * self.template / 4;
     var vsize = 0;
@@ -2874,7 +2994,7 @@ module {
         vsize := want;
       };
     };
-    COST_PROJECT_TX * n + COST_PROJECT_MISS * PROJECTED * MAX_FAILURES;
+    COST_PROJECT_TX * n + COST_PROJECT_MISS * PROJECTED * self.maxMisses;
   };
 
   public func viewer(self : State, chain : Chain.State, raw : RawBlocks.State) : Viewer {
@@ -2898,17 +3018,28 @@ module {
         x;
       };
     };
-    func heldCost() : Nat = switch h { case (?_) 0; case null COST_HELD };
-    func blocksCost() : Nat = heldCost() + (switch p { case (?_) 0; case null projectionCost(self) });
+    var es : ?[Esplora.Estimate] = null;
+    func estimates() : [Esplora.Estimate] = switch es {
+      case (?x) x;
+      case null {
+        let x = estimatesOf(self, held(), both().1, projection());
+        es := ?x;
+        x;
+      };
+    };
+    func heldCost() : Nat = switch h { case (?_) 0; case null heldCostOf(chain, raw) };
+    // What a read of the projection costs if not read yet.
+    func projected() : Nat = heldCost() + (switch p { case (?_) 0; case null projectionCost(self) });
     {
       held;
       projection;
       info = func() : Esplora.MempoolInfo = infoOf(self, chain, held());
-      estimates = func() : [Esplora.Estimate] = estimatesOf(self, chain, held(), projection());
+      estimates;
       view = func(txid : Blob) : ?Esplora.TxView = viewOf(self, chain, held(), both().1, projection, txid);
       script = func(hash : Blob) : Esplora.ScriptMempool = scriptIn(self, chain, held(), hash);
-      blocksCost;
-      viewCost = func(txid : Blob) : Nat = blocksCost() + frontCost(self, txid);
+      // The projection and the estimates' walk (if not read yet).
+      blocksCost = func() : Nat = projected() + (switch es { case (?_) 0; case null COST_RANK_ENTRY * Nat.min(self.countedN, self.estimateWalk) });
+      viewCost = func(txid : Blob) : Nat = projected() + frontCost(self, txid);
       scriptCost = func(hash : Blob) : Nat = heldCost() + COST_SCRIPT_ENTRY * (switch (self.byScript.get(Blob.compare, hash)) { case (?m) m.size(); case null 0 });
     };
   };
