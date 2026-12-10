@@ -125,7 +125,7 @@ module {
     // holds the world's making too.
     func reads() : Query.Reads {
       let start = Prim.performanceCounter(0);
-      Query.Reads(w.chain, w.raw, ?w.eng(), Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = Prim.performanceCounter(0) - start));
+      Query.Reads(w.chain, w.raw, ?w.eng(), Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = Prim.performanceCounter(0) - start), null);
     };
     func whole(t : Query.Tx) : Query.Tx {
       if (t.prevouts_missing != null or t.spent_missing != null) Runtime.trap("not whole: " # debug_show (t.prevouts_missing, t.spent_missing));

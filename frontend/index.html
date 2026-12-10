@@ -74,6 +74,30 @@
       </div>
     </section>
 
+    <section class="card" id="mempool-card" style="display: none">
+      <div class="card-head">
+        <h2>Recent in the mempool</h2>
+        <span class="spacer"></span>
+        <span id="mempool-count" class="muted"></span>
+        <span class="muted" title="Unconfirmed transactions the mempool uploader sent from a Bitcoin node and the canister admitted, newest first. Value: what the outputs pay.">ⓘ</span>
+      </div>
+      <div class="table-wrap">
+        <table class="block-table">
+          <thead>
+            <tr>
+              <th>Txid</th>
+              <th>First seen</th>
+              <th>Value (BTC)</th>
+              <th>Fee</th>
+              <th>vsize</th>
+            </tr>
+          </thead>
+          <tbody id="mempool-body"></tbody>
+        </table>
+      </div>
+      <div id="mempool-empty" class="muted" style="display: none">No unconfirmed transactions yet.</div>
+    </section>
+
     <section class="card" id="block-card" style="display: none">
       <div class="card-head">
         <button id="btn-prev" class="secondary small" title="The block below">◀</button>
@@ -405,8 +429,8 @@
             <label class="muted"
               >sort:
               <select id="forks-sort">
-                <option value="length-desc">length ↓</option>
                 <option value="tipheight-desc">tip height ↓</option>
+                <option value="length-desc">length ↓</option>
                 <option value="branchheight-desc">branch height ↓</option>
                 <option value="branchheight-asc">branch height ↑ (deepest)</option>
               </select>

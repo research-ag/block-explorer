@@ -62,6 +62,11 @@ type UploaderEntry =
    count: nat;
    uploader: principal;
  };
+type Unconfirmed = 
+ record {
+   first_seen: int;
+   vsize: nat;
+ };
 type TxidTip = 
  record {
    height: nat;
@@ -141,6 +146,7 @@ type Tx =
    fee: opt nat;
    forks: vec TxBlock;
    index: opt nat;
+   mempool: opt Unconfirmed;
    prevouts_missing: opt Error;
    spent_missing: opt Error;
    txid: blob;
@@ -240,6 +246,12 @@ type StableTrieStats =
    byte_size: nat;
    leaf_count: nat;
    node_count: nat;
+ };
+type Spender = 
+ record {
+   height: opt nat;
+   txid: blob;
+   vin: nat;
  };
 type Signed = 
  record {
@@ -390,6 +402,14 @@ type ReorgEvent =
    old_tip_height: nat;
    time: int;
  };
+type Recent = 
+ record {
+   fee: nat;
+   first_seen: int;
+   txid: blob;
+   value: nat;
+   vsize: nat;
+ };
 type RawOk = 
  record {
    complete: bool;
@@ -429,6 +449,7 @@ type QueryResponse =
               };
    blocks: opt vec BlockSummary;
    chain: opt ChainInfo;
+   mempool: opt Mempool;
    script: opt variant {
                  err: Error;
                  ok: ScriptUtxos;
@@ -460,6 +481,7 @@ type QueryRequest =
                  from: opt nat;
                };
    chain: opt null;
+   mempool: opt null;
    script: opt record {
                  after: opt Outpoint;
                  max: opt nat;
@@ -501,6 +523,7 @@ type Pin =
 type Output = 
  record {
    script: blob;
+   spender: opt Spender;
    spent: opt bool;
    value: nat64;
  };
@@ -508,6 +531,11 @@ type Outpoint =
  record {
    txid: blob;
    vout: nat32;
+ };
+type Mempool = 
+ record {
+   count: nat;
+   recent: vec Recent;
  };
 type LoadOk = 
  record {

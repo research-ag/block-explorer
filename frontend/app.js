@@ -118,7 +118,8 @@ const idlFactory = ({ IDL }) => {
     witness: IDL.Vec(Blob),
     prevout: IDL.Opt(TxOut),
   });
-  const Output = IDL.Record({ value: IDL.Nat64, script: Blob, spent: IDL.Opt(IDL.Bool) });
+  const Spender = IDL.Record({ txid: Blob, vin: IDL.Nat, height: IDL.Opt(IDL.Nat) });
+  const Output = IDL.Record({ value: IDL.Nat64, script: Blob, spent: IDL.Opt(IDL.Bool), spender: IDL.Opt(Spender) });
   const TxBody = IDL.Record({
     version: IDL.Nat32,
     locktime: IDL.Nat32,
@@ -136,7 +137,10 @@ const idlFactory = ({ IDL }) => {
     fee: IDL.Opt(IDL.Nat),
     prevouts_missing: IDL.Opt(Error),
     spent_missing: IDL.Opt(Error),
+    mempool: IDL.Opt(IDL.Record({ first_seen: IDL.Int, vsize: IDL.Nat })),
   });
+  const Recent = IDL.Record({ txid: Blob, fee: IDL.Nat, vsize: IDL.Nat, value: IDL.Nat, first_seen: IDL.Int });
+  const Mempool = IDL.Record({ count: IDL.Nat, recent: IDL.Vec(Recent) });
   const TxPage = IDL.Record({ start: IDL.Nat, txs: IDL.Vec(Tx), next: IDL.Opt(IDL.Nat) });
   const Utxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Nat });
   const ScriptUtxos = IDL.Record({
@@ -280,6 +284,7 @@ const idlFactory = ({ IDL }) => {
     ),
     txs: IDL.Opt(IDL.Vec(Blob)),
     script: IDL.Opt(IDL.Record({ script: Blob, after: IDL.Opt(Outpoint), max: IDL.Opt(IDL.Nat) })),
+    mempool: IDL.Opt(IDL.Null),
   });
   const QueryResponse = IDL.Record({
     state_time: IDL.Opt(IDL.Nat64),
@@ -291,6 +296,7 @@ const idlFactory = ({ IDL }) => {
     block: IDL.Opt(IDL.Variant({ ok: BlockDetail, err: Error })),
     txs: IDL.Opt(IDL.Variant({ ok: IDL.Vec(Tx), err: Error })),
     script: IDL.Opt(IDL.Variant({ ok: ScriptUtxos, err: Error })),
+    mempool: IDL.Opt(Mempool),
   });
 
   return IDL.Service({
@@ -331,7 +337,8 @@ const actor = Actor.createActor(idlFactory, { agent, canisterId });
 // ---------------------------------------------------------------------------
 // The typed query. `parts` names what a view needs:
 //   { chain, sync, uploaders: n, blocks: { from, count },
-//     block: { id, txs: { start, max } }, txs: [txid], script: { script, after, max } }
+//     block: { id, txs: { start, max } }, txs: [txid], script: { script, after, max },
+//     mempool }
 // ---------------------------------------------------------------------------
 
 // The canister's limits (src/block_explorer/Query.mo), shown where they bite.
@@ -392,6 +399,7 @@ function askGet(parts) {
     script: parts.script
       ? [{ script: parts.script.script, after: parts.script.after ? [parts.script.after] : [], max: natOpt(parts.script.max) }]
       : [],
+    mempool: parts.mempool ? [null] : [],
   });
 }
 
@@ -679,6 +687,7 @@ function show(kind) {
   $("nav-status").classList.toggle("active", kind === "status");
   $("nav-explorer").classList.toggle("active", kind !== "status");
   $("recent-card").style.display = kind === "home" ? "" : "none";
+  $("mempool-card").style.display = kind === "home" ? "" : "none";
   $("block-card").style.display = kind === "home" || kind === "block" ? "" : "none";
   $("tx-view-card").style.display = kind === "tx" ? "" : "none";
   $("address-card").style.display = kind === "address" ? "" : "none";
@@ -1049,7 +1058,8 @@ function renderSync(s, tip, txidHeight) {
           ? `the raw buffer's last ${plural(st.buffered_blocks, "block")}, up to ${fmtNat(newest.height)}; every canonical coinbase`
           : "every canonical coinbase",
       ],
-      ["Spent or unspent", "while the set can be read; not which transaction spent an output"],
+      ["Spent or unspent", "while the set can be read; not which confirmed transaction spent an output, only a spender in the mempool"],
+      ["Mempool", "what the mempool uploader sent and the canister admitted, first seen; unconfirmed transactions, their spends, the last admitted"],
       ["Address balances", "unspent outputs only: no history, no mempool"],
       ["Block size and weight", `canonical blocks above height ${fmtNat(st.start_height)}`],
       ["Block fees", ...(ratesFrom !== null ? ["blocks ", heightLink(ratesFrom), " and up, as the set applies them"] : ["none yet"])],
@@ -1080,10 +1090,12 @@ async function loadHome() {
     ...VIEW,
     blocks: { count: RECENT_BLOCKS },
     block: { id: { tip: null }, txs: { start: 0, max: TX_PAGE } },
+    mempool: true,
   });
   if (!r) return null;
   renderCommon(r);
   showRecent(opt(r.blocks) ?? [], orderOf(r));
+  renderMempool(opt(r.mempool), orderOf(r));
   const [k, d] = variant(opt(r.block));
   if (k === "ok") renderBlock(d, r.tip.height);
   show("home");
@@ -1180,6 +1192,41 @@ $("recent-older").addEventListener("click", async () => {
     recentOlderBusy = false;
   }
 });
+
+// Home's "Recent in the mempool": how many transactions the canister's
+// mempool holds, and the last it admitted that no block whose txids are
+// complete holds, newest first (step 2c; its fee rates are step 2e's).
+// From a reply at `order` (orderOf), as loadHome and the poll get it; an
+// older one leaves it. A reply that asked for it and has none (a canister
+// without the part) clears it.
+let mempoolOrder = NO_ORDER;
+const nsToSecs = (ns) => Number(BigInt(ns) / 1_000_000_000n);
+function renderMempool(m, order) {
+  if (isOlder(order, mempoolOrder)) return;
+  mempoolOrder = order;
+  if (!m) {
+    $("mempool-count").textContent = "the canister didn't answer it";
+    $("mempool-body").replaceChildren();
+    $("mempool-empty").style.display = "none";
+    return;
+  }
+  $("mempool-count").textContent = `${plural(m.count, "transaction")} in the canister's mempool`;
+  $("mempool-body").replaceChildren(
+    ...m.recent.map((t) => {
+      const seen = nsToSecs(t.first_seen);
+      return el(
+        "tr",
+        {},
+        el("td", {}, txLink(t.txid, shortHex(hashToHex(t.txid)))),
+        el("td", { title: `${fmtTime(seen)} UTC` }, fmtAgo(seen)),
+        el("td", {}, fmtBtc(t.value)),
+        el("td", {}, fmtSats(t.fee)),
+        el("td", {}, `${fmtNat(t.vsize)} vB`),
+      );
+    }),
+  );
+  $("mempool-empty").style.display = m.recent.length ? "none" : "";
+}
 
 // ---------------------------------------------------------------------------
 // A block: its header fields, size, weight and fees, and a page of its
@@ -1558,8 +1605,9 @@ async function loadTx(txidHex) {
   show("tx");
   setUrl(`#tx=${txidHex}`);
   setStatus($("search-status"), "");
-  // A txid in no indexed block shows as not found: the view's error.
-  return opt(v[0].block) !== null || v[0].forks.length > 0;
+  // A txid in no indexed block nor the mempool shows as not found: the
+  // view's error.
+  return opt(v[0].block) !== null || v[0].forks.length > 0 || opt(v[0].mempool) !== null;
 }
 
 const COINBASE_VOUT = 0xffffffff;
@@ -1574,9 +1622,16 @@ function renderTx(tx, tip) {
   const card = $("tx-view-card");
   $("tx-view-id").textContent = hashToHex(tx.txid);
   const block = opt(tx.block);
+  const pool = opt(tx.mempool);
   const [bk, body] = variant(tx.body);
 
-  if (block) {
+  if (pool) {
+    // In the canister's mempool, in no block whose txids are complete.
+    const seen = nsToSecs(pool.first_seen);
+    setCell("tx-view-status-cell", el("span", { class: "warn" }, "unconfirmed"));
+    setCell("tx-view-block", "in the mempool", el("span", { class: "sub" }, `first seen ${fmtAgo(seen)}, ${fmtTime(seen)} UTC`));
+    setCell("tx-view-block-hash", "—");
+  } else if (block) {
     setCell("tx-view-status-cell", el("span", { class: "ok" }, `${plural(tip - block.height + 1n, "confirmation")}`));
     setCell("tx-view-block", heightLink(block.height), el("span", { class: "sub" }, `transaction ${fmtNat(block.position)}, ${fmtAgo(block.time)}`));
     setCell("tx-view-block-hash", blockLink(block.hash));
@@ -1594,7 +1649,7 @@ function renderTx(tx, tip) {
   for (const e of card.querySelectorAll(".body-only")) e.style.display = bk === "err" ? "none" : "";
   if (bk === "err") {
     $("tx-view-body").style.display = "none";
-    if (block) setStatus($("tx-view-status"), `Transaction bytes ${errorText(body)}`, "error");
+    if (block || pool) setStatus($("tx-view-status"), `Transaction bytes ${errorText(body)}`, "error");
     else setStatus($("tx-view-status"), "");
     card.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
@@ -1671,27 +1726,43 @@ function renderTx(tx, tip) {
   $("tx-view-out-count").textContent = fmtNat(body.outputs.length);
   $("tx-view-outputs").replaceChildren(
     ...body.outputs.map((o, v) => {
-      const spent = opt(o.spent);
       return el(
         "tr",
         {},
         el("td", {}, String(v)),
         el("td", {}, scriptCell(o.script)),
         el("td", {}, fmtBtc(o.value)),
-        el(
-          "td",
-          {},
-          spent === null
-            ? el("span", { class: "muted" }, "—")
-            : spent
-              ? el("span", { class: "warn" }, "spent")
-              : el("span", { class: "ok" }, "unspent"),
-        ),
+        el("td", {}, spentCell(o)),
         el("td", {}, collapsible("script", toHex(o.script))),
       );
     }),
   );
   card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+// An output's spent cell: spent or unspent in the UTXO set, and where the
+// set has it unspent, its spender in the mempool: unconfirmed, or in a
+// block whose transactions the set hasn't applied yet.
+function spentCell(o) {
+  const spender = opt(o.spender);
+  if (spender) {
+    const h = opt(spender.height);
+    return el(
+      "span",
+      {},
+      el("span", { class: "warn" }, "spent"),
+      " by ",
+      txLink(spender.txid, `${shortHex(hashToHex(spender.txid))}:${spender.vin}`),
+      " ",
+      h !== null ? el("span", { class: "sub" }, "in block ", heightLink(h), ", not applied yet") : el("span", { class: "sub" }, "unconfirmed"),
+    );
+  }
+  const spent = opt(o.spent);
+  return spent === null
+    ? el("span", { class: "muted" }, "—")
+    : spent
+      ? el("span", { class: "warn" }, "spent")
+      : el("span", { class: "ok" }, "unspent");
 }
 
 // A script's address (a link to its view) and type, or its type and what
@@ -1852,7 +1923,7 @@ async function search(text) {
     }
     const [tk, ts] = variant(opt(r.txs));
     const tx = tk === "ok" ? ts[0] : null;
-    if (tx && (opt(tx.block) || tx.forks.length)) {
+    if (tx && (opt(tx.block) || tx.forks.length || opt(tx.mempool))) {
       renderTx(tx, r.tip.height);
       show("tx");
       setUrl(`#tx=${hex}`, true);
@@ -1861,7 +1932,7 @@ async function search(text) {
     }
     setStatus(
       $("search-status"),
-      "Neither a block nor a transaction the canister knows: blocks need their header uploaded, transactions their block's txids.",
+      "Neither a block nor a transaction the canister knows: blocks need their header uploaded, transactions their block's txids or the mempool uploader.",
       "error",
     );
     return;
@@ -1942,20 +2013,27 @@ function renderForks(forks) {
   const filter = $("forks-filter").value.trim().toLowerCase();
   const rows = filter ? allForks.filter((f) => f.tip_hash_be_hex.includes(filter)) : allForks.slice();
 
+  // The canister lists the tips in hash order, so every sort breaks its
+  // ties by tip height, newest first, then by hash: most forks are one
+  // block long and would otherwise tie in hash order.
   const sort = $("forks-sort").value;
-  rows.sort((a, b) => {
+  const byKey = (a, b) => {
     switch (sort) {
       case "length-desc":
         return cmpBig(b.length, a.length);
-      case "tipheight-desc":
-        return cmpBig(b.tip_height, a.tip_height);
       case "branchheight-desc":
         return cmpBig(b.branch_height, a.branch_height);
       case "branchheight-asc":
         return cmpBig(a.branch_height, b.branch_height);
     }
     return 0;
-  });
+  };
+  rows.sort(
+    (a, b) =>
+      byKey(a, b) ||
+      cmpBig(b.tip_height, a.tip_height) ||
+      (a.tip_hash_be_hex < b.tip_hash_be_hex ? -1 : a.tip_hash_be_hex > b.tip_hash_be_hex ? 1 : 0),
+  );
 
   const pageSize = parseInt($("forks-page-size").value, 10) || 25;
   const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
@@ -2343,6 +2421,7 @@ async function poll() {
   const list = recentLive();
   const parts = { ...VIEW, blocks: { count: list ? RECENT_BLOCKS : STRIP_BLOCKS } };
   if (shownKind === "status") parts.uploaders = LEADERBOARD_TOP;
+  if (shownKind === "home") parts.mempool = true;
   let failed = false;
   try {
     const r = await ask(parts);
@@ -2357,6 +2436,9 @@ async function poll() {
         if (recentSigOf(blocks) !== recentSig) showRecent(blocks, orderOf(r));
         else if (isOlder(recentOrder, orderOf(r))) recentOrder = orderOf(r);
       }
+      // Only a reply that asked for it: one sent before home was shown
+      // has no mempool part, which would clear the rows.
+      if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), orderOf(r));
     }
   } catch (e) {
     failed = true;

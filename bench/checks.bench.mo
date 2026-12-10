@@ -110,7 +110,7 @@ module {
     func run(req : Checks.Request) : Checks.Reply {
       let start = Prim.performanceCounter(0);
       func counter() : Nat64 = Prim.performanceCounter(0) - start;
-      let r = Checks.run(Query.Reads(w.chain, w.raw, ?w.eng(), Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, counter)), counter, req);
+      let r = Checks.run(Query.Reads(w.chain, w.raw, ?w.eng(), Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, counter), null), counter, req);
       ignore to_candid (r);
       switch r {
         case (#ok x) {

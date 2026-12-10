@@ -29,6 +29,12 @@
 //     spent it: the set doesn't keep that.
 //   - A script's UTXOs: its unspent outputs as the set holds them, not its
 //     history; no mempool.
+//   - The mempool (step 2c, through Esplora.Pool): a transaction it holds
+//     that no block whose txids are complete holds, with `mempool` set
+//     (when it was first seen, its vsize) and no block; an output's
+//     spender in the mempool, where the set has the output unspent
+//     (`spender`); the last admitted (`recent`). Not its fee rates or
+//     packages: those are step 2e's.
 //
 // The budget. A query's reply is at most 3 MiB, and it may take 5B
 // instructions; past either it traps, and the caller gets nothing. So
@@ -51,6 +57,7 @@ import Nat64 "mo:core/Nat64";
 import Sha256 "mo:sha2/Sha256";
 
 import BitcoinTx "mo:bitcoin-primitives/Tx";
+import Types "mo:esplora/Types";
 
 import BlockEngine "BlockEngine";
 import Chain "Chain";
@@ -123,9 +130,16 @@ module {
     prevout : ?TxOut;
   };
 
-  // An output, and whether it is spent (null where `spent_missing` says
-  // why). An unspendable output is unspent, as Esplora has it.
-  public type Output = { value : Nat64; script : Blob; spent : ?Bool };
+  // An output, whether it is spent (null where `spent_missing` says why),
+  // and, where the set has it unspent, its spender in the mempool. An
+  // unspendable output is unspent, as Esplora has it.
+  public type Output = { value : Nat64; script : Blob; spent : ?Bool; spender : ?Spender };
+
+  // An output's spender in the mempool: the transaction and its input,
+  // and `height`, the block holding it where a block whose txids are
+  // complete does (the set hasn't applied its raw transactions yet; as
+  // `/tx/:txid/outspend/:vout`'s status). Null height: unconfirmed.
+  public type Spender = { txid : Blob; vin : Nat; height : ?Nat };
 
   // A transaction's fields, from its bytes. `size` is the full
   // serialization's; vsize is `weight` / 4, rounded up.
@@ -140,8 +154,10 @@ module {
 
   // A transaction: where it is (`block`, its canonical block, and `index`,
   // its serial number over the canonical chain's transactions; `forks`,
-  // the fork blocks whose bodies hold it), its body, and its fee (null for
-  // a coinbase, and where `prevouts_missing` says why).
+  // the fork blocks whose bodies hold it; `mempool`, set for a mempool
+  // transaction no block whose txids are complete holds, unconfirmed), its
+  // body, and its fee (null for a coinbase, and where `prevouts_missing`
+  // says why).
   public type Tx = {
     txid : Blob;
     block : ?TxBlock;
@@ -151,7 +167,20 @@ module {
     fee : ?Nat;
     prevouts_missing : ?Error;
     spent_missing : ?Error;
+    mempool : ?Unconfirmed;
   };
+
+  // A mempool transaction's record (step 2c): when the mempool first saw
+  // it (nanoseconds since the epoch), and its vsize as the mempool's
+  // policy counts it (the sigops' vsize where that is larger).
+  public type Unconfirmed = { first_seen : Int; vsize : Nat };
+
+  // The mempool's part (step 2c): how many transactions it holds, and the
+  // last it admitted that no block whose txids are complete holds, newest
+  // first (at most 10, as `/mempool/recent`): their fee, vsize, what their
+  // outputs pay, and when first seen.
+  public type Mempool = { count : Nat; recent : [Recent] };
+  public type Recent = Esplora.PoolRecent;
 
   // A page of a block's transactions from `start`, in block order: as
   // many as were asked for and fit the budget, at least one; `next`, where
@@ -199,11 +228,16 @@ module {
   //     the address map are read at random);
   //   - an output's spent flag (a lookup in a UTXO map): about 10K, and a
   //     transaction's outputs are neighbors in the map, so they share
-  //     pages.
+  //     pages; and, for an unspent one, a lookup in the mempool's spends,
+  //     on the heap;
+  //   - a spender found in the mempool: its txid's block, in the txid
+  //     index (stable memory, as an input's txid), and its bytes.
   public let COST_TX : Nat = 500_000;
   public let COST_BYTE : Nat = 400;
   public let COST_INPUT : Nat = 400_000;
   public let COST_OUTPUT : Nat = 50_000;
+  public let COST_SPENDER : Nat = 300_000;
+  public let SPENDER_BYTES : Nat = 64;
 
   // A prevout's bytes in the reply, besides its script.
   public let PREVOUT_BYTES : Nat = 16;
@@ -240,14 +274,16 @@ module {
   // The reads of one query.
   // ------------------------------------------------------------------
 
-  // What the parts of one query read with, and found once: whether the set
-  // can be read, and the spending (Esplora.Spending) of the last block
-  // whose prevouts were read.
-  public class Reads(chain_ : Chain.State, raw_ : RawBlocks.State, set_ : ?BlockEngine.Engine, budget_ : Budget) {
+  // What the parts of one query read with (`pool`: the mempool, if the
+  // part reads it), and found once: whether the set can be read, and the
+  // spending (Esplora.Spending) of the last block whose prevouts were
+  // read.
+  public class Reads(chain_ : Chain.State, raw_ : RawBlocks.State, set_ : ?BlockEngine.Engine, budget_ : Budget, pool_ : ?Esplora.Pool) {
     public let chain = chain_;
     public let raw = raw_;
     public let set = set_;
     public let budget = budget_;
+    public let pool = pool_;
 
     var readyCache : ?{ #ok : BlockEngine.Engine; #err : Esplora.Failure } = null;
     public func ready() : { #ok : BlockEngine.Engine; #err : Esplora.Failure } {
@@ -358,6 +394,7 @@ module {
       fee = null;
       prevouts_missing = null;
       spent_missing = null;
+      mempool = null;
     };
 
     // The bytes: their size first, where the raw buffer says it (a
@@ -432,8 +469,10 @@ module {
       };
     };
 
-    // Each output's spent flag.
+    // Each output's spent flag, and where it is unspent its spender in the
+    // mempool.
     var flags : ?[Bool] = null;
+    var spenders : ?[?Spender] = null;
     let spentMissing : ?Error = switch (r.ready()) {
       case (#err e) ?e;
       case (#ok en) {
@@ -443,18 +482,40 @@ module {
         } else switch f {
           case null ?#internal("transaction " # pos.toText() # " of block " # b.height.toText() # " isn't in the txid index");
           case (?f) {
-            flags := ?tx.outputs.mapEntries<BitcoinTx.Output, Bool>(
+            let fl = tx.outputs.mapEntries<BitcoinTx.Output, Bool>(
               func(o, v) = switch (Esplora.outspendOf(en, f, v, o.script)) {
                 case (#unspent) false;
                 case (#spent _) true;
               }
             );
-            null;
+            switch (spendersOf(r, txid, func(v) = not fl[v], nOut)) {
+              case (?s) { flags := ?fl; spenders := ?s; null };
+              case null {
+                if (not must) return null;
+                ?SPENDERS_OVER;
+              };
+            };
           };
         };
       };
     };
 
+    ?{
+      txid;
+      block;
+      index = f;
+      forks;
+      body = #ok(bodyOf(tx, do ? { prevouts!.map<TxOut, ?TxOut>(func o = ?o) }, flags, spenders));
+      fee;
+      prevouts_missing = prevoutsMissing;
+      spent_missing = spentMissing;
+      mempool = null;
+    };
+  };
+
+  // A transaction's body: its fields, each input's prevout and each
+  // output's spent flag and spender, where read.
+  func bodyOf(tx : BitcoinTx.Tx, prevouts : ?[?TxOut], flags : ?[Bool], spenders : ?[?Spender]) : TxBody {
     let inputs = tx.inputs.mapEntries<BitcoinTx.Input, Input>(
       func(i, k) = {
         prev_txid = i.prevTxid;
@@ -462,34 +523,148 @@ module {
         sequence = i.sequence;
         script_sig = i.scriptSig;
         witness = tx.witnesses[k];
-        prevout = do ? { prevouts![k] };
+        prevout = do ? { prevouts![k]! };
       }
     );
     let outputs = tx.outputs.mapEntries<BitcoinTx.Output, Output>(
-      func(o, v) = { value = o.value; script = o.script; spent = do ? { flags![v] } }
+      func(o, v) = {
+        value = o.value;
+        script = o.script;
+        spent = do ? { flags![v] };
+        spender = do ? { spenders![v]! };
+      }
     );
+    {
+      version = tx.version;
+      locktime = tx.locktime;
+      size = tx.size;
+      weight = tx.weight;
+      inputs;
+      outputs;
+    };
+  };
+
+  // Why the spenders in the mempool weren't read.
+  let SPENDERS_OVER : Error = #too_large("Spent flags not read: the outputs' spenders in the mempool are over what this query had left; ask for the transaction in a query of its own");
+
+  // The spenders in the mempool of transaction `txid`'s outputs that are
+  // `unspent` in the set: a lookup in the mempool's spends each, and for a
+  // spender found, its block in the txid index (COST_SPENDER) and its
+  // bytes (SPENDER_BYTES). Null where the budget ends; none without a
+  // mempool.
+  func spendersOf(r : Reads, txid : Blob, unspent : Nat -> Bool, nOut : Nat) : ?[?Spender] {
+    let ?pool = r.pool else return ?Array.tabulate<?Spender>(nOut, func(_) = null);
+    let out = List.empty<?Spender>();
+    for (v in Nat.range(0, nOut)) {
+      out.add(
+        if (not unspent(v)) null else switch (pool.spender(txid, v)) {
+          case null null;
+          case (?(s, vin)) {
+            if (not r.budget.fits(SPENDER_BYTES, COST_SPENDER)) return null;
+            r.budget.take(SPENDER_BYTES);
+            ?{ txid = s; vin; height = do ? { r.chain.indexedTxLocation(s)!.height } };
+          };
+        }
+      );
+    };
+    ?out.toArray();
+  };
+
+  // A mempool transaction no block whose txids are complete holds (step
+  // 2c), with what the budget allows: its body, each input's prevout (in
+  // the mempool, or the set), its fee, and its outputs' spenders in the
+  // mempool (none of them is spent in the set). Null if the mempool
+  // doesn't hold it.
+  func unconfirmed(r : Reads, txid : Blob, forks : [TxBlock]) : ?Tx {
+    let ?pool = r.pool else return null;
+    let ?e = pool.entry(txid) else return null;
+    let budget = r.budget;
+    let mempool = ?{ first_seen = e.first_seen; vsize = e.vsize };
+    func fail(err : Error) : ?Tx = ?{
+      txid;
+      block = null;
+      index = null;
+      forks;
+      body = #err err;
+      fee = ?e.fee;
+      prevouts_missing = null;
+      spent_missing = null;
+      mempool;
+    };
+    let size = e.raw.size();
+    let bytes_ = bodyBytes(size);
+    let cost = COST_TX + COST_BYTE * size;
+    if (not budget.fits(bytes_, cost)) {
+      let alone = bytes_ <= REPLY_BYTES and cost <= INSTRUCTIONS.toNat();
+      return fail(if (bytes_ > budget.bytesLeft()) over("Transaction", bytes_, "bytes", budget.bytesLeft(), alone) else over("Transaction", cost, "instructions", budget.instructionsLeft(), alone));
+    };
+    let tx = switch (BitcoinTx.parse(e.raw)) {
+      case (#ok t) t;
+      case (#err err) return fail(#internal("mempool transaction not parsed: " # err));
+    };
+    budget.take(bytes_);
+    let nIn = tx.inputs.size();
+    let nOut = tx.outputs.size();
+
+    // The prevouts: in the mempool, or the set.
+    var prevouts : ?[?TxOut] = null;
+    let prevoutCost = nIn * COST_INPUT;
+    let fixed = nIn * PREVOUT_BYTES;
+    let prevoutsMissing : ?Error = switch (r.ready()) {
+      case (#err err) ?err;
+      case (#ok _) {
+        if (prevoutCost > budget.instructionsLeft()) {
+          ?over("Prevouts", nIn, "inputs", budget.instructionsLeft() / COST_INPUT, prevoutCost + COST_TX <= INSTRUCTIONS.toNat());
+        } else if (fixed > budget.bytesLeft()) {
+          ?over("Prevouts", fixed, "bytes", budget.bytesLeft(), bytes_ + fixed <= REPLY_BYTES);
+        } else switch (pool.prevouts(tx)) {
+          case null ?#unavailable("this canister has no UTXO set");
+          case (?ps) {
+            var n = 0;
+            for (p in ps.values()) n += PREVOUT_BYTES + (switch p { case (?o) o.script.size(); case null 0 });
+            if (n > budget.bytesLeft()) {
+              ?#too_large("Prevouts not read: their scripts are over the bytes this query had left; ask for the transaction in a query of its own");
+            } else {
+              budget.take(n);
+              prevouts := ?ps.map<?Types.TxOut, ?TxOut>(func p = do ? { let o = p!; { value = o.value.toNat64(); script = o.script } });
+              // A parent an undo took out of the set, not back in the
+              // mempool (spec, 2c's "Until 2f, such a child can wait").
+              if (ps.any(func(p : ?Types.TxOut) : Bool = p == null)) ?#unavailable("Some prevouts aren't in the mempool or the UTXO set: a block that held their transaction was undone, and it hasn't come back") else null;
+            };
+          };
+        };
+      };
+    };
+
+    // Its outputs: unspent in the set, maybe spent in the mempool.
+    var flags : ?[Bool] = null;
+    var spenders : ?[?Spender] = null;
+    let spentMissing : ?Error = if (nOut * COST_OUTPUT > budget.instructionsLeft()) {
+      ?over("Spent flags", nOut, "outputs", budget.instructionsLeft() / COST_OUTPUT, nOut * COST_OUTPUT + COST_TX <= INSTRUCTIONS.toNat());
+    } else switch (spendersOf(r, txid, func(_) = true, nOut)) {
+      case (?s) {
+        flags := ?Array.tabulate<Bool>(nOut, func(_) = false);
+        spenders := ?s;
+        null;
+      };
+      case null ?SPENDERS_OVER;
+    };
     ?{
       txid;
-      block;
-      index = f;
+      block = null;
+      index = null;
       forks;
-      body = #ok {
-        version = tx.version;
-        locktime = tx.locktime;
-        size = tx.size;
-        weight = tx.weight;
-        inputs;
-        outputs;
-      };
-      fee;
+      body = #ok(bodyOf(tx, prevouts, flags, spenders));
+      fee = ?e.fee;
       prevouts_missing = prevoutsMissing;
       spent_missing = spentMissing;
+      mempool;
     };
   };
 
   // The transaction `txid` (internal byte order): where it is, and, in
-  // the best chain's indexed blocks, its detail with what the budget
-  // allows.
+  // the best chain's indexed blocks or else in the mempool, its detail
+  // with what the budget allows.
   public func tx(r : Reads, txid : Blob) : Tx {
     func none(e : Error, forks : [TxBlock]) : Tx = {
       txid;
@@ -500,6 +675,7 @@ module {
       fee = null;
       prevouts_missing = null;
       spent_missing = null;
+      mempool = null;
     };
     if (txid.size() != 32) return none(#invalid("a txid is 32 bytes, " # txid.size().toText() # " given"), []);
     let forks = r.chain.txLocations(txid).forks.map<Chain.TxForkLoc, TxBlock>(
@@ -510,7 +686,14 @@ module {
         position = x.position;
       }
     );
-    let ?l = r.chain.indexedTxLocation(txid) else return none(#not_found("Transaction not in the best chain's indexed blocks" # (if (forks.size() > 0) " (fork blocks hold it; their transactions' bytes aren't kept)" else "")), forks);
+    let ?l = r.chain.indexedTxLocation(txid) else {
+      switch (unconfirmed(r, txid, forks)) {
+        case (?t) return t;
+        case null {};
+      };
+      let orPool = switch (r.pool) { case (?_) ", nor in the mempool"; case null "" };
+      return none(#not_found("Transaction not in the best chain's indexed blocks" # orPool # (if (forks.size() > 0) " (fork blocks hold it; their transactions' bytes aren't kept)" else "")), forks);
+    };
     let ?b = r.chain.canonicalAt(l.height) else return none(#not_found("Transaction not found"), forks);
     switch (detail(r, b, l.position, txid, ?l.index, forks, true)) {
       case (?t) t;
