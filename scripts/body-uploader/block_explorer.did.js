@@ -115,6 +115,7 @@ export const idlFactory = ({ IDL }) => {
   });
   const QueryRequest = IDL.Record({
     'txs' : IDL.Opt(IDL.Vec(IDL.Vec(IDL.Nat8))),
+    'mempool' : IDL.Opt(IDL.Null),
     'chain' : IDL.Opt(IDL.Null),
     'script' : IDL.Opt(
       IDL.Record({
@@ -141,6 +142,7 @@ export const idlFactory = ({ IDL }) => {
     'time' : IDL.Nat32,
     'position' : IDL.Nat,
   });
+  const Unconfirmed = IDL.Record({ 'vsize' : IDL.Nat, 'first_seen' : IDL.Int });
   const Error = IDL.Variant({
     'internal' : IDL.Text,
     'invalid' : IDL.Text,
@@ -160,10 +162,16 @@ export const idlFactory = ({ IDL }) => {
     'witness' : IDL.Vec(IDL.Vec(IDL.Nat8)),
     'sequence' : IDL.Nat32,
   });
+  const Spender = IDL.Record({
+    'vin' : IDL.Nat,
+    'height' : IDL.Opt(IDL.Nat),
+    'txid' : IDL.Vec(IDL.Nat8),
+  });
   const Output = IDL.Record({
     'value' : IDL.Nat64,
     'script' : IDL.Vec(IDL.Nat8),
     'spent' : IDL.Opt(IDL.Bool),
+    'spender' : IDL.Opt(Spender),
   });
   const TxBody = IDL.Record({
     'weight' : IDL.Nat,
@@ -176,6 +184,7 @@ export const idlFactory = ({ IDL }) => {
   const Tx = IDL.Record({
     'fee' : IDL.Opt(IDL.Nat),
     'forks' : IDL.Vec(TxBlock),
+    'mempool' : IDL.Opt(Unconfirmed),
     'prevouts_missing' : IDL.Opt(Error),
     'body' : IDL.Variant({ 'ok' : TxBody, 'err' : Error }),
     'txid' : IDL.Vec(IDL.Nat8),
@@ -183,6 +192,14 @@ export const idlFactory = ({ IDL }) => {
     'block' : IDL.Opt(TxBlock),
     'index' : IDL.Opt(IDL.Nat),
   });
+  const Recent = IDL.Record({
+    'fee' : IDL.Nat,
+    'value' : IDL.Nat,
+    'vsize' : IDL.Nat,
+    'txid' : IDL.Vec(IDL.Nat8),
+    'first_seen' : IDL.Int,
+  });
+  const Mempool = IDL.Record({ 'count' : IDL.Nat, 'recent' : IDL.Vec(Recent) });
   const Fork = IDL.Record({
     'branch_hash_be_hex' : IDL.Text,
     'tip_height' : IDL.Nat,
@@ -337,6 +354,7 @@ export const idlFactory = ({ IDL }) => {
       'time' : IDL.Nat32,
     }),
     'txs' : IDL.Opt(IDL.Variant({ 'ok' : IDL.Vec(Tx), 'err' : Error })),
+    'mempool' : IDL.Opt(Mempool),
     'chain' : IDL.Opt(ChainInfo),
     'script' : IDL.Opt(IDL.Variant({ 'ok' : ScriptUtxos, 'err' : Error })),
     'sync' : IDL.Opt(SyncInfo),
