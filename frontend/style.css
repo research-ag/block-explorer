@@ -631,24 +631,57 @@ button.sort.active::after {
 button.sort.active.asc::after {
   content: " ▲";
 }
-tr.row-new {
-  animation: row-in 0.9s ease-out;
+/* A row coming in at the top of the live list: its cells grow from
+   nothing, so the rows under it slide down instead of jumping, and it
+   glows a moment. */
+#mp-body tr.row-in {
+  animation: row-glow 2.4s ease-out;
 }
-@keyframes row-in {
+#mp-body tr.row-in > td {
+  animation: cell-pad 0.35s ease-out;
+}
+#mp-body tr.row-in > td > div {
+  overflow: hidden;
+  animation: cell-grow 0.35s ease-out;
+}
+@keyframes row-glow {
   from {
-    opacity: 0;
-    transform: translateY(-6px);
-    background: rgba(247, 147, 26, 0.28);
+    background: rgba(247, 147, 26, 0.22);
   }
   to {
-    opacity: 1;
-    transform: none;
     background: transparent;
   }
 }
+@keyframes cell-pad {
+  from {
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+}
+@keyframes cell-grow {
+  from {
+    max-height: 0;
+    opacity: 0;
+  }
+  to {
+    max-height: 1.6em;
+    opacity: 1;
+  }
+}
+/* The bars' heights move rather than jump when a poll changes them. */
+.spark span,
+.hist-col .fill {
+  transition: height 0.5s ease;
+}
 @media (prefers-reduced-motion: reduce) {
-  tr.row-new {
+  #mp-body tr.row-in,
+  #mp-body tr.row-in > td,
+  #mp-body tr.row-in > td > div {
     animation: none;
+  }
+  .spark span,
+  .hist-col .fill {
+    transition: none;
   }
 }
 .badge.inblock {
