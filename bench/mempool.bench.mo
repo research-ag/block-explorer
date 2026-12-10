@@ -16,12 +16,13 @@
 // spends one; 24 pass the descendant limit): the work that grew with
 // children times outputs before the family lookups were kept per batch.
 // And step 2d's conflicts kept: 100 replacements (fee bumps) of 100
-// mempool transactions, filtered, inspected and admitted; a 26th version
-// of a coin that 25 versions spend (its group full), filtered, and
-// admitted ranked first, evicting the last; a version's conflicts and
-// its replacement tree in that group; and the sync, a block mining the
-// first of the 25 (24 lost), against a block of one transaction and an
-// empty mempool.
+// mempool transactions, filtered, inspected and admitted (admission
+// alone, against 100 transactions without conflicts); a 26th version of
+// a coin that 25 versions spend (its group full), filtered, and admitted
+// ranked first, evicting the last; a version's conflicts and its
+// replacement tree in that group; and the sync, a block mining the first
+// of the 25 (24 lost), against a block of one transaction and an empty
+// mempool.
 //
 //   mops toolchain use pocket-ic 15.0.0   # not pinned, so CI doesn't fetch it;
 //   mops bench mempool                     # leave it out of the commit
@@ -65,11 +66,12 @@ module {
     rows.add("inspect, a single tx");
     rows.add("filter, 200 children of a 2,000-output parent");
     rows.add("admit, 200 children of a 2,000-output parent");
+    rows.add("admission only, 100 txs");
     rows.add("filter, 100 replacements");
     rows.add("inspect, 100 replacements");
-    rows.add("admit, 100 replacements");
+    rows.add("admission only, 100 replacements");
     rows.add("filter, a 26th version of 25");
-    rows.add("admit, a 26th version of 25, evicting the last");
+    rows.add("admission only, a 26th version of 25, evicting the last");
     rows.add("conflicts, a version of 25");
     rows.add("rbf, a tree of 25 versions");
     // Last: they add blocks to the world.
@@ -200,6 +202,27 @@ module {
       case (?e) if (e.replaces != [vs[23].txid]) Runtime.trap("the 25th replaces " # debug_show e.replaces);
       case null Runtime.trap("the 25th");
     };
+    // Admission alone (each cell runs once): a batch filtered and its
+    // checks collected outside the cell, into a mempool made outside it.
+    type Prepared = { m : Mempool.State; items : [Mempool.Item]; col : Mempool.Collected; verdicts : [Bool] };
+    func prepared(m : Mempool.State, raws : [Blob]) : Prepared {
+      let items = m.filter(base, d, raws, true, func() = false);
+      let col = Mempool.collect(items);
+      { m; items; col; verdicts = Array.tabulate<Bool>(col.checks.size(), func(_) = true) };
+    };
+    func admitPrepared(p : Prepared) {
+      for (v in p.m.admit(base, base, d, p.items, p.col, p.verdicts, 0, func() = false).values()) switch (v.outcome) {
+        case (#admitted) {};
+        case _ Runtime.trap("not admitted: " # debug_show v.outcome);
+      };
+    };
+    let plain = prepared(Mempool.new(), batch(100));
+    let bumped = do {
+      let m = Mempool.new();
+      ignore admitAll(m, batch(100));
+      prepared(m, repl);
+    };
+    let full = prepared(group(), [vs[25].full]);
 
     bench.runner(
       func(row, _col) {
@@ -208,18 +231,16 @@ module {
           if (not rep.inspect(base, d, repl)) Runtime.trap("inspect rejects the replacements");
           return;
         };
-        if (row == "admit, 100 replacements") {
-          let m = Mempool.new();
-          ignore admitAll(m, batch(100));
-          Debug.print("admit 100 replacements: " # admitAll(m, repl).toText());
-          if (m.status().count != 200) Runtime.trap("not 200");
+        if (row == "admission only, 100 txs") return admitPrepared(plain);
+        if (row == "admission only, 100 replacements") {
+          admitPrepared(bumped);
+          if (bumped.m.status().count != 200) Runtime.trap("not 200");
           return;
         };
         if (row == "filter, a 26th version of 25") return ignore grp.filter(base, d, [vs[25].full], true, func() = false);
-        if (row == "admit, a 26th version of 25, evicting the last") {
-          let g = group();
-          Debug.print("admit a 26th version: " # admitAll(g, [vs[25].full]).toText());
-          if (g.status().evicted != 1) Runtime.trap("not evicted");
+        if (row == "admission only, a 26th version of 25, evicting the last") {
+          admitPrepared(full);
+          if (full.m.status().evicted != 1) Runtime.trap("not evicted");
           return;
         };
         if (row == "conflicts, a version of 25") {

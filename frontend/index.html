@@ -293,6 +293,26 @@
           </tbody>
         </table>
       </details>
+      <div id="tx-view-conflicts" style="display: none">
+        <h3>Conflicting versions (<span id="tx-view-conflict-count">0</span>)</h3>
+        <div id="tx-view-conflict-notes" class="conflict-notes"></div>
+        <div id="tx-view-versions-wrap" class="table-wrap">
+          <table class="block-table wide">
+            <thead>
+              <tr>
+                <th>Version</th>
+                <th>To this one</th>
+                <th>Status</th>
+                <th>First seen</th>
+                <th>Fee</th>
+                <th>Fee rate</th>
+                <th>Output total (BTC)</th>
+              </tr>
+            </thead>
+            <tbody id="tx-view-versions"></tbody>
+          </table>
+        </div>
+      </div>
       <div id="tx-view-body">
         <div id="tx-view-limits" class="limits"></div>
         <h3>Inputs (<span id="tx-view-in-count">0</span>)</h3>

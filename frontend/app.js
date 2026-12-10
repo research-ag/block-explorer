@@ -128,6 +128,26 @@ const idlFactory = ({ IDL }) => {
     inputs: IDL.Vec(Input),
     outputs: IDL.Vec(Output),
   });
+  // Step 2d: a transaction's conflicts (Esplora.Conflicts). Optional, so
+  // an older canister's answer, without it, decodes.
+  const Loss = IDL.Record({ by: Blob, height: IDL.Opt(IDL.Nat), via: IDL.Opt(Blob) });
+  const Conflicts = IDL.Record({
+    status: IDL.Variant({ pending: IDL.Null, replaced: Loss, double_spent: Loss, confirmed: IDL.Record({ height: IDL.Nat }) }),
+    core_would_refuse: IDL.Bool,
+    replaces: IDL.Vec(Blob),
+    replaced_by: IDL.Opt(Blob),
+    versions: IDL.Vec(
+      IDL.Record({
+        txid: Blob,
+        first_seen: IDL.Int,
+        fee: IDL.Nat,
+        vsize: IDL.Nat,
+        value: IDL.Nat,
+        relation: IDL.Variant({ fee_bump: IDL.Null, double_spend: IDL.Null }),
+        state: IDL.Variant({ pending: IDL.Null, outranked: IDL.Null, confirmed: IDL.Record({ height: IDL.Nat }), lost: IDL.Null }),
+      }),
+    ),
+  });
   const Tx = IDL.Record({
     txid: Blob,
     block: IDL.Opt(TxBlock),
@@ -138,6 +158,7 @@ const idlFactory = ({ IDL }) => {
     prevouts_missing: IDL.Opt(Error),
     spent_missing: IDL.Opt(Error),
     mempool: IDL.Opt(IDL.Record({ first_seen: IDL.Int, vsize: IDL.Nat })),
+    conflicts: IDL.Opt(Conflicts),
   });
   const Recent = IDL.Record({ txid: Blob, fee: IDL.Nat, vsize: IDL.Nat, value: IDL.Nat, first_seen: IDL.Int });
   const Mempool = IDL.Record({ count: IDL.Nat, recent: IDL.Vec(Recent) });
@@ -1098,7 +1119,7 @@ function renderSync(s, tip, txidHeight) {
           : "every canonical coinbase",
       ],
       ["Spent or unspent", "while the set can be read; not which confirmed transaction spent an output, only a spender in the mempool"],
-      ["Mempool", "what the mempool uploader sent and the canister admitted, first seen; unconfirmed transactions, their spends, the last admitted"],
+      ["Mempool", "what the mempool uploader sent and the canister admitted; unconfirmed transactions, their spends, the last admitted; conflicting versions side by side, 25 a group, and those lost to a mined one for 24 hours"],
       ["Address balances", "unspent outputs only: no history, no mempool"],
       ["Block size and weight", `canonical blocks above height ${fmtNat(st.start_height)}`],
       ["Block fees", ...(ratesFrom !== null ? ["blocks ", heightLink(ratesFrom), " and up, as the set applies them"] : ["none yet"])],
@@ -2157,11 +2178,25 @@ function renderTx(tx, tip) {
   const block = opt(tx.block);
   const pool = opt(tx.mempool);
   const [bk, body] = variant(tx.body);
+  const conflicts = opt(tx.conflicts);
+  const [ck, loss] = conflicts ? variant(conflicts.status) : ["pending", null];
+  const losing = ck === "replaced" || ck === "double_spent";
+  // Lost to a mined transaction: kept a while, never mined itself.
+  const lostAt = losing ? opt(loss.height) : null;
 
-  if (pool) {
+  if (pool && lostAt !== null) {
+    const seen = nsToSecs(pool.first_seen);
+    setCell("tx-view-status-cell", el("span", { class: "bad" }, ck === "replaced" ? "replaced" : "double-spent"), el("span", { class: "sub" }, " never mined"));
+    setCell("tx-view-block", missing("lost to a mined transaction"), el("span", { class: "sub" }, ` first seen ${fmtAgo(seen)}, ${fmtTime(seen)} UTC`));
+    setCell("tx-view-block-hash", "—");
+  } else if (pool) {
     // In the canister's mempool, in no block whose txids are complete.
     const seen = nsToSecs(pool.first_seen);
-    setCell("tx-view-status-cell", el("span", { class: "warn" }, "unconfirmed"));
+    setCell(
+      "tx-view-status-cell",
+      el("span", { class: "warn" }, "unconfirmed"),
+      losing ? el("span", { class: "sub" }, ck === "replaced" ? " replaced" : " double-spent") : null,
+    );
     setCell("tx-view-block", "in the mempool", el("span", { class: "sub" }, `first seen ${fmtAgo(seen)}, ${fmtTime(seen)} UTC`));
     setCell("tx-view-block-hash", "—");
   } else if (block) {
@@ -2177,6 +2212,7 @@ function renderTx(tx, tip) {
   setCell("tx-view-index", index !== null ? fmtNat(index) : "—");
   $("tx-view-forks-row").style.display = tx.forks.length ? "" : "none";
   setCell("tx-view-forks", ...tx.forks.flatMap((f, i) => [i ? el("br") : null, ...txBlockCell(f)]));
+  renderConflicts(conflicts, ck, loss);
 
   const limits = [];
   for (const e of card.querySelectorAll(".body-only")) e.style.display = bk === "err" ? "none" : "";
@@ -2271,6 +2307,63 @@ function renderTx(tx, tip) {
     }),
   );
   card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+// Step 2d: a transaction's conflicts. What it lost to, or what an ancestor
+// lost to; what it replaced and what replaced it; whether Bitcoin Core
+// would have refused it as a replacement; and every other version of its
+// conflict group, each as this one sees it (a fee bump pays its payees as
+// much, a double-spend drops one or pays it less), with how it ranks.
+function renderConflicts(c, ck, loss) {
+  $("tx-view-conflicts").style.display = c ? "" : "none";
+  if (!c) return;
+  const notes = [];
+  if (ck === "replaced" || ck === "double_spent") {
+    const h = opt(loss.height);
+    const via = opt(loss.via);
+    const how = ck === "replaced" ? "Replaced by " : "Double-spent by ";
+    const at = h !== null ? [" in block ", heightLink(h), ": lost, and kept 24 hours from that block"] : [", which a miner takes in its place: outranked"];
+    if (via) notes.push(el("div", {}, "Its ancestor ", txLink(via, shortHex(hashToHex(via))), " lost: ", how.toLowerCase(), txLink(loss.by, shortHex(hashToHex(loss.by))), ...at, "."));
+    else notes.push(el("div", {}, how, txLink(loss.by, shortHex(hashToHex(loss.by))), ...at, "."));
+  }
+  const by = opt(c.replaced_by);
+  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  if (by && !(loss && same(by, loss.by))) notes.push(el("div", {}, "Replaced, when it came, by ", txLink(by, shortHex(hashToHex(by))), "."));
+  if (c.replaces.length)
+    notes.push(el("div", {}, "Replaced ", ...c.replaces.flatMap((t, i) => [i ? ", " : null, txLink(t, shortHex(hashToHex(t)))]), " when it came."));
+  if (c.core_would_refuse)
+    notes.push(el("div", { class: "warn" }, "Bitcoin Core would have refused it as a replacement: it pays less than what it displaces, or not more by 0.1 sat/vB on its own size, or at a lower fee rate."));
+  const pendingDs = c.versions.filter((v) => variant(v.relation)[0] === "double_spend" && ["pending", "outranked"].includes(variant(v.state)[0]));
+  if (pendingDs.length) notes.push(el("div", { class: "warn" }, `${plural(pendingDs.length, "pending double-spend")} of it: a version that doesn't pay its payees as much.`));
+  $("tx-view-conflict-notes").replaceChildren(...notes);
+  $("tx-view-conflict-count").textContent = fmtNat(c.versions.length);
+  $("tx-view-versions-wrap").style.display = c.versions.length ? "" : "none";
+  $("tx-view-versions").replaceChildren(
+    ...c.versions.map((v) => {
+      const [rk] = variant(v.relation);
+      const [sk, sv] = variant(v.state);
+      const seen = nsToSecs(v.first_seen);
+      const state =
+        sk === "pending"
+          ? el("span", { class: "warn" }, "pending")
+          : sk === "outranked"
+            ? el("span", { class: "muted" }, "outranked")
+            : sk === "confirmed"
+              ? el("span", { class: "ok" }, "mined in block ", heightLink(sv.height))
+              : el("span", { class: "muted" }, "lost");
+      return el(
+        "tr",
+        {},
+        el("td", {}, txLink(v.txid, shortHex(hashToHex(v.txid)))),
+        el("td", {}, rk === "fee_bump" ? "fee bump" : el("span", { class: "bad" }, "double-spend")),
+        el("td", {}, state),
+        el("td", {}, `${fmtAgo(seen)}`),
+        el("td", {}, fmtSats(v.fee)),
+        el("td", {}, `${(Number(v.fee) / Math.max(1, Number(v.vsize))).toFixed(2)} sat/vB`),
+        el("td", {}, fmtBtc(v.value)),
+      );
+    }),
+  );
 }
 
 // An output's spent cell: spent or unspent in the UTXO set, and where the

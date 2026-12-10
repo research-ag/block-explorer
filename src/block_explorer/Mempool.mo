@@ -535,6 +535,8 @@ module {
     // The store's transactions it conflicts with: they spend one of its
     // outpoints.
     conflicts : [Blob];
+    // Its inputs' outpoints (Policy.outpoint), the spent-by map's keys.
+    prevouts : [Blob];
   };
 
   // A transaction's outcome, as the precheck query and the update answer
@@ -814,10 +816,12 @@ module {
     let coins = List.empty<(Nat, Nat)>();
     let parents = List.empty<Blob>();
     let conflicts = List.empty<Blob>();
+    let keys = List.empty<Blob>();
     var inSum = 0;
     for (input in tx.inputs.values()) {
       if (stop()) return #rejected OVER_UPDATE;
       let key = Policy.outpoint(input.prevTxid, input.prevVout);
+      keys.add(key);
       // Conflicts are kept (2d), but not two versions in one batch: their
       // group would be the batch's and the store's at once.
       if (batch.spends.containsKey(Blob.compare, key)) return #rejected CONFLICT_IN_BATCH;
@@ -853,7 +857,7 @@ module {
     switch (Policy.trucSize(tx.version, vsize)) { case (?e) return #rejected e; case null {} };
     if (fee < Policy.feeAt(MIN_RELAY_FEE, vsize)) return #rejected "min relay fee not met";
     if (full and not Policy.sequenceLocks(tx, coins.toArray(), b.next, b.mtp)) return #rejected "non-BIP68-final";
-    let prevouts = tx.inputs.map<BitcoinTx.Input, Blob>(func i = Policy.outpoint(i.prevTxid, i.prevVout));
+    let prevouts = keys.toArray();
     switch (conflictCheck(self, b.chain, txid, prevouts, conflicts.toArray(), fee, vsize)) {
       case (?e) return #rejected e;
       case null {};
@@ -876,6 +880,7 @@ module {
       gains;
       cost = costOf(tx, spentArr);
       conflicts = conflicts.toArray();
+      prevouts;
     };
   };
 
@@ -1096,7 +1101,7 @@ module {
         switch outcome {
           case (#ok ok) {
             batch.passed.add(Blob.compare, txid, ok);
-            for (input in tx.inputs.values()) batch.spends.add(Blob.compare, Policy.outpoint(input.prevTxid, input.prevVout), ());
+            for (k in ok.prevouts.values()) batch.spends.add(Blob.compare, k, ());
             for (k in ok.ancestors.keys()) {
               let a = ok.ancestors[k];
               batch.gains.add(Blob.compare, a, ok.gains[k] + (switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 }));
@@ -1255,10 +1260,9 @@ module {
     if (b.chain.txIndexOf(txid) != null) return #rejected "txn-already-known: in a block";
     if (self.bytes + self.journalBytes + raw.size() > self.cap) return #rejected "mempool full";
     for (p in ok.parents.values()) if (not self.txs.containsKey(Blob.compare, p)) return #rejected "bad-txns-inputs-missingorspent";
-    let prevouts = ok.tx.inputs.map<BitcoinTx.Input, Blob>(func i = Policy.outpoint(i.prevTxid, i.prevVout));
     let conflicts = List.empty<Blob>();
-    for (k in prevouts.values()) for (s in liveSpenders(self, k).values()) if (not isIn(conflicts.toArray(), s)) conflicts.add(s);
-    switch (conflictCheck(self, b.chain, txid, prevouts, conflicts.toArray(), ok.fee, ok.vsize)) {
+    for (k in ok.prevouts.values()) for (s in liveSpenders(self, k).values()) if (not isIn(conflicts.toArray(), s)) conflicts.add(s);
+    switch (conflictCheck(self, b.chain, txid, ok.prevouts, conflicts.toArray(), ok.fee, ok.vsize)) {
       case (?e) return #rejected e;
       case null {};
     };
@@ -1351,7 +1355,7 @@ module {
   // first, the rest evicted with their descendants. Whether any was
   // evicted.
   func insert(self : State, chain : Chain.State, d : Sha256.Digest, raw : Blob, txid : Blob, ok : Ok, now : Int) : Bool {
-    let prevouts = ok.tx.inputs.map<BitcoinTx.Input, Blob>(func i = Policy.outpoint(i.prevTxid, i.prevVout));
+    let prevouts = ok.prevouts;
     let me : Member = { txid; fee = ok.fee; vsize = ok.vsize; seq = self.seq; prevouts; held = false };
     var group : [Member] = [];
     var replaces : [Blob] = [];

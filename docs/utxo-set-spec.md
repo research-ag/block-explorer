@@ -3714,7 +3714,7 @@ word.
   `/api/mempool/replacements` in Esplora's style.
 
 **Done (2026-12-10), not deployed yet.** Built and tested; the deploy, the
-frontend and the mainnet check wait for the user's word.
+frontend's sync and the mainnet check wait for the user's word.
 - **The decisions** (the user, 2026-12-10):
   - **N = 24:** a group keeps 25 versions (`Mempool.CONFLICT_N`,
     `GROUP_LIMIT`). The recommendation was 10.
@@ -3831,6 +3831,14 @@ frontend and the mainnet check wait for the user's word.
   longer happens).
 - **The metrics** gain `mempool_evicted`, `mempool_gone` and
   `mempool_expired`.
+- **The frontend's transaction page** (`renderConflicts`) reads
+  `conflicts` from the typed query: a lost version's status (replaced
+  or double-spent, never mined, the block that beat it), an outranked
+  one's, what it replaced and what replaced it, Core's label, the
+  pending double-spends of it, and a table of its group's other
+  versions, each a fee bump or a double-spend of it, with its status,
+  first seen, fee and fee rate. Without `conflicts` (an older
+  canister), the section stays hidden.
 - **Tests** (test/Mempool.test.mo, "conflicts kept"): a fee bump and a
   double-spend, each version's status and the group's ranking, the
   label, the cap of 25 and its eviction, the conflicts still refused,
@@ -4608,6 +4616,60 @@ checks take about 104M.
   - a batch of 300 took 594.6M to admit, against 586.9M;
   - a batch of 100 took 194.5M, against 192.1M;
   - collect, which the indexes don't touch, stayed at 501.5M.
+
+### Calibration, step 2d (2026-12-10)
+
+The same bench (`bench/mempool.bench.mo`, PocketIC 15.0.0), with rows
+for conflicts: 100 replacements, each a fee bump of one of 100
+transactions in the mempool (its change 2,000 less); a 26th version of
+a coin 25 versions spend, at a higher fee rate than all; and that
+group's reads and sync. "Admission only" measures the callback's work
+alone, the batch filtered and its checks collected outside the cell.
+main (73d7765) on the same toolchain for comparison.
+
+| Row | main | 2d |
+|---|---|---|
+| filter, 300 | 159.9M | 148.6M |
+| admit, 300 (with filter and collect) | 594.6M | 564.5M |
+| filter, 100 | 51.4M | 47.7M |
+| admit, 100 (with filter and collect) | 194.5M | 183.7M |
+| `inspect`, a single transaction | 0.43M | 0.40M |
+| admission only, 100 | | 22.0M |
+| filter, 100 replacements | | 60.3M |
+| `inspect`, 100 replacements | | 59.1M |
+| admission only, 100 replacements | | 47.5M |
+| filter, a 26th version of 25 | | 0.99M |
+| admission only, the 26th, evicting the last | | 1.68M |
+| conflicts of a version of 25 | | 1.01M |
+| the replacement tree of 25 versions | | 0.60M |
+| a block of 1 transaction, an empty mempool | | 4.11M |
+| a block mining 1 of 25 versions (24 lost) | | 6.77M |
+
+- **Without conflicts, 2d costs less than 2c:** the filter keeps each
+  input's outpoint key for the recheck, the store and the batch, where
+  2c built it again (`Policy.outpoint`, a 36-byte tabulate). That
+  saves more than the conflict lookups cost: 7% of the filter, 5% of
+  the update and callback together.
+- **A replacement** adds 0.13M to the filter and to `inspect` (its
+  spenders, its group's walk, the cap's check) and 0.25M to admission
+  (the group ranked before and after, what it displaces and their
+  descendants, the label), about 0.4M in all on 2c's 1.9M a
+  transaction. A batch of replacements fits as one of new
+  transactions does.
+- **A full group** (25 versions): a 26th costs 0.6M more to filter
+  than a transaction without conflicts, and 1.7M to admit, its 25
+  rivals ranked twice and the last evicted. The cap keeps that bounded:
+  25 versions, a walk of at most 100.
+- **The reads:** a version's conflicts in a group of 25, 1.0M; the
+  replacement tree, 0.6M. The typed query budgets 5M for the
+  conflicts (`Query.COST_CONFLICTS`).
+- **The sync:** a block that mines one of 25 versions takes 2.7M more
+  than a block of one transaction against an empty mempool: about
+  0.1M for each version lost and kept.
+- **Storage:** each entry keeps its prevouts (each input's spent
+  output, its value and script), for the lost versions' answers and a
+  child whose parent an undo took. The kept versions use only what the
+  100 MB cap leaves.
 
 ### Calibration, storing apart from applying (2026-12-09)
 
