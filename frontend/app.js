@@ -1540,6 +1540,11 @@ function mpRecord({ t, hex }) {
     mpCell({ style: `color: ${rateColor(rate)}` }, rate.toFixed(2)),
   );
   tr.dataset.hex = hex;
+  // A row grows in once: the class goes when its glow ends, so that a later
+  // move (a sort, a page) doesn't play it again.
+  tr.addEventListener("animationend", (e) => {
+    if (e.target === tr) tr.classList.remove("row-in");
+  });
   const r = { hex, tr, seenNs: t.first_seen, block, txCell, ageCell };
   mpRows.set(hex, r);
   return r;
@@ -1571,6 +1576,7 @@ function mpStopTrickle() {
   clearTimeout(mpTimer);
   mpTimer = null;
   mpQueue = [];
+  for (const r of mpRows.values()) r.tr.classList.remove("row-in");
 }
 
 // One waiting row in at the top; the last leaves past a page.
@@ -1720,12 +1726,13 @@ $("mp-pause").addEventListener("click", () => {
     mpSchedule();
   }
 });
-// The pointer over the list holds what waits, so that no row moves under
-// it; leaving lets the queue go on.
-$("mp-body").addEventListener("mouseenter", () => {
-  mpHover = true;
+// A mouse over the list holds what waits, so that no row moves under it;
+// leaving lets the queue go on. A touch doesn't hold it: no leave follows a
+// tap until one outside the list.
+$("mp-body").addEventListener("pointerenter", (e) => {
+  if (e.pointerType === "mouse") mpHover = true;
 });
-$("mp-body").addEventListener("mouseleave", () => {
+$("mp-body").addEventListener("pointerleave", () => {
   mpHover = false;
   if (mpQueue.length > MP_TRICKLE_MAX) mpFlush();
   else mpSchedule();

@@ -679,6 +679,10 @@ button.sort.active.asc::after {
   #mp-body tr.row-in > td > div {
     animation: none;
   }
+  /* No animation ends here to take the class off. */
+  #mp-body tr.row-in > td > div {
+    overflow: visible;
+  }
   .spark span,
   .hist-col .fill {
     transition: none;
