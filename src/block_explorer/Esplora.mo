@@ -191,8 +191,13 @@
 // descendant) is kept past the 24 hours and across upgrades (step 2d.1):
 // /api/tx/:txid/conflicts answers for it, and it's listed:
 //   GET /api/mempool/double-spends        -> json [{txid, by, block_height,
-//                                            first_seen, fee, vsize,
-//                                            value}, ...], 25, newest first
+//                                            status, first_seen, fee,
+//                                            vsize, value}, ...], 25,
+//                                            newest first; status
+//                                            double-spent, or confirmed
+//                                            (a block holds it), or
+//                                            pending (none holds its
+//                                            winner: block_height null)
 //   GET /api/mempool/double-spends/:last_seen_txid
 //                                         -> the 25 after that one
 //
@@ -717,11 +722,13 @@ module {
   };
 
   // A double-spend kept (step 2d.1): the version lost, the transaction
-  // that double-spent it and that one's block, and the lost one's figures.
+  // that double-spent it and the height of the block that holds that one
+  // now, what the lost one is now, and its figures.
   public type DoubleSpend = {
     txid : Blob;
     by : Blob;
-    block_height : Nat;
+    block_height : ?Nat;
+    status : { #double_spent; #confirmed; #pending };
     first_seen : Int;
     fee : Nat;
     vsize : Nat;
@@ -816,7 +823,7 @@ module {
     var out = "[";
     for (i in ds.keys()) {
       let d = ds[i];
-      out #= (if (i > 0) "," else "") # "{\"txid\":\"" # hashHex(d.txid) # "\",\"by\":\"" # hashHex(d.by) # "\",\"block_height\":" # d.block_height.toText() # ",\"first_seen\":" # secs(d.first_seen) # ",\"fee\":" # d.fee.toText() # ",\"vsize\":" # d.vsize.toText() # ",\"value\":" # d.value.toText() # "}";
+      out #= (if (i > 0) "," else "") # "{\"txid\":\"" # hashHex(d.txid) # "\",\"by\":\"" # hashHex(d.by) # "\",\"block_height\":" # optNat(d.block_height) # ",\"status\":\"" # (switch (d.status) { case (#double_spent) "double-spent"; case (#confirmed) "confirmed"; case (#pending) "pending" }) # "\",\"first_seen\":" # secs(d.first_seen) # ",\"fee\":" # d.fee.toText() # ",\"vsize\":" # d.vsize.toText() # ",\"value\":" # d.value.toText() # "}";
     };
     out # "]";
   };

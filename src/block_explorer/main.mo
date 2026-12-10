@@ -444,10 +444,11 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("mempool_evicted", [], func() = mempool.evicted));
   renderer.addValue(PT.newValue("mempool_gone", [], func() = mempool.status().gone));
   renderer.addValue(PT.newValue("mempool_expired", [], func() = mempool.expired));
-  // Step 2d.1: the double-spends kept, and their bytes (since the log
-  // began, across upgrades).
+  // Step 2d.1: the double-spends kept, their heap (estimated), and those
+  // the ceiling dropped (since the log began, across upgrades).
   renderer.addValue(PT.newValue("mempool_double_spends", [], func() = doubleSpends.txs.size));
   renderer.addValue(PT.newValue("mempool_double_spends_bytes", [], func() = doubleSpends.bytes));
+  renderer.addValue(PT.newValue("mempool_double_spends_dropped", [], func() = doubleSpends.dropped));
   // The undo log (step 1e): the floor, the logs in the window and their
   // bytes, whether a block is being undone, the pending frees, and the
   // blocks undone and dropped, ever.

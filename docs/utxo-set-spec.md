@@ -3934,32 +3934,51 @@ upgrade can discard it.
 
   A record is written at `#finish`, beside 2d's kept copy. One that comes
   again and loses again is written again, in its new place.
+- **The ceiling** (`LOG_CAP_BYTES`, decided 2026-12-10): 100 MB of the
+  records' heap, as `recordBytes` estimates it (the bytes, the prevouts'
+  scripts, the txids, 300 bytes for the fields and the maps). Past it,
+  the oldest records go, never the one just kept, and
+  `double_spends_dropped` counts them. The ceiling is in the mempool's
+  state, not the log's, so a new value applies at the next upgrade.
+- **Adversarial growth:** each record costs whoever makes it the fee of
+  a mined transaction that double-spends one the explorer admitted. At
+  1 sat/vB and under 1 KB a record, filling the ceiling costs some 0.15
+  BTC, and then only replaces the oldest records. The heap holds the
+  ceiling with room: 430 MB live at 2d.1's writing, uploads stopping at
+  main.mo's HEAP_LIMIT of 1 GiB.
 - **Discarding it:** no method does (every method is open to anyone). An
   upgrade that drops the field, with a migration that takes it, discards
   the lot.
 - **The reads:** 2d's kept copy answers first, for 24 hours; then the
   log's record:
   - `/api/tx/:txid/conflicts` and the typed query's `conflicts`: status
-    double-spent, the winner and its block, the winner's version where
-    it's known (confirmed, or pending again once its block is undone);
+    double-spent, the winner, the height of the block that holds it now,
+    and the winner's version where the mempool had it;
   - the typed query's body, prevouts and fee, `mempool` set, as for a
-    kept version (`Pool.gone`);
-  - `/api/mempool/double-spends`, 25 a page, newest first;
-    `/api/mempool/double-spends/:last_seen_txid` for the next page (400
-    if the log doesn't hold that txid).
+    kept version (`Pool.gone`).
 
-  A record isn't shown while its transaction is in the mempool again, nor
-  once a block whose txids are complete holds it (its winner's block
-  undone, it was mined instead). The record stays.
+  These answer only while a block whose txids are complete holds the
+  winner. Its block undone, the record isn't shown until a block holds
+  the winner again, at that block's height. While one does, the
+  transaction can't be in the mempool or in a block: it spends what the
+  winner spends. The record stays either way.
+- **The list:** `/api/mempool/double-spends`, 25 a page, newest first;
+  `/api/mempool/double-spends/:last_seen_txid` for the next page (400 if
+  the log doesn't hold that txid). Every record, each with its status
+  now: double-spent (`block_height`, the block holding the winner),
+  confirmed (a block holds the transaction itself), or pending (no block
+  holds the winner; `block_height` null). So a page reads 25 records at
+  most, and the cursor never skips any.
 - **The frontend's transaction page** says a double-spent version is
   "kept as a double-spend", not "kept 24 hours".
-- **The metrics:** `mempool_double_spends` and
-  `mempool_double_spends_bytes` (the transactions' bytes); the status
-  gains `double_spends` and `double_spends_bytes`.
-- **Size:** under 1 KB a record for a typical transaction, with the two
-  maps' keys. In the two hours after 2d's deploy, blocks double-spent 5
-  versions in the mempool, about 60 a day: some 20 MB a year, small
-  beside the heap's 1 GiB `HEAP_LIMIT`.
+- **The metrics:** `mempool_double_spends`,
+  `mempool_double_spends_bytes` (the estimate) and
+  `mempool_double_spends_dropped`; the status gains `double_spends`,
+  `double_spends_bytes` and `double_spends_dropped`.
+- **Size:** under 1 KB a record for a typical transaction. In the two
+  hours after 2d's deploy, blocks double-spent 5 versions in the
+  mempool, about 60 a day: some 20 MB a year, five years to the
+  ceiling.
 - **Tests** (test/Mempool.test.mo, "conflicts kept"): a block whose
   transactions beat a fee bump, a double-spend and its child, and a
   version a block's transaction never in the mempool double-spends.
@@ -3967,7 +3986,11 @@ upgrade can discard it.
   (status, versions, the route, the typed query, the list and its
   pages) and by a new mempool over the same log. A kept double-spend
   isn't shown while it's in the mempool again, nor once a block mines
-  it.
+  it; the list says pending, then confirmed. One whose winner's block is
+  undone isn't shown until the winner is mined again, at its new height.
+  The ceiling drops the oldest, never the record just kept. CodeRabbit's
+  review of #98 asked for the ceiling, the winner's current block and
+  the list's bound.
 - **Bench:** Appendix A, "Calibration, step 2d.1".
 
 **2e. The mempool view.** "The mempool view" and the global cap.

@@ -269,22 +269,46 @@ module {
   // The double-spends kept: on the heap, but not transient (main.mo's
   // `doubleSpends`), so an upgrade keeps them, unlike the mempool; an
   // upgrade that drops the field discards them. By txid, in the order
-  // they were kept, and their bytes (the transactions').
+  // they were kept; their heap, as `recordBytes` estimates it; and how
+  // many the ceiling dropped (`keep`).
   public type Log = {
     txs : Map.Map<Blob, DoubleSpent>;
     order : Map.Map<Nat, Blob>;
     var n : Nat;
     var bytes : Nat;
+    var dropped : Nat;
   };
 
-  public func newLog() : Log = { txs = Map.empty(); order = Map.empty(); var n = 0; var bytes = 0 };
+  public func newLog() : Log = { txs = Map.empty(); order = Map.empty(); var n = 0; var bytes = 0; var dropped = 0 };
+
+  // The log's ceiling, on its records' heap as `recordBytes` estimates it
+  // (decided 2026-12-10): past it, the oldest go. About 5 years at the
+  // rate seen after 2d's deploy; an attacker pays a mined transaction's
+  // fee for each record, some 0.15 BTC to fill it. Within the heap's
+  // headroom below main.mo's HEAP_LIMIT (1 GiB).
+  public let LOG_CAP_BYTES : Nat = 100_000_000;
+
+  // A record's heap beyond its bytes, scripts and txids: its fields, the
+  // two maps' keys and their share of the maps' nodes (an estimate).
+  let RECORD_OVERHEAD : Nat = 300;
+
+  // A record's heap, estimated: what the log's ceiling counts.
+  public func recordBytes(d : DoubleSpent) : Nat {
+    var n = RECORD_OVERHEAD + d.raw.size() + 32 * d.replaces.size();
+    for (o in d.prevouts.values()) n += 16 + o.script.size();
+    n;
+  };
 
   // The double-spends a page of the list holds (`doubleSpends`).
   public let DOUBLE_SPENDS_PAGE : Nat = 25;
 
   public type State = {
-    // The double-spends kept (step 2d.1), which outlive this state.
+    // The double-spends kept (step 2d.1), which outlive this state, and
+    // their ceiling (LOG_CAP_BYTES; tests set a smaller one). The ceiling
+    // lives here, not in the log, so that a new value in the code applies
+    // at the next upgrade.
     log : Log;
+    var logCap : Nat;
     txs : Map.Map<Blob, Entry>;
     // Each outpoint's spenders: the store's, and the journal's, whose
     // outpoints stay reserved until the block in progress is applied
@@ -353,6 +377,7 @@ module {
   // upgrade keeps.
   public func keeping(log : Log) : State = {
     log;
+    var logCap = LOG_CAP_BYTES;
     txs = Map.empty();
     spentBy = Map.empty();
     recent = List.empty();
@@ -406,9 +431,11 @@ module {
     gone : Nat;
     gone_bytes : Nat;
     expired : Nat;
-    // Step 2d.1: the double-spends kept, and their bytes.
+    // Step 2d.1: the double-spends kept, their heap (estimated), and
+    // those the ceiling dropped.
     double_spends : Nat;
     double_spends_bytes : Nat;
+    double_spends_dropped : Nat;
   };
 
   public func status(self : State) : Status = {
@@ -428,6 +455,7 @@ module {
     expired = self.expired;
     double_spends = self.log.txs.size();
     double_spends_bytes = self.log.bytes;
+    double_spends_dropped = self.log.dropped;
   };
 
   // ------------------------------------------------------------------
@@ -1877,26 +1905,25 @@ module {
     };
   };
 
+  // A record out of the log.
+  func unlog(log : Log, txid : Blob) {
+    let ?d = log.txs.take(Blob.compare, txid) else return;
+    log.order.remove(Nat.compare, d.n);
+    log.bytes -= Nat.min(recordBytes(d), log.bytes);
+  };
+
   // `e`, lost to `l.by`, which double-spent it, into the log (in its place
   // again if it's there: it came again and lost again), with the winner's
   // figures where the mempool had it (journaled, removed by this block).
+  // Past the ceiling, the oldest records go, never this one.
   func keep(self : State, e : Entry, l : Lost, now : Int) {
     let log = self.log;
-    switch (log.txs.get(Blob.compare, e.txid)) {
-      case (?d) {
-        log.order.remove(Nat.compare, d.n);
-        log.bytes -= Nat.min(d.raw.size(), log.bytes);
-      };
-      case null {};
-    };
+    unlog(log, e.txid);
     let winner = do ? {
       let w = self.journaled.get(Blob.compare, l.by)!;
       { first_seen = w.time; fee = w.fee; vsize = w.vsize; value = valueOf(w) };
     };
-    log.txs.add(
-      Blob.compare,
-      e.txid,
-      {
+    let d : DoubleSpent = {
         raw = e.raw;
         prevouts = prevoutsOf(e);
         fee = e.fee;
@@ -1911,20 +1938,30 @@ module {
         at = now;
         winner;
         n = log.n;
-      },
-    );
+    };
+    log.txs.add(Blob.compare, e.txid, d);
     log.order.add(Nat.compare, log.n, e.txid);
     log.n += 1;
-    log.bytes += e.raw.size();
+    log.bytes += recordBytes(d);
+    label room while (log.bytes > self.logCap) {
+      let ?(_, t) = log.order.minEntry() else break room;
+      if (t == e.txid) break room;
+      unlog(log, t);
+      log.dropped += 1;
+    };
   };
 
-  // A double-spend the log keeps, for the reads: not while it's in the
-  // store again, nor once a block whose txids are complete holds it (its
-  // winner's block undone, it was mined); the kept version, within
-  // LOST_KEPT, answers first.
-  func logged(self : State, chain : Chain.State, txid : Blob) : ?DoubleSpent {
-    if (self.txs.containsKey(Blob.compare, txid) or mined(chain, txid)) return null;
-    self.log.txs.get(Blob.compare, txid);
+  // A double-spend the log keeps, for the reads, with the height of the
+  // block that holds its winner now: only while a block whose txids are
+  // complete holds the winner. Its block undone, it's no double-spend
+  // till a block holds the winner again, maybe at another height. While
+  // one does, the transaction is neither in the store nor in a block: it
+  // spends what the winner spends. The kept version, within LOST_KEPT,
+  // answers first.
+  func logged(self : State, chain : Chain.State, txid : Blob) : ?(DoubleSpent, Nat) {
+    let ?d = self.log.txs.get(Blob.compare, txid) else return null;
+    let ?w = chain.indexedTxLocation(d.by) else return null;
+    ?(d, w.height);
   };
 
   // A kept version, for the reads: within LOST_KEPT (`expire` drops it at
@@ -2076,21 +2113,24 @@ module {
       case (?e) liveConflicts(self, chain, e);
       case null switch (kept(self, txid, now)) {
         case (?g) ?goneConflicts(self, chain, g, now);
-        case null do ? { loggedConflicts(chain, logged(self, chain, txid)!) };
+        case null do ? {
+          let (d, height) = logged(self, chain, txid)!;
+          loggedConflicts(d, height);
+        };
       };
     };
   };
 
   // A logged double-spend's conflicts (step 2d.1): lost to the
-  // transaction that double-spent it, at that one's block, with that
-  // one's version where the mempool had it.
-  func loggedConflicts(chain : Chain.State, d : DoubleSpent) : Esplora.Conflicts = {
-    status = #double_spent { by = d.by; height = ?d.height; via = null };
+  // transaction that double-spent it, at the block that holds that one
+  // (`height`), with that one's version where the mempool had it.
+  func loggedConflicts(d : DoubleSpent, height : Nat) : Esplora.Conflicts = {
+    status = #double_spent { by = d.by; height = ?height; via = null };
     core_would_refuse = d.core_refuses;
     replaces = d.replaces;
     replaced_by = d.replaced_by;
     versions = switch (d.winner) {
-      case (?w) [{ txid = d.by; first_seen = w.first_seen; fee = w.fee; vsize = w.vsize; value = w.value; relation = #double_spend; state = heldState(chain, d.by) }];
+      case (?w) [{ txid = d.by; first_seen = w.first_seen; fee = w.fee; vsize = w.vsize; value = w.value; relation = #double_spend; state = #confirmed { height } }];
       case null [];
     };
   };
@@ -2392,7 +2432,7 @@ module {
         };
         // Past LOST_KEPT, or after an upgrade: a double-spend the log keeps.
         case null do ? {
-          let d = logged(self, chain, txid)!;
+          let (d, _) = logged(self, chain, txid)!;
           { raw = d.raw; fee = d.fee; first_seen = d.first_seen; vsize = d.vsize; prevouts = d.prevouts };
         };
       };
@@ -2405,8 +2445,10 @@ module {
 
   // The double-spends the log keeps, newest first (step 2d.1): a page of
   // DOUBLE_SPENDS_PAGE, from the newest or after `lastSeen`; null if the
-  // log doesn't keep `lastSeen`. Those the reads don't show (`logged`)
-  // are left out.
+  // log doesn't keep `lastSeen`. Every record, each with what it is now
+  // (so that a page reads DOUBLE_SPENDS_PAGE records at most): confirmed
+  // if a block holds it, double-spent while a block holds its winner (at
+  // that block's height), else pending.
   public func doubleSpends(self : State, chain : Chain.State, lastSeen : ?Blob) : ?[Esplora.DoubleSpend] {
     let log = self.log;
     let from = switch lastSeen {
@@ -2420,10 +2462,10 @@ module {
     let out = List.empty<Esplora.DoubleSpend>();
     label page for ((_, t) in from) {
       if (out.size() >= DOUBLE_SPENDS_PAGE) break page;
-      switch (logged(self, chain, t)) {
-        case (?d) out.add({ txid = t; by = d.by; block_height = d.height; first_seen = d.first_seen; fee = d.fee; vsize = d.vsize; value = d.value });
-        case null {};
-      };
+      let ?d = log.txs.get(Blob.compare, t) else continue page;
+      let block_height = do ? { chain.indexedTxLocation(d.by)!.height };
+      let status = if (mined(chain, t)) #confirmed else if (block_height != null) #double_spent else #pending;
+      out.add({ txid = t; by = d.by; block_height; status; first_seen = d.first_seen; fee = d.fee; vsize = d.vsize; value = d.value });
     };
     ?out.toArray();
   };
