@@ -562,7 +562,10 @@ module {
   // their record with each input's spent output and the fee, their output
   // count; `txids`, null when there are too many to check; `recent`, the
   // last admitted), and the spender of an outpoint in the mempool and its
-  // input, which may be confirmed by now.
+  // input, which may be confirmed by now. The typed query (Query.mo) reads
+  // a transaction's entry and its prevouts apart (`entry`, `prevouts`),
+  // so that it can budget the prevouts' reads; `prevouts` is null without
+  // a set.
   public type Pool = {
     raw : (txid : Blob) -> ?Blob;
     tx : (txid : Blob) -> ?PoolTx;
@@ -570,13 +573,21 @@ module {
     spender : (txid : Blob, vout : Nat) -> ?(Blob, Nat);
     txids : () -> ?[Blob];
     recent : () -> [PoolRecent];
+    entry : (txid : Blob) -> ?PoolEntry;
+    prevouts : (tx : BitcoinTx.Tx) -> ?[?Types.TxOut];
   };
 
   public type PoolTx = { tx : BitcoinTx.Tx; prevouts : [?Types.TxOut]; fee : Nat };
 
+  // A transaction as the mempool keeps it: its bytes, its fee, when it was
+  // first seen (nanoseconds since the epoch), its vsize as the policy
+  // counts it (the sigops' where larger).
+  public type PoolEntry = { raw : Blob; fee : Nat; first_seen : Int; vsize : Nat };
+
   // An item of `/mempool/recent`: Esplora's {txid, fee, vsize, value},
-  // the value being what the outputs pay.
-  public type PoolRecent = { txid : Blob; fee : Nat; vsize : Nat; value : Nat };
+  // the value being what the outputs pay, and when it was first seen (the
+  // typed query's; the JSON leaves it out).
+  public type PoolRecent = { txid : Blob; fee : Nat; vsize : Nat; value : Nat; first_seen : Int };
 
   // `/mempool/recent`'s JSON.
   func recentJson(rs : [PoolRecent]) : Text {

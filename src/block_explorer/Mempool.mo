@@ -1194,13 +1194,18 @@ module {
             case (?e) {
               var value = 0;
               for (o in e.outputs.values()) value += o.value.toNat();
-              out.add({ txid = e.txid; fee = e.fee; vsize = e.vsize; value });
+              out.add({ txid = e.txid; fee = e.fee; vsize = e.vsize; value; first_seen = e.time });
             };
             case null {};
           };
         };
         out.toArray();
       };
+      entry = func(txid : Blob) : ?Esplora.PoolEntry = do ? {
+        let e = pending(txid)!;
+        { raw = e.raw; fee = e.fee; first_seen = e.time; vsize = e.vsize };
+      };
+      prevouts = func(tx : BitcoinTx.Tx) : ?[?Types.TxOut] = do ? { prevoutsOf(self, chain, set!, tx) };
     };
   };
 

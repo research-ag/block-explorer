@@ -1327,9 +1327,14 @@ actor BlockExplorer {
   //             `txs` a page of its transactions (Query.page) from `start`,
   //             up to `max` (at most 1,000) as the budget allows;
   //   txs       transactions by txid (internal byte order), each with
-  //             what Query.tx can read (at most 100 txids);
+  //             what Query.tx can read (at most 100 txids): in the best
+  //             chain's indexed blocks, or else in the mempool
+  //             (unconfirmed, step 2c); each output with its spender in
+  //             the mempool;
   //   script    a script's unspent count and sum and a page of its UTXOs
-  //             (Query.utxos), `max` of them (default and most 1,000).
+  //             (Query.utxos), `max` of them (default and most 1,000);
+  //   mempool   the mempool's transaction count and the last it admitted
+  //             (step 2c, as `/mempool/recent`).
   //
   // The reply always holds the tip's height, hash and time, and the time
   // of the state it was read from (`state_time`: the replica's block time,
@@ -1351,6 +1356,7 @@ actor BlockExplorer {
     block : ?{ id : Query.BlockId; txs : ?{ start : Nat; max : Nat } };
     txs : ?[Blob];
     script : ?{ script : Blob; after : ?Query.Outpoint; max : ?Nat };
+    mempool : ?();
   };
 
   public type ChainInfo = {
@@ -1387,13 +1393,15 @@ actor BlockExplorer {
     block : ?{ #ok : BlockDetail; #err : Query.Error };
     txs : ?{ #ok : [Query.Tx]; #err : Query.Error };
     script : ?{ #ok : Query.ScriptUtxos; #err : Query.Error };
+    mempool : ?Query.Mempool;
   };
 
   public query func get(req : QueryRequest) : async QueryResponse {
     syncForRecords();
     let en = live();
     let budget = Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = Prim.performanceCounter(0));
-    let reads = Query.Reads(chain, raw, en, budget);
+    let pool = mempool.pool(chain, en);
+    let reads = Query.Reads(chain, raw, en, budget, ?pool);
     let tipBlock = chain.tipBlock();
     let chainInfo = do ? {
       req.chain!;
@@ -1416,6 +1424,10 @@ actor BlockExplorer {
       };
     };
     let uploaders = do ? { leaderboard(req.uploaders!) };
+    let mempoolPart = do ? {
+      req.mempool!;
+      { count = mempool.status().count; recent = pool.recent() };
+    };
     let blocks = do ? {
       let q = req.blocks!;
       Query.blocks(chain, raw, en, q.from, q.count);
@@ -1463,6 +1475,7 @@ actor BlockExplorer {
       block;
       txs;
       script;
+      mempool = mempoolPart;
     };
   };
 
@@ -1480,7 +1493,7 @@ actor BlockExplorer {
     syncForRecords();
     let counter = func() : Nat64 = Prim.performanceCounter(0);
     let budget = Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, counter);
-    Checks.run(Query.Reads(chain, raw, live(), budget), counter, req);
+    Checks.run(Query.Reads(chain, raw, live(), budget, null), counter, req);
   };
 
   // ---------------------------------------------------------------------

@@ -35,6 +35,7 @@ import BlockEngine "../src/block_explorer/BlockEngine";
 import Esplora "../src/block_explorer/Esplora";
 import RawBlocks "../src/block_explorer/RawBlocks";
 import Mempool "../src/block_explorer/Mempool";
+import Query "../src/block_explorer/Query";
 import B "support/Blocks";
 import Sign "support/Sign";
 import W "support/World";
@@ -126,6 +127,20 @@ func expectRoute(s : Setup, url : Text, status : Nat16, part : Text) {
   let (code, body) = route(s, url);
   if (code != status or not body.contains(#text part)) Runtime.trap(url # ": " # code.toText() # " " # body);
 };
+
+// The typed query's reads with the mempool, as main.mo's `get` makes
+// them, with `bytes` of reply left.
+func reads(s : Setup, bytes : Nat) : Query.Reads {
+  let set = ?s.w.eng();
+  Query.Reads(s.w.chain, s.w.raw, set, Query.Budget(bytes, Query.INSTRUCTIONS, func() = 0), ?s.pool.pool(s.w.chain, set));
+};
+
+func bodyOf(t : Query.Tx) : Query.TxBody = switch (t.body) {
+  case (#ok b) b;
+  case (#err e) Runtime.trap(debug_show e);
+};
+
+func recentOf(s : Setup) : [Query.Recent] = s.pool.pool(s.w.chain, ?s.w.eng()).recent();
 
 // --- Admission -----------------------------------------------------------
 
@@ -907,6 +922,51 @@ suite(
       },
     );
     test(
+      "the typed query: a mempool transaction, a spender in the mempool, the recent",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
+        let r = reads(s, Query.REPLY_BYTES);
+        // A: unconfirmed, its prevout the coin in the set, its output spent
+        // by B.
+        let ta = Query.tx(r, a.txid);
+        assert ta.block == null and ta.index == null and ta.fee == ?1_000;
+        assert ta.prevouts_missing == null and ta.spent_missing == null;
+        let ba = bodyOf(ta);
+        switch (ta.mempool) {
+          case (?m) assert m.first_seen == 0 and m.vsize == (ba.weight + 3) / 4;
+          case null assert false;
+        };
+        assert ba.inputs[0].prevout == ?{ value = AMOUNT.toNat64(); script = SCRIPT };
+        assert ba.outputs[0].spent == ?false and ba.outputs[0].spender == ?{ txid = b.txid; vin = 0; height = null };
+        // B: its prevout A's output, in the mempool; its output unspent.
+        let bb = bodyOf(Query.tx(r, b.txid));
+        assert bb.inputs[0].prevout == ?{ value = (AMOUNT - 1_000 : Nat).toNat64(); script = SCRIPT };
+        assert bb.outputs[0].spent == ?false and bb.outputs[0].spender == null;
+        // The coin, confirmed: unspent in the set, spent in the mempool.
+        let o = bodyOf(Query.tx(r, s.coins[0].txid)).outputs[s.coins[0].vout];
+        assert o.spent == ?false and o.spender == ?{ txid = a.txid; vin = 0; height = null };
+        // The recent, newest first.
+        let rec = recentOf(s);
+        assert rec.size() == 2 and rec[0].txid == b.txid and rec[1].txid == a.txid;
+        assert rec[1].fee == 1_000 and rec[1].value == AMOUNT - 1_000 and rec[1].first_seen == 0;
+        // Held nowhere.
+        switch (Query.tx(r, B.fill(32, 7)).body) {
+          case (#err(#not_found t)) assert t.contains(#text "nor in the mempool");
+          case _ assert false;
+        };
+        // A spender over the bytes left: the outputs' flags left out.
+        let tight = Query.tx(reads(s, Query.bodyBytes(a.full.size()) + Query.PREVOUT_BYTES + SCRIPT.size() + 10), a.txid);
+        switch (tight.spent_missing) {
+          case (?(#too_large _)) {};
+          case _ assert false;
+        };
+        assert tight.prevouts_missing == null and bodyOf(tight).outputs[0].spent == null and bodyOf(tight).outputs[0].spender == null;
+      },
+    );
+    test(
       "confirmed before it's applied: out of the lists, a confirmed spender",
       func() {
         let s = setup(1);
@@ -922,6 +982,17 @@ suite(
         expectRoute(s, "/api/tx/" # hex(s.coins[0].txid) # "/outspend/" # s.coins[0].vout.toText(), 200, "\"txid\":\"" # hex(a.txid) # "\",\"vin\":0,\"status\":{\"confirmed\":true,\"block_height\":" # blk.height.toText());
         // The candid list is the store's: A is there until it's applied.
         assert s.pool.txids(null, 10).txids.size() == 2;
+        // The typed query: A in its block, a spender confirmed there; B
+        // still unconfirmed, its prevout A's output.
+        let r = reads(s, Query.REPLY_BYTES);
+        let ta = Query.tx(r, a.txid);
+        assert ta.mempool == null and ta.block != null;
+        let o = bodyOf(Query.tx(r, s.coins[0].txid)).outputs[s.coins[0].vout];
+        assert o.spent == ?false and o.spender == ?{ txid = a.txid; vin = 0; height = ?blk.height };
+        let tb = Query.tx(r, b.txid);
+        assert tb.mempool != null and bodyOf(tb).inputs[0].prevout != null;
+        let rec = recentOf(s);
+        assert rec.size() == 1 and rec[0].txid == b.txid;
       },
     );
   },

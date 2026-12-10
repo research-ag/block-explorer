@@ -63,7 +63,7 @@ func readsWith(w : W.World, budget : Query.Budget) : Query.Reads {
   w.raw.syncSet(w.chain, ?w.eng());
   w.raw.hideMarked(?w.eng());
   w.raw.sync(w.chain);
-  Query.Reads(w.chain, w.raw, ?w.eng(), budget);
+  Query.Reads(w.chain, w.raw, ?w.eng(), budget, null);
 };
 
 func reads(w : W.World) : Query.Reads = readsWith(w, Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = 0));

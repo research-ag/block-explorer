@@ -201,11 +201,13 @@ export interface LoadOk {
   'count' : bigint,
   'complete' : boolean,
 }
+export interface Mempool { 'count' : bigint, 'recent' : Array<Recent> }
 export interface Outpoint { 'txid' : Uint8Array | number[], 'vout' : number }
 export interface Output {
   'value' : bigint,
   'script' : Uint8Array | number[],
   'spent' : [] | [boolean],
+  'spender' : [] | [Spender],
 }
 export interface Pin {
   'height' : bigint,
@@ -234,6 +236,7 @@ export interface PushOkHex {
 }
 export interface QueryRequest {
   'txs' : [] | [Array<Uint8Array | number[]>],
+  'mempool' : [] | [null],
   'chain' : [] | [null],
   'script' : [] | [
     {
@@ -256,6 +259,7 @@ export interface QueryResponse {
     'time' : number,
   },
   'txs' : [] | [{ 'ok' : Array<Tx> } | { 'err' : Error }],
+  'mempool' : [] | [Mempool],
   'chain' : [] | [ChainInfo],
   'script' : [] | [{ 'ok' : ScriptUtxos } | { 'err' : Error }],
   'sync' : [] | [SyncInfo],
@@ -290,6 +294,13 @@ export interface RawOk {
   'height' : bigint,
   'complete' : boolean,
   'piece' : [] | [bigint],
+}
+export interface Recent {
+  'fee' : bigint,
+  'value' : bigint,
+  'vsize' : bigint,
+  'txid' : Uint8Array | number[],
+  'first_seen' : bigint,
 }
 export interface ReorgEvent {
   'time' : bigint,
@@ -357,6 +368,11 @@ export interface ScriptUtxos {
 export interface Signed {
   'sig' : Uint8Array | number[],
   'sighash' : Uint8Array | number[],
+}
+export interface Spender {
+  'vin' : bigint,
+  'height' : [] | [bigint],
+  'txid' : Uint8Array | number[],
 }
 export interface StableTrieStats {
   'byte_size' : bigint,
@@ -459,6 +475,7 @@ export interface Token {
 export interface Tx {
   'fee' : [] | [bigint],
   'forks' : Array<TxBlock>,
+  'mempool' : [] | [Unconfirmed],
   'prevouts_missing' : [] | [Error],
   'body' : { 'ok' : TxBody } |
     { 'err' : Error },
@@ -520,6 +537,7 @@ export interface TxidStatus {
   'txid_height' : [] | [bigint],
 }
 export interface TxidTip { 'height' : bigint, 'offset' : bigint }
+export interface Unconfirmed { 'vsize' : bigint, 'first_seen' : bigint }
 export interface UploaderEntry { 'count' : bigint, 'uploader' : Principal }
 export interface Utxo {
   'height' : bigint,

@@ -2685,8 +2685,9 @@ stay the public API; `get_view` and the other queries stay as they are.
   | `uploaders : ?Nat` | the top uploaders | `uploader_leaderboard(top)` |
   | `blocks : ?{ from; count }` | canonical blocks from a height (null: the tip) down | each one's height, hash, time, tx count, size, weight and fees (the total and Core's seven rates, in milli-sat/vB); at most 100 |
   | `block : ?{ id; txs }` | one block: `#tip`, `#height` or `#hash` | its `BlockInfo`, its siblings, its summary and median time; with `txs`, a page of its transactions from `start`, `max` of them (1 to 1,000; 0 is `#invalid`) |
-  | `txs : ?[Blob]` | transactions by txid | each with where it is and what can be read of it; at most 100 txids, each of 32 bytes (else the part is `#invalid`) |
+  | `txs : ?[Blob]` | transactions by txid | each with where it is and what can be read of it, a mempool transaction too (step 2c); at most 100 txids, each of 32 bytes (else the part is `#invalid`) |
   | `script : ?{ script; after; max }` | a script's UTXOs | its unspent count and balance, and a page of its UTXOs newest first (at most 1,000), with the cursor for the next |
+  | `mempool : ?()` | the mempool (step 2c) | its transaction count, and the last 10 it admitted that no block whose txids are complete holds, as `/mempool/recent`, with when each was first seen |
 
   The reply always holds the tip's height, hash and time, and
   `state_time`: the time of the state it was read from (inside a query
@@ -2713,7 +2714,11 @@ stay the public API; `get_view` and the other queries stay as they are.
     A coinbase has neither.
   - **The spent flags** as `/tx/:txid/outspends`, while the set can be
     read and has applied the block; else `spent_missing`. Not the
-    spending transaction: the set doesn't keep it.
+    spending transaction: the set doesn't keep it. But where the set has
+    an output unspent and the mempool spends it, `spender` names the
+    mempool transaction and its input (step 2c).
+  - **A mempool transaction** (step 2c) that no block whose txids are
+    complete holds: no block, `mempool` set (see 2c's note).
 - **A script's UTXOs** as `/scripthash/:hash/utxo` pages them: the set's
   unspent outputs; no history, no mempool. `height` is the newest block
   the set applied, `in_progress` the block it is applying. The cursor is
@@ -3250,8 +3255,29 @@ word.
   confirmed once a block whose txids are complete holds it;
   `/mempool/txids` (up to 10,000 in the store, each checked against the
   txid index) and `/mempool/recent` (each once), without the confirmed
-  ones. The
-  typed query `get` doesn't know the mempool yet.
+  ones.
+- **The typed query `get`** (Query.mo, through the same `Pool`):
+  - **`txs`** answers a mempool transaction that no block whose txids
+    are complete holds: no block, and `mempool` set (when it was first
+    seen, and its vsize as the policy counts it). Its body, each input's
+    prevout (in the mempool or the set) and its fee are as `/tx/:txid`'s.
+  - **Each output's `spender`,** where the set has it unspent: the
+    mempool transaction spending it and its input. Its `height` is the
+    block holding it once a block whose txids are complete does, as the
+    outspend's status. A spender found costs a lookup in the txid index
+    and its bytes, which the budget counts (COST_SPENDER 300K,
+    SPENDER_BYTES 64). Where they run out a page ends, and a transaction
+    asked for by txid has its spent flags left out (`spent_missing`).
+  - **The `mempool` part:** the transaction count, and the last 10
+    admitted, as `/mempool/recent`, with when each was first seen.
+  - **Not here:** the fee rates, packages, and the address's
+    `mempool_stats`. Those are 2e's.
+- **The frontend:**
+  - **A transaction page** shows a mempool transaction as unconfirmed,
+    with when it was first seen.
+  - **An output spent in the mempool** names its spender, unconfirmed or
+    in a block not applied yet.
+  - **Home** lists the last 10 in the mempool, with the count.
 - **The uploader:**
   [mempool-uploader.ts](../scripts/body-uploader/src/mempool-uploader.ts).
   Each pass reads the node's `getrawmempool` and the canister's
