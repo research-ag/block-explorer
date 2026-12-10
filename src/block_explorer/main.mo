@@ -1334,7 +1334,13 @@ actor BlockExplorer {
   //   script    a script's unspent count and sum and a page of its UTXOs
   //             (Query.utxos), `max` of them (default and most 1,000);
   //   mempool   the mempool's transaction count and the last it admitted
-  //             (step 2c, as `/mempool/recent`).
+  //             (step 2c, as `/mempool/recent`);
+  //   mempool_summary  the mempool as a whole (Mempool.summary): its
+  //             count, vsize and fees, the oldest, the vsize per fee-rate
+  //             band, the admissions per minute;
+  //   mempool_page  a page of the mempool's transactions (Mempool.page),
+  //             sorted by first seen, fee rate or vsize, from `offset`,
+  //             `limit` of them (at most 100).
   //
   // The reply always holds the tip's height, hash and time, and the time
   // of the state it was read from (`state_time`: the replica's block time,
@@ -1357,6 +1363,8 @@ actor BlockExplorer {
     txs : ?[Blob];
     script : ?{ script : Blob; after : ?Query.Outpoint; max : ?Nat };
     mempool : ?();
+    mempool_summary : ?();
+    mempool_page : ?{ sort : Mempool.Sort; descending : Bool; offset : Nat; limit : Nat };
   };
 
   public type ChainInfo = {
@@ -1394,6 +1402,8 @@ actor BlockExplorer {
     txs : ?{ #ok : [Query.Tx]; #err : Query.Error };
     script : ?{ #ok : Query.ScriptUtxos; #err : Query.Error };
     mempool : ?Query.Mempool;
+    mempool_summary : ?Mempool.Summary;
+    mempool_page : ?Mempool.Page;
   };
 
   public query func get(req : QueryRequest) : async QueryResponse {
@@ -1427,6 +1437,11 @@ actor BlockExplorer {
     let mempoolPart = do ? {
       req.mempool!;
       { count = mempool.status().count; recent = pool.recent() };
+    };
+    let mempoolSummary = do ? { req.mempool_summary!; mempool.summary(Time.now()) };
+    let mempoolPage = do ? {
+      let q = req.mempool_page!;
+      mempool.page(chain, q.sort, q.descending, q.offset, q.limit);
     };
     let blocks = do ? {
       let q = req.blocks!;
@@ -1476,6 +1491,8 @@ actor BlockExplorer {
       txs;
       script;
       mempool = mempoolPart;
+      mempool_summary = mempoolSummary;
+      mempool_page = mempoolPage;
     };
   };
 

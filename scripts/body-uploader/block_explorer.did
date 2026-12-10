@@ -167,6 +167,16 @@ type SyncInfo =
    spent_index_from: opt nat;
    status: Status;
  };
+type Summary = 
+ record {
+   bands: vec Band;
+   bytes: nat;
+   count: nat;
+   fees: nat;
+   incoming: vec Minute;
+   oldest: opt int;
+   vsize: nat;
+ };
 type StreamingStrategy = variant {
                            Callback:
                             record {
@@ -275,6 +285,12 @@ type Spender =
    txid: blob;
    vin: nat;
  };
+type Sort = 
+ variant {
+   fee_rate;
+   first_seen;
+   vsize;
+ };
 type Signed = 
  record {
    sig: blob;
@@ -288,6 +304,15 @@ type ScriptUtxos =
    in_progress: opt nat;
    next: opt Outpoint;
    utxos: vec Utxo;
+ };
+type Row = 
+ record {
+   block: opt nat;
+   fee: nat;
+   first_seen: int;
+   txid: blob;
+   value: nat;
+   vsize: nat;
  };
 type Result_9 = 
  variant {
@@ -444,6 +469,8 @@ type QueryResponse =
    blocks: opt vec BlockSummary;
    chain: opt ChainInfo;
    mempool: opt Mempool;
+   mempool_page: opt Page;
+   mempool_summary: opt Summary;
    script: opt variant {
                  err: Error;
                  ok: ScriptUtxos;
@@ -476,6 +503,14 @@ type QueryRequest =
                };
    chain: opt null;
    mempool: opt null;
+   mempool_page:
+    opt record {
+          descending: bool;
+          limit: nat;
+          offset: nat;
+          sort: Sort;
+        };
+   mempool_summary: opt null;
    script: opt record {
                  after: opt Outpoint;
                  max: opt nat;
@@ -514,6 +549,12 @@ type Pin =
    height: nat;
    root: blob;
  };
+type Page = 
+ record {
+   offset: nat;
+   rows: vec Row;
+   total: nat;
+ };
 type Output = 
  record {
    script: blob;
@@ -525,6 +566,12 @@ type Outpoint =
  record {
    txid: blob;
    vout: nat32;
+ };
+type Minute = 
+ record {
+   count: nat;
+   start: int;
+   vsize: nat;
  };
 type Mempool = 
  record {
@@ -777,6 +824,12 @@ type BatchPushResult =
    accepted: nat;
    last_error: opt text;
    tip_height: nat;
+ };
+type Band = 
+ record {
+   count: nat;
+   rate: nat;
+   vsize: nat;
  };
 service : {
   block_txids: (block_hash_be_hex: text, offset: nat, limit: nat) ->

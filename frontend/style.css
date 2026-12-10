@@ -550,3 +550,105 @@ details.more .block-table {
     display: none;
   }
 }
+
+/* The Mempool page. */
+/* Incoming: a bar per minute, the last 30. */
+.spark {
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  height: 26px;
+  margin-top: 0.4rem;
+}
+.spark span {
+  flex: 1;
+  min-height: 1px;
+  background: var(--accent);
+  opacity: 0.75;
+  border-radius: 1px 1px 0 0;
+}
+.spark span.now {
+  opacity: 0.4;
+}
+/* Fee rates: a column per band, its vsize. */
+.hist {
+  display: flex;
+  gap: 3px;
+  height: 190px;
+  padding-top: 0.25rem;
+}
+.hist-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.hist-col .plot {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  border-bottom: 1px solid var(--border);
+}
+.hist-col .fill {
+  width: 100%;
+  min-height: 1px;
+  border-radius: 2px 2px 0 0;
+}
+.hist-col:hover .fill {
+  filter: brightness(1.25);
+}
+.hist-col .tick {
+  height: 1.1rem;
+  font-size: 0.7rem;
+  color: var(--muted);
+  text-align: center;
+  white-space: nowrap;
+  overflow: visible;
+}
+/* The list's sort headers, and its new rows sliding in. */
+button.sort {
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  padding: 0;
+  border-radius: 0;
+}
+button.sort:hover {
+  color: var(--accent);
+}
+button.sort.active::after {
+  content: " ▼";
+  color: var(--accent);
+}
+button.sort.active.asc::after {
+  content: " ▲";
+}
+tr.row-new {
+  animation: row-in 0.9s ease-out;
+}
+@keyframes row-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+    background: rgba(247, 147, 26, 0.28);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    background: transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  tr.row-new {
+    animation: none;
+  }
+}
+.badge.inblock {
+  margin-left: 0.4rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+#mp-body td:first-child {
+  white-space: nowrap;
+}

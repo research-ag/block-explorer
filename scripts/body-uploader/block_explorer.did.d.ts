@@ -2,6 +2,7 @@ import type { Principal } from '@icp-sdk/core/principal';
 import type { ActorMethod } from '@icp-sdk/core/agent';
 import type { IDL } from '@icp-sdk/core/candid';
 
+export interface Band { 'vsize' : bigint, 'count' : bigint, 'rate' : bigint }
 export interface BatchPushResult {
   'last_error' : [] | [string],
   'tip_height' : bigint,
@@ -202,12 +203,18 @@ export interface LoadOk {
   'complete' : boolean,
 }
 export interface Mempool { 'count' : bigint, 'recent' : Array<Recent> }
+export interface Minute { 'vsize' : bigint, 'count' : bigint, 'start' : bigint }
 export interface Outpoint { 'txid' : Uint8Array | number[], 'vout' : number }
 export interface Output {
   'value' : bigint,
   'script' : Uint8Array | number[],
   'spent' : [] | [boolean],
   'spender' : [] | [Spender],
+}
+export interface Page {
+  'total' : bigint,
+  'rows' : Array<Row>,
+  'offset' : bigint,
 }
 export interface Pin {
   'height' : bigint,
@@ -235,6 +242,14 @@ export interface PushOkHex {
   'reorg_depth' : bigint,
 }
 export interface QueryRequest {
+  'mempool_page' : [] | [
+    {
+      'descending' : boolean,
+      'sort' : Sort,
+      'offset' : bigint,
+      'limit' : bigint,
+    }
+  ],
   'txs' : [] | [Array<Uint8Array | number[]>],
   'mempool' : [] | [null],
   'chain' : [] | [null],
@@ -248,11 +263,13 @@ export interface QueryRequest {
   'sync' : [] | [null],
   'uploaders' : [] | [bigint],
   'blocks' : [] | [{ 'from' : [] | [bigint], 'count' : bigint }],
+  'mempool_summary' : [] | [null],
   'block' : [] | [
     { 'id' : BlockId, 'txs' : [] | [{ 'max' : bigint, 'start' : bigint }] }
   ],
 }
 export interface QueryResponse {
+  'mempool_page' : [] | [Page],
   'tip' : {
     'height' : bigint,
     'hash' : Uint8Array | number[],
@@ -265,6 +282,7 @@ export interface QueryResponse {
   'sync' : [] | [SyncInfo],
   'uploaders' : [] | [Array<UploaderEntry>],
   'blocks' : [] | [Array<BlockSummary>],
+  'mempool_summary' : [] | [Summary],
   'block' : [] | [{ 'ok' : BlockDetail } | { 'err' : Error }],
   'state_time' : bigint,
 }
@@ -357,6 +375,14 @@ export type Result_8 = { 'ok' : BodyChunkOk } |
   { 'err' : string };
 export type Result_9 = { 'ok' : PushBodyOk } |
   { 'err' : string };
+export interface Row {
+  'fee' : bigint,
+  'value' : bigint,
+  'vsize' : bigint,
+  'txid' : Uint8Array | number[],
+  'first_seen' : bigint,
+  'block' : [] | [bigint],
+}
 export interface ScriptUtxos {
   'height' : bigint,
   'balance' : bigint,
@@ -369,6 +395,9 @@ export interface Signed {
   'sig' : Uint8Array | number[],
   'sighash' : Uint8Array | number[],
 }
+export type Sort = { 'vsize' : null } |
+  { 'fee_rate' : null } |
+  { 'first_seen' : null };
 export interface Spender {
   'vin' : bigint,
   'height' : [] | [bigint],
@@ -458,6 +487,15 @@ export interface StreamingCallbackResponse {
 export type StreamingStrategy = {
     'Callback' : { 'token' : Token, 'callback' : [Principal, string] }
   };
+export interface Summary {
+  'incoming' : Array<Minute>,
+  'vsize' : bigint,
+  'fees' : bigint,
+  'count' : bigint,
+  'bands' : Array<Band>,
+  'bytes' : bigint,
+  'oldest' : [] | [bigint],
+}
 export interface SyncInfo {
   'status' : Status,
   'expected' : Expected,
