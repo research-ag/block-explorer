@@ -88,7 +88,7 @@ import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 
 import { idlFactory } from "../block_explorer.did.js";
 import type { _SERVICE, Verdict } from "../block_explorer.did.js";
-import { Stream, parseTx, passTodo } from "./mempool-stream.js";
+import { Stream, parseTx, passTodo, secondHalf } from "./mempool-stream.js";
 import type { Outcome } from "./mempool-stream.js";
 import { ZmqSub } from "./zmq-sub.js";
 
@@ -413,11 +413,15 @@ async function push(actor: _SERVICE, batch: { txid: string; raw: Uint8Array }[],
   }
 }
 
-// A batch's first half, then its second: parents still go first.
+// A batch's first half, then its second: parents still go first. The
+// second half's children of what the first didn't get in aren't sent
+// (left unsent, to the pass).
 async function halves(actor: _SERVICE, batch: { txid: string; raw: Uint8Array }[], stats: Stats, outcomes: Outcomes): Promise<void> {
   const half = Math.ceil(batch.length / 2);
-  await push(actor, batch.slice(0, half), stats, outcomes);
-  await push(actor, batch.slice(half), stats, outcomes);
+  const first = batch.slice(0, half);
+  await push(actor, first, stats, outcomes);
+  const rest = secondHalf(first, batch.slice(half), outcomes);
+  if (rest.length > 0) await push(actor, rest, stats, outcomes);
 }
 
 // The update's #err for a batch over Mempool.BATCH_LIMIT (Mempool.sizeError).
@@ -579,10 +583,15 @@ async function pollWhileNoZmq(stream: Stream, zmq: ZmqSub | null): Promise<void>
         const r = await btcRpc<{ txids: string[] }>("getrawmempool", [false, true]);
         const fresh = last === null ? [] : r.txids.filter((t) => !last!.has(t));
         last = new Set(r.txids);
-        if (fresh.length > 0) {
-          // Not kept: the stream holds what it takes, within its budget.
-          const raws = await fetchRaw(fresh);
-          for (const t of fresh) {
+        // Fetched in parts no larger than the stream's room, and not kept
+        // here: what doesn't fit is the pass's.
+        for (let i = 0; i < fresh.length; ) {
+          const n = Math.min(500, stream.room());
+          if (n === 0) break;
+          const part = fresh.slice(i, i + n);
+          i += n;
+          const raws = await fetchRaw(part);
+          for (const t of part) {
             const raw = raws.get(t);
             if (raw) stream.arrive(raw);
           }

@@ -97,6 +97,23 @@ export function parseTx(raw) {
 // ---------------------------------------------------------------------------
 // The stream
 // ---------------------------------------------------------------------------
+// A split batch's second half, without the descendants of what the first
+// half didn't get in (a rejected parent's children are the pass's): what
+// to send of it.
+export function secondHalf(first, second, outcomes) {
+    const out = new Set(first.map((t) => t.txid).filter((t) => {
+        const o = outcomes.get(t);
+        return o !== "admitted" && o !== "known";
+    }));
+    const send = [];
+    for (const t of second) {
+        if (parseTx(t.raw).parents.some((p) => out.has(p)))
+            out.add(t.txid);
+        else
+            send.push(t);
+    }
+    return send;
+}
 // The pass's share of the node's mempool, in `order` (parents first): what
 // the canister lacks and the stream doesn't have (`busy`), without what
 // waits (a rejection). A descendant of the stream's goes with or after it,
@@ -454,6 +471,10 @@ export class Stream {
     go() {
         this.ready = true;
         this.pump();
+    }
+    // How many more arrivals the backlog takes.
+    room() {
+        return this.backlogBytes >= this.maxBacklogBytes ? 0 : Math.max(0, this.maxBacklog - this.backlog);
     }
     get queued() {
         return this.queue.length + this.arrivals.length;

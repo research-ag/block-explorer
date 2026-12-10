@@ -3620,10 +3620,13 @@ word.
       node's). One it holds comes with its parents there (`depends`).
       What's arrived and not yet sent is bounded (10,000 transactions,
       64 MiB); over that, the pass has it. While ZMQ is down or unset,
-      `getrawmempool` every second takes its place.
+      `getrawmempool` every second takes its place, fetching no more
+      new transactions than the stream has room for.
     - **Parents first:** a child goes in its parent's call, after it,
       or once the parent's call came back with it in. A rejected parent
-      leaves its children to the pass.
+      leaves its children to the pass, also when a call is split in
+      halves (the second half's children of what the first didn't get
+      in aren't sent).
     - **No precheck:** it would cost a round trip, and fresh
       transactions pass it.
   - **The pass,** every minute (every 10 s without the stream), reads

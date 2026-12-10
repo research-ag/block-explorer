@@ -8,7 +8,7 @@
 
 import * as net from "node:net";
 
-import { Stream, parseTx, passTodo } from "./mempool-stream.js";
+import { Stream, parseTx, passTodo, secondHalf } from "./mempool-stream.js";
 import type { Outcome, StreamDeps } from "./mempool-stream.js";
 import { FLAGS, ZmqSub, frame, greeting, readFrame, readyBody } from "./zmq-sub.js";
 
@@ -478,14 +478,29 @@ const admitted = (txids: string[]) => Object.fromEntries(txids.map((t) => [t, "a
   h.stream.arrive(b.raw);
   h.stream.arrive(c.raw);
   await tick();
+  check("no room left", h.stream.room() === 0);
   held[0]();
   await tick();
+  check("sent: room again", h.stream.room() === 2);
   check("over the budget: the pass's", h.stream.stats.overflow === 1 && h.calls.length === 1 && eq(h.calls[0].txids, [a.txid, b.txid]), JSON.stringify(h.calls.map((x) => x.txids)));
   h.stream.arrive(d.raw);
   await tick();
   held[1]();
   await tick();
   check("sent, it's room again", h.stream.stats.overflow === 1 && h.calls.length === 2 && eq(h.calls[1].txids, [d.txid]), `overflow ${h.stream.stats.overflow}`);
+}
+
+{
+  // A split batch: the second half's descendants of a parent the first
+  // half didn't get in aren't sent; the rest are.
+  const p = tx([], 101);
+  const q = tx([], 102);
+  const c = tx([p.txid], 103);
+  const g = tx([c.txid], 104);
+  const d = tx([q.txid], 105);
+  const x = tx([], 106);
+  const rest = secondHalf([p, q], [c, g, d, x], new Map<string, Outcome>([[p.txid, "rejected"], [q.txid, "known"]]));
+  check("secondHalf", eq(rest.map((t) => t.txid), [d.txid, x.txid]), JSON.stringify(rest.map((t) => t.txid)));
 }
 
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
