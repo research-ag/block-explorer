@@ -622,12 +622,10 @@ module {
     estimates : () -> [Estimate];
     view : (txid : Blob) -> ?TxView;
     script : (scripthash : Blob) -> ScriptMempool;
-    // What `blocks` with `estimates`, `view` and `script` would cost now,
-    // at most (instructions; nothing for what's computed already): for
-    // the typed query's budget.
-    blocksCost : () -> Nat;
-    viewCost : (txid : Blob) -> Nat;
-    scriptCost : (scripthash : Blob) -> Nat;
+    // A read of the view stopped where the typed query's budget ran out:
+    // what it and every read after it answer is incomplete (never, for
+    // the routes).
+    stopped : () -> Bool;
   };
 
   public type PoolTx = { tx : BitcoinTx.Tx; prevouts : [?Types.TxOut]; fee : Nat };

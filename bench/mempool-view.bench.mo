@@ -140,7 +140,7 @@ module {
     admitPrepared(prepared(view, all));
     view.template := 4 * 20_000;
     if (view.countedN != txs) Runtime.trap("counted: " # view.countedN.toText());
-    let viewed = func() : Mempool.Viewer = Mempool.viewer(view, w.chain, w.raw);
+    let viewed = func() : Mempool.Viewer = Mempool.viewer(view, w.chain, w.raw, func() = false);
     let lowest = switch (view.ranking.minEntry()) {
       case (?(_, (t, _, _))) t;
       case null Runtime.trap("no ranking");
@@ -148,7 +148,7 @@ module {
     // The view read once: a transaction's place again costs its band's
     // walk ("in front"), from the top of the band of 8 to 10 sat/vB (the
     // 240 with two inputs) or its lowest.
-    let cached = Mempool.viewer(view, w.chain, w.raw);
+    let cached = Mempool.viewer(view, w.chain, w.raw, func() = false);
     ignore cached.projection();
     var low : ?Blob = null;
     var top : ?Blob = null;

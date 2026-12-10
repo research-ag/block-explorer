@@ -148,41 +148,24 @@ module {
   // by one (`heldOf`).
   public let HELD_BLOCKS : Nat = 2;
 
-  // What the view's reads cost at most, for the typed query's budget
-  // (bench/mempool-view.bench.mo with room; Appendix A, "Calibration, step
-  // 2e"): the projection, each transaction it takes and each it tries
-  // that doesn't fit (MAX_MISSES a block at most); reading what the
-  // blocks hold (`heldOf`), each txid of the blocks waiting (measured 89K
-  // where the store has them all), or where they're looked up one by one,
-  // COST_HELD; a script's mempool, each of its entries.
-  public let COST_PROJECT_TX : Nat = 200_000;
-  public let COST_PROJECT_MISS : Nat = 50_000;
-  public let COST_HELD_TX : Nat = 150_000;
-  public let COST_HELD : Nat = 500_000_000;
-  public let COST_SCRIPT_ENTRY : Nat = 50_000;
-
   // The walks of the ranking that a read may take within a band (the
-  // entry carries its vsize and fee, so no entry is read); a band can hold
-  // the whole mempool (100 MB, about 400,000 transactions at the
-  // smallest), so each walk is bounded, and charged at most (measured in
-  // bench/mempool-view.bench.mo):
+  // entry carries its vsize and fee, so no entry is read; measured in
+  // bench/mempool-view.bench.mo, Appendix A, "Calibration, step 2e"); a
+  // band can hold the whole mempool (100 MB, about 400,000 transactions
+  // at the smallest), so each is bounded:
   //   - "in front" (`inFront`) sums the bands above a transaction's, and
   //     walks its own band above it: at most IN_FRONT_WALK entries
-  //     (State's `frontWalk`; past them, not answered), COST_RANK_ENTRY
-  //     each (measured 10.5K: an iterator's step), and COST_VIEW for the
-  //     rest of a transaction's place;
-  //   - the estimates (`estimatesOf`) skip the bands by their sums
-  //     (COST_ESTIMATES, measured 0.95M) and walk those where a target
-  //     ends: ESTIMATE_WALK entries in all (past them, a target gets its
-  //     band's lowest rate), COST_ESTIMATE_ENTRY each (measured 22K with
-  //     what a block holds checked, 100 of them; room for the deeper map
-  //     of two mainnet blocks).
+  //     (State's `frontWalk`; past them, not answered);
+  //   - the estimates (`estimatesOf`) skip the bands by their sums and
+  //     walk those where a target ends: ESTIMATE_WALK entries in all
+  //     (past them, a target gets its band's lowest rate).
   public let IN_FRONT_WALK : Nat = 20_000;
   public let ESTIMATE_WALK : Nat = 10_000;
-  public let COST_RANK_ENTRY : Nat = 20_000;
-  public let COST_ESTIMATES : Nat = 2_000_000;
-  public let COST_ESTIMATE_ENTRY : Nat = 50_000;
-  public let COST_VIEW : Nat = 1_000_000;
+
+  // The typed query's budget: the view's reads ask its `stop` every this
+  // many steps (a transaction what a block holds, a pick or a skip of the
+  // projection, an entry walked), and stop where it says so (`viewer`).
+  public let STOP_EVERY : Nat = 16;
 
   // The per-group cap (decided 2026-12-10): a conflict group keeps the
   // version with the highest fee rate plus up to CONFLICT_N more, the
@@ -370,6 +353,7 @@ module {
     var frontWalk : Nat; // IN_FRONT_WALK (`inFront`); tests set a smaller one
     var estimateWalk : Nat; // ESTIMATE_WALK (`estimatesOf`); tests set a smaller one
     var maxMisses : Nat; // MAX_MISSES (`project`); tests set a smaller one
+    var stopEvery : Nat; // STOP_EVERY (`viewer`); tests set a smaller one
     var admitted : Nat;
     var rejected : Nat;
     var removed : Nat; // applied by the raw upload
@@ -455,6 +439,7 @@ module {
     var frontWalk = IN_FRONT_WALK;
     var estimateWalk = ESTIMATE_WALK;
     var maxMisses = MAX_MISSES;
+    var stopEvery = STOP_EVERY;
     var admitted = 0;
     var rejected = 0;
     var removed = 0;
@@ -1188,7 +1173,7 @@ module {
       roots.add(t);
       for (d in sub.values()) covered.add(Blob.compare, d, ());
       freed += bytes;
-      if (freed >= needed) return ?(roots.toArray(), freed, Iter.toArray(covered.keys()));
+      if (freed >= needed) return ?(roots.toArray(), freed, covered.keys().toArray());
     };
     null;
   };
@@ -2487,7 +2472,7 @@ module {
   // left.
   type Held = { lookup : Bool; held : Map.Map<Blob, ()>; out : Map.Map<Blob, ()>; kids : [Blob] };
 
-  func heldOf(self : State, chain : Chain.State, raw : RawBlocks.State) : Held {
+  func heldOf(self : State, chain : Chain.State, raw : RawBlocks.State, spent : () -> Bool) : Held {
     let held = Map.empty<Blob, ()>();
     let out = Map.empty<Blob, ()>();
     let lookup = { lookup = true; held; out; kids = [] : [Blob] };
@@ -2503,13 +2488,17 @@ module {
     while (h < next) {
       let ?b = chain.canonicalAt(h) else return lookup;
       let ?n = chain.txCountOf(b) else return lookup;
-      for (t in chain.blockTxidsOf(b, 0, n).values()) if (self.txs.containsKey(Blob.compare, t)) held.add(Blob.compare, t, ());
+      for (t in chain.blockTxidsOf(b, 0, n).values()) {
+        if (spent()) return lookup;
+        if (self.txs.containsKey(Blob.compare, t)) held.add(Blob.compare, t, ());
+      };
       h += 1;
     };
     let kids = Map.empty<Blob, ()>();
     for (t in held.keys()) switch (self.txs.get(Blob.compare, t)) {
       case (?e) {
         for (k in e.prevouts.values()) for (s in liveSpenders(self, k).values()) {
+          if (spent()) return lookup;
           if (s != t and not held.containsKey(Blob.compare, s) and not out.containsKey(Blob.compare, s)) {
             out.add(Blob.compare, s, ());
             for (d in descendantsIn(self, s, GROUP_WALK).values()) if (not held.containsKey(Blob.compare, d)) out.add(Blob.compare, d, ());
@@ -2520,28 +2509,6 @@ module {
       case null {};
     };
     { lookup = false; held; out; kids = kids.keys().toArray() };
-  };
-
-  // What `heldOf` costs at most, by the txids of the blocks it reads
-  // (their counts only), or COST_HELD where each transaction is looked up.
-  func heldCostOf(chain : Chain.State, raw : RawBlocks.State) : Nat {
-    let ?(hash, applied) = raw.newest else return COST_HELD;
-    let next = chain.bodiesNextHeight;
-    if (next <= applied + 1) return 0;
-    if (next > applied + 1 + HELD_BLOCKS) return COST_HELD;
-    switch (chain.canonicalAt(applied)) {
-      case (?b) if (b.hash != hash) return COST_HELD;
-      case null return COST_HELD;
-    };
-    var n = 0;
-    var h = applied + 1;
-    while (h < next) {
-      let ?b = chain.canonicalAt(h) else return COST_HELD;
-      let ?c = chain.txCountOf(b) else return COST_HELD;
-      n += c;
-      h += 1;
-    };
-    COST_HELD_TX * n;
   };
 
   func isOut(chain : Chain.State, h : Held, t : Blob) : Bool = h.held.containsKey(Blob.compare, t) or h.out.containsKey(Blob.compare, t) or (h.lookup and chain.indexedTxLocation(t) != null);
@@ -2592,13 +2559,13 @@ module {
   // of full (Core's rule), or once nothing is left to try; what waited
   // goes on in the next. Only counted transactions, and not what `held`
   // leaves out. The sigop limit isn't applied.
-  func project(self : State, chain : Chain.State, h : Held, n : Nat) : Projection {
+  func project(self : State, chain : Chain.State, h : Held, n : Nat, spent : () -> Bool) : Projection {
     let at = Map.empty<Blob, Nat>();
     let blocks = List.empty<Esplora.ProjectedBlock>();
     let modified = Map.empty<Key, Blob>();
     let modKey = Map.empty<Blob, Key>();
     let deferred = List.empty<(Key, Blob)>();
-    let main = Iter.map<(Key, Ranked), (Key, Blob)>(self.ranking.reverseEntries(), func((k, (t, _, _))) = (k, t));
+    let main = self.ranking.reverseEntries().map<(Key, Ranked), (Key, Blob)>(func((k, (t, _, _))) = (k, t));
     var next = main.next();
     var cur = opened();
     func close() {
@@ -2652,7 +2619,8 @@ module {
     // What a block holds is taken already: its counted descendants start
     // at the rate of what's left (not in lookup mode, which can't list
     // what's held). Moved, their stored keys are skipped (`modKey`).
-    for (c in h.kids.values()) {
+    label kids for (c in h.kids.values()) {
+      if (spent()) break kids;
       if (not modKey.containsKey(Blob.compare, c) and not isOut(chain, h, c)) switch (self.txs.get(Blob.compare, c)) {
         case (?ce) switch (ce.view.key) {
           case (?ck) if (ck.0 == 1) {
@@ -2668,6 +2636,7 @@ module {
     label fill while (blocks.size() < n) {
       // The ranking's next: counted, not taken, not left out, not moved.
       label skip loop {
+        if (spent()) break fill;
         switch next {
           case (?(k, t)) {
             if (k.0 == 0) {
@@ -2767,7 +2736,7 @@ module {
       i -= 1;
       suffix[i] := suffix[i + 1] + sorted[i].1;
     };
-    { keys = sorted.map<(Key, Nat), Key>(func x = x.0); suffix = Array.fromVarArray(suffix) };
+    { keys = sorted.map<(Key, Nat), Key>(func x = x.0); suffix = Array.tabulate<Nat>(suffix.size(), func i = suffix[i]) };
   };
 
   // The vsize of what's left out that ranks above `k`.
@@ -2788,7 +2757,7 @@ module {
   // HELD_BLOCKS blocks wait to be applied (`lookup`): the bands' sums
   // can't leave out what those hold, and looking up each transaction
   // ahead costs too much.
-  func inFront(self : State, chain : Chain.State, h : Held, a : Ahead, e : Entry) : ?Nat {
+  func inFront(self : State, chain : Chain.State, h : Held, a : Ahead, e : Entry, spent : () -> Bool) : ?Nat {
     let ?k = e.view.key else return null;
     if (k.0 == 0 or h.lookup or isOut(chain, h, e.txid)) return null;
     let band = bandOf(perKvb(k.1));
@@ -2803,34 +2772,22 @@ module {
     label scan for ((k2, (_, v, _)) in self.ranking.entriesFrom(compareKey, k)) {
       if (k2 == k) continue scan;
       switch upper { case (?u) if (perKvb(k2.1) >= u) break scan; case null {} };
-      if (walked >= self.frontWalk) return null;
+      if (walked >= self.frontWalk or spent()) return null;
       walked += 1;
       sum += v;
     };
     ?(sum - Nat.min(aheadAbove(a, k), sum));
   };
 
-  // What a transaction's place costs at most (Viewer's `viewCost`): its
-  // band's walk and the rest.
-  func frontCost(self : State, txid : Blob) : Nat = COST_VIEW + (
-    switch (self.txs.get(Blob.compare, txid)) {
-      case (?e) switch (e.view.key) {
-        case (?k) if (k.0 == 1) COST_RANK_ENTRY * Nat.min(self.rankCount[bandOf(perKvb(k.1))], self.frontWalk) else 0;
-        case null 0;
-      };
-      case null 0;
-    }
-  );
-
   // A mempool transaction's place (Esplora.TxView).
-  func viewOf(self : State, chain : Chain.State, h : Held, a : Ahead, proj : () -> Projection, txid : Blob) : ?Esplora.TxView {
+  func viewOf(self : State, chain : Chain.State, h : Held, a : Ahead, proj : () -> Projection, txid : Blob, spent : () -> Bool) : ?Esplora.TxView {
     let ?e = self.txs.get(Blob.compare, txid) else return null;
     let counted = e.view.counted and not isOut(chain, h, txid);
     ?{
       package_fee = e.view.fee;
       package_vsize = e.view.vsize;
       counted;
-      in_front = if (counted) inFront(self, chain, h, a, e) else null;
+      in_front = if (counted) inFront(self, chain, h, a, e, spent) else null;
       projected = if (counted) proj().at.get(Blob.compare, txid) else null;
     };
   };
@@ -2846,7 +2803,7 @@ module {
   // taken off), a band walked only where a target ends in it, and no
   // more than ESTIMATE_WALK entries in all: past them, a target gets its
   // band's lowest rate.
-  func estimatesOf(self : State, h : Held, a : Ahead, proj : Projection) : [Esplora.Estimate] {
+  func estimatesOf(self : State, h : Held, a : Ahead, proj : Projection, spent : () -> Bool) : [Esplora.Estimate] {
     let out = List.empty<Esplora.Estimate>();
     var prev : ?Nat = null;
     // What's counted (and not left out) above the bands not entered yet
@@ -2871,6 +2828,7 @@ module {
           case (?it) {
             let ended = switch (it.next()) {
               case (?(k, (t, v, _))) {
+                if (spent()) return null;
                 if (k.0 == 0 or (b > 0 and perKvb(k.1) < BANDS[b])) true else if (walked >= self.estimateWalk) {
                   // Past the walk: what's left of the band at once, at
                   // its lowest rate.
@@ -2936,7 +2894,7 @@ module {
   // and electrs's fee histogram over them by package rate, the highest
   // first: each bin from the rate where it ends, at least HISTOGRAM_BIN
   // vsize, a rate's transactions in one bin.
-  func infoOf(self : State, chain : Chain.State, h : Held) : Esplora.MempoolInfo {
+  func infoOf(self : State, chain : Chain.State, h : Held, spent : () -> Bool) : Esplora.MempoolInfo {
     var count = 0;
     var vsize = 0;
     var fees = 0;
@@ -2944,7 +2902,7 @@ module {
     var bin = 0;
     var last = 0;
     label walk for ((k, (t, v, f)) in self.ranking.reverseEntries()) {
-      if (k.0 == 0) break walk;
+      if (k.0 == 0 or spent()) break walk;
       if (isOut(chain, h, t)) continue walk;
       let r = perKvb(k.1);
       if (bin > HISTOGRAM_BIN and last != r) {
@@ -2963,11 +2921,9 @@ module {
 
   // The view's reads, each computing what it needs once: what a block
   // holds (`heldOf`, with `aheadOf`), the projection and the estimates.
-  // What they would
-  // cost now, at most: the projected blocks and the estimates
-  // (`blocksCost`), a transaction's place (`viewCost`: the projection's,
-  // and its band's walk), a script's mempool (`scriptCost`); nothing for
-  // what's computed already.
+  // `stopped`: a read stopped where the viewer's `stop` said so; what it
+  // and every read after it answer is then incomplete, and not to be
+  // answered (the typed query's budget).
   public type Viewer = {
     held : () -> Held;
     projection : () -> Projection;
@@ -2975,40 +2931,26 @@ module {
     estimates : () -> [Esplora.Estimate];
     view : Blob -> ?Esplora.TxView;
     script : Blob -> Esplora.ScriptMempool;
-    blocksCost : () -> Nat;
-    viewCost : Blob -> Nat;
-    scriptCost : Blob -> Nat;
+    stopped : () -> Bool;
   };
 
-  // The projection's cost, at most: the counted transactions in the
-  // highest bands that fill PROJECTED templates (the last band's by its
-  // average vsize), and MAX_MISSES tries a block that don't fit.
-  func projectionCost(self : State) : Nat {
-    let want = PROJECTED * self.template / 4;
-    var vsize = 0;
-    var n = 0;
-    var b = BANDS.size();
-    while (b > 0 and vsize < want) {
-      b -= 1;
-      let bv = self.rankVsize[b];
-      if (vsize + bv <= want) {
-        vsize += bv;
-        n += self.rankCount[b];
-      } else {
-        n += self.rankCount[b] * (want - vsize : Nat) / bv + 1;
-        vsize := want;
-      };
+  // `stop`: asked every STOP_EVERY steps of a read (State's `stopEvery`);
+  // once it says so, the reads stop (`stopped`).
+  public func viewer(self : State, chain : Chain.State, raw : RawBlocks.State, stop : () -> Bool) : Viewer {
+    var stopped = false;
+    var steps = 0;
+    func spent() : Bool {
+      if (stopped) return true;
+      steps += 1;
+      if (steps % self.stopEvery == 0 and stop()) stopped := true;
+      stopped;
     };
-    COST_PROJECT_TX * n + COST_PROJECT_MISS * PROJECTED * self.maxMisses;
-  };
-
-  public func viewer(self : State, chain : Chain.State, raw : RawBlocks.State) : Viewer {
     var h : ?(Held, Ahead) = null;
     var p : ?Projection = null;
     func both() : (Held, Ahead) = switch h {
       case (?x) x;
       case null {
-        let x = heldOf(self, chain, raw);
+        let x = heldOf(self, chain, raw, spent);
         let y = (x, aheadOf(self, x));
         h := ?y;
         y;
@@ -3018,7 +2960,7 @@ module {
     func projection() : Projection = switch p {
       case (?x) x;
       case null {
-        let x = project(self, chain, held(), PROJECTED);
+        let x = project(self, chain, held(), PROJECTED, spent);
         p := ?x;
         x;
       };
@@ -3027,32 +2969,26 @@ module {
     func estimates() : [Esplora.Estimate] = switch es {
       case (?x) x;
       case null {
-        let x = estimatesOf(self, held(), both().1, projection());
+        let x = estimatesOf(self, held(), both().1, projection(), spent);
         es := ?x;
         x;
       };
     };
-    func heldCost() : Nat = switch h { case (?_) 0; case null heldCostOf(chain, raw) };
-    // What a read of the projection costs if not read yet.
-    func projected() : Nat = heldCost() + (switch p { case (?_) 0; case null projectionCost(self) });
     {
       held;
       projection;
-      info = func() : Esplora.MempoolInfo = infoOf(self, chain, held());
+      info = func() : Esplora.MempoolInfo = infoOf(self, chain, held(), spent);
       estimates;
-      view = func(txid : Blob) : ?Esplora.TxView = viewOf(self, chain, held(), both().1, projection, txid);
-      script = func(hash : Blob) : Esplora.ScriptMempool = scriptIn(self, chain, held(), hash);
-      // The projection and the estimates' walk (if not read yet).
-      blocksCost = func() : Nat = projected() + (switch es { case (?_) 0; case null COST_ESTIMATES + COST_ESTIMATE_ENTRY * Nat.min(self.countedN, self.estimateWalk) });
-      viewCost = func(txid : Blob) : Nat = projected() + frontCost(self, txid);
-      scriptCost = func(hash : Blob) : Nat = heldCost() + COST_SCRIPT_ENTRY * (switch (self.byScript.get(Blob.compare, hash)) { case (?m) m.size(); case null 0 });
+      view = func(txid : Blob) : ?Esplora.TxView = viewOf(self, chain, held(), both().1, projection, txid, spent);
+      script = func(hash : Blob) : Esplora.ScriptMempool = scriptIn(self, chain, held(), hash, spent);
+      stopped = func() : Bool = stopped;
     };
   };
 
   // A scripthash's counted transactions (what a block holds left out):
   // what they pay it and spend of it, how many, and the newest
   // SCRIPT_TXS, newest first.
-  func scriptIn(self : State, chain : Chain.State, h : Held, hash : Blob) : Esplora.ScriptMempool {
+  func scriptIn(self : State, chain : Chain.State, h : Held, hash : Blob, spent : () -> Bool) : Esplora.ScriptMempool {
     var funded_count = 0;
     var funded_sum = 0;
     var spent_count = 0;
@@ -3060,7 +2996,7 @@ module {
     var tx_count = 0;
     let txids = List.empty<Blob>();
     switch (self.byScript.get(Blob.compare, hash)) {
-      case (?m) for ((_, t) in m.reverseEntries()) switch (self.txs.get(Blob.compare, t)) {
+      case (?m) label entries for ((_, t) in m.reverseEntries()) if (spent()) break entries else switch (self.txs.get(Blob.compare, t)) {
         case (?e) if (e.view.counted and not isOut(chain, h, t)) {
           tx_count += 1;
           if (txids.size() < SCRIPT_TXS) txids.add(t);
@@ -3331,11 +3267,12 @@ module {
     status : { #pending; #confirmed : { height : Nat; same_witness : ?Bool } };
     // Step 2d: its conflicts, if it has any (`conflicts`).
     conflicts : ?Esplora.Conflicts;
-    // Step 2e: its place in the ranking (Esplora.TxView).
+    // Step 2e: its place in the ranking (Esplora.TxView); null where the
+    // read stopped (`stop`, as the viewer's).
     view : ?Esplora.TxView;
   };
 
-  public func info(self : State, chain : Chain.State, raw : RawBlocks.State, txid : Blob) : ?Info {
+  public func info(self : State, chain : Chain.State, raw : RawBlocks.State, txid : Blob, stop : () -> Bool) : ?Info {
     let ?e = self.txs.get(Blob.compare, txid) else return null;
     let status = switch (witnessOf(self, chain, raw, txid)) {
       case (? #confirmed c) #confirmed { height = c.height; same_witness = c.same };
@@ -3353,7 +3290,12 @@ module {
       children = childrenOf(self, txid);
       status;
       conflicts = liveConflicts(self, chain, e);
-      view = viewer(self, chain, raw).view(txid);
+      view = do ? {
+        let v = viewer(self, chain, raw, stop);
+        let x = v.view(txid)!;
+        if (v.stopped()) null!;
+        x;
+      };
     };
   };
 
@@ -3381,21 +3323,20 @@ module {
   // block whose txids are complete holds, and the kept ones (`gone`).
   // Each entry's prevouts are kept with it, so the set isn't read. The
   // mempool view (step 2e) is computed when first read, once.
-  public func pool(self : State, chain : Chain.State, raw : RawBlocks.State, _set : ?BlockEngine.Engine, now : Int) : Esplora.Pool {
+  // `stop`: the viewer's (the typed query's budget; never, for the routes).
+  public func pool(self : State, chain : Chain.State, raw : RawBlocks.State, _set : ?BlockEngine.Engine, now : Int, stop : () -> Bool) : Esplora.Pool {
     let pending = func(txid : Blob) : ?Entry {
       let ?e = self.txs.get(Blob.compare, txid) else return null;
       if (chain.indexedTxLocation(txid) != null) null else ?e;
     };
-    let v = viewer(self, chain, raw);
+    let v = viewer(self, chain, raw, stop);
     {
       info = v.info;
       blocks = func() : [Esplora.ProjectedBlock] = v.projection().blocks;
       estimates = v.estimates;
       view = v.view;
       script = v.script;
-      blocksCost = v.blocksCost;
-      viewCost = v.viewCost;
-      scriptCost = v.scriptCost;
+      stopped = v.stopped;
       raw = func(txid : Blob) : ?Blob = switch (pending(txid)) {
         case (?e) ?e.raw;
         case null null;

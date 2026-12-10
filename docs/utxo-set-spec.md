@@ -4040,14 +4040,16 @@ mempool.space's first projected block) wait for the user's word.
 - **The typed query:** `mempool_blocks` (the projected blocks and the
   estimates); a mempool transaction's `view` (its package, counted, the
   vsize in front, its projected block), also in `mempool_entry`; a
-  script's `mempool` beside its UTXOs. Each is answered where the
-  query's budget fits its estimate, after what it was asked for; else
-  null: `mempool_blocks` the projection and the estimates' walk
-  (`blocksCost`), the view the projection and its band's walk
-  (`viewCost`), a script's mempool its entries (`scriptCost`); what a
-  block holds is charged with the first by its txids, what a read
-  computed already is charged once. Metrics `mempool_trimmed`,
-  `mempool_counted`, `mempool_counted_vsize`.
+  script's `mempool` beside its UTXOs, each after what it was asked
+  for. **They stop where the budget runs out** (`Mempool.viewer`'s
+  `stop`, asked every 16 steps: a transaction of what a block holds, a
+  pick or a skip of the projection, an entry walked), and are then null,
+  as is every read of the view after it in the call; `mempool_entry`'s
+  view stops at the same 4B. An up-front estimate can't bound them
+  soundly and stay useful: how many transactions three blocks take
+  depends on their sizes, and what a block holds on its transactions'
+  inputs. Metrics `mempool_trimmed`, `mempool_counted`,
+  `mempool_counted_vsize`.
 - **The frontend:** the Mempool page's "Next block" card (the rate to get
   in, from the lowest taken to the highest left out; the block's vsize,
   count and fees; blocks 2 and 3 with their rate ranges; the estimates
@@ -4890,17 +4892,17 @@ signing):
 | a block of 1 transaction, an empty mempool | 4.11M | 4.14M |
 | a block mining 1 of 25 versions (24 lost) | 6.77M | 6.74M |
 | admission only, 100, the cap full (each evicting one) | | 84.5M |
-| the projected blocks, 300 | | 38.4M |
-| the fee estimates, 300 (with the projected blocks) | | 39.3M |
-| `/mempool`, 300 | | 3.4M |
-| a transaction's place, 300 | | 39.1M |
-| a script's mempool, 300 | | 2.6M |
+| the projected blocks, 300 | | 38.5M |
+| the fee estimates, 300 (with the projected blocks) | | 39.5M |
+| `/mempool`, 300 | | 3.5M |
+| a transaction's place, 300 | | 39.2M |
+| a script's mempool, 300 | | 2.7M |
 | a place read again (the projection read), the top of a band of 240 | | 0.04M |
-| a place read again, the lowest of that band | | 2.56M |
+| a place read again, the lowest of that band | | 2.61M |
 | a block of 100 of 300: its header and txids | | 8.2M |
 | what that block holds (`heldOf`) | | 8.9M |
-| the projected blocks, 3 of 10,000 vB, that block holding 100 | | 32.2M |
-| the estimates read again, the band of 240 walked to its end and the 60 below, that block holding 100 | | 7.43M |
+| the projected blocks, 3 of 10,000 vB, that block holding 100 | | 32.4M |
+| the estimates read again, the band of 240 walked to its end and the 60 below, that block holding 100 | | 7.50M |
 | a block mining 100 of 300 (its apply) | | 108.3M |
 
 - **Admission** costs 0.27M more a transaction: its package (the
@@ -4921,30 +4923,28 @@ signing):
   block closes; with this bench's small template, most of the 300 wait
   at each close), computed once per read and shared by the estimates
   and a transaction's place. A mainnet mempool of 10,000 transactions
-  within three blocks: about 1.4B, in a query's 5B. The typed query
-  charges it `Mempool.COST_PROJECT_TX`, 0.2M a transaction within three
-  templates by the bands, and `COST_PROJECT_MISS`, 50K for each of
-  2,000 misses a block (`MAX_MISSES`). `/mempool` costs 11K a
+  within three blocks: about 1.4B, in a query's 5B. A block closes
+  after 2,000 misses in all (`MAX_MISSES`). `/mempool` costs 11K a
   transaction (its histogram; the ranking carries each one's vsize and
   fee), a script's mempool its transactions' lookups.
 - **What a block holds** (`heldOf`): 89K a transaction it holds, its
   txids read, its conflicts and its descendants walked. Two mainnet
-  blocks of 4,000 transactions: about 0.7B. The typed query charges it
-  by the waiting blocks' txid counts (`COST_HELD_TX`, 150K a txid), or
-  0.5B where it looks each transaction up (`COST_HELD`).
+  blocks of 4,000 transactions: about 0.7B.
 - **The walks within a band:** a band can hold the whole mempool, so
-  both are bounded and charged.
-  - "In front" costs 10.5K an entry (2.56M for the lowest of 240): it
-    stops at 20,000 entries (`IN_FRONT_WALK`; past them, not answered),
-    and a place is charged its band's count at `COST_RANK_ENTRY`, 20K
-    an entry. What a block holds is taken off by a search in a list
-    sorted once per read, not a walk per transaction.
+  both are bounded.
+  - "In front" costs 10.9K an entry (2.61M for the lowest of 240): it
+    stops at 20,000 entries (`IN_FRONT_WALK`; past them, not answered).
+    What a block holds is taken off by a search in a list sorted once
+    per read, not a walk per transaction.
   - The estimates cost 0.95M for the bands' sums, and 22K an entry
-    walked where a block holds 100 (7.43M for about 300 entries): each
+    walked where a block holds 100 (7.50M for about 300 entries): each
     entry is checked against what the block holds. They walk 10,000 in
-    all (`ESTIMATE_WALK`), charged with `mempool_blocks` at
-    `COST_ESTIMATES` (2M) and `COST_ESTIMATE_ENTRY` (50K an entry, room
-    for the deeper map of two mainnet blocks): 0.5B at most.
+    all (`ESTIMATE_WALK`): 0.3B at most.
+- **The typed query's guard** (`STOP_EVERY`): its stop is asked every
+  16 steps, so it overruns the budget by 16 steps at most (a few M);
+  the query keeps 1B of its 5B for the rest of the reply. Counting the
+  steps costs about 200 instructions a step: 2% of a walk, 0.4% of the
+  projection (the routes count them too, never stopping).
 - **The sync:** a block mining 100 of the 300, 1.1M a transaction in
   the synthetic world, the block's apply (its header and txids apart,
   8.2M): each mined

@@ -137,7 +137,7 @@ func occurrences(t : Text, part : Text) : Nat {
 
 func route(s : Setup, url : Text) : (Nat16, Text) {
   let set = ?s.w.eng();
-  let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
+  let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns, func() = false), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
   (r.status_code, switch (r.body.decodeUtf8()) { case (?t) t; case null "<bytes>" });
 };
 
@@ -148,9 +148,13 @@ func expectRoute(s : Setup, url : Text, status : Nat16, part : Text) {
 
 // The typed query's reads with the mempool, as main.mo's `get` makes
 // them, with `bytes` of reply left.
-func reads(s : Setup, bytes : Nat) : Query.Reads {
+func reads(s : Setup, bytes : Nat) : Query.Reads = readsStopping(s, bytes, func() = false);
+
+// The same, with the view's reads stopping where `stop` says (main.mo:
+// where the budget runs out).
+func readsStopping(s : Setup, bytes : Nat, stop : () -> Bool) : Query.Reads {
   let set = ?s.w.eng();
-  Query.Reads(s.w.chain, s.w.raw, set, Query.Budget(bytes, Query.INSTRUCTIONS, func() = 0), ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns));
+  Query.Reads(s.w.chain, s.w.raw, set, Query.Budget(bytes, Query.INSTRUCTIONS, func() = 0), ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns, stop));
 };
 
 func bodyOf(t : Query.Tx) : Query.TxBody = switch (t.body) {
@@ -158,7 +162,7 @@ func bodyOf(t : Query.Tx) : Query.TxBody = switch (t.body) {
   case (#err e) Runtime.trap(debug_show e);
 };
 
-func recentOf(s : Setup) : [Query.Recent] = s.pool.pool(s.w.chain, s.w.raw, ?s.w.eng(), s.clock.ns).recent();
+func recentOf(s : Setup) : [Query.Recent] = s.pool.pool(s.w.chain, s.w.raw, ?s.w.eng(), s.clock.ns, func() = false).recent();
 
 // --- Admission -----------------------------------------------------------
 
@@ -368,7 +372,7 @@ suite(
           case _ assert false;
         };
         assert s.pool.witnessOf(s.w.chain, s.w.raw, b.txid) == ? #pending;
-        assert s.pool.pool(s.w.chain, s.w.raw, ?s.w.eng(), s.clock.ns).raw(a.txid) == null;
+        assert s.pool.pool(s.w.chain, s.w.raw, ?s.w.eng(), s.clock.ns, func() = false).raw(a.txid) == null;
         // Applied: removed; its outputs are the set's, the child's input.
         ignore s.w.upload(blk, 10, 10_000_000);
         s.w.notHalted();
@@ -919,12 +923,12 @@ suite(
         expectOutcomes(upload(s, [a.full]), ["admitted"]);
         let blk = s.w.blockOf([(a2, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(48), true);
         // Txids complete, wtxids not yet: confirmed, the witness unknown.
-        switch (s.pool.info(s.w.chain, s.w.raw, a.txid)) {
+        switch (s.pool.info(s.w.chain, s.w.raw, a.txid, func() = false)) {
           case (?i) assert i.status == #confirmed { height = blk.height; same_witness = null } and i.wtxid == a.wtxid;
           case null assert false;
         };
         B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), blk);
-        switch (s.pool.info(s.w.chain, s.w.raw, a.txid)) {
+        switch (s.pool.info(s.w.chain, s.w.raw, a.txid, func() = false)) {
           case (?i) assert i.status == #confirmed { height = blk.height; same_witness = ?false };
           case null assert false;
         };
@@ -1815,7 +1819,9 @@ suite(
 
 // --- The mempool view (step 2e) ------------------------------------------
 
-func poolOf(s : Setup) : Esplora.Pool = s.pool.pool(s.w.chain, s.w.raw, ?s.w.eng(), s.clock.ns);
+func poolOf(s : Setup) : Esplora.Pool = poolOfStopping(s, func() = false);
+
+func poolOfStopping(s : Setup, stop : () -> Bool) : Esplora.Pool = s.pool.pool(s.w.chain, s.w.raw, ?s.w.eng(), s.clock.ns, stop);
 
 func viewIn(p : Esplora.Pool, txid : Blob) : Esplora.TxView = switch (p.view(txid)) {
   case (?v) v;
@@ -1870,7 +1876,7 @@ suite(
           case (?m) assert m.view == ?xb;
           case null assert false;
         };
-        switch (s.pool.info(s.w.chain, s.w.raw, a.txid)) {
+        switch (s.pool.info(s.w.chain, s.w.raw, a.txid, func() = false)) {
           case (?i) assert i.view == ?xa;
           case null assert false;
         };
@@ -1889,11 +1895,7 @@ suite(
         s.pool.blockVsize := 2 * v;
         func rate(i : Nat) : Nat = kvb(10_000 - 1_000 * i, v);
         let p = poolOf(s);
-        // What the typed query's budget is asked for: the estimates' walk
-        // once the projection is read, nothing once both are.
-        assert p.blocksCost() > 3 * Mempool.MAX_MISSES * Mempool.COST_PROJECT_MISS;
         let bs = p.blocks();
-        assert p.blocksCost() == Mempool.COST_ESTIMATES + 9 * Mempool.COST_ESTIMATE_ENTRY;
         assert bs.size() == 3;
         for (k in Nat.range(0, 3)) {
           assert bs[k].count == 2 and bs[k].vsize == 2 * v and bs[k].full;
@@ -1908,7 +1910,7 @@ suite(
         // 1 to 3: the projected blocks' lowest; 4: where 4 blocks' worth
         // ends (the 8th); past the mempool's depth, the min relay fee.
         let es = p.estimates();
-        assert p.blocksCost() == 0;
+        assert not p.stopped();
         assert es[0] == { target = 1; rate = rate(1) } and es[1].rate == rate(3) and es[2].rate == rate(5);
         assert es[3] == { target = 4; rate = rate(7) };
         assert es[4] == { target = 5; rate = Mempool.MIN_RELAY_FEE };
@@ -2168,7 +2170,7 @@ suite(
       },
     );
     test(
-      "in front: the walk of its band is bounded, and charged to each transaction's place",
+      "in front: the walk of its band is bounded",
       func() {
         let s = setup(3);
         // Three in one band (9 sat/vB), C ranked first.
@@ -2177,12 +2179,9 @@ suite(
         let c = pay([inOf(s.coins[2])], 1_002);
         expectOutcomes(upload(s, [a.full, b.full, c.full]), ["admitted", "admitted", "admitted"]);
         let p = poolOf(s);
-        ignore p.blocks();
-        assert p.blocksCost() == Mempool.COST_ESTIMATES + 3 * Mempool.COST_ESTIMATE_ENTRY;
-        assert p.viewCost(a.txid) == Mempool.COST_VIEW + 3 * Mempool.COST_RANK_ENTRY;
+        assert viewIn(p, a.txid).in_front == ?(entryOf(s, b.txid).vsize + entryOf(s, c.txid).vsize);
         // A walk of one: B's is answered, A's (two ahead in its band) isn't.
         s.pool.frontWalk := 1;
-        assert p.viewCost(a.txid) == Mempool.COST_VIEW + Mempool.COST_RANK_ENTRY;
         assert viewIn(p, c.txid).in_front == ?0;
         assert viewIn(p, b.txid).in_front == ?entryOf(s, c.txid).vsize;
         let xa = viewIn(p, a.txid);
@@ -2204,12 +2203,8 @@ suite(
         // One transaction a block: C first, at its own rate.
         s.pool.template := 4 * v + 100;
         let p = poolOf(s);
-        // The held block's two txids are charged, before they're read.
-        let before = p.blocksCost();
-        assert before >= 2 * Mempool.COST_HELD_TX;
         assert viewIn(p, c.txid).projected == ?1 and viewIn(p, r.txid).projected == ?2;
         assert p.blocks()[0].max_rate == kvb(2_090, entryOf(s, c.txid).vsize);
-        assert p.blocksCost() < before - 2 * Mempool.COST_HELD_TX + 1;
       },
     );
     test(
@@ -2228,6 +2223,45 @@ suite(
         let p = poolOf(s);
         // A misses in the first block, which closes; Y in the second.
         assert viewIn(p, x.txid).projected == ?1 and viewIn(p, a.txid).projected == ?2 and viewIn(p, y.txid).projected == ?3;
+      },
+    );
+    test(
+      "the typed query's budget: the view's reads stop where it runs out, and answer nothing",
+      func() {
+        let s = setup(9);
+        let ts = Array.tabulate<B.Tx>(9, func(i) = pay([inOf(s.coins[i])], 10_000 - 1_000 * i));
+        expectOutcomes(upload(s, ts.map<B.Tx, Blob>(func t = t.full)), Array.tabulate<Text>(9, func _ = "admitted"));
+        let v = entryOf(s, ts[0].txid).vsize;
+        s.pool.template := 4 * 2 * v + 100;
+        s.pool.stopEvery := 1;
+        // Never: every part answered, as the routes read it.
+        let r = reads(s, Query.REPLY_BYTES);
+        assert Query.mempoolBlocks(r) != null;
+        assert (do ? { Query.tx(r, ts[8].txid).mempool!.view! }) != null;
+        // Out at once: nothing of the view, the rest as it was.
+        let none = readsStopping(s, Query.REPLY_BYTES, func() = true);
+        assert Query.mempoolBlocks(none) == null;
+        switch (Query.tx(none, ts[8].txid).mempool) {
+          case (?m) assert m.view == null and m.vsize == v;
+          case null assert false;
+        };
+        switch (Query.utxos(none, SHA, SCRIPT, null, 10)) {
+          case (#ok u) assert u.mempool == null;
+          case _ assert false;
+        };
+        switch (s.pool.info(s.w.chain, s.w.raw, ts[8].txid, func() = true)) {
+          case (?i) assert i.view == null and i.fee == 2_000;
+          case null assert false;
+        };
+        // Out in the middle of the projection (after 5 asks): stopped, and
+        // so every read after it.
+        var asked = 0;
+        let mid = poolOfStopping(s, func() { asked += 1; asked > 5 });
+        ignore mid.blocks();
+        assert mid.stopped() and asked == 6;
+        let r2 = readsStopping(s, Query.REPLY_BYTES, func() { asked += 1; asked > 12 });
+        assert Query.mempoolBlocks(r2) == null;
+        s.pool.stopEvery := Mempool.STOP_EVERY;
       },
     );
     test(

@@ -1484,7 +1484,7 @@ actor BlockExplorer {
   //   mempool_blocks  the projected blocks and the fee estimates (step
   //             2e, Query.mempoolBlocks: the next 3 blocks a miner's template
   //             would take, by package fee rate, and `/fee-estimates`);
-  //             null where the budget doesn't fit their estimate.
+  //             null where the budget ran out while they were read.
   //
   // The reply always holds the tip's height, hash and time, and the time
   // of the state it was read from (`state_time`: the replica's block time,
@@ -1556,7 +1556,8 @@ actor BlockExplorer {
     syncForRecords();
     let en = live();
     let budget = Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = Prim.performanceCounter(0));
-    let pool = mempool.pool(chain, raw, en, Time.now());
+    // The view's reads stop where the budget runs out (Mempool.viewer).
+    let pool = mempool.pool(chain, raw, en, Time.now(), func() = budget.instructionsLeft() == 0);
     let reads = Query.Reads(chain, raw, en, budget, ?pool);
     let tipBlock = chain.tipBlock();
     let chainInfo = do ? {
@@ -1750,7 +1751,8 @@ actor BlockExplorer {
   // Null if the mempool doesn't hold it (the raw upload applied it, or it
   // never came).
   public query func mempool_entry(txid : Blob) : async ?Mempool.Info {
-    mempool.info(chain, raw, txid);
+    // Its view stops where the typed query's would (Query.INSTRUCTIONS).
+    mempool.info(chain, raw, txid, func() = Prim.performanceCounter(0) >= Query.INSTRUCTIONS);
   };
 
   // ---------------------------------------------------------------------
@@ -1772,7 +1774,7 @@ actor BlockExplorer {
     // update would store, so the routes that read the set (step 1f) and the
     // metrics see it. In a query: kept for this response only.
     let set = live();
-    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, raw, set, Time.now()), sha, renderer.renderExposition, req);
+    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, raw, set, Time.now(), func() = false), sha, renderer.renderExposition, req);
     // With the instructions so far (`x-instructions`), and for a body over
     // a reply the callback below.
     Esplora.toHttp(r, BlockExplorer.http_request_streaming_callback, Prim.performanceCounter(0));

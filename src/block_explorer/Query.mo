@@ -190,8 +190,10 @@ module {
 
   public func mempoolBlocks(r : Reads) : ?MempoolBlocks = do ? {
     let pool = r.pool!;
-    if (not r.budget.fits(0, pool.blocksCost())) null!;
-    { blocks = pool.blocks(); estimates = pool.estimates() };
+    let blocks = pool.blocks();
+    let estimates = pool.estimates();
+    if (pool.stopped()) null!;
+    { blocks; estimates };
   };
 
   // The mempool's part (step 2c): how many transactions it holds, and the
@@ -609,13 +611,18 @@ module {
       case (null, null) return null;
     };
     let budget = r.budget;
-    // Its place, last, where the budget left fits it (`viewCost`: the
-    // projection, if not read yet, and its band's walk): optional, where
-    // the body and prevouts aren't. None for one whose body didn't fit.
+    // Its place, last, unless the budget ran out while it was read
+    // (Mempool.viewer's `stop`): optional, where the body and prevouts
+    // aren't. None for one whose body didn't fit.
     func mempool(placed : Bool) : ?Unconfirmed = ?{
       first_seen = e.first_seen;
       vsize = e.vsize;
-      view = if (lost or not placed or not budget.fits(0, pool.viewCost(txid))) null else pool.view(txid);
+      view = do ? {
+        if (lost or not placed) null!;
+        let v = pool.view(txid)!;
+        if (pool.stopped()) null!;
+        v;
+      };
     };
     func fail(err : Error) : ?Tx = ?{
       txid;
@@ -838,15 +845,16 @@ module {
       next = if (listed.size() > limit and shown > 0) ?{ txid = page[shown - 1].txid; vout = page[shown - 1].vout } else null;
       height = switch (r.raw.newest) { case (?(_, h)) h; case null 0 };
       in_progress = do ? { en.state.block!.height };
-      // Where the budget left fits it: a script's mempool reads each of
-      // its entries.
+      // Unless the budget ran out while it was read (Mempool.viewer's
+      // `stop`).
       mempool = do ? {
         let pool = r.pool!;
         sha.reset();
         sha.writeBlob(script);
         let hash = sha.sum();
-        if (not r.budget.fits(0, pool.scriptCost(hash))) null!;
-        pool.script(hash);
+        let m = pool.script(hash);
+        if (pool.stopped()) null!;
+        m;
       };
     };
   };
