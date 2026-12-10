@@ -539,7 +539,16 @@ suite(
         ignore s.w.upload(e2, 10, 10_000_000);
         s.w.notHalted();
         assert s.w.raw.newest == ?(e2.hash, parent.1 + 2);
+        // The typed query: B waits, its prevout nowhere, its fee known.
+        let waiting = Query.tx(reads(s, Query.REPLY_BYTES), b.txid);
+        switch (waiting.prevouts_missing) {
+          case (?(#unavailable _)) {};
+          case _ assert false;
+        };
+        assert waiting.fee == ?1_000 and bodyOf(waiting).inputs[0].prevout == null;
         expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        let back = Query.tx(reads(s, Query.REPLY_BYTES), b.txid);
+        assert back.prevouts_missing == null and bodyOf(back).inputs[0].prevout != null;
         switch (s.pool.family(a.txid)) {
           case (?f) assert f.children == [b.txid] and f.descendants == 1;
           case null assert false;

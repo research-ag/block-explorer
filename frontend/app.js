@@ -1152,12 +1152,19 @@ $("recent-older").addEventListener("click", async () => {
 // mempool holds, and the last it admitted that no block whose txids are
 // complete holds, newest first (step 2c; its fee rates are step 2e's).
 // From a reply at `order` (orderOf), as loadHome and the poll get it; an
-// older one leaves it.
+// older one leaves it. A reply that asked for it and has none (a canister
+// without the part) clears it.
 let mempoolOrder = NO_ORDER;
 const nsToSecs = (ns) => Number(BigInt(ns) / 1_000_000_000n);
 function renderMempool(m, order) {
-  if (!m || isOlder(order, mempoolOrder)) return;
+  if (isOlder(order, mempoolOrder)) return;
   mempoolOrder = order;
+  if (!m) {
+    $("mempool-count").textContent = "the canister didn't answer it";
+    $("mempool-body").replaceChildren();
+    $("mempool-empty").style.display = "none";
+    return;
+  }
   $("mempool-count").textContent = `${plural(m.count, "transaction")} in the canister's mempool`;
   $("mempool-body").replaceChildren(
     ...m.recent.map((t) => {
@@ -1871,7 +1878,7 @@ async function search(text) {
     }
     const [tk, ts] = variant(opt(r.txs));
     const tx = tk === "ok" ? ts[0] : null;
-    if (tx && (opt(tx.block) || tx.forks.length)) {
+    if (tx && (opt(tx.block) || tx.forks.length || opt(tx.mempool))) {
       renderTx(tx, r.tip.height);
       show("tx");
       setUrl(`#tx=${hex}`, true);
@@ -1880,7 +1887,7 @@ async function search(text) {
     }
     setStatus(
       $("search-status"),
-      "Neither a block nor a transaction the canister knows: blocks need their header uploaded, transactions their block's txids.",
+      "Neither a block nor a transaction the canister knows: blocks need their header uploaded, transactions their block's txids or the mempool uploader.",
       "error",
     );
     return;

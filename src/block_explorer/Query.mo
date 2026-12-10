@@ -627,7 +627,9 @@ module {
             } else {
               budget.take(n);
               prevouts := ?ps.map<?Types.TxOut, ?TxOut>(func p = do ? { let o = p!; { value = o.value.toNat64(); script = o.script } });
-              null;
+              // A parent an undo took out of the set, not back in the
+              // mempool (spec, 2c's "Until 2f, such a child can wait").
+              if (ps.any(func(p : ?Types.TxOut) : Bool = p == null)) ?#unavailable("Some prevouts aren't in the mempool or the UTXO set: a block that held their transaction was undone, and it hasn't come back") else null;
             };
           };
         };
