@@ -1333,19 +1333,19 @@ function renderMempoolSummary(m, r, order) {
       }),
     ),
   );
+  // The same as a table, the newest minute first (the details under it).
   $("mp-minutes").replaceChildren(
     ...bars
-      .filter(([, b]) => b)
-      .reverse()
       .map(([start, b]) =>
         el(
           "tr",
           {},
           el("td", {}, `${fmtTime(nsToSecs(start)).slice(11, 16)} UTC${start === minute ? " (so far)" : ""}`),
-          el("td", {}, fmtNat(b.count)),
-          el("td", {}, fmtVb(b.vsize)),
+          el("td", {}, fmtNat(b ? b.count : 0n)),
+          el("td", {}, fmtVb(b ? b.vsize : 0n)),
         ),
-      ),
+      )
+      .reverse(),
   );
   renderHistogram(m.bands);
 }
