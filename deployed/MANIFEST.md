@@ -6,11 +6,11 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `19897c0` (`main`, the squash of #75, after #74's `e5a5c27` and #73's `3b3a87c`): step 2c, the mempool (`push_mempool`, `mempool_precheck`, `mempool_txids`, `mempool_entry`, `status`'s `mempool`, the mempool's Esplora routes), bitcoin-primitives at `b254c25` (#73) |
-| date | 2026-12-09, 18:32 UTC |
-| canister upgraded | block_explorer, with identity `me` (stopped 18:32:32, upgraded 18:32:33–18:32:37, started 18:32:39); header_fetcher, the verifier and the frontend unchanged |
+| commit | `1a78190` (`main`, the squash of #78, after #77's `ec7c42d`): `inspect` without the sample of signatures for `push_mempool`; the mempool uploader's batches of 100 |
+| date | 2026-12-10, 05:50 UTC |
+| canister upgraded | block_explorer, with identity `me` (stopped 05:50:18, upgraded 05:50:19–05:50:23, started 05:50:24); header_fetcher, the verifier and the frontend unchanged |
 | frontend | assets of `7d0e026` (`main`, the squash of #70) synced 2026-12-09 14:11:05–14:11:14 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `ee0f0d80…ff62`; before them, `e17a213`'s (`main`, the squash of #62) synced 2026-12-09 09:04:31–09:04:38 UTC (`icp sync frontend -e ic`), asset state hash `48d13856…4a58`; before them, `f84eaa5`'s (#62's head) from 22:36 UTC (state hash `e83a8780…a516`), `4cf9be6`'s from 22:28 UTC (state hash `0563c676…5432`), `434162b`'s from 22:17 UTC (state hash `4f656347…715a`), `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
-| module hash | `0x8c29489bde6346a87c98454224bb729d15035c6529a0f0292321885546765952` |
+| module hash | `0x16574bb11a520f335baf1ad467abf3f9901697454d18c81d0001c3b1912a029f` |
 | moc | 2.2.8 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@b254c25` (#73), bitcoin (motoko-bitcoin) `main@43430a4`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
@@ -18,9 +18,54 @@ every deploy (the git history of this directory is the deploy log).
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
 | verifier | `74vyd-jyaaa-aaaag-azlmq-cai` (Rust, Wasm32, stateless: no `.most`), created 2026-12-09 on block_explorer's subnet `lspz2` with identity `mrr`, controllers `mrr` and `me`; module `0xbcee8d5d422034a6f3d0b855cdb538920a58805c014315d022c04f67ab462ad1` (`icp build verifier` of `a6492b5`) |
 | controllers | block_explorer: `mrr` (added 2026-12-09, before the `a6492b5` deploy), `me`, `cpbhu-5iaaa-aaaad-aalta-cai` |
-| snapshot before the upgrade | none taken: the stable layout is unchanged, so the back-out is an upgrade back to module `0x426d0d0f…71e9` (`a6492b5`). The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
+| snapshot before the upgrade | none taken: the stable layout is unchanged, so the back-out is an upgrade back to module `0x8c29489b…5952` (`19897c0`). The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
 
-> Stable layout **unchanged** from the previous deploy (`a6492b5`, module
+> Stable layout **unchanged** from the previous deploy (`19897c0`, module
+> hash `0x8c29489b…5952`): `block_explorer.most` is identical, and no
+> migration ran. The mempool is `transient`, so the upgrade dropped it
+> (it held 5 transactions, just after block 979,515). Since `19897c0`,
+> main gained #77 (this directory) and #78:
+> - **`inspect` without the sample of signatures:** its filter has all
+>   of its 190M, where the sample's three Motoko checks left it about
+>   25M. On mainnet that had held a batch to 2 to 4 transactions, and the
+>   uploader to about one transaction a second.
+> - **The mempool uploader** (`scripts/body-uploader`): batches of 100,
+>   and a batch the update finds over its 1.8B goes in halves.
+>
+> CI passed on `1a78190` (main), including `--stable-compatible`
+> against this directory, and so did the 222 Motoko tests run locally
+> on #78's branch. `--stable-compatible` passed again on the `.most` of
+> `mops build`, which is identical, and on the one embedded in the
+> installed Wasm, identical but for a trailing newline.
+>
+> - **Before and after the upgrade,** 154 of the 158 Esplora answers
+>   were byte for byte the same. The other 4 are `/tx/:txid` 404s for
+>   transactions below the undo log's window: their text names the
+>   window's first block, which moved from 979,415 to 979,416 because
+>   block 979,515 was applied between the first snapshot and the
+>   upgrade. Every status code and length is the same. `status` was
+>   identical but for the mempool's counts, reset by the upgrade: the
+>   set's floor 979,415, a window of 100 blocks, no halt, nothing in
+>   progress, newest 979,515. Cycles: 220.6T.
+> - **The mempool uploader** was stopped at 05:50:10, before the
+>   upgrade. The block uploaders were left running.
+> - **What fits `inspect` now, on mainnet** (one pushed batch each, of
+>   the node's transactions without mempool parents): batches of 39 to
+>   186 transactions with 72 to 421 inputs passed, and every
+>   transaction was admitted (2 to 4 seconds a call); 132 with 576
+>   inputs were refused. One transaction of 400 inputs passed alone.
+>   One of 683 inputs took `inspect` past its 200M instructions, a
+>   trap: a refusal at no cost, but one the uploader didn't recognize
+>   (#79).
+> - **The mempool uploader** started again at 06:19 UTC with `main`'s
+>   build of `248affe` (#79: that trap is a refusal too) and
+>   BATCH_SIZE 100. Its first pass sent 191 transactions in 3 calls,
+>   and each pass after it 28 to 33 in one call, none refused.
+>   `--compare` at 06:19:54: the node held 286, the canister 257, all
+>   of them on both; the 29 only on the node had come since the last
+>   pass and all pass the precheck.
+
+> Before that, `19897c0`'s stable layout was **unchanged** from the previous deploy (`a6492b5`, module
 > hash `0x426d0d0f…71e9`): `block_explorer.most` is identical, and no
 > migration ran. The mempool is `transient`: the upgrade starts it empty,
 > as the spec allows through step 2e. Since `a6492b5`, main gained #73,
