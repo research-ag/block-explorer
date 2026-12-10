@@ -6,11 +6,11 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `2384b57` (`main`, the squash of #83, after #82's `ecc7f9c`): step 2c's mempool in the typed query `get` (a mempool transaction in `txs`, an output's `spender`, the `mempool` part) and in the frontend |
-| date | 2026-12-10, 07:42 UTC |
-| canister upgraded | block_explorer, with identity `me` (stopped 07:42:48–07:42:49, upgraded 07:42:49–07:42:54, started 07:42:56), then the frontend synced; header_fetcher and the verifier unchanged |
-| frontend | assets of `2384b57` (`main`, the squash of #83) synced 2026-12-10 07:45:52–07:45:59 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `f3c1d890…2289`; before them, `7d0e026`'s (`main`, the squash of #70) synced 2026-12-09 14:11:05–14:11:14 UTC (`icp sync frontend -e ic --identity me`, 7 assets), asset state hash `ee0f0d80…ff62`; before them, `e17a213`'s (`main`, the squash of #62) synced 2026-12-09 09:04:31–09:04:38 UTC (`icp sync frontend -e ic`), asset state hash `48d13856…4a58`; before them, `f84eaa5`'s (#62's head) from 22:36 UTC (state hash `e83a8780…a516`), `4cf9be6`'s from 22:28 UTC (state hash `0563c676…5432`), `434162b`'s from 22:17 UTC (state hash `4f656347…715a`), `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
-| module hash | `0x483169831bac5e219497f89c2ea0ebef802b7a98b335e38e2f3d183c65988fc8` |
+| commit | `704ced1` (#86's head; `main` has it as `a789620`, the squash of #86, after #76's `90195ce`, which is **not** deployed): step 2c's Mempool page (`get`'s `mempool_summary` and `mempool_page`, the store's indexes for them, the page in the frontend), on `adae343` (#85) |
+| date | 2026-12-10, 08:59 UTC |
+| canister upgraded | block_explorer, with identity `me` (stopped 08:59:42–08:59:43, upgraded 08:59:43–08:59:47, started 08:59:48), then the frontend synced; header_fetcher and the verifier unchanged |
+| frontend | assets of `704ced1` (#86's head) synced 2026-12-10 08:59:56–09:00:02 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `ca7220f1…fdc6`; before them, `5783db7`'s (#86's first head) synced 08:29:47–08:29:53 UTC, before the upgrade (until it, the Mempool page said "the canister didn't answer it"), state hash `0bdc4a22…1e11`; before them, `2384b57`'s (`main`, the squash of #83) synced 2026-12-10 07:45:52–07:45:59 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `f3c1d890…2289`; before them, `7d0e026`'s (`main`, the squash of #70) synced 2026-12-09 14:11:05–14:11:14 UTC (`icp sync frontend -e ic --identity me`, 7 assets), asset state hash `ee0f0d80…ff62`; before them, `e17a213`'s (`main`, the squash of #62) synced 2026-12-09 09:04:31–09:04:38 UTC (`icp sync frontend -e ic`), asset state hash `48d13856…4a58`; before them, `f84eaa5`'s (#62's head) from 22:36 UTC (state hash `e83a8780…a516`), `4cf9be6`'s from 22:28 UTC (state hash `0563c676…5432`), `434162b`'s from 22:17 UTC (state hash `4f656347…715a`), `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
+| module hash | `0xa4bb9d9874a3d732c0baac06dbcf6532fc736da140b7cd1af00a4b00ddedd11a` |
 | moc | 2.2.8 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@b254c25` (#73), bitcoin (motoko-bitcoin) `main@43430a4`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
@@ -18,9 +18,54 @@ every deploy (the git history of this directory is the deploy log).
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
 | verifier | `74vyd-jyaaa-aaaag-azlmq-cai` (Rust, Wasm32, stateless: no `.most`), created 2026-12-09 on block_explorer's subnet `lspz2` with identity `mrr`, controllers `mrr` and `me`; module `0xbcee8d5d422034a6f3d0b855cdb538920a58805c014315d022c04f67ab462ad1` (`icp build verifier` of `a6492b5`) |
 | controllers | block_explorer: `mrr` (added 2026-12-09, before the `a6492b5` deploy), `me`, `cpbhu-5iaaa-aaaad-aalta-cai` |
-| snapshot before the upgrade | none taken: the stable layout is unchanged, so the back-out is an upgrade back to module `0x5c09a59d…f1a2` (`dad30f7`), and a sync of `7d0e026`'s assets (the new frontend decodes the old canister's replies too). The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
+| snapshot before the upgrade | none taken: the stable layout is unchanged, so the back-out is an upgrade back to module `0x48316983…8fc8` (`2384b57`), and a sync of `2384b57`'s assets (the new frontend decodes the old canister's replies too, and its Mempool page then says "the canister didn't answer it"). The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
 
-> Stable layout **unchanged** from the previous deploy (`dad30f7`, module
+> Stable layout **unchanged** from the previous deploy (`2384b57`, module
+> hash `0x48316983…8fc8`): `block_explorer.most` is identical, and no
+> migration ran. The mempool is `transient`, so the upgrade dropped it
+> (about 550 transactions: block 979,527 had just taken most of it).
+> Deployed is #86's head, not main: main also has #76 (`push_raw` only
+> stores; a chain of self-calls applies), merged at 08:47 UTC, which
+> changes the stable signature and drops `continue_raw`, still called by
+> the raw uploader on the DAppNode. The user chose #86 alone; #76's
+> deploy is its own. #86, the Mempool page:
+> - **`get`:** a `mempool_summary` part (count, bytes, vsize, fees, the
+>   oldest, the vsize and count per fee-rate band, what came in per
+>   minute for 30 minutes) and a `mempool_page` part (the whole mempool,
+>   sorted by first seen, fee rate or vsize, either way, by offset and
+>   limit), both kept by the store as transactions enter and leave.
+> - **The Candid interface only adds opt fields and new types:** `didc
+>   check` of the new interface against the live one passed before the
+>   upgrade.
+> - **The frontend:** a Mempool page (`#mempool`, in the nav) with
+>   tiles, a fee-rate histogram, a live paged list, a pause, and both
+>   charts as tables; polled every second while it's shown. Home's card
+>   links to it.
+>
+> CI passed on #86's head (`704ced1`), including `--stable-compatible`
+> against this directory, and again on its merge with main. The `.most`
+> of `mops build` of `704ced1` is identical to this directory's.
+>
+> - **Before and after the upgrade,** 150 of the 158 Esplora answers
+>   were byte for byte the same. The other 8 are 404s for old
+>   non-coinbase transactions, whose text names the undo window's first
+>   block: 979,427 before, 979,428 after, as block 979,527 was applied in
+>   between. `status` was identical but for that block (blocks applied
+>   356 to 357, the floor 979,426 to 979,427) and the mempool's counts,
+>   reset by the upgrade. Cycles: 219.1T.
+> - **The mempool uploader** was left running (its build unchanged, from
+>   `dad30f7`); no pass fell in the 6 s the canister was stopped. Its
+>   first pass after the upgrade, at 09:00:04, sent the node's whole
+>   mempool, 569 transactions, in 10 calls, none refused or rejected.
+>   The block uploaders were left running.
+> - **The frontend, checked in a browser after the sync:** the Mempool
+>   page's tiles, its histogram of 23 bands and its list filled, with
+>   the count growing as the uploader resent the mempool (817, then 857
+>   eight seconds later), new rows sliding in at the top; sorted by fee
+>   rate, the list began at 200, 30 and 27.37 sat/vB; both tables and
+>   home's card showed.
+
+> Before that, `2384b57`'s stable layout was **unchanged** from the previous deploy (`dad30f7`, module
 > hash `0x5c09a59d…f1a2`): `block_explorer.most` is identical, and no
 > migration ran. The mempool is `transient`, so the upgrade dropped it
 > (2,552 transactions). Since `dad30f7`, main gained #82 (this
