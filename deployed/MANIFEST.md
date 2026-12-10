@@ -31,7 +31,8 @@ every deploy (the git history of this directory is the deploy log).
 >   vsize; its body, prevouts and fee). Each output has a `spender`
 >   where the set has it unspent: the mempool transaction, its input,
 >   and the block holding it once its txids are complete. A `mempool`
->   part gives the count and the last 10 admitted.
+>   part gives the store's transaction count, and up to the last 10
+>   admitted that no block whose txids are complete holds.
 > - **The Candid interface only adds opt fields:** `didc check` of the
 >   new interface against the live one passed before the upgrade.
 > - **The frontend:** a transaction page shows a mempool transaction as
