@@ -97,6 +97,31 @@ export function parseTx(raw: Uint8Array): Parsed {
 // The stream
 // ---------------------------------------------------------------------------
 
+// The pass's share of the node's mempool, in `order` (parents first): what
+// the canister lacks and the stream doesn't have (`busy`), without what
+// waits (a rejection). A descendant of the stream's goes with or after it,
+// by the stream or the next pass: prechecked alone, it would miss its
+// inputs and wait 10 minutes.
+export function passTodo(
+  order: string[],
+  depends: (txid: string) => string[],
+  inCanister: Set<string>,
+  busy: Set<string>,
+  waits: (txid: string) => boolean,
+): string[] {
+  const later = new Set(busy);
+  const out: string[] = [];
+  for (const t of order) {
+    if (inCanister.has(t) || busy.has(t)) continue;
+    if (depends(t).some((p) => later.has(p))) {
+      later.add(t);
+      continue;
+    }
+    if (!waits(t)) out.push(t);
+  }
+  return out;
+}
+
 // Parents before their children, among `ps` (Kahn's order; otherwise as
 // they came). ZMQ announces them so; a poll's new txids come in any order.
 function parentsFirst<T extends { txid: string; parents: string[] }>(ps: T[]): T[] {
@@ -164,9 +189,16 @@ export class Stream {
   private seen = new Set<string>();
   private arrivals: { txid: string; raw: Uint8Array; at: number }[] = [];
   private checking = false;
+  // The arrivals being asked about now.
+  private asking = new Set<string>();
   private queue: Pending[] = [];
-  private inFlight = new Set<string>();
+  // Out in the stream's calls, and claimed by the pass: each txid is in at
+  // most one, and only its owner releases it.
+  private sending = new Set<string>();
+  private passing = new Set<string>();
   private flying = 0;
+  private stopped = false;
+  private drainers: (() => void)[] = [];
   ready = false;
   stats = new StreamStats();
 
@@ -206,6 +238,8 @@ export class Stream {
       while (this.arrivals.length > 0) {
         const batch = this.arrivals;
         this.arrivals = [];
+        // Still the stream's while asked about: the pass leaves them.
+        for (const a of batch) this.asking.add(a.txid);
         let parents: (string[] | null)[];
         try {
           parents = await this.deps.inMempool(batch.map((a) => a.txid));
@@ -213,11 +247,15 @@ export class Stream {
           this.deps.log(`stream: the node's mempool didn't answer (${e instanceof Error ? e.message : e}); ${batch.length} left to the pass`);
           for (const a of batch) this.seen.delete(a.txid);
           continue;
+        } finally {
+          for (const a of batch) this.asking.delete(a.txid);
         }
         const held: Pending[] = [];
         batch.forEach((a, i) => {
           const ps = parents[i];
           if (ps === null) this.stats.notInMempool++;
+          // In the canister or the pass's already (a read since): not again.
+          else if (this.passing.has(a.txid) || this.inCanister.has(a.txid)) this.stats.duplicate++;
           else held.push({ ...a, parents: ps });
         });
         this.queue.push(...parentsFirst(held));
@@ -230,7 +268,7 @@ export class Stream {
 
   // Calls out while there's room and something can go.
   pump(): void {
-    if (!this.ready) return;
+    if (!this.ready || this.stopped) return;
     while (this.flying < this.maxInFlight && this.queue.length > 0) {
       const batch = this.take();
       if (batch.length === 0) return;
@@ -246,14 +284,14 @@ export class Stream {
     const batch: Pending[] = [];
     const inBatch = new Set<string>();
     const waiting = new Set<string>();
-    const queued = new Set([...this.queue.map((p) => p.txid), ...this.arrivals.map((a) => a.txid)]);
+    const queued = new Set([...this.queue.map((p) => p.txid), ...this.arrivals.map((a) => a.txid), ...this.asking]);
     const keep: Pending[] = [];
     let bytes = 0;
     for (const p of this.queue) {
       let state: "go" | "wait" | "drop" = "go";
       for (const q of p.parents) {
         if (this.inCanister.has(q) || inBatch.has(q)) continue;
-        if (this.inFlight.has(q) || waiting.has(q) || queued.has(q)) { state = "wait"; continue; }
+        if (this.sending.has(q) || this.passing.has(q) || waiting.has(q) || queued.has(q)) { state = "wait"; continue; }
         state = "drop";
         break;
       }
@@ -281,7 +319,7 @@ export class Stream {
     this.stats.mostInFlight = Math.max(this.stats.mostInFlight, this.flying);
     this.stats.sends++;
     this.stats.sent += batch.length;
-    for (const p of batch) this.inFlight.add(p.txid);
+    for (const p of batch) this.sending.add(p.txid);
     this.deps.send(batch.map((p) => ({ txid: p.txid, raw: p.raw }))).then(
       (r) => { this.stats.calls += r.calls; this.landed(batch, r.outcomes); },
       (e) => {
@@ -300,16 +338,26 @@ export class Stream {
       if (o === "admitted") this.stats.delays.push(now - p.at);
       if (o === "unsent") this.seen.delete(p.txid);
     }
-    this.settle(outcomes, batch.map((p) => p.txid));
+    this.release(this.sending, outcomes, batch.map((p) => p.txid));
+    if (this.flying === 0) {
+      const ds = this.drainers;
+      this.drainers = [];
+      for (const d of ds) d();
+    }
   }
 
-  // Calls of the pass's: out while they are, and what they found.
+  // The pass's claim on what it sends (the stream's children of those wait
+  // for them), and what it found.
   track(txids: string[]): void {
-    for (const t of txids) this.inFlight.add(t);
+    for (const t of txids) if (!this.sending.has(t)) this.passing.add(t);
   }
   settle(outcomes: Map<string, Outcome>, txids: string[] = [...outcomes.keys()]): void {
+    this.release(this.passing, outcomes, txids);
+  }
+
+  private release(owner: Set<string>, outcomes: Map<string, Outcome>, txids: string[]): void {
     for (const t of txids) {
-      this.inFlight.delete(t);
+      owner.delete(t);
       const o = outcomes.get(t);
       if (o === "admitted" || o === "known") {
         this.inCanister.add(t);
@@ -319,10 +367,32 @@ export class Stream {
     this.pump();
   }
 
-  // What the stream has queued or out (the pass's own out too): the pass
-  // leaves it.
+  // What the stream has (arrived, asked about, queued, out) and what the
+  // pass claimed: the pass leaves it.
   busy(): Set<string> {
-    return new Set([...this.inFlight, ...this.queue.map((p) => p.txid), ...this.arrivals.map((a) => a.txid)]);
+    return new Set([
+      ...this.sending,
+      ...this.passing,
+      ...this.queue.map((p) => p.txid),
+      ...this.arrivals.map((a) => a.txid),
+      ...this.asking,
+    ]);
+  }
+
+  // No more calls; then the calls out, given up to `ms`: whether all came
+  // back.
+  stop(): void {
+    this.stopped = true;
+  }
+  drain(ms: number): Promise<boolean> {
+    if (this.flying === 0) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const t = setTimeout(() => resolve(false), ms);
+      this.drainers.push(() => {
+        clearTimeout(t);
+        resolve(true);
+      });
+    });
   }
 
   // The pass reads the node's mempool and the canister's, then claims what

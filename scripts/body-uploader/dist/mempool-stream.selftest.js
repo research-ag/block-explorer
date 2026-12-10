@@ -6,7 +6,7 @@
  * fake node and canister.
  */
 import * as net from "node:net";
-import { Stream, parseTx } from "./mempool-stream.js";
+import { Stream, parseTx, passTodo } from "./mempool-stream.js";
 import { FLAGS, ZmqSub, frame, greeting, readFrame, readyBody } from "./zmq-sub.js";
 let failures = 0;
 let passed = 0;
@@ -156,12 +156,18 @@ function tx(parents, salt) {
 }
 // A fake node (its mempool: txid → its parents there) and canister (each
 // call held until the test lands it).
-function harness(maxInFlight, maxBatch = 100) {
+// With `hold`, each mempool lookup waits until the test calls the
+// resolver it pushes there.
+function harness(maxInFlight, maxBatch = 100, hold = null) {
     const mempool = new Map();
     const calls = [];
     const logs = [];
     const deps = {
-        inMempool: async (txids) => txids.map((t) => mempool.get(t) ?? null),
+        inMempool: async (txids) => {
+            if (hold)
+                await new Promise((r) => hold.push(r));
+            return txids.map((t) => mempool.get(t) ?? null);
+        },
         send: (batch) => new Promise((resolve) => {
             calls.push({
                 txids: batch.map((b) => b.txid),
@@ -316,6 +322,87 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     await tick();
     h.stream.endRead(new Set([p.txid, q.txid, c.txid]), new Set([p.txid]));
     check("admitted during the read counts", h.stream.inCanister.has(q.txid) && h.stream.inCanister.has(p.txid));
+}
+{
+    // While the node is asked about an arrival, it's the stream's: the pass
+    // leaves it. One the canister has by the time the answer comes (a read
+    // since) isn't sent.
+    const held = [];
+    const h = harness(2, 100, held);
+    h.stream.endRead(new Set(), new Set());
+    h.stream.go();
+    const a = tx([], 61);
+    const b = tx([], 62);
+    h.mempool.set(a.txid, []).set(b.txid, []);
+    h.stream.arrive(a.raw);
+    h.stream.arrive(b.raw);
+    await tick();
+    check("asked about: busy", h.stream.busy().has(a.txid) && h.stream.busy().has(b.txid) && held.length === 1);
+    h.stream.beginRead();
+    h.stream.endRead(new Set([a.txid, b.txid]), new Set([a.txid]));
+    held[0]();
+    await tick();
+    check("one the canister has by the answer isn't sent", h.calls.length === 1 && eq(h.calls[0].txids, [b.txid]), JSON.stringify(h.calls.map((c) => c.txids)));
+}
+{
+    // The pass's share: what the stream has, and its descendants, are left;
+    // a waiting one is left, not its children (as before the stream).
+    const node = ["p", "c", "g", "x", "s", "y", "k"];
+    const deps = { c: ["p"], g: ["c"], y: ["s"] };
+    const todo = passTodo(node, (t) => deps[t] ?? [], new Set(["k"]), new Set(["p"]), (t) => t === "s");
+    check("passTodo", eq(todo, ["x", "y"]), JSON.stringify(todo));
+}
+{
+    // Stopped: no new call; the drain waits for the calls out, or gives up.
+    const h = harness(2);
+    h.stream.endRead(new Set(), new Set());
+    h.stream.go();
+    const a = tx([], 71);
+    const b = tx([], 72);
+    h.mempool.set(a.txid, []).set(b.txid, []);
+    h.stream.arrive(a.raw);
+    await tick();
+    h.stream.stop();
+    h.stream.arrive(b.raw);
+    await tick();
+    check("stopped: no new call", h.calls.length === 1);
+    let drained = null;
+    void h.stream.drain(1000).then((d) => { drained = d; });
+    await tick();
+    check("the drain waits", drained === null);
+    h.calls[0].land(admitted([a.txid]));
+    await tick();
+    check("the drain ends when the call is back", drained === true);
+    const h2 = harness(1);
+    h2.stream.endRead(new Set(), new Set());
+    h2.stream.go();
+    h2.mempool.set(a.txid, []);
+    h2.stream.arrive(a.raw);
+    await tick();
+    h2.stream.stop();
+    check("the drain gives up", (await h2.stream.drain(30)) === false);
+}
+{
+    // A frame over the limit is an error: the subscriber connects again.
+    const got = [];
+    const statuses = [];
+    let conns = 0;
+    const server = await publisher((sock) => {
+        conns++;
+        if (conns === 1)
+            publish(sock, [Buffer.from("rawtx"), Buffer.alloc(1000, 1), seqLE(1)]);
+        else
+            publish(sock, [Buffer.from("rawtx"), Buffer.alloc(100, 2), seqLE(2)]);
+    });
+    const port = server.address().port;
+    const sub = new ZmqSub(`tcp://127.0.0.1:${port}`, ["rawtx"], { message: (p) => got.push(p), status: (m) => statuses.push(m) }, null, 50, 500);
+    sub.start();
+    for (let i = 0; i < 60 && got.length < 1; i++)
+        await sleep(25);
+    sub.stop();
+    server.close();
+    check("an oversized frame disconnects", statuses.some((m) => m.includes("a frame of 1000 bytes, over 500")), statuses.join(" | "));
+    check("and the next connection goes on", got.length === 1 && got[0][1].length === 100 && conns === 2, `got ${got.length}, conns ${conns}`);
 }
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);

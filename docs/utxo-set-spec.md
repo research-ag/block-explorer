@@ -3625,8 +3625,9 @@ word.
   - **The pass,** every minute (every 10 s without the stream), reads
     the node's `getrawmempool` and the canister's `mempool_txids`, and
     sends what only the node has, parents first. It leaves what the
-    stream has queued or out, and the stream's children of the pass's
-    transactions wait for them. So it sends the whole mempool at its
+    stream has (arrived, asked about, queued or out) and those
+    transactions' descendants, which go with or after them. The stream's
+    children of the pass's transactions wait for them. So it sends the whole mempool at its
     start and after an upgrade that dropped it, without a restart, and
     what the stream missed (a ZMQ gap, a failed call). The stream starts
     after the first pass's reads.

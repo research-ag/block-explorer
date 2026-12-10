@@ -8,7 +8,9 @@
  * It connects again after a close or an error, waiting 1 s, then twice as
  * long each time up to 30 s. A publisher that doesn't finish the handshake
  * within 10 s counts as an error, and TCP keepalive finds one that's gone
- * without a word. Before each connection it asks `resolve` for
+ * without a word. So does a frame, or a message of up to MAX_PARTS
+ * frames, over `maxMessage` bytes (8 MiB: a transaction is at most 4 MB),
+ * told by its size before its body is kept: what's received is bounded. Before each connection it asks `resolve` for
  * the address, if there is one (a container's address can change when it
  * restarts). A publisher drops what a slow subscriber doesn't take past its
  * high-water mark, and nothing is replayed after a reconnection: what's
@@ -18,26 +20,30 @@ import * as net from "node:net";
 const MORE = 0x01;
 const LONG = 0x02;
 const COMMAND = 0x04;
+const MAX_PARTS = 16;
 export class ZmqSub {
     url;
     topics;
     on;
     resolve;
     firstRetryMs;
+    maxMessage;
     sock = null;
     buf = Buffer.alloc(0);
     greeted = false;
     subscribed = false;
     parts = [];
+    partsBytes = 0;
     stopped = false;
     retryMs;
     connected = false;
-    constructor(url, topics, on, resolve = null, firstRetryMs = 1_000) {
+    constructor(url, topics, on, resolve = null, firstRetryMs = 1_000, maxMessage = 8 * 1024 * 1024) {
         this.url = url;
         this.topics = topics;
         this.on = on;
         this.resolve = resolve;
         this.firstRetryMs = firstRetryMs;
+        this.maxMessage = maxMessage;
         this.retryMs = firstRetryMs;
     }
     start() {
@@ -71,6 +77,7 @@ export class ZmqSub {
         this.greeted = false;
         this.subscribed = false;
         this.parts = [];
+        this.partsBytes = 0;
         s.setNoDelay(true);
         s.setKeepAlive(true, 30_000);
         s.on("connect", () => {
@@ -127,6 +134,9 @@ export class ZmqSub {
             s.write(frame(ready(), COMMAND));
         }
         for (;;) {
+            const size = frameSize(this.buf);
+            if (size !== null && size > this.maxMessage)
+                throw new Error(`a frame of ${size} bytes, over ${this.maxMessage}`);
             const f = readFrame(this.buf);
             if (!f)
                 return;
@@ -147,9 +157,14 @@ export class ZmqSub {
                 continue; // PING and the like
             }
             this.parts.push(f.body);
+            this.partsBytes += f.body.length;
+            if (this.parts.length > MAX_PARTS || this.partsBytes > this.maxMessage) {
+                throw new Error(`a message of over ${MAX_PARTS} frames or ${this.maxMessage} bytes`);
+            }
             if (!(f.flags & MORE)) {
                 const parts = this.parts;
                 this.parts = [];
+                this.partsBytes = 0;
                 this.on.message(parts);
             }
         }
@@ -184,6 +199,17 @@ export function frame(body, flags) {
     head[0] = flags | LONG;
     head.writeBigUInt64BE(BigInt(body.length), 1);
     return Buffer.concat([head, body]);
+}
+// A frame's size as its head says, once the head is in.
+export function frameSize(buf) {
+    if (buf.length < 2)
+        return null;
+    if (!(buf[0] & LONG))
+        return buf[1];
+    if (buf.length < 9)
+        return null;
+    const n = buf.readBigUInt64BE(1);
+    return n > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(n);
 }
 export function readFrame(buf) {
     if (buf.length < 2)

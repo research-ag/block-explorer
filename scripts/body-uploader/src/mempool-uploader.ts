@@ -88,7 +88,7 @@ import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 
 import { idlFactory } from "../block_explorer.did.js";
 import type { _SERVICE, Verdict } from "../block_explorer.did.js";
-import { Stream, parseTx } from "./mempool-stream.js";
+import { Stream, parseTx, passTodo } from "./mempool-stream.js";
 import type { Outcome } from "./mempool-stream.js";
 import { ZmqSub } from "./zmq-sub.js";
 
@@ -428,7 +428,7 @@ async function pass(actor: _SERVICE, stream: Stream | null): Promise<void> {
     inCanister = stream.inCanister;
     busy = stream.busy();
   }
-  const todo = order.filter((t) => !inCanister.has(t) && !busy.has(t) && !finalRejections.has(t) && !staleAt.has(t));
+  const todo = passTodo(order, (t) => entries[t]?.depends ?? [], inCanister, busy, (t) => finalRejections.has(t) || staleAt.has(t));
   // The stream's children of these wait for them.
   stream?.track(todo);
   stream?.go();
@@ -626,7 +626,8 @@ async function measureDelay(actor: _SERVICE): Promise<void> {
   const toQuery: number[] = [];
   for (const [t, s] of shown) {
     const a = arrived.get(t);
-    if (a === undefined) continue;
+    // In the canister before it arrived: its arrival was its block's.
+    if (a === undefined || s.at < a || s.firstSeen < a) continue;
     toCanister.push(s.firstSeen - a);
     toQuery.push(s.at - a);
   }
@@ -680,12 +681,17 @@ async function compare(actor: _SERVICE): Promise<void> {
 // ---------------------------------------------------------------------------
 
 let shuttingDown = false;
+// Run at the first signal (the stream stops starting calls).
+const onShutdown: (() => void)[] = [];
+// How long the calls out get at shutdown.
+const DRAIN_MS = 60_000;
 
 function installSignalHandlers(): void {
   const handle = (sig: string) => {
     if (shuttingDown) process.exit(1);
-    log(`${sig}: stopping after the current call`);
+    log(`${sig}: stopping after the calls out`);
     shuttingDown = true;
+    for (const f of onShutdown) f();
   };
   process.on("SIGINT", handle);
   process.on("SIGTERM", handle);
@@ -716,7 +722,10 @@ async function main(): Promise<number> {
   if (DELAY) { await measureDelay(actor); return 0; }
   const stream = streaming ? makeStream(actor) : null;
   const zmq = stream ? startZmq((raw) => stream.arrive(raw)) : null;
-  if (stream) void pollWhileNoZmq(stream, zmq);
+  if (stream) {
+    onShutdown.push(() => { stream.stop(); zmq?.stop(); });
+    void pollWhileNoZmq(stream, zmq);
+  }
   while (!shuttingDown) {
     try {
       await pass(actor, stream);
@@ -728,7 +737,13 @@ async function main(): Promise<number> {
     if (ONCE) return 0;
     await sleep(PASS_INTERVAL_S * 1000);
   }
-  zmq?.stop();
+  if (stream) {
+    // The pass is done; the stream's calls out get DRAIN_MS. One still out
+    // after it: the next start's pass sends what it didn't admit.
+    const drained = await stream.drain(DRAIN_MS);
+    log(stream.summary());
+    if (!drained) log(`stream: calls still out after ${DRAIN_MS / 1000} s; leaving them`);
+  }
   return 0;
 }
 
