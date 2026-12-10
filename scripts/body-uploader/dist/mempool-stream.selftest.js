@@ -332,25 +332,28 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     check("admitted during the read counts", h.stream.inCanister.has(q.txid) && h.stream.inCanister.has(p.txid));
 }
 {
-    // While the node is asked about an arrival, it's the stream's: the pass
-    // leaves it. One the canister has by the time the answer comes (a read
-    // since) isn't sent.
+    // While the node is asked about an arrival, the pass may take it: the
+    // stream drops one the pass claimed or the canister has by the answer.
+    // A pass's read meanwhile (one it didn't see in the node yet) doesn't
+    // forget it: announced again, it's a repeat.
     const held = [];
     const h = harness(2, 100, held);
     h.stream.endRead(new Set(), new Set());
     h.stream.go();
-    const a = tx([], 61);
-    const b = tx([], 62);
-    h.mempool.set(a.txid, []).set(b.txid, []);
-    h.stream.arrive(a.raw);
-    h.stream.arrive(b.raw);
+    const [a, b, c] = [61, 62, 63].map((n) => tx([], n));
+    h.mempool.set(a.txid, []).set(b.txid, []).set(c.txid, []);
+    for (const t of [a, b, c])
+        h.stream.arrive(t.raw);
     await tick();
-    check("asked about: busy", h.stream.busy().has(a.txid) && h.stream.busy().has(b.txid) && held.length === 1);
+    check("asked about: not busy", held.length === 1 && h.stream.busy().size === 0);
     h.stream.beginRead();
-    h.stream.endRead(new Set([a.txid, b.txid]), new Set([a.txid]));
+    h.stream.endRead(new Set([a.txid, c.txid]), new Set([a.txid]));
+    h.stream.track([c.txid]);
+    h.stream.arrive(b.raw);
     held[0]();
     await tick();
-    check("one the canister has by the answer isn't sent", h.calls.length === 1 && eq(h.calls[0].txids, [b.txid]), JSON.stringify(h.calls.map((c) => c.txids)));
+    check("the pass's and the canister's dropped at the answer", h.calls.length === 1 && eq(h.calls[0].txids, [b.txid]), JSON.stringify(h.calls.map((x) => x.txids)));
+    check("a repeat during the ask", h.stream.stats.duplicate === 3 && h.stream.stats.arrived === 4, h.stream.summary());
 }
 {
     // The pass's share: what the stream has, and its descendants, are left;
@@ -451,12 +454,14 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     h.stream.arrive(b.raw);
     h.stream.arrive(c.raw);
     await tick();
-    check("over the budget: the pass's", h.stream.stats.overflow === 1 && !h.stream.busy().has(c.txid) && h.stream.busy().has(b.txid));
     held[0]();
     await tick();
+    check("over the budget: the pass's", h.stream.stats.overflow === 1 && h.calls.length === 1 && eq(h.calls[0].txids, [a.txid, b.txid]), JSON.stringify(h.calls.map((x) => x.txids)));
     h.stream.arrive(d.raw);
     await tick();
-    check("sent, it's room again", h.stream.stats.overflow === 1 && h.stream.busy().has(d.txid), `overflow ${h.stream.stats.overflow}`);
+    held[1]();
+    await tick();
+    check("sent, it's room again", h.stream.stats.overflow === 1 && h.calls.length === 2 && eq(h.calls[1].txids, [d.txid]), `overflow ${h.stream.stats.overflow}`);
 }
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);

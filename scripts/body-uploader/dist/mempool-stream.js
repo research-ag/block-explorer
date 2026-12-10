@@ -401,16 +401,16 @@ export class Stream {
         }
         this.pump();
     }
-    // What the stream has (arrived, asked about, queued, out) and what the
-    // pass claimed: the pass leaves it.
+    // What the stream holds as the node's (queued, out) and what the pass
+    // claimed: the pass leaves it. Not yet what's arrived or asked about:
+    // the node may not hold those bytes. One the pass claims meanwhile, the
+    // stream drops at the answer.
     busy() {
-        return new Set([
-            ...this.sending,
-            ...this.passing,
-            ...this.queue.map((p) => p.txid),
-            ...this.arrivals.map((a) => a.txid),
-            ...this.asking,
-        ]);
+        return new Set([...this.sending, ...this.passing, ...this.queue.map((p) => p.txid)]);
+    }
+    // All the stream has, the unchecked too.
+    holding() {
+        return new Set([...this.busy(), ...this.arrivals.map((a) => a.txid), ...this.asking]);
     }
     // No more calls; then the calls out, given up to `ms`: whether all came
     // back.
@@ -437,9 +437,9 @@ export class Stream {
         this.inCanister = new Set([...canister, ...this.sinceRead]);
         for (const t of node)
             this.seen.add(t);
-        const busy = this.busy();
+        const holding = this.holding();
         for (const t of this.seen)
-            if (!node.has(t) && !busy.has(t))
+            if (!node.has(t) && !holding.has(t))
                 this.seen.delete(t);
     }
     go() {

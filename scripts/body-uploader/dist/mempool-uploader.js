@@ -244,16 +244,23 @@ async function nodeMempool() {
     }
     return { order, entries };
 }
-// Raw transactions of the node's mempool, kept while it holds them.
-const rawCache = new Map();
-async function rawOf(txids) {
-    const missing = txids.filter((t) => !rawCache.has(t));
-    for (let i = 0; i < missing.length; i += 500) {
-        const part = missing.slice(i, i + 500);
+// Raw transactions from the node (those it still holds).
+async function fetchRaw(txids) {
+    const out = new Map();
+    for (let i = 0; i < txids.length; i += 500) {
+        const part = txids.slice(i, i + 500);
         const hexes = await btcRpcBatch("getrawtransaction", part.map((t) => [t, false]));
         part.forEach((t, k) => { const h = hexes[k]; if (h)
-            rawCache.set(t, Buffer.from(h, "hex")); });
+            out.set(t, Buffer.from(h, "hex")); });
     }
+    return out;
+}
+// The pass's: raw transactions of the node's mempool, kept while it holds
+// them (each pass prunes it to the node's mempool).
+const rawCache = new Map();
+async function rawOf(txids) {
+    for (const [t, r] of await fetchRaw(txids.filter((t) => !rawCache.has(t))))
+        rawCache.set(t, r);
     const out = new Map();
     for (const t of txids) {
         const r = rawCache.get(t);
@@ -422,7 +429,8 @@ async function pass(actor, stream) {
         if (!(t in entries))
             finalRejections.delete(t);
     // What the stream has in the canister since the read began, or queued,
-    // or out, is the stream's.
+    // or out, is the stream's. What it has only arrived or is asking about
+    // is the pass's to take (the stream then drops it).
     let inCanister = have;
     let busy = new Set();
     if (stream) {
@@ -567,7 +575,8 @@ async function pollWhileNoZmq(stream, zmq) {
                 const fresh = last === null ? [] : r.txids.filter((t) => !last.has(t));
                 last = new Set(r.txids);
                 if (fresh.length > 0) {
-                    const raws = await rawOf(fresh);
+                    // Not kept: the stream holds what it takes, within its budget.
+                    const raws = await fetchRaw(fresh);
                     for (const t of fresh) {
                         const raw = raws.get(t);
                         if (raw)
