@@ -190,7 +190,7 @@ module {
 
   public func mempoolBlocks(r : Reads) : ?MempoolBlocks = do ? {
     let pool = r.pool!;
-    if (not r.budget.fits(0, pool.viewCost())) null!;
+    if (not r.budget.fits(0, pool.blocksCost())) null!;
     { blocks = pool.blocks(); estimates = pool.estimates() };
   };
 
@@ -609,12 +609,13 @@ module {
       case (null, null) return null;
     };
     let budget = r.budget;
-    // Its place, last, where the budget left fits it: the projection it
-    // may compute is optional, the body and prevouts aren't.
-    func mempool() : ?Unconfirmed = ?{
+    // Its place, last, where the budget left fits it (`viewCost`: the
+    // projection, if not read yet, and its band's walk): optional, where
+    // the body and prevouts aren't. None for one whose body didn't fit.
+    func mempool(placed : Bool) : ?Unconfirmed = ?{
       first_seen = e.first_seen;
       vsize = e.vsize;
-      view = if (lost or not budget.fits(0, pool.viewCost())) null else pool.view(txid);
+      view = if (lost or not placed or not budget.fits(0, pool.viewCost(txid))) null else pool.view(txid);
     };
     func fail(err : Error) : ?Tx = ?{
       txid;
@@ -625,7 +626,7 @@ module {
       fee = ?e.fee;
       prevouts_missing = null;
       spent_missing = null;
-      mempool = mempool();
+      mempool = mempool(false);
       conflicts = null;
     };
     let size = e.raw.size();
@@ -688,7 +689,7 @@ module {
       fee = ?e.fee;
       prevouts_missing = prevoutsMissing;
       spent_missing = spentMissing;
-      mempool = mempool();
+      mempool = mempool(true);
       conflicts = null;
     };
   };

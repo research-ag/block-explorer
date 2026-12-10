@@ -9,7 +9,9 @@
 //   - the reads of a mempool of the 300: the projected blocks (with a
 //     template of 20,000 vB, so that three fill), the fee estimates,
 //     `/mempool`, the lowest ranked transaction's place, and a script that
-//     all 300 pay and spend from;
+//     all 300 pay and spend from; a place read again (the projection
+//     read), at the top and the bottom of a band of 240: "in front"'s
+//     walk;
 //   - the sync: a block mining the first 100 of the 300.
 // A file of its own: bench/mempool.bench.mo's init is near the 40B of a
 // message, mostly signing.
@@ -48,6 +50,8 @@ module {
       "/mempool, 300 txs",
       "a tx's place, 300 txs",
       "a script's mempool, 300 txs",
+      "a tx's place read again, the top of a band of 240",
+      "a tx's place read again, the lowest of a band of 240",
       // Last: it adds a block to the world.
       "a block mining 100 of 300 txs",
     ]);
@@ -133,6 +137,20 @@ module {
       case (?(_, t)) t;
       case null Runtime.trap("no ranking");
     };
+    // The view read once: a transaction's place again costs its band's
+    // walk ("in front"), from the top of the band of 8 to 10 sat/vB (the
+    // 240 with two inputs) or its lowest.
+    let cached = Mempool.viewer(view, w.chain, w.raw);
+    ignore cached.projection();
+    var low : ?Blob = null;
+    var top : ?Blob = null;
+    var inBand = 0;
+    for ((k, t) in view.ranking.entries()) if (Mempool.perKvb(k.1) >= 8_000 and Mempool.perKvb(k.1) < 10_000) {
+      if (low == null) low := ?t;
+      top := ?t;
+      inBand += 1;
+    };
+    if (inBand != 240) Runtime.trap("the band: " # inBand.toText());
     let scripthash = do {
       d.reset();
       d.writeBlob(script);
@@ -161,6 +179,18 @@ module {
         if (row == "a script's mempool, 300 txs") {
           let m = viewed().script(scripthash);
           if (m.tx_count != txs) Runtime.trap("script: " # m.tx_count.toText());
+          return;
+        };
+        if (row == "a tx's place read again, the top of a band of 240") {
+          let ?t = top else Runtime.trap("no top");
+          let ?v = cached.view(t) else Runtime.trap("no view");
+          if (v.in_front == null) Runtime.trap("not in front");
+          return;
+        };
+        if (row == "a tx's place read again, the lowest of a band of 240") {
+          let ?t = low else Runtime.trap("no lowest");
+          let ?v = cached.view(t) else Runtime.trap("no view");
+          if (v.in_front == null) Runtime.trap("not in front");
           return;
         };
         if (row == "a block mining 100 of 300 txs") {

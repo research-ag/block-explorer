@@ -1890,9 +1890,9 @@ suite(
         func rate(i : Nat) : Nat = kvb(10_000 - 1_000 * i, v);
         let p = poolOf(s);
         // What the typed query's budget is asked for: nothing once read.
-        assert p.viewCost() > Mempool.COST_HELD;
+        assert p.blocksCost() > Mempool.COST_HELD;
         let bs = p.blocks();
-        assert p.viewCost() == 0;
+        assert p.blocksCost() == 0;
         assert bs.size() == 3;
         for (k in Nat.range(0, 3)) {
           assert bs[k].count == 2 and bs[k].vsize == 2 * v and bs[k].full;
@@ -2155,6 +2155,28 @@ suite(
         for (i in Nat.range(0, 3)) ignore s.w.blockOf([], W.p2wpkh(91 + i), true);
         let x = viewIn(poolOf(s), a.txid);
         assert x.counted and x.in_front == null and x.projected == ?1;
+      },
+    );
+    test(
+      "in front: the walk of its band is bounded, and charged to each transaction's place",
+      func() {
+        let s = setup(3);
+        // Three in one band (9 sat/vB), C ranked first.
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([inOf(s.coins[1])], 1_001);
+        let c = pay([inOf(s.coins[2])], 1_002);
+        expectOutcomes(upload(s, [a.full, b.full, c.full]), ["admitted", "admitted", "admitted"]);
+        let p = poolOf(s);
+        ignore p.blocks();
+        assert p.blocksCost() == 0;
+        assert p.viewCost(a.txid) == Mempool.COST_VIEW + 3 * Mempool.COST_FRONT_ENTRY;
+        // A walk of one: B's is answered, A's (two ahead in its band) isn't.
+        s.pool.frontWalk := 1;
+        assert p.viewCost(a.txid) == Mempool.COST_VIEW + Mempool.COST_FRONT_ENTRY;
+        assert viewIn(p, c.txid).in_front == ?0;
+        assert viewIn(p, b.txid).in_front == ?entryOf(s, c.txid).vsize;
+        let xa = viewIn(p, a.txid);
+        assert xa.counted and xa.in_front == null and xa.projected == ?1;
       },
     );
     test(

@@ -622,9 +622,11 @@ module {
     estimates : () -> [Estimate];
     view : (txid : Blob) -> ?TxView;
     script : (scripthash : Blob) -> ScriptMempool;
-    // What `view` and `script` would cost now, at most (instructions;
-    // nothing for what's computed already): for the typed query's budget.
-    viewCost : () -> Nat;
+    // What `blocks` with `estimates`, `view` and `script` would cost now,
+    // at most (instructions; nothing for what's computed already): for
+    // the typed query's budget.
+    blocksCost : () -> Nat;
+    viewCost : (txid : Blob) -> Nat;
     scriptCost : (scripthash : Blob) -> Nat;
   };
 
@@ -650,7 +652,8 @@ module {
 
   // A mempool transaction's place: its package (itself with its ancestors
   // in the mempool), whether the ranking counts it, the vsize counted
-  // ahead of it (null while more than two blocks wait to be applied), and
+  // ahead of it (null while more than two blocks wait to be applied, or
+  // past a walk of Mempool.IN_FRONT_WALK in its fee-rate band), and
   // its projected block (1 for the next; null past the projected ones, or
   // not counted).
   public type TxView = { package_fee : Nat; package_vsize : Nat; counted : Bool; in_front : ?Nat; projected : ?Nat };

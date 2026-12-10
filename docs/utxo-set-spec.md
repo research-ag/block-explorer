@@ -3990,7 +3990,8 @@ mempool.space's first projected block) wait for the user's word.
   highest rate it left out.
 - **"How many are in front":** the vsize counted at a higher package rate
   (the bands above its own, and a walk within it), less what a block
-  holds; not answered while more than two blocks wait to be applied.
+  holds; not answered while more than two blocks wait to be applied,
+  nor past a walk of 20,000 in its own band.
 - **The global cap evicts** (`roomFor`): for a newcomer that doesn't fit,
   the lowest ranked go, uncounted versions first, each with its
   descendants, if all of them rank below the newcomer and none is its
@@ -4873,6 +4874,8 @@ signing):
 | `/mempool`, 300 | | 4.8M |
 | a transaction's place, 300 | | 39.2M |
 | a script's mempool, 300 | | 2.6M |
+| a place read again (the projection read), the top of a band of 240 | | 0.04M |
+| a place read again, the lowest of that band | | 3.66M |
 | a block mining 100 of 300 | | 116.5M |
 
 - **Admission** costs 0.27M more a transaction: its package (the
@@ -4896,7 +4899,14 @@ signing):
   within three blocks: about 1.4B, in a query's 5B. The typed query
   answers the view only where its budget fits an estimate
   (`Mempool.COST_PROJECT_TX`, 0.2M a transaction within three
-  templates by the bands, and 50K for each of 1,000 misses a block). `/mempool` costs 16K a transaction (its histogram), a script's
+  templates by the bands, and 50K for each of 1,000 misses a block).
+- **"In front"** walks a transaction's band above it: 15K an entry
+  (3.66M for 239). A band can hold the whole mempool, so the walk stops
+  at 20,000 entries (`IN_FRONT_WALK`; past them, not answered), and
+  each place read in the typed query is charged its band
+  (`COST_FRONT_ENTRY`, 30K an entry, up to 0.6B). What a block holds is
+  taken off by a search in a list sorted once per read, not a walk per
+  transaction. `/mempool` costs 16K a transaction (its histogram), a script's
   mempool its transactions' lookups.
 - **The sync:** a block mining 100 of the 300, 1.2M a transaction in
   the synthetic world, the block's apply included: each mined
