@@ -43,6 +43,7 @@ let {
   upload;
   expectOutcomes;
   has;
+  inspect;
   hex;
   occurrences;
   route;
@@ -431,6 +432,48 @@ suite(
           case (?f) assert f.descendants == 15;
           case null assert false;
         };
+      },
+    );
+    test(
+      "a parent back after an undo in a batch under the global cap: its descendants rank with it",
+      func() {
+        let s = setup(5);
+        // Q and its child D; a block mines Q, undone: D stays, Q is out.
+        let q = pay([inOf(s.coins[0])], 20_000);
+        let d = pay([out0(q, AMOUNT - 20_000)], 100);
+        expectOutcomes(upload(s, [q.full, d.full]), ["admitted", "admitted"]);
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(q, [(AMOUNT - 20_000 : Nat, SCRIPT)], 20_000)], W.p2wpkh(81), true), 10, 10_000_000);
+        s.w.notHalted();
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(82), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(83), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        assert not has(s, q.txid) and has(s, d.txid);
+        // S spends X; V outranks U, which doesn't count; R counts.
+        let x = inOf(s.coins[1]);
+        let z = inOf(s.coins[2]);
+        let sx = pay([x], 1_000);
+        let v = pay([z], 3_000);
+        let r = pay([inOf(s.coins[4])], 300);
+        expectOutcomes(upload(s, [sx.full, v.full, r.full]), ["admitted", "admitted", "admitted"]);
+        let u = pay([z, inOf(s.coins[3])], 400);
+        expectOutcomes(upload(s, [u.full]), ["admitted"]);
+        // P spends D and X: below S until Q is back, above it after. C1,
+        // its child, doesn't count, and U goes for it; once Q passes, C2,
+        // C1's child, counts, and R goes for it.
+        let p = pay([out0(d, AMOUNT - 20_100), x], 500);
+        let pOut = 2 * AMOUNT - 20_600 : Nat;
+        let c1 = pay([out0(p, pOut)], 20_000);
+        let c2 = pay([out0(c1, pOut - 20_000 : Nat)], 20_000);
+        s.pool.cap := s.pool.status().bytes + p.full.size() + c1.full.size() + q.full.size() + 2 - u.full.size();
+        let batch = [p.full, c1.full, q.full, c2.full];
+        assert inspect(s, batch);
+        expectOutcomes(upload(s, batch), ["admitted", "admitted", "admitted", "admitted"]);
+        assert has(s, c2.txid) and not has(s, u.txid);
       },
     );
     test(

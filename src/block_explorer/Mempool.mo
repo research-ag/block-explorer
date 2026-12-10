@@ -820,9 +820,13 @@ module {
     // transactions (`roomFor`), descendants included, and their bytes.
     victims : Map.Map<Blob, ()>;
     var freed : Nat;
-    // Whether `settle` will count a transaction of the batch that isn't
-    // in the store yet (`batchCounted`), once asked.
-    counted : Map.Map<Blob, Bool>;
+    // Whether `settle` will have a transaction win its conflict group
+    // once the batch so far is in (`batchOwn`), once asked; and whether
+    // the batch so far changed any group or package of the store's: a
+    // transaction of it conflicts with one of the store's, or a parent
+    // back after an undo gave descendants ancestors.
+    own : Map.Map<Blob, Bool>;
+    var touched : Bool;
     // Admission's: the batch's transactions admitted so far, which a later
     // one of it doesn't evict (`roomFor`), as the filter's plan doesn't.
     admitted : Map.Map<Blob, ()>;
@@ -841,7 +845,8 @@ module {
     kids = Map.empty();
     victims = Map.empty();
     var freed = 0;
-    counted = Map.empty();
+    own = Map.empty();
+    var touched = false;
     admitted = Map.empty();
   };
 
@@ -1197,21 +1202,13 @@ module {
     Nat.compare(b.2, a.2);
   };
 
-  // Where a transaction that isn't in the store yet would rank: counted
-  // unless an ancestor isn't, or its conflict group with it doesn't count
-  // it (`counted`, by package, as `settle` ranks the group once it's in).
-  // An ancestor of the batch counts as it will once it's in
-  // (`batchCounted`).
+  // Where a transaction that isn't in the store yet would rank, as
+  // `settle` ranks it once it's in: counted if it and each of its
+  // ancestors wins its conflict group (`counted`, by package), each
+  // ancestor's ranked with the batch so far (`batchOwn`).
   func newcomerKey(self : State, batch : Batch, txid : Blob, fee : Nat, vsize : Nat, prevouts : [Blob], conflicts : [Blob], ancestors : [Blob]) : Key {
     let seq = batchSeq(self, batch, txid);
-    var c = true;
-    label up for (a in ancestors.values()) {
-      let counts = switch (self.txs.get(Blob.compare, a)) {
-        case (?e) e.view.counted;
-        case null batchCounted(self, batch, a);
-      };
-      if (not counts) { c := false; break up };
-    };
+    var c = ancestors.all(func(a : Blob) : Bool = batchOwn(self, batch, a));
     if (c and conflicts.size() > 0) {
       let me : Member = { txid; fee; vsize; seq; prevouts; held = false };
       let group = switch (groupWithBatch(self, batch, txid, prevouts, GROUP_WALK)) { case (?g) g; case null [] };
@@ -1228,10 +1225,10 @@ module {
     case null self.seq + (switch (batch.order.get(Blob.compare, txid)) { case (?n) n; case null batch.passed.size() });
   };
 
-  // `groupOf` with the batch's transactions that passed, as `settle` will
-  // rank them once they're in (their packages, `batchSeq`): two of the
-  // batch never share an outpoint (CONFLICT_IN_BATCH), but a version in
-  // the store can link them. Members, null past `limit`.
+  // `groupOf` with the batch's transactions that passed, each member as
+  // `settle` will rank it once they're in (`passedMember`, `storedMember`):
+  // two of the batch never share an outpoint (CONFLICT_IN_BATCH), but a
+  // version in the store can link them. Members, null past `limit`.
   func groupWithBatch(self : State, batch : Batch, txid : Blob, prevouts : [Blob], limit : Nat) : ?[Member] {
     let seen = Map.empty<Blob, ()>();
     let scanned = Map.empty<Blob, ()>();
@@ -1247,7 +1244,7 @@ module {
           if (s != txid and not seen.containsKey(Blob.compare, s)) switch (self.txs.get(Blob.compare, s)) {
             case (?e) {
               seen.add(Blob.compare, s, ());
-              out.add(memberNow(e));
+              out.add(storedMember(self, batch, e));
               if (out.size() > limit) return null;
               for (p in e.prevouts.values()) queue.add(p);
             };
@@ -1258,8 +1255,7 @@ module {
           case (?s) if (s != txid and not seen.containsKey(Blob.compare, s)) switch (batch.passed.get(Blob.compare, s)) {
             case (?ok) {
               seen.add(Blob.compare, s, ());
-              let (f, v) = packageWith(self, batch, ok.ancestors, ok.fee, ok.vsize);
-              out.add({ txid = s; fee = f; vsize = v; seq = batchSeq(self, batch, s); prevouts = ok.prevouts; held = false });
+              out.add(passedMember(self, batch, s, ok));
               if (out.size() > limit) return null;
               for (p in ok.prevouts.values()) queue.add(p);
             };
@@ -1272,21 +1268,50 @@ module {
     ?out.toArray();
   };
 
-  // Whether `settle` will count `t`, a transaction of the batch that
-  // isn't in the store yet: where it ranks as a newcomer, by its package
-  // (it and its ancestors, the store's and the batch's). One that isn't
-  // in the batch (the journal's) counts.
-  func batchCounted(self : State, batch : Batch, t : Blob) : Bool {
-    switch (batch.counted.get(Blob.compare, t)) { case (?c) return c; case null {} };
-    let c = switch (batch.passed.get(Blob.compare, t)) {
-      case (?ok) {
-        let (f, v) = packageWith(self, batch, ok.ancestors, ok.fee, ok.vsize);
-        newcomerKey(self, batch, t, f, v, ok.prevouts, ok.conflicts, ok.ancestors).0 == 1;
+  // A transaction of the batch as `settle` will rank it once it's in: by
+  // its package, with the ancestors the batch's parents back after an
+  // undo gave it since it passed (`ancestorsOf`).
+  func passedMember(self : State, batch : Batch, t : Blob, ok : Ok) : Member {
+    let ancestors = switch (ancestorsOf(self, batch, t)) { case (?a) a; case null ok.ancestors };
+    let (f, v) = packageWith(self, batch, ancestors, ok.fee, ok.vsize);
+    { txid = t; fee = f; vsize = v; seq = batchSeq(self, batch, t); prevouts = ok.prevouts; held = false };
+  };
+
+  // One of the store's as `settle` will rank it once the batch is in:
+  // its stored package, or, where a parent of the batch back after an
+  // undo is its ancestor now (`inherited`), its package with it.
+  func storedMember(self : State, batch : Batch, e : Entry) : Member {
+    if (listed(batch.inherited, e.txid).size() == 0) return memberNow(e);
+    let ?ancestors = ancestorsOf(self, batch, e.txid) else return memberNow(e);
+    let (f, v) = packageWith(self, batch, ancestors, e.fee, e.vsize);
+    { memberNow(e) with fee = f; vsize = v };
+  };
+
+  // Whether `settle` will have `t`, the store's or the batch's, win its
+  // conflict group (`own`) once the batch so far is in: ranked with the
+  // batch's (`groupWithBatch`), each member by its package then. The
+  // store's own, while the batch hasn't touched a group or a package of
+  // the store's; one without conflicts (the journal's too) wins.
+  func batchOwn(self : State, batch : Batch, t : Blob) : Bool {
+    let prevouts = switch (self.txs.get(Blob.compare, t)) {
+      case (?e) if (not batch.touched) return e.view.own else e.prevouts;
+      case null switch (batch.passed.get(Blob.compare, t)) {
+        case (?ok) if (ok.conflicts.size() == 0) return true else ok.prevouts;
+        case null return true;
       };
+    };
+    switch (batch.own.get(Blob.compare, t)) { case (?o) return o; case null {} };
+    let me = switch (self.txs.get(Blob.compare, t), batch.passed.get(Blob.compare, t)) {
+      case (?e, _) storedMember(self, batch, e);
+      case (null, ?ok) passedMember(self, batch, t, ok);
+      case (null, null) return true;
+    };
+    let o = switch (groupWithBatch(self, batch, t, prevouts, GROUP_WALK)) {
+      case (?g) g.size() == 0 or counted(g.concat([me]).sort(rankOrder)).containsKey(Blob.compare, t);
       case null true;
     };
-    batch.counted.add(Blob.compare, t, c);
-    c;
+    batch.own.add(Blob.compare, t, o);
+    o;
   };
 
   // Room under the global cap for a transaction of `size` bytes whose
@@ -1657,10 +1682,14 @@ module {
             batch.passed.add(Blob.compare, txid, ok);
             for (k in ok.prevouts.values()) batch.spends.add(Blob.compare, k, txid);
             // One that conflicts with a stored version joins its group
-            // (`groupWithBatch`): who counts there may change, so what's
-            // memoized of the batch (`batchCounted`) is asked again. One
-            // without conflicts shares an outpoint with none.
-            if (ok.conflicts.size() > 0) batch.counted.clear();
+            // (`groupWithBatch`), and a parent back after an undo gives
+            // its descendants ancestors (`credit`): who wins a group may
+            // change, so what's memoized (`batchOwn`) is asked again. One
+            // that does neither changes no group and no package.
+            if (ok.conflicts.size() > 0 or ok.below.size() > 0) {
+              batch.own.clear();
+              batch.touched := true;
+            };
             for (k in ok.ancestors.keys()) {
               let a = ok.ancestors[k];
               batch.gains.add(Blob.compare, a, ok.gains[k] + (switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 }));

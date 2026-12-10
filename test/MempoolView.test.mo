@@ -328,6 +328,28 @@ suite(
       },
     );
     test(
+      "the global cap in a batch: one of the batch in a stored parent's group ranks the parent again",
+      func() {
+        let s = setup(3);
+        let (x, y) = (inOf(s.coins[0]), inOf(s.coins[1]));
+        // S spends X and Y; P, below S on X, doesn't count; R counts.
+        let sxy = pay([x, y], 1_780);
+        let r = pay([inOf(s.coins[2])], 300);
+        expectOutcomes(upload(s, [sxy.full, r.full]), ["admitted", "admitted"]);
+        let p = pay([x], 550);
+        expectOutcomes(upload(s, [p.full]), ["admitted"]);
+        assert not viewIn(poolOf(s), p.txid).counted;
+        // B (Y) outranks S, so P counts once B is in: C, P's child, counts
+        // and has room.
+        let b = pay([y], 2_200);
+        let c = pay([out0(p, AMOUNT - 550)], 20_000);
+        s.pool.cap := s.pool.status().bytes + b.full.size() + 2;
+        assert inspect(s, [b.full, c.full]);
+        expectOutcomes(upload(s, [b.full, c.full]), ["admitted", "admitted"]);
+        assert has(s, c.txid) and viewIn(poolOf(s), c.txid).counted;
+      },
+    );
+    test(
       "the global cap in a batch: admission's walk doesn't count what it admitted of the batch",
       func() {
         let s = setup(4);

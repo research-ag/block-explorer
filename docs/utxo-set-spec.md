@@ -4122,11 +4122,12 @@ mempool.space's first projected block) wait for the user's word.
     stays, and the later one may be refused where, sent apart, it would
     evict it. Admission keeps to that: what it admitted of the batch
     isn't evicted for a later one of it (a later upload may evict it).
-    A transaction of the batch that isn't in the store yet ranks as
-    `settle` will rank it once it is (its conflict group with the
-    batch's transactions before the one checked, which a stored version
-    can link, even one after the parent), so its child plans room as
-    counted only where it will be.
+    A newcomer's ancestors, the store's and the batch's, rank as
+    `settle` will rank them once the batch so far is in: each in its
+    conflict group with the batch's transactions before the one checked
+    (a stored version can link them, even one after the parent), by its
+    package with the ancestors a parent back after an undo gave it. So
+    a newcomer plans room as counted only where it will be.
   - `trimmed` counts them (metric `mempool_trimmed`); one the batch
     sent that the store had, evicted for a later one of it, says so. An undo's return over
     the cap is trimmed the same way.
@@ -5021,7 +5022,7 @@ signing):
 | admission only, the 26th of 25, evicting the last | 1.73M | 2.90M |
 | a block of 1 transaction, an empty mempool | 4.11M | 4.14M |
 | a block mining 1 of 25 versions (24 lost) | 6.77M | 6.74M |
-| admission only, 100, the cap full (each evicting one) | | 85.7M |
+| admission only, 100, the cap full (each evicting one) | | 85.8M |
 | the projected blocks, 300 | | 38.6M |
 | the fee estimates, 300 (with the projected blocks) | | 39.6M |
 | `/mempool`, 300 | | 3.5M |
