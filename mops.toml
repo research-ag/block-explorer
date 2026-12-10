@@ -32,10 +32,10 @@ promtracker = "1.0.2"
 # research-ag/stable-trie#32, which sits on the shrink fix of #33, pinned to
 # a commit. Maps and Enumerations from 0.2.0 read as they are.
 stable-trie = "https://github.com/research-ag/stable-trie#claude/map-leaf-index-572505@f1ddcb0d6cbfef688167273bf1a98a6a0a527d76"
-# Long scripts of the UTXO set's address records. Not on mops yet: branch
-# initial-package-16 (0.1.0, a fixed 16-byte unit) of research-ag/buddy-alloc#1,
-# pinned to a commit.
-buddy-alloc = "https://github.com/research-ag/buddy-alloc#initial-package-16@980917e5d3fa2f9c8bf36b40b4c8562a91b32713"
+# Long scripts of the UTXO set's address records: research-ag/buddy-alloc#1
+# (a fixed 16-byte unit), released as 0.0.1. Its allocator (lib.mo) is the
+# code of 980917e, which the explorer pinned before, but for a doc comment.
+buddy-alloc = "0.0.1"
 enumeration = "0.3.1"
 # Bitcoin codecs and header rules (headers, transactions, scripts, addresses,
 # merkleblocks), and since step 2b the script interpreter that collects

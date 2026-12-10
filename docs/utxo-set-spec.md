@@ -2130,7 +2130,9 @@ statistics from blocks alone.
     - the buddy-alloc package for long scripts: branch
       `initial-package-16` (0.1.0, a fixed 16-byte unit, no merging).
       Reviewed and pushed on 2026-12-06 as research-ag/buddy-alloc#1,
-      and imported by URL from that branch;
+      and imported by URL from that branch; merged and released on mops
+      as 0.0.1 on 2026-12-10, and imported from there since (its
+      allocator is that branch's code, but for a doc comment);
     - the raw-transaction buffer of the last 100 blocks;
     - the per-block record.
   - **`Chain.txidAtIndex`** returns (txid, height).
@@ -2246,7 +2248,8 @@ reviews of 2026-12-05 and 2026-12-06.
      one 4-byte store, as the cost model assumes. An `alloc` reads the
      Region at most once and writes nothing when a block of its class is
      free.
-   - **Imported** by its branch in `mops.toml` in step 1c.
+   - **Imported** by its branch in `mops.toml` in step 1c; from mops
+     as 0.0.1 since 2026-12-10 (the same allocator code).
 4. **Pure codecs.** Written and tested on branch
    `claude/stage1a-codecs-d92511`, and not wired into the canister:
    - **In `packages/btc`** (now the `bitcoin-primitives` package,
