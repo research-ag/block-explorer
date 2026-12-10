@@ -2049,24 +2049,23 @@ module {
 
   // The store's ancestors of `e`, not the journal's (an ancestor the block
   // in progress applied is confirmed), up to GROUP_WALK.
+  // Each prevTxid is looked up in the store first: a confirmed input
+  // costs one lookup, and only what's found is kept in a set, so the walk
+  // is linear in the inputs (a child may have some 2,400).
   func ancestorEntries(self : State, e : Entry) : [Entry] {
     let found = List.empty<Entry>();
-    let seen = List.empty<Blob>();
+    let seen = Map.empty<Blob, ()>();
     let queue = List.empty<Entry>();
     queue.add(e);
     var i = 0;
     while (i < queue.size() and found.size() < GROUP_WALK) {
-      for (p in queue.at(i).prevTxids.values()) {
-        if (seen.find(func(x : Blob) : Bool = x == p) == null) {
-          seen.add(p);
-          switch (self.txs.get(Blob.compare, p)) {
-            case (?pe) {
-              found.add(pe);
-              queue.add(pe);
-            };
-            case null {};
-          };
+      for (p in queue.at(i).prevTxids.values()) switch (self.txs.get(Blob.compare, p)) {
+        case (?pe) if (not seen.containsKey(Blob.compare, p)) {
+          seen.add(Blob.compare, p, ());
+          found.add(pe);
+          queue.add(pe);
         };
+        case null {};
       };
       i += 1;
     };
@@ -2581,7 +2580,7 @@ module {
       cur := opened();
       // What waited goes on, at its package's rate now: the block may
       // have taken some of its ancestors after it was tried.
-      for ((k, t) in deferred.values()) if (not at.containsKey(Blob.compare, t)) switch (self.txs.get(Blob.compare, t)) {
+      label waited for ((k, t) in deferred.values()) if (spent()) break waited else if (not at.containsKey(Blob.compare, t)) switch (self.txs.get(Blob.compare, t)) {
         case (?e) {
           let (_, f, v) = remaining(e);
           let r = rateKey(f, v);
@@ -2594,6 +2593,12 @@ module {
       deferred.clear();
     };
     func taken(t : Blob) : Bool = at.containsKey(Blob.compare, t) or isHeld(chain, h, t);
+    // Waiting for the next block (`deferred`): in `modKey` at a key that
+    // isn't in `modified` (one moved is in both).
+    func waiting(t : Blob) : Bool = switch (modKey.get(Blob.compare, t)) {
+      case (?mk) not modified.containsKey(compareKey, mk);
+      case null false;
+    };
     // A package now: the transaction with its ancestors no block took yet.
     func remaining(e : Entry) : ([Entry], Nat, Nat) {
       if (e.view.vsize == e.vsize) return ([e], e.fee, e.vsize);
@@ -2699,11 +2704,12 @@ module {
       // Their descendants' packages lose them: keyed again at what's left
       // (one waiting for the next block is, when it's tried again).
       let seen = Map.empty<Blob, ()>();
-      for (x in pkg.values()) for (c in descendantsIn(self, x.txid, GROUP_WALK).values()) {
+      label kin for (x in pkg.values()) for (c in descendantsIn(self, x.txid, GROUP_WALK).values()) {
+        if (spent()) break kin;
         if (not seen.containsKey(Blob.compare, c) and not at.containsKey(Blob.compare, c) and not isOut(chain, h, c)) {
           seen.add(Blob.compare, c, ());
           switch (self.txs.get(Blob.compare, c)) {
-            case (?ce) if (ce.view.counted and not deferred.any(func((_, w) : (Key, Blob)) : Bool = w == c)) {
+            case (?ce) if (ce.view.counted and not waiting(c)) {
               let (_, cf, cv) = remaining(ce);
               rekey(c, (1, rateKey(cf, cv), ce.seq));
             };

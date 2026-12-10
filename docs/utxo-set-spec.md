@@ -4041,9 +4041,12 @@ mempool.space's first projected block) wait for the user's word.
   estimates); a mempool transaction's `view` (its package, counted, the
   vsize in front, its projected block), also in `mempool_entry`; a
   script's `mempool` beside its UTXOs, each after what it was asked
-  for. **They stop where the budget runs out** (`Mempool.viewer`'s
-  `stop`, asked every 16 steps: a transaction of what a block holds, a
-  pick or a skip of the projection, an entry walked), and are then null,
+  for (a transaction's place after every transaction the call asks for,
+  so that one's place doesn't spend the budget another's body needs).
+  **They stop where the budget runs out** (`Mempool.viewer`'s `stop`,
+  asked every 16 steps: a transaction of what a block holds, a pick or a
+  skip of the projection, a package that waited or a descendant keyed
+  again, an entry walked), and are then null,
   as is every read of the view after it in the call; `mempool_entry`'s
   view stops at the same 4B. An up-front estimate can't bound them
   soundly and stay useful: how many transactions three blocks take
@@ -4891,11 +4894,11 @@ signing):
 | admission only, the 26th of 25, evicting the last | 1.73M | 2.90M |
 | a block of 1 transaction, an empty mempool | 4.11M | 4.14M |
 | a block mining 1 of 25 versions (24 lost) | 6.77M | 6.74M |
-| admission only, 100, the cap full (each evicting one) | | 84.5M |
-| the projected blocks, 300 | | 38.5M |
-| the fee estimates, 300 (with the projected blocks) | | 39.5M |
+| admission only, 100, the cap full (each evicting one) | | 84.6M |
+| the projected blocks, 300 | | 38.6M |
+| the fee estimates, 300 (with the projected blocks) | | 39.6M |
 | `/mempool`, 300 | | 3.5M |
-| a transaction's place, 300 | | 39.2M |
+| a transaction's place, 300 | | 39.3M |
 | a script's mempool, 300 | | 2.7M |
 | a place read again (the projection read), the top of a band of 240 | | 0.04M |
 | a place read again, the lowest of that band | | 2.61M |

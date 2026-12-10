@@ -152,9 +152,12 @@ func reads(s : Setup, bytes : Nat) : Query.Reads = readsStopping(s, bytes, func(
 
 // The same, with the view's reads stopping where `stop` says (main.mo:
 // where the budget runs out).
-func readsStopping(s : Setup, bytes : Nat, stop : () -> Bool) : Query.Reads {
+func readsStopping(s : Setup, bytes : Nat, stop : () -> Bool) : Query.Reads = readsCounting(s, bytes, func() = 0, stop);
+
+// The same, the budget's instructions counted by `counter`.
+func readsCounting(s : Setup, bytes : Nat, counter : () -> Nat64, stop : () -> Bool) : Query.Reads {
   let set = ?s.w.eng();
-  Query.Reads(s.w.chain, s.w.raw, set, Query.Budget(bytes, Query.INSTRUCTIONS, func() = 0), ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns, stop));
+  Query.Reads(s.w.chain, s.w.raw, set, Query.Budget(bytes, Query.INSTRUCTIONS, counter), ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns, stop));
 };
 
 func bodyOf(t : Query.Tx) : Query.TxBody = switch (t.body) {
@@ -2252,6 +2255,21 @@ suite(
         switch (s.pool.info(s.w.chain, s.w.raw, ts[8].txid, func() = true)) {
           case (?i) assert i.view == null and i.fee == 2_000;
           case null assert false;
+        };
+        // Several transactions: every body is read before any place, so a
+        // place that spends the budget leaves the others' bodies whole.
+        // (Here a place spends it all, the moment it's asked.)
+        var spentAll = false;
+        let order = readsCounting(s, Query.REPLY_BYTES, func() = if (spentAll) Query.INSTRUCTIONS else 0, func() { spentAll := true; true });
+        switch (Query.txs(order, [ts[8].txid, ts[7].txid])) {
+          case (#ok xs) {
+            assert xs.size() == 2;
+            let (x, y) = (xs[0], xs[1]);
+            assert bodyOf(x).inputs.size() == 1 and bodyOf(y).inputs.size() == 1;
+            assert (do ? { x.mempool!.view! }) == null and (do ? { y.mempool!.view! }) == null;
+            assert spentAll;
+          };
+          case _ assert false;
         };
         // Out in the middle of the projection (after 5 asks): stopped, and
         // so every read after it.

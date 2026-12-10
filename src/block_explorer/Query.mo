@@ -603,7 +603,11 @@ module {
   // allows: its body, each input's prevout (as it was when admitted), its
   // fee, and, for one in the mempool, its outputs' spenders there (none of
   // them is spent in the set). Null if the mempool has neither.
-  func unconfirmed(r : Reads, txid : Blob, forks : [TxBlock]) : ?Tx {
+  //
+  // Its place (`view`) is left out: `placed` reads it, after every
+  // transaction a query asks for (`txs`), so that one's place doesn't
+  // spend the budget another's body needs. With whether to read it.
+  func unconfirmed(r : Reads, txid : Blob, forks : [TxBlock]) : ?(Tx, Bool) {
     let ?pool = r.pool else return null;
     let (e, lost) = switch (pool.entry(txid), pool.gone(txid)) {
       case (?e, _) (e, false);
@@ -611,20 +615,13 @@ module {
       case (null, null) return null;
     };
     let budget = r.budget;
-    // Its place, last, unless the budget ran out while it was read
-    // (Mempool.viewer's `stop`): optional, where the body and prevouts
-    // aren't. None for one whose body didn't fit.
-    func mempool(placed : Bool) : ?Unconfirmed = ?{
+    let mempool : ?Unconfirmed = ?{
       first_seen = e.first_seen;
       vsize = e.vsize;
-      view = do ? {
-        if (lost or not placed) null!;
-        let v = pool.view(txid)!;
-        if (pool.stopped()) null!;
-        v;
-      };
+      view = null;
     };
-    func fail(err : Error) : ?Tx = ?{
+    // No place for one whose body didn't fit.
+    func fail(err : Error) : ?(Tx, Bool) = ?({
       txid;
       block = null;
       index = null;
@@ -633,9 +630,9 @@ module {
       fee = ?e.fee;
       prevouts_missing = null;
       spent_missing = null;
-      mempool = mempool(false);
+      mempool;
       conflicts = null;
-    };
+    }, false);
     let size = e.raw.size();
     let bytes_ = bodyBytes(size);
     let cost = COST_TX + COST_BYTE * size;
@@ -687,7 +684,7 @@ module {
       };
       case null ?SPENDERS_OVER;
     };
-    ?{
+    ?({
       txid;
       block = null;
       index = null;
@@ -696,9 +693,23 @@ module {
       fee = ?e.fee;
       prevouts_missing = prevoutsMissing;
       spent_missing = spentMissing;
-      mempool = mempool(true);
+      mempool;
       conflicts = null;
+    }, not lost);
+  };
+
+  // A mempool transaction's place, where `unconfirmed` said to read it,
+  // unless the budget ran out while it was read (Mempool.viewer's `stop`).
+  func placed(r : Reads, (t, place) : (Tx, Bool)) : Tx {
+    if (not place) return t;
+    let ?pool = r.pool else return t;
+    let ?m = t.mempool else return t;
+    let view = do ? {
+      let v = pool.view(t.txid)!;
+      if (pool.stopped()) null!;
+      v;
     };
+    { t with mempool = ?{ m with view } };
   };
 
   // A transaction's conflicts (step 2d), where the budget fits them: a
@@ -721,8 +732,11 @@ module {
   // The transaction `txid` (internal byte order): where it is, and, in
   // the best chain's indexed blocks or else in the mempool, its detail
   // with what the budget allows.
-  public func tx(r : Reads, txid : Blob) : Tx {
-    func none(e : Error, forks : [TxBlock]) : Tx = {
+  public func tx(r : Reads, txid : Blob) : Tx = placed(r, txOf(r, txid));
+
+  // `tx`, its place not read yet (`placed`): with whether to read it.
+  func txOf(r : Reads, txid : Blob) : (Tx, Bool) {
+    func none(e : Error, forks : [TxBlock]) : (Tx, Bool) = ({
       txid;
       block = null;
       index = null;
@@ -733,7 +747,7 @@ module {
       spent_missing = null;
       mempool = null;
       conflicts = null;
-    };
+    }, false);
     if (txid.size() != 32) return none(#invalid("a txid is 32 bytes, " # txid.size().toText() # " given"), []);
     let forks = r.chain.txLocations(txid).forks.map<Chain.TxForkLoc, TxBlock>(
       func(x) = {
@@ -745,7 +759,7 @@ module {
     );
     let ?l = r.chain.indexedTxLocation(txid) else {
       switch (unconfirmed(r, txid, forks)) {
-        case (?t) return withConflicts(r, t);
+        case (?(t, place)) return (withConflicts(r, t), place);
         case null {};
       };
       let orPool = switch (r.pool) { case (?_) ", nor in the mempool"; case null "" };
@@ -753,18 +767,20 @@ module {
     };
     let ?b = r.chain.canonicalAt(l.height) else return none(#not_found("Transaction not found"), forks);
     switch (detail(r, b, l.position, txid, ?l.index, forks, true)) {
-      case (?t) withConflicts(r, t);
+      case (?t) (withConflicts(r, t), false);
       case null none(#internal("a transaction that must be answered wasn't"), forks);
     };
   };
 
   // The transactions `txids`, each as `tx` answers it, in the order asked;
   // more than TXS_LIMIT, or one that isn't 32 bytes, is #invalid (so no
-  // answer echoes a txid the budget didn't count).
+  // answer echoes a txid the budget didn't count). Their places are read
+  // after all of them (`placed`).
   public func txs(r : Reads, txids : [Blob]) : { #ok : [Tx]; #err : Error } {
     if (txids.size() > TXS_LIMIT) return #err(#invalid("at most " # TXS_LIMIT.toText() # " txids a query, " # txids.size().toText() # " given"));
     for (k in txids.keys()) if (txids[k].size() != 32) return #err(#invalid("txid " # k.toText() # ": a txid is 32 bytes, " # txids[k].size().toText() # " given"));
-    #ok(txids.map<Blob, Tx>(func(t) = tx(r, t)));
+    let read = txids.map<Blob, (Tx, Bool)>(func(t) = txOf(r, t));
+    #ok(read.map<(Tx, Bool), Tx>(func(x) = placed(r, x)));
   };
 
   // A page of canonical block `b`'s transactions from `start`: `max` of
