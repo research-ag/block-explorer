@@ -4,9 +4,9 @@
 // two P2WPKH inputs, 1 in 5 with three), two outputs, every input signed
 // (test/support/Sign), all spending outputs in the UTXO set:
 //   - the filter alone (parsing, txids, the inputs' lookups, the policy):
-//     what `inspect` and the update both do;
-//   - `inspect`: the filter and the sample, 3 signatures verified in
-//     Motoko; it has 200M instructions;
+//     what the update does first;
+//   - `inspect`: the filter without the header reads, and the batch's
+//     checks; no signature is verified; it has 200M instructions;
 //   - the update before its verifier call: the filter and the checks
 //     collected (the interpreter on every input);
 //   - admission in the callback, into an empty mempool: each transaction
@@ -51,7 +51,6 @@ module {
     let rows = List.empty<Text>();
     for (n in sizes.values()) {
       rows.add("filter, " # n.toText() # " txs");
-      rows.add("inspect's filter, " # n.toText() # " txs");
       rows.add("inspect, " # n.toText() # " txs");
       rows.add("collect, " # n.toText() # " txs");
       rows.add("admit, " # n.toText() # " txs");
@@ -121,8 +120,7 @@ module {
       let (cost, _) = Mempool.batchCost(items);
       Debug.print(n.toText() # " txs: an estimated " # cost.toText() # " in the update");
       switch (Mempool.sizeError(items, 0)) { case (?e) Debug.print(n.toText() # ": " # e); case null {} };
-      if (not Mempool.sample(items, 7, func() = 0)) Runtime.trap("the sample fails for " # n.toText());
-      measured(func(counter) = Debug.print(n.toText() # " txs: inspect " # (if (pool.inspect(base, d, batch(n), 7, counter)) "passes" else "rejects") # " at " # counter().toText()));
+      measured(func(counter) = Debug.print(n.toText() # " txs: inspect " # (if (pool.inspect(base, d, batch(n))) "passes" else "rejects") # " at " # counter().toText()));
       let col = Mempool.collect(items);
       for (f in col.failed.values()) switch f { case (?why) Runtime.trap(why); case null {} };
       let verdicts = Array.tabulate<Bool>(col.checks.size(), func(_) = true);
@@ -134,7 +132,7 @@ module {
         case _ Runtime.trap("not admitted: " # debug_show v.outcome);
       };
     };
-    if (not pool.inspect(base, d, single, 7, func() = 0)) Runtime.trap("inspect rejects the single");
+    if (not pool.inspect(base, d, single)) Runtime.trap("inspect rejects the single");
 
     // The parent in a mempool of its own.
     let family = Mempool.new();
@@ -153,7 +151,7 @@ module {
 
     bench.runner(
       func(row, _col) {
-        if (row == "inspect, a single tx") return measured(func(counter) = ignore pool.inspect(base, d, single, 7, counter));
+        if (row == "inspect, a single tx") return ignore pool.inspect(base, d, single);
         if (row == "filter, 200 children of a 2,000-output parent") return ignore family.filter(base, d, kids, true, func() = false);
         if (row == "admit, 200 children of a 2,000-output parent") {
           let items = family.filter(base, d, kids, true, func() = false);
@@ -172,9 +170,7 @@ module {
         for (n in sizes.values()) {
           let suffix = ", " # n.toText() # " txs";
           if (row == "filter" # suffix) return ignore pool.filter(base, d, batch(n), true, func() = false);
-          if (row == "inspect's filter" # suffix) return ignore pool.filter(base, d, batch(n), false, func() = false);
-          // To where it rejects, if it does (the setup prints which).
-          if (row == "inspect" # suffix) return measured(func(counter) = ignore pool.inspect(base, d, batch(n), 7, counter));
+          if (row == "inspect" # suffix) return ignore pool.inspect(base, d, batch(n));
           if (row == "collect" # suffix) return ignore Mempool.collect(pool.filter(base, d, batch(n), true, func() = false));
           if (row == "admit" # suffix) {
             let items = pool.filter(base, d, batch(n), true, func() = false);

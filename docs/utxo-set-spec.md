@@ -1356,62 +1356,64 @@ mempool sync, or a single one through `POST /api/tx`.
     comes as a single upload, and its update runs over several rounds
     with deterministic time slicing.
 - **Order:** a child comes after its parent.
-- **Measured in 2c: 300 don't fit `inspect` (proposed: about 20, open).**
-  - **The filter** (parsing, the lookups, the policy) takes about 0.5M
-    instructions a transaction on 2c's bench, for two or three P2WPKH
-    inputs. On mainnet each input's lookup also reads stable pages, so
-    about 1M or more is likely.
-  - **The sample's 3 checks** take about 156M. Of `inspect`'s 200M, that
-    leaves about 35M for the filter.
-  - **So:** a batch of 300 needs about 300M on the bench, and 100 about
-    200M; neither fits. 50 pass at 183M and 25 at 173M (Appendix A,
-    "Calibration, step 2c"). On mainnet about 20 fit, an estimate until
-    measured.
-  - **The proposal:** keep the sample at 3 and send batches of about 20.
-    The uploader halves a batch that `inspect` refuses, which costs
-    nothing. The per-call fees (about 16.5M cycles: ingress, the update's
+- **No sample in `inspect` (decided 2026-12-10).** Until then `inspect`
+  verified a sample of 3 signatures, each budgeted at 55M, which left its
+  filter about 25M of its 190M.
+  - **On mainnet that held 2 to 4 transactions** (measured 2026-12-09,
+    one pushed batch each): 4 of one input passed; 5 of one input, 3
+    with 7 inputs and 20 with 21 were refused. The uploader's batches of
+    20 were refused and halved down to pairs and singles: about one
+    transaction a second, against Bitcoin's 3.5 to 6.
+  - **Now the filter has all of `inspect`'s instructions,** the IC's
+    200M (no stop at 190M since 2026-12-10: past 200M the message
+    traps, a refusal at no cost just like a `false`, so the stop only
+    took 10M from it). On 2c's bench it
+    takes about 0.5M a transaction, for two or three P2WPKH inputs, so a
+    batch of 300 fits (Appendix A, "Calibration, step 2c"). On mainnet
+    each input's lookup also reads stable pages. The uploader sends
+    batches of 100 (BATCH_SIZE) and halves one that `inspect` refuses,
+    which costs nothing.
+  - **Measured on mainnet after the upgrade** (2026-12-10, one pushed
+    batch each, transactions without mempool parents): batches of 39 to
+    186 transactions with 72 to 421 inputs passed; 132 with 576 inputs
+    were refused. So about 450 to 550 inputs fit, about 0.4M an input,
+    and 100 transactions of mainnet's usual 2 to 3 inputs pass. A single
+    transaction of 400 inputs passed (its estimate 3.4B, so it went
+    alone); one of 683 didn't.
+  - **The per-call fees** (about 16.5M cycles: ingress, the update's
     base fee, the verifier's two message executions, the call fee) are
-    then shared by 20 transactions instead of 300: about 0.8M cycles a
-    transaction instead of under 0.1M, or about 0.4T cycles a day more at
-    500k transactions.
-  - **The alternative:** a sample of 2 leaves about 80M for the filter,
-    50 to 80 transactions on mainnet. A batch with a share f of bad
-    signatures then passes with a chance of (1 − f)² instead of
-    (1 − f)³.
-  - **As built,** `inspect`'s filter stops, and rejects, once the
-    instructions left couldn't take the sample. It leaves the header
-    reads (a coinbase's maturity, BIP68's time locks) to the update. The
-    update and the precheck query take up to 1,000 transactions and
-    1.8B, so only the uploader's batch size depends on this decision.
+    shared by the batch: under 0.2M cycles a transaction at 100.
+  - **As built,** `inspect`'s filter runs to the IC's 200M, and a batch
+    past it traps. Keeping batches to what fits is the uploader's job:
+    it halves a refused one. `inspect` leaves the header reads (a
+    coinbase's maturity, BIP68's time locks) to the update. The update
+    and the precheck query take up to 1,000 transactions and 1.8B.
 
 **`inspect` (Motoko) is the spam filter.**
 - **What it checks:**
   - it parses every transaction;
   - it checks that every input exists, in the UTXO set, the mempool or
     earlier in the batch;
-  - it applies the fee rules;
-  - it verifies a sample of signatures: inputs chosen at random across
-    the batch, seeded from the node's time, while their worst-case check
-    count stays at 3 or below.
+  - it applies the fee rules and the rest of Core's policy.
 
-  An ECDSA or Schnorr check takes about 50M instructions in our Motoko
-  code, and `inspect` has 200M. A rejected message costs nothing.
-- **Worst-case checks per input:**
+  It verifies no signature (decided 2026-12-10, see "No sample in
+  `inspect`" above). A rejected message costs nothing.
+- **What that leaves open:** anyone can cite other people's outputs with
+  made-up signatures. Each such message costs us an update and a
+  verifier call, about 25M cycles for a single transaction.
+- **Why the sample was dropped:** it didn't close that, and it cost the
+  throughput above.
+  - **A single transaction** passed with its first 3 signatures valid,
+    on 3 outputs of the sender's own, and the rest made up. Nothing
+    remembers a failed transaction, so it can be sent again and again.
+  - **A batch** with a share f of bad signatures passed with a chance of
+    about (1 − f)³, so a few bad transactions among good ones usually
+    passed.
+- **Worst-case checks per input** (Check.cost, by which the verifier's
+  calls are cut):
   - 1 for a single signature, or a taproot key path;
   - n for legacy m-of-n `CHECKMULTISIG`, since it may try every key;
   - the number of non-empty signatures for tapscript's `CHECKSIGADD`.
-- **What the sample buys:**
-  - **The odds:** a batch with a share f of bad signatures passes with a
-    chance of about (1 − f)³.
-  - **A batch of garbage is rejected for free.** Anyone could otherwise
-    cite other people's outputs with made-up signatures and make every
-    message cost us an update and a verifier call.
-  - **Getting through half the time** takes about 80% valid signatures,
-    which needs the keys of the outputs spent.
-  - **For a single transaction** it checks up to its first 3 signatures,
-    as in the earlier design.
-- **What it doesn't buy:** a batch with a few bad transactions usually
-  passes, and costs us the whole update.
 - **It runs on one node, outside consensus.** Since the update verifies
   every signature, that matters only for spam: a node of the subnet
   could skip the filter and make us pay for the update and the verifier.
@@ -3068,7 +3070,8 @@ the frontend follow each step.
   - the interpreter runs every input's scripts and records each check
     instead of verifying it, taking an empty signature as a failed check
     (see "Collecting the checks");
-  - ECDSA and Schnorr verification in Motoko, for `inspect`'s sample;
+  - ECDSA and Schnorr verification in Motoko, for `inspect`'s sample
+    (dropped on 2026-12-10; the tests still use it as the verifier);
   - **which of Core's standardness rules it applies** beyond NULLFAIL:
     decided on 2026-12-09, after 2a, and not built yet (see "Done"
     below).
@@ -3303,7 +3306,8 @@ non-empty signature, and one mined input is not standard.
 upload to admission, with a simpler store.
 - **The upload:** batches of about 300 transactions, parents first, or a
   single one, with `inspect`'s filter as specified: parsing, every input
-  present, the fee rules, the sampled signatures, the 1.8B limit.
+  present, the fee rules, the 1.8B limit. (The sampled signatures were
+  dropped on 2026-12-10, see "No sample in `inspect`".)
 - **Admission** in the verifier's callback: inputs re-checked,
   transactions admitted in batch order.
 - **The store:** each transaction with its outputs, available to its
@@ -3399,13 +3403,11 @@ word.
   limits checks, or in the callback its checks again) finishes past
   the stop.
 - **`inspect`:** the argument up to 1.9 MB; the filter as above, without
-  the header reads, stopped (a rejection) once the instructions left
-  couldn't take the sample; every transaction passing, at least one new,
-  the batch within 1,000 and 1.8B; then the sample: inputs at random,
-  seeded from the node's time, run by the interpreter under the
-  admission flags, their checks verified in Motoko while their worst
-  case stays at 3 (each budgeted at 55M), or a single transaction's
-  first inputs, at least one. A script error or a failed check rejects.
+  the header reads, up to the IC's 200M (past it a trap, a refusal
+  too); every transaction
+  passing, at least one new, the batch within 1,000 and 1.8B. No
+  signature is verified (2026-12-10; until then a sample of 3 checks,
+  see "No sample in `inspect`").
 - **Admission:** the checks go to the verifier in groups of up to 2,500
   verifications (Check.cost), the calls all sent before the first
   await. In the callback, while the set has applied and undone nothing
@@ -3484,8 +3486,10 @@ word.
   Each pass reads the node's `getrawmempool` and the canister's
   `mempool_txids`, and sends what only the node has, parents first: so
   it sends the whole mempool at its start and after an upgrade that
-  dropped it, without a restart. Batches of 20 (BATCH_SIZE), prechecked;
-  a batch `inspect` refuses goes again once, then in halves. A rejection
+  dropped it, without a restart. Batches of 100 (BATCH_SIZE), prechecked;
+  a batch `inspect` refuses goes again once, then in halves. A batch the
+  update finds over 1.8B, its estimate plus its filter's instructions
+  (which `inspect` doesn't count), goes in halves at once. A rejection
   for a failing script is final; any other is asked about again after 10
   minutes. `--compare` is the check against `getrawmempool`. The RPC
   password goes in clear text, so a host other than a loopback address
@@ -3496,16 +3500,14 @@ word.
   signature and its child, the fee and policy reasons, the cap, the
   ancestor limit, `inspect`, the sync, the routes.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
-  2c". `inspect` takes batches of 50 on the bench, not 300: see "Uploads
-  come in batches".
+  2c". Without the sample, `inspect` takes a batch of 300 on the bench
+  at 157M.
 - **Limits:**
-  - **A large single transaction** can't pass `inspect` once its filter
-    takes more than about 135M: some hundreds of inputs on mainnet.
-    `POST /api/tx` (2g) and the uploader can't send it.
-  - **The sample skips inputs whose worst case is over 3 checks** (bare
-    or P2SH multisig of more than 3 keys). A batch of only such inputs
-    passes `inspect` unverified, and the update verifies it in full.
-  - **A call from another canister** skips `inspect` and its sample.
+  - **A large single transaction** can't pass `inspect` once its checks
+    take more than the IC's 200M: some hundreds of inputs on mainnet
+    (one of 400 passed, one of 683 didn't). `POST /api/tx` (2g) and the
+    uploader can't send it, even alone.
+  - **A call from another canister** skips `inspect`.
     The update checks the count and bytes first. After that, its work
     is bounded by the batch's 1.8B and the verifier's 2,500 checks a
     call, but nothing limits the work across callers. Sampling in the
@@ -4125,7 +4127,7 @@ outpoint, and one output.
   follow, would about halve it.
 - **Motoko against Rust:** 34 times for ECDSA and Schnorr, 24 for the
   taproot commitment. Three Motoko checks, `inspect`'s sample, take
-  about 160M of its 200M.
+  about 160M of its 200M. (The sample was dropped on 2026-12-10.)
 - **A call:** 1,000 ECDSA checks of block 450,000 take 1.54B, and 300
   multisig 2-of-3 units (900 verifications) 1.41B. So the cap of 1,000
   verifications held a call to about 1.6B, well within a query's 5B. A
@@ -4248,6 +4250,11 @@ checks take about 104M.
 - **`inspect`:** with the sample at 3, it stops its filter at about 25M
   (190M less 3 times 55M) and rejects, so 300 and 100 are rejected
   there, at no cost. 50 and 25 pass, with 3 checks of about 52M each.
+- **`inspect` without the sample** (2026-12-10): its filter and the
+  batch's checks, 0.52M a transaction. 300 pass at 157.0M, 100 at
+  50.4M, 50 at 24.7M, 25 at 12.1M; a single transaction of two inputs
+  at 0.43M. On mainnet, with the sample, 4 transactions of one input
+  passed and 5 didn't (see "No sample in `inspect`").
 - **The update's own work, against "Cost":** 1.89M instructions a
   transaction, about 3.8M cycles at 2 cycles an instruction, against
   the 2.2M + 1M modeled. On mainnet the filter's lookups add their
