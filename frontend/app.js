@@ -148,6 +148,16 @@ const idlFactory = ({ IDL }) => {
       }),
     ),
   });
+  // A mempool transaction's place (step 2e): its package (itself with its
+  // unconfirmed ancestors), whether the ranking counts it, the vsize ahead
+  // of it, its projected block (1 to 3).
+  const TxView = IDL.Record({
+    package_fee: IDL.Nat,
+    package_vsize: IDL.Nat,
+    counted: IDL.Bool,
+    in_front: IDL.Opt(IDL.Nat),
+    projected: IDL.Opt(IDL.Nat),
+  });
   const Tx = IDL.Record({
     txid: Blob,
     block: IDL.Opt(TxBlock),
@@ -157,7 +167,7 @@ const idlFactory = ({ IDL }) => {
     fee: IDL.Opt(IDL.Nat),
     prevouts_missing: IDL.Opt(Error),
     spent_missing: IDL.Opt(Error),
-    mempool: IDL.Opt(IDL.Record({ first_seen: IDL.Int, vsize: IDL.Nat })),
+    mempool: IDL.Opt(IDL.Record({ first_seen: IDL.Int, vsize: IDL.Nat, view: IDL.Opt(TxView) })),
     conflicts: IDL.Opt(Conflicts),
   });
   const Recent = IDL.Record({ txid: Blob, fee: IDL.Nat, vsize: IDL.Nat, value: IDL.Nat, first_seen: IDL.Int });
@@ -183,8 +193,29 @@ const idlFactory = ({ IDL }) => {
     block: IDL.Opt(IDL.Nat),
   });
   const MempoolPage = IDL.Record({ total: IDL.Nat, offset: IDL.Nat, rows: IDL.Vec(MempoolRow) });
+  // The projected blocks and the fee estimates (step 2e), rates in sat/kvB.
+  const ProjectedBlock = IDL.Record({
+    vsize: IDL.Nat,
+    count: IDL.Nat,
+    fees: IDL.Nat,
+    min_rate: IDL.Nat,
+    max_rate: IDL.Nat,
+    full: IDL.Bool,
+    dropped: IDL.Opt(IDL.Nat),
+  });
+  const Estimate = IDL.Record({ target: IDL.Nat, rate: IDL.Nat });
+  const MempoolBlocks = IDL.Record({ blocks: IDL.Vec(ProjectedBlock), estimates: IDL.Vec(Estimate) });
   const TxPage = IDL.Record({ start: IDL.Nat, txs: IDL.Vec(Tx), next: IDL.Opt(IDL.Nat) });
   const Utxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Nat });
+  // A script's transactions in the mempool (step 2e).
+  const ScriptMempool = IDL.Record({
+    funded_count: IDL.Nat,
+    funded_sum: IDL.Nat,
+    spent_count: IDL.Nat,
+    spent_sum: IDL.Nat,
+    tx_count: IDL.Nat,
+    txids: IDL.Vec(Blob),
+  });
   const ScriptUtxos = IDL.Record({
     count: IDL.Nat,
     balance: IDL.Nat,
@@ -192,6 +223,7 @@ const idlFactory = ({ IDL }) => {
     next: IDL.Opt(Outpoint),
     height: IDL.Nat,
     in_progress: IDL.Opt(IDL.Nat),
+    mempool: IDL.Opt(ScriptMempool),
   });
 
   // `status` (RawBlocks.Status with the set's BlockEngine.Status).
@@ -329,6 +361,7 @@ const idlFactory = ({ IDL }) => {
     mempool: IDL.Opt(IDL.Null),
     mempool_summary: IDL.Opt(IDL.Null),
     mempool_page: IDL.Opt(IDL.Record({ sort: MempoolSort, descending: IDL.Bool, offset: IDL.Nat, limit: IDL.Nat })),
+    mempool_blocks: IDL.Opt(IDL.Null),
   });
   const QueryResponse = IDL.Record({
     state_time: IDL.Opt(IDL.Nat64),
@@ -343,6 +376,7 @@ const idlFactory = ({ IDL }) => {
     mempool: IDL.Opt(Mempool),
     mempool_summary: IDL.Opt(MempoolSummary),
     mempool_page: IDL.Opt(MempoolPage),
+    mempool_blocks: IDL.Opt(MempoolBlocks),
   });
 
   return IDL.Service({
@@ -457,6 +491,7 @@ function askGet(parts) {
           },
         ]
       : [],
+    mempool_blocks: parts.mempool_blocks ? [null] : [],
   });
 }
 
@@ -1294,7 +1329,10 @@ function renderMempool(m, order) {
 // fee-rate band) and a live, paged list of all of it, sorted by first seen,
 // fee rate or vsize. The poll keeps it current while it's shown; paused,
 // the list holds still and the rest goes on. Each transaction's own fee
-// rate: package rates and fee advice are step 2e's.
+// rate in the histogram and the list; step 2e adds the next block and the
+// two after it, by package fee rate (a transaction with its unconfirmed
+// ancestors), with the fee estimates, and their ends as lines over the
+// histogram.
 // ---------------------------------------------------------------------------
 
 const MP_PAGE = 50;
@@ -1305,16 +1343,22 @@ const mp = { sort: "first_seen", descending: true, offset: 0, paused: false };
 const mpKey = () => `${mp.sort}:${mp.descending}:${mp.offset}`;
 const mpPart = () => ({ sort: mp.sort, descending: mp.descending, offset: mp.offset, limit: MP_PAGE });
 let mpSummaryOrder = NO_ORDER;
+let mpBlocksOrder = NO_ORDER;
 let mpShown = null; // the list on screen: its key and the reply's order
+// The histogram's columns on screen (their bands' rates, sat/kvB) and the
+// rates where the full projected blocks end: the lines over it.
+let mpHistRates = [];
+let mpBlockEnds = [];
 
 async function loadMempool() {
   const current = startNav();
   setStatus($("search-status"), "Loading…");
   const key = mpKey();
-  const r = await askView(current, { ...VIEW, mempool_summary: true, mempool_page: mpPart() });
+  const r = await askView(current, { ...VIEW, mempool_summary: true, mempool_blocks: true, mempool_page: mpPart() });
   if (!r) return null;
   renderCommon(r);
   renderMempoolSummary(opt(r.mempool_summary), r, orderOf(r));
+  renderNextBlock(opt(r.mempool_blocks), orderOf(r));
   // A load shows its rows as they are; the poll's new ones slide in.
   renderMempoolList(opt(r.mempool_page), key, orderOf(r), false);
   show("mempool");
@@ -1390,6 +1434,8 @@ function renderMempoolSummary(m, r, order) {
     $("mp-hist-note").textContent = "";
     $("mp-hist-empty").style.display = "none";
     $("mp-note").textContent = "the canister didn't answer it";
+    mpHistRates = [];
+    renderHistLines();
     return;
   }
   setText("mp-note", "");
@@ -1463,6 +1509,8 @@ function renderHistogram(bands) {
       delete $(id).dataset.sig;
     }
     $("mp-hist-note").textContent = "";
+    mpHistRates = [];
+    renderHistLines();
     return;
   }
   const lo = used[0];
@@ -1506,6 +1554,90 @@ function renderHistogram(bands) {
     const fill = col.querySelector(".fill");
     const height = `${max > 0n ? Number((b.vsize * 1000n) / max) / 10 : 0}%`;
     if (fill.style.height !== height) fill.style.height = height;
+  });
+  mpHistRates = shown.map((b) => Number(b.rate));
+  renderHistLines();
+}
+
+// The projected blocks and the fee estimates (step 2e) from a reply at
+// `order`; an older one leaves them. Rates are package fee rates in
+// sat/kvB. A reply without them (a canister before 2e) says so.
+function renderNextBlock(m, order) {
+  if (isOlder(order, mpBlocksOrder)) return;
+  mpBlocksOrder = order;
+  const tiles = ["nb-rate", "nb-vsize", "nb-fees", "nb-2", "nb-3"];
+  if (!m) {
+    for (const id of tiles) tileValue(id, "—");
+    $("nb-estimates").replaceChildren();
+    delete $("nb-estimates").dataset.sig;
+    setText("nb-note", "the canister didn't answer it");
+    mpBlockEnds = [];
+    renderHistLines();
+    return;
+  }
+  setText("nb-note", "");
+  const range = (lo, hi) => (lo === hi ? `${fmtRate(lo)} sat/vB` : `${fmtRate(lo)}–${fmtRate(hi)} sat/vB`);
+  const [b1, b2, b3] = m.blocks;
+  if (!b1) {
+    tileValue("nb-rate", `≥ ${fmtRate(MIN_RELAY_KVB)} sat/vB`, "the mempool is empty");
+    tileValue("nb-vsize", "—");
+    tileValue("nb-fees", "—");
+  } else {
+    const dropped = opt(b1.dropped);
+    if (b1.full)
+      tileValue(
+        "nb-rate",
+        range(b1.min_rate, dropped !== null && dropped > b1.min_rate ? dropped : b1.min_rate),
+        "the lowest taken – the highest left out",
+      );
+    else tileValue("nb-rate", `≥ ${fmtRate(MIN_RELAY_KVB)} sat/vB`, "room for everything");
+    tileValue("nb-vsize", fmtVb(b1.vsize), plural(b1.count, "transaction"));
+    tileValue("nb-fees", `${fmtBtc(b1.fees)} BTC`, range(b1.min_rate, b1.max_rate));
+  }
+  for (const [b, id] of [
+    [b2, "nb-2"],
+    [b3, "nb-3"],
+  ])
+    if (b) tileValue(id, range(b.min_rate, b.max_rate), `${fmtVb(b.vsize)}, ${plural(b.count, "transaction")}`);
+    else tileValue(id, "—", "nothing left for it");
+  const within = (n) => (n === 1n ? "the next block" : n === 144n ? "144 blocks (a day)" : n === 504n ? "504 blocks (3.5 days)" : n === 1008n ? "1,008 blocks (a week)" : `${n} blocks`);
+  if (changed($("nb-estimates"), m.estimates.map((e) => `${e.target}:${e.rate}`).join()))
+    $("nb-estimates").replaceChildren(...m.estimates.map((e) => el("tr", {}, el("td", {}, within(e.target)), el("td", {}, `${fmtRate(e.rate)} sat/vB`))));
+  mpBlockEnds = m.blocks.flatMap((b, i) => (b.full ? [[i + 1, Number(b.min_rate)]] : []));
+  renderHistLines();
+}
+
+// The minimum relay fee (Mempool.MIN_RELAY_FEE), sat/kvB.
+const MIN_RELAY_KVB = 100n;
+
+// A dashed line over the histogram where each full projected block ends,
+// at its lowest package rate: between its band's column's edges, by where
+// the rate falls in the band. Moved in place, rebuilt only when their
+// number changes.
+function renderHistLines() {
+  const node = $("mp-hist-lines");
+  const rates = mpHistRates;
+  const specs = rates.length
+    ? mpBlockEnds.map(([n, r]) => {
+        let j = rates.length - 1;
+        while (j > 0 && rates[j] > r) j--;
+        const lo = rates[j];
+        const hi = j + 1 < rates.length ? rates[j + 1] : null;
+        const frac = r < lo ? 0 : hi === null ? 0.5 : Math.min(1, (r - lo) / (hi - lo));
+        return { n, left: `${((100 * (j + frac)) / rates.length).toFixed(2)}%`, title: `block ${n} ends at ${fmtRate(r)} sat/vB` };
+      })
+    : [];
+  if (node.children.length !== specs.length)
+    node.replaceChildren(...specs.map(() => el("div", { class: "hist-line" }, el("span", {}))));
+  specs.forEach((s, i) => {
+    const line = node.children[i];
+    if (line.style.left !== s.left) line.style.left = s.left;
+    const label = s.n === 1 ? "next block" : `block ${s.n}`;
+    if (line.firstChild.textContent !== label) line.firstChild.textContent = label;
+    // A label a line lower each, so that close lines' labels don't overlap.
+    const top = `${(s.n - 1) * 1.1}rem`;
+    if (line.firstChild.style.top !== top) line.firstChild.style.top = top;
+    if (line.title !== s.title) line.title = s.title;
   });
 }
 
@@ -2172,6 +2304,22 @@ function txBlockCell(b) {
 }
 
 // `tip` as renderBlock's.
+// A mempool transaction's place (step 2e): its projected block (1 for the
+// next, of 3), by its package fee rate (with its unconfirmed ancestors),
+// and the vsize ranked ahead of it. Not counted: a conflicting version
+// ranks first (or its ancestor's does).
+function placeOf(v) {
+  if (!v) return null;
+  const rate = `package ${fmtRate((v.package_fee * 1000n) / (v.package_vsize || 1n))} sat/vB`;
+  if (!v.counted) return { text: "in the mempool, not counted", sub: `${rate}; a conflicting version ranks first` };
+  const proj = opt(v.projected);
+  const ahead = opt(v.in_front);
+  return {
+    text: proj === null ? "in the mempool, past the next 3 blocks" : proj === 1n ? "projected for the next block" : `projected for block ${proj}`,
+    sub: `${rate}${ahead !== null ? `, ${fmtVb(ahead)} ahead of it` : ""}`,
+  };
+}
+
 function renderTx(tx, tip) {
   const card = $("tx-view-card");
   $("tx-view-id").textContent = hashToHex(tx.txid);
@@ -2190,14 +2338,21 @@ function renderTx(tx, tip) {
     setCell("tx-view-block", missing("lost to a mined transaction"), el("span", { class: "sub" }, ` first seen ${fmtAgo(seen)}, ${fmtTime(seen)} UTC`));
     setCell("tx-view-block-hash", "—");
   } else if (pool) {
-    // In the canister's mempool, in no block whose txids are complete.
+    // In the canister's mempool, in no block whose txids are complete:
+    // where the ranking has it (step 2e).
     const seen = nsToSecs(pool.first_seen);
     setCell(
       "tx-view-status-cell",
       el("span", { class: "warn" }, "unconfirmed"),
       losing ? el("span", { class: "sub" }, ck === "replaced" ? " replaced" : " double-spent") : null,
     );
-    setCell("tx-view-block", "in the mempool", el("span", { class: "sub" }, `first seen ${fmtAgo(seen)}, ${fmtTime(seen)} UTC`));
+    const place = placeOf(opt(pool.view));
+    setCell(
+      "tx-view-block",
+      place ? place.text : "in the mempool",
+      el("span", { class: "sub" }, place ? place.sub : null),
+      el("span", { class: "sub" }, `first seen ${fmtAgo(seen)}, ${fmtTime(seen)} UTC`),
+    );
     setCell("tx-view-block-hash", "—");
   } else if (block) {
     setCell("tx-view-status-cell", el("span", { class: "ok" }, `${plural(tip - block.height + 1n, "confirmation")}`));
@@ -2463,6 +2618,7 @@ async function loadAddress(text, page = 0, after = null) {
   if (k === "err") {
     // A cursor spent since says start over: only Newest is left.
     for (const id of ["addr-count", "addr-balance", "addr-height"]) setCell(id, "—");
+    renderAddrMempool(null);
     $("addr-utxos").replaceChildren();
     $("addr-shown").textContent = "";
     addrNext = null;
@@ -2477,6 +2633,7 @@ async function loadAddress(text, page = 0, after = null) {
   setStatus($("addr-status"), "");
   setCell("addr-count", fmtNat(v.count));
   setCell("addr-balance", `${fmtBtc(v.balance)} BTC`);
+  renderAddrMempool(opt(v.mempool));
   const inProgress = opt(v.in_progress);
   setCell(
     "addr-height",
@@ -2513,6 +2670,24 @@ async function loadAddress(text, page = 0, after = null) {
   $("addr-newer").disabled = page === 0;
   $("addr-older").disabled = addrNext === null;
   return true;
+}
+
+// The address's transactions in the mempool (step 2e): how many, what they
+// pay it and spend of it, and the newest (at most 50) as links.
+function renderAddrMempool(m) {
+  if (!m) {
+    setCell("addr-mempool", "—");
+    $("addr-pending-more").style.display = "none";
+    $("addr-pending").replaceChildren();
+    return;
+  }
+  setCell(
+    "addr-mempool",
+    plural(m.tx_count, "transaction"),
+    m.tx_count > 0n ? el("span", { class: "sub" }, `+${fmtBtc(m.funded_sum)} / −${fmtBtc(m.spent_sum)} BTC`) : null,
+  );
+  $("addr-pending-more").style.display = m.txids.length ? "" : "none";
+  $("addr-pending").replaceChildren(...m.txids.map((t) => el("tr", {}, el("td", {}, txLink(t, hashToHex(t))))));
 }
 
 $("addr-newest").addEventListener("click", () => addrText && urlNamesShown() && loadAddress(addrText, 0).catch(queryFailed));
@@ -3052,8 +3227,12 @@ async function poll() {
   const parts = { ...VIEW, blocks: { count: list ? RECENT_BLOCKS : STRIP_BLOCKS } };
   if (shownKind === "status") parts.uploaders = LEADERBOARD_TOP;
   if (shownKind === "home") parts.mempool = true;
-  // The Mempool page: its summary, and its list unless paused.
-  if (shownKind === "mempool") parts.mempool_summary = true;
+  // The Mempool page: its summary and projected blocks, and its list
+  // unless paused.
+  if (shownKind === "mempool") {
+    parts.mempool_summary = true;
+    parts.mempool_blocks = true;
+  }
   const listKey = shownKind === "mempool" && !mp.paused ? mpKey() : null;
   if (listKey !== null) parts.mempool_page = mpPart();
   let failed = false;
@@ -3075,6 +3254,7 @@ async function poll() {
       if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), orderOf(r));
       if (parts.mempool_summary && shownKind === "mempool") {
         renderMempoolSummary(opt(r.mempool_summary), r, orderOf(r));
+        renderNextBlock(opt(r.mempool_blocks), orderOf(r));
         if (listKey !== null && !mp.paused) renderMempoolList(opt(r.mempool_page), listKey, orderOf(r));
       }
     }

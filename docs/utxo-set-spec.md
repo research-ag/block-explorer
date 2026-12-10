@@ -213,7 +213,10 @@ in about 2^48 hashes, hours on a GPU, and pay to both. So:
     out right. The route's documentation says so.
   - **An address with no UTXOs** answers zeros, as Esplora does for an
     unknown one.
-  - **`mempool_stats`:** zeros until the mempool exists (Stage 2).
+  - **`mempool_stats`:** the mempool's transactions that pay the script
+    or spend from it (step 2e: those the ranking counts, and not one a
+    block whose txids are complete holds), as electrs counts them; their
+    `/txs/mempool` lists the newest 50.
 - **The scripthash is plain SHA-256 hex,** not reversed as in Electrum.
   Checked on blockstream.info on 2026-12-05: the genesis address's script
   answers only in plain order.
@@ -3935,6 +3938,110 @@ frontend's sync and the mainnet check wait for the user's word.
   - on an unconfirmed transaction's page, its projected block: 1, 2, 3
     or later.
 
+**Done (2026-12-10), not deployed yet.** Built and tested; the deploy, the
+frontend's sync and the mainnet check (the fee advice against
+mempool.space's first projected block) wait for the user's word.
+- **The decisions** (the user, 2026-12-10):
+  - **The global cap: 100 MB** of raw transactions
+    (`Mempool.CAP_BYTES`, as 2c had it).
+  - **`/fee-estimates`: every Esplora target, from depth:** electrs's
+    keys, 1 to 25, 144, 504 and 1008. 1 to 3 from the projected blocks:
+    a full block's lowest package rate, or the min relay fee (0.1
+    sat/vB) when the block takes everything. 4 and up: the package rate
+    where that many blocks of 1,000,000 vB end in the ranking; past the
+    mempool's depth, the min relay fee. No target answers more than a
+    nearer one. A snapshot of the mempool, not a forecast: what arrives
+    meanwhile isn't foreseen.
+- **Packages** (`Mempool.View`): a transaction's package is itself with
+  its ancestors in the store, not the journal's (what the block in
+  progress applied is confirmed). Kept as the store changes: a
+  transaction in or out marks its descendants' packages and its
+  outpoints' conflict groups, and `settle` brings them up to date after
+  each admission, a block's spends and an undo. A package doesn't depend
+  on any group's ranking, so one pass does.
+- **The counting rule, by package:** a conflict group ranks its versions
+  by package fee rate (2d: by their own). A version is `own` if its
+  group's ranking counts it, `counted` if it and each of its ancestors
+  is. A child of a low-fee parent can so lose to a version its own rate
+  beats, and win once a block takes the parent.
+- **The ranking** (`ranking`): the store's transactions by counted, then
+  package rate (to six places of sat/vB), then the first seen, with the
+  counted ones' totals and their vsize per band (`BANDS`) of package
+  rate.
+- **What a block holds is left out when read** (`heldOf`): the
+  transactions of the blocks between the newest applied and the txid
+  upload's tip, read from their txids while there are at most two, and
+  the versions that conflict with them, with their descendants. Further
+  behind (the catch-up, a reorg), each transaction is looked up in the
+  txid index, and its conflicts stay.
+- **Projected blocks** (`project`), three, computed when read, as Core's
+  BlockAssembler fills one: packages in ranking order, a package being a
+  transaction with its ancestors that no block took yet, by weight (4
+  times the vsize) up to 3,996,000 WU. A package that doesn't fit waits
+  for the next block, and smaller ones after it fill the gap. Once a
+  block takes part of a transaction's ancestors, the transaction moves
+  to the rate of what's left (Core's `mapModifiedTx`). A block closes
+  after 1,000 misses in a row within 4,000 WU of full (Core's rule), or
+  once nothing is left to try. The sigop limit isn't applied. Each block
+  has its vsize, count, fees, lowest and highest package rate, and the
+  highest rate it left out.
+- **"How many are in front":** the vsize counted at a higher package rate
+  (the bands above its own, and a walk within it), less what a block
+  holds.
+- **The global cap evicts** (`roomFor`): for a newcomer that doesn't fit,
+  the lowest ranked go, uncounted versions first, each with its
+  descendants, if all of them rank below the newcomer and none is its
+  ancestor. A parent whose child pays for it (CPFP) so goes only as low
+  as the child ranks. Not enough among the 200 lowest (`ROOM_WALK`):
+  "mempool full". The filter plans the room, so `inspect` answers as
+  admission will, and refuses a later transaction of the batch whose
+  ancestor the plan evicts; admission evicts. `trimmed` counts them
+  (metric `mempool_trimmed`); a transaction of the batch evicted for a
+  later one says so. An undo's return over the cap is trimmed the same
+  way.
+- **The address index** (`byScript`): each scripthash's transactions, by
+  admission; an entry keeps what it does to each script it pays or
+  spends from (no OP_RETURN, nor a script over 10,000 bytes, as the
+  set).
+- **Routes,** over the counted transactions that no block holds:
+  - `/api/mempool`, electrs's: count, vsize, `total_fee`, and
+    `fee_histogram` by package rate, highest first, bins of at least
+    50,000 vB (electrs's `VSIZE_BIN_WIDTH`), each named by its lowest
+    rate;
+  - `/api/fee-estimates`, as decided;
+  - `mempool_stats` in `/address/:address` and `/scripthash/:hash`
+    (what electrs counts: outputs paid, outputs spent, their sums, the
+    transactions), and their `/txs/mempool`, the newest 50 as
+    `/tx/:txid` has them. `/txs` and `/txs/chain` stay 404.
+- **The typed query:** `mempool_blocks` (the projected blocks and the
+  estimates); a mempool transaction's `view` (its package, counted, the
+  vsize in front, its projected block), also in `mempool_entry`; a
+  script's `mempool` beside its UTXOs. Metrics `mempool_trimmed`,
+  `mempool_counted`, `mempool_counted_vsize`.
+- **The frontend:** the Mempool page's "Next block" card (the rate to get
+  in, from the lowest taken to the highest left out; the block's vsize,
+  count and fees; blocks 2 and 3 with their rate ranges; the estimates
+  as a table), dashed lines over the fee-rate histogram where each full
+  projected block ends, an unconfirmed transaction's projected block and
+  the vsize ahead of it, and an address's unconfirmed transactions.
+  Updated in place, as #93's parts: no part is rebuilt for a poll that
+  doesn't change it.
+- **Left as they were:** the histogram's bands and the Mempool page's
+  list stay by each transaction's own rate (the lines are by package
+  rate). The node that feeds the mempool relays from 1 sat/vB (Core
+  26.2's default), so while mempool.space's first projected block
+  reaches below that, ours isn't full and the advice is the min relay
+  fee.
+- **Tests** (`test/Mempool.test.mo`, "the mempool view"): packages and
+  CPFP; the projected blocks with a small template, and the estimates; a
+  child re-keyed once a block takes its parent; the cap's eviction
+  (descendants along, a CPFP parent kept, "mempool full") and the cap in
+  a batch; a conflict group ranked by package, and its ranking flipped
+  once a block takes a parent; the address index and its routes; what a
+  block holds left out; the empty routes.
+- **Bench** (`bench/mempool.bench.mo`, `bench/mempool-view.bench.mo`):
+  Appendix A, "Calibration, step 2e".
+
 **2f. The per-transaction record.** As specified under "Per-transaction
 record".
 - **The Region starts at this step's upgrade:** F₀ is the F of the first
@@ -4719,6 +4826,69 @@ main (73d7765) on the same toolchain for comparison.
   output, its value and script), for the lost versions' answers and a
   child whose parent an undo took. The kept versions use only what the
   100 MB cap leaves.
+
+### Calibration, step 2e (2026-12-10)
+
+The same bench (`bench/mempool.bench.mo`, PocketIC 15.0.0) for the
+upload's rows, main (889cc21) on the same toolchain for comparison; and
+a bench of its own for the view (`bench/mempool-view.bench.mo`, the same
+synthetic world; the first's init is near the 40B of a message, mostly
+signing):
+- the global cap at the bytes of transactions 100 to 199 of the 300;
+  100 fee bumps of transactions 0 to 99 (fee 4,000, not in the
+  mempool), each evicting the lowest ranked;
+- the reads of a mempool of the 300, with a template of 20,000 vB so
+  that three projected blocks fill; the lowest ranked transaction's
+  place; a script that all 300 pay and spend from;
+- a block mining the first 100 of the 300.
+
+| Row | main | 2e |
+|---|---|---|
+| filter, 300 | 148.6M | 142.5M |
+| admit, 300 (with filter and collect) | 565.4M | 646.6M |
+| filter, 100 | 47.7M | 45.6M |
+| admit, 100 (with filter and collect) | 184.0M | 208.4M |
+| `inspect`, a single transaction | 0.40M | 0.38M |
+| admission only, 100 | 22.3M | 48.8M |
+| admission only, 100 replacements | 47.9M | 87.4M |
+| admission only, the 26th of 25, evicting the last | 1.73M | 2.89M |
+| a block of 1 transaction, an empty mempool | 4.11M | 4.14M |
+| a block mining 1 of 25 versions (24 lost) | 6.77M | 6.74M |
+| admission only, 100, the cap full (each evicting one) | | 83.3M |
+| the projected blocks, 300 | | 32.4M |
+| the fee estimates, 300 | | 32.4M |
+| `/mempool`, 300 | | 4.8M |
+| a transaction's place, 300 | | 33.3M |
+| a script's mempool, 300 | | 2.6M |
+| a block mining 100 of 300 | | 116.5M |
+
+- **Admission** costs 0.26M more a transaction: its package (the
+  ancestors' lookups), its scripthashes (two SHA-256 here) and their
+  index, its conflict groups checked, its key in the ranking and its
+  band. Filter, collect and admission together, 14% more. The filter
+  costs 4% less: the walks of a transaction's spenders seek the
+  spent-by map by its txid, which sorts before its outpoints, where 2d
+  built the 36-byte key of output 0 (`Policy.outpoint`) for each.
+- **A replacement** costs 0.4M more to admit: its group is ranked by
+  package, and the versions it displaces leave the ranking.
+- **The cap:** a newcomer that evicts one costs 0.35M more than one
+  admitted under the cap: the walk up the ranking, the victim and its
+  descendants out, the room planned again by admission.
+- **The projected blocks are computed when read:** 0.11M a
+  transaction they take (a package's ancestors, the descendants
+  re-keyed once their ancestors are taken), computed once per read and
+  shared by the estimates and a transaction's place. A mainnet mempool
+  of 10,000 transactions within three blocks: about 1.1B, in a query's
+  5B. `/mempool` costs 16K a transaction (its histogram), a script's
+  mempool its transactions' lookups.
+- **The sync:** a block mining 100 of the 300, 1.2M a transaction in
+  the synthetic world, the block's apply included: each mined
+  transaction out of the store, its descendants' packages and its
+  groups again.
+- **Storage:** each entry keeps its view (package, place) and its
+  scripthashes' changes, and the index its scripthashes: a few hundred
+  bytes. At the 100 MB cap (about 250,000 transactions), under 0.2 GB,
+  under 0.01T cycles a day.
 
 ### Calibration, storing apart from applying (2026-12-09)
 

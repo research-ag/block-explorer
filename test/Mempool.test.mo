@@ -24,7 +24,11 @@
 //     rules as a label, the per-group cap and its eviction, the conflicts
 //     still refused, versions lost to a mined one and kept 24 hours (or
 //     the cap's slack), a version beside a journaled conflict, and the
-//     routes and the typed query that show them.
+//     routes and the typed query that show them;
+//   - the mempool view (2e): packages and what's in front, the projected
+//     blocks and the estimates, the global cap's eviction (in a batch
+//     too), a conflict group ranked by package, the address index,
+//     what a block holds left out, `/mempool` and `/fee-estimates`.
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
@@ -133,7 +137,7 @@ func occurrences(t : Text, part : Text) : Nat {
 
 func route(s : Setup, url : Text) : (Nat16, Text) {
   let set = ?s.w.eng();
-  let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, set, s.clock.ns), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
+  let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
   (r.status_code, switch (r.body.decodeUtf8()) { case (?t) t; case null "<bytes>" });
 };
 
@@ -146,7 +150,7 @@ func expectRoute(s : Setup, url : Text, status : Nat16, part : Text) {
 // them, with `bytes` of reply left.
 func reads(s : Setup, bytes : Nat) : Query.Reads {
   let set = ?s.w.eng();
-  Query.Reads(s.w.chain, s.w.raw, set, Query.Budget(bytes, Query.INSTRUCTIONS, func() = 0), ?s.pool.pool(s.w.chain, set, s.clock.ns));
+  Query.Reads(s.w.chain, s.w.raw, set, Query.Budget(bytes, Query.INSTRUCTIONS, func() = 0), ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns));
 };
 
 func bodyOf(t : Query.Tx) : Query.TxBody = switch (t.body) {
@@ -154,7 +158,7 @@ func bodyOf(t : Query.Tx) : Query.TxBody = switch (t.body) {
   case (#err e) Runtime.trap(debug_show e);
 };
 
-func recentOf(s : Setup) : [Query.Recent] = s.pool.pool(s.w.chain, ?s.w.eng(), s.clock.ns).recent();
+func recentOf(s : Setup) : [Query.Recent] = s.pool.pool(s.w.chain, s.w.raw, ?s.w.eng(), s.clock.ns).recent();
 
 // --- Admission -----------------------------------------------------------
 
@@ -364,7 +368,7 @@ suite(
           case _ assert false;
         };
         assert s.pool.witnessOf(s.w.chain, s.w.raw, b.txid) == ? #pending;
-        assert s.pool.pool(s.w.chain, ?s.w.eng(), s.clock.ns).raw(a.txid) == null;
+        assert s.pool.pool(s.w.chain, s.w.raw, ?s.w.eng(), s.clock.ns).raw(a.txid) == null;
         // Applied: removed; its outputs are the set's, the child's input.
         ignore s.w.upload(blk, 10, 10_000_000);
         s.w.notHalted();
@@ -572,10 +576,14 @@ suite(
         // keeps it with the entry), its fee known.
         let waiting = Query.tx(reads(s, Query.REPLY_BYTES), b.txid);
         assert waiting.prevouts_missing == null and waiting.fee == ?1_000;
+        // Its package is its own (2e): A is in no block, nor in the mempool.
+        assert (do ? { waiting.mempool!.view!.package_fee }) == ?1_000;
         assert bodyOf(waiting).inputs[0].prevout == ?{ value = (AMOUNT - 1_000 : Nat).toNat64(); script = SCRIPT };
         expectOutcomes(upload(s, [a.full]), ["admitted"]);
         let back = Query.tx(reads(s, Query.REPLY_BYTES), b.txid);
         assert back.prevouts_missing == null and bodyOf(back).inputs[0].prevout != null;
+        // A back: B's package has it again.
+        assert (do ? { back.mempool!.view!.package_fee }) == ?2_000;
         switch (s.pool.family(a.txid)) {
           case (?f) assert f.children == [b.txid] and f.descendants == 1;
           case null assert false;
@@ -1800,6 +1808,269 @@ suite(
         // Two displaced: their sum.
         assert Mempool.coreRefuses(2_000, 110, [(1_000, 110), (1_000, 110)], 0);
         assert not Mempool.coreRefuses(2_011, 110, [(1_000, 110), (1_000, 110)], 0);
+      },
+    );
+  },
+);
+
+// --- The mempool view (step 2e) ------------------------------------------
+
+func poolOf(s : Setup) : Esplora.Pool = s.pool.pool(s.w.chain, s.w.raw, ?s.w.eng(), s.clock.ns);
+
+func viewIn(p : Esplora.Pool, txid : Blob) : Esplora.TxView = switch (p.view(txid)) {
+  case (?v) v;
+  case null Runtime.trap("no view of " # hex(txid));
+};
+
+// A rate in sat/kvB, as the view answers it: the package's, rounded down
+// to RATE_SCALE.
+func kvb(fee : Nat, vsize : Nat) : Nat = Mempool.perKvb(Mempool.rateKey(fee, vsize));
+
+func scripthashHex(script : Blob) : Text {
+  SHA.reset();
+  SHA.writeBlob(script);
+  Header.bytesToHex(SHA.sum());
+};
+
+suite(
+  "the mempool view",
+  func() {
+    test(
+      "packages: a child pays for its parent; in front, projected together",
+      func() {
+        let s = setup(2);
+        let a = pay([inOf(s.coins[0])], 200);
+        let b = pay([out0(a, AMOUNT - 200)], 20_000);
+        let c = pay([inOf(s.coins[1])], 5_000);
+        expectOutcomes(upload(s, [a.full, b.full, c.full]), ["admitted", "admitted", "admitted"]);
+        let (va, vb, vc) = (entryOf(s, a.txid).vsize, entryOf(s, b.txid).vsize, entryOf(s, c.txid).vsize);
+        let p = poolOf(s);
+        let (xa, xb, xc) = (viewIn(p, a.txid), viewIn(p, b.txid), viewIn(p, c.txid));
+        assert xa.package_fee == 200 and xa.package_vsize == va and xa.counted;
+        assert xb.package_fee == 20_200 and xb.package_vsize == va + vb and xb.counted;
+        assert xc.package_fee == 5_000 and xc.package_vsize == vc and xc.counted;
+        // Ahead of each, the counted at a higher package rate: B's, then
+        // C's, then A's own.
+        assert xb.in_front == ?0 and xc.in_front == ?vb and xa.in_front == ?(vb + vc);
+        // One block takes all three, B's package first.
+        let bs = p.blocks();
+        assert bs.size() == 1 and bs[0].count == 3 and bs[0].vsize == va + vb + vc and bs[0].fees == 25_200;
+        assert not bs[0].full and bs[0].dropped == null;
+        assert bs[0].max_rate == kvb(20_200, va + vb) and bs[0].min_rate == kvb(5_000, vc);
+        assert xa.projected == ?1 and xb.projected == ?1 and xc.projected == ?1;
+        // Not full: the fee advice is the min relay fee, for every target.
+        let es = p.estimates();
+        assert es.size() == 28 and es.all(func(e : Esplora.Estimate) : Bool = e.rate == Mempool.MIN_RELAY_FEE);
+        expectRoute(s, "/api/fee-estimates", 200, "{\"1\":0.1,\"2\":0.1,");
+        expectRoute(s, "/api/fee-estimates", 200, ",\"144\":0.1,\"504\":0.1,\"1008\":0.1}");
+        // /mempool: one bin, from the lowest rate.
+        expectRoute(s, "/api/mempool", 200, "{\"count\":3,\"vsize\":" # (va + vb + vc).toText() # ",\"total_fee\":25200,\"fee_histogram\":[[" # Esplora.decimal(kvb(200, va), 1000, 3) # "," # (va + vb + vc).toText() # "]]}");
+        // The typed query: a mempool transaction's place.
+        switch (Query.tx(reads(s, Query.REPLY_BYTES), b.txid).mempool) {
+          case (?m) assert m.view == ?xb;
+          case null assert false;
+        };
+        switch (s.pool.info(s.w.chain, s.w.raw, a.txid)) {
+          case (?i) assert i.view == ?xa;
+          case null assert false;
+        };
+      },
+    );
+    test(
+      "projected blocks: filled to the template by package rate; the fee advice and the estimates",
+      func() {
+        let s = setup(9);
+        let ts = Array.tabulate<B.Tx>(9, func(i) = pay([inOf(s.coins[i])], 10_000 - 1_000 * i));
+        expectOutcomes(upload(s, ts.map<B.Tx, Blob>(func t = t.full)), Array.tabulate<Text>(9, func _ = "admitted"));
+        let v = entryOf(s, ts[0].txid).vsize;
+        for (t in ts.values()) assert entryOf(s, t.txid).vsize == v;
+        // Two transactions a block.
+        s.pool.template := 4 * 2 * v + 100;
+        s.pool.blockVsize := 2 * v;
+        func rate(i : Nat) : Nat = kvb(10_000 - 1_000 * i, v);
+        let p = poolOf(s);
+        let bs = p.blocks();
+        assert bs.size() == 3;
+        for (k in Nat.range(0, 3)) {
+          assert bs[k].count == 2 and bs[k].vsize == 2 * v and bs[k].full;
+          assert bs[k].max_rate == rate(2 * k) and bs[k].min_rate == rate(2 * k + 1) and bs[k].dropped == ?rate(2 * k + 2);
+        };
+        // Each one's block, and what's ahead of it.
+        for (i in Nat.range(0, 9)) {
+          let x = viewIn(p, ts[i].txid);
+          assert x.projected == (if (i < 6) ?(i / 2 + 1) else null);
+          assert x.in_front == ?(i * v);
+        };
+        // 1 to 3: the projected blocks' lowest; 4: where 4 blocks' worth
+        // ends (the 8th); past the mempool's depth, the min relay fee.
+        let es = p.estimates();
+        assert es[0] == { target = 1; rate = rate(1) } and es[1].rate == rate(3) and es[2].rate == rate(5);
+        assert es[3] == { target = 4; rate = rate(7) };
+        assert es[4] == { target = 5; rate = Mempool.MIN_RELAY_FEE };
+        assert es[27] == { target = 1008; rate = Mempool.MIN_RELAY_FEE };
+        expectRoute(s, "/api/fee-estimates", 200, "{\"1\":" # Esplora.decimal(rate(1), 1000, 3) # ",\"2\":" # Esplora.decimal(rate(3), 1000, 3) # ",");
+        switch (Query.mempoolBlocks(reads(s, Query.REPLY_BYTES))) {
+          case (?m) assert m.blocks == bs and m.estimates == es;
+          case null assert false;
+        };
+      },
+    );
+    test(
+      "a block takes a parent: its child's package is what's left",
+      func() {
+        let s = setup(3);
+        // P, its child Q; R between Q's package rate and Q's own.
+        let pp = pay([inOf(s.coins[0])], 4_000);
+        let q = pay([out0(pp, AMOUNT - 4_000)], 100);
+        let r = pay([inOf(s.coins[1])], 1_000);
+        let x = pay([inOf(s.coins[2])], 2_000);
+        expectOutcomes(upload(s, [pp.full, q.full, r.full, x.full]), ["admitted", "admitted", "admitted", "admitted"]);
+        let v = entryOf(s, pp.txid).vsize;
+        s.pool.template := 4 * 2 * v + 100;
+        let bs = poolOf(s).blocks();
+        // P and X fill the first; Q, alone now, ranks below R.
+        assert bs.size() == 2 and bs[0].count == 2 and bs[0].fees == 6_000;
+        assert bs[1].count == 2 and bs[1].max_rate == kvb(1_000, v) and bs[1].min_rate == kvb(100, v);
+      },
+    );
+    test(
+      "the global cap evicts the lowest package rates, each with its descendants; not a parent its child pays for",
+      func() {
+        let s = setup(6);
+        let a = pay([inOf(s.coins[0])], 200);
+        let ac = pay([out0(a, AMOUNT - 200)], 1_000);
+        let pp = pay([inOf(s.coins[1])], 100);
+        let pc = pay([out0(pp, AMOUNT - 100)], 10_000);
+        let b = pay([inOf(s.coins[2])], 3_000);
+        expectOutcomes(upload(s, [a.full, ac.full, pp.full, pc.full, b.full]), ["admitted", "admitted", "admitted", "admitted", "admitted"]);
+        let before = s.pool.status();
+        s.pool.cap := before.bytes;
+        // C ranks above A and its child: they go, for it. P ranks lowest,
+        // but its child ranks above C: it stays.
+        let c = pay([inOf(s.coins[3])], 2_000);
+        assert inspect(s, [c.full]);
+        expectOutcomes(upload(s, [c.full]), ["admitted"]);
+        assert has(s, c.txid) and not has(s, a.txid) and not has(s, ac.txid);
+        assert has(s, pp.txid) and has(s, pc.txid) and has(s, b.txid);
+        let st = s.pool.status();
+        assert st.trimmed == 2 and st.evicted == before.evicted and st.bytes <= s.pool.cap;
+        assert s.pool.countedN == 4;
+        // One ranked below all that could go: refused.
+        s.pool.cap := st.bytes;
+        let d = pay([inOf(s.coins[4])], 150);
+        assert not inspect(s, [d.full]);
+        expectOutcomes(upload(s, [d.full]), ["mempool full"]);
+        // Above C: C goes.
+        let e = pay([inOf(s.coins[5])], 2_500);
+        expectOutcomes(upload(s, [e.full]), ["admitted"]);
+        assert not has(s, c.txid) and s.pool.status().trimmed == 3;
+      },
+    );
+    test(
+      "the global cap in a batch: room planned for each; one whose parent is planned out",
+      func() {
+        let s = setup(4);
+        let a = pay([inOf(s.coins[0])], 300);
+        expectOutcomes(upload(s, [a.full]), ["admitted"]);
+        s.pool.cap := s.pool.status().bytes + a.full.size();
+        // B fits; C needs room and ranks above A, which goes.
+        let b = pay([inOf(s.coins[1])], 500);
+        let c = pay([inOf(s.coins[2])], 9_000);
+        // A, the lowest, goes for C: enough room.
+        expectOutcomes(upload(s, [b.full, c.full]), ["admitted", "admitted"]);
+        assert not has(s, a.txid) and has(s, b.txid) and has(s, c.txid);
+        // A child of B in a batch where B is planned out for another: the
+        // filter refuses it.
+        s.pool.cap := s.pool.status().bytes;
+        let d = pay([inOf(s.coins[3])], 8_000);
+        let bc = pay([out0(b, AMOUNT - 500)], 200);
+        expectOutcomes(upload(s, [d.full, bc.full]), ["admitted", "evicts one of its ancestors"]);
+        assert not has(s, b.txid);
+      },
+    );
+    test(
+      "a conflict group ranks by package rate: a low-fee parent holds its child's version back",
+      func() {
+        let s = setup(2);
+        let pp = pay([inOf(s.coins[0])], 100);
+        let x1 = pay([inOf(s.coins[1])], 1_500);
+        let x2 = pay([inOf(s.coins[1]), out0(pp, AMOUNT - 100)], 2_500);
+        expectOutcomes(upload(s, [pp.full, x1.full]), ["admitted", "admitted"]);
+        expectOutcomes(upload(s, [x2.full]), ["admitted"]);
+        let (e1, e2) = (entryOf(s, x1.txid), entryOf(s, x2.txid));
+        // X2's own rate is the higher, its package's the lower.
+        assert 2_500 * e1.vsize > 1_500 * e2.vsize;
+        let p = poolOf(s);
+        assert viewIn(p, x1.txid).counted and viewIn(p, pp.txid).counted and not viewIn(p, x2.txid).counted;
+        assert viewIn(p, x2.txid).in_front == null and viewIn(p, x2.txid).projected == null;
+        assert statusOf(s, x1.txid) == ?#pending;
+        assert p.info().count == 2;
+        // A block mines P: X2's package is its own now, and it outranks X1.
+        ignore s.w.upload(s.w.blockOf([(pp, [(AMOUNT - 100 : Nat, SCRIPT)], 100)], W.p2wpkh(71), true), 10, 10_000_000);
+        s.w.notHalted();
+        let p2 = poolOf(s);
+        assert viewIn(p2, x2.txid).counted and not viewIn(p2, x1.txid).counted;
+        assert viewIn(p2, x2.txid).package_fee == 2_500 and viewIn(p2, x2.txid).package_vsize == e2.vsize;
+        assert statusOf(s, x2.txid) == ?#pending;
+        assert s.pool.countedN == 1 and s.pool.countedVsize == e2.vsize and s.pool.countedFees == 2_500;
+      },
+    );
+    test(
+      "the address index: a script's mempool stats, its /txs/mempool, the typed query",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
+        let h = scripthashHex(SCRIPT);
+        expectRoute(s, "/api/scripthash/" # h, 200, "\"mempool_stats\":{\"funded_txo_count\":2,\"funded_txo_sum\":" # (2 * AMOUNT - 3_000 : Nat).toText() # ",\"spent_txo_count\":2,\"spent_txo_sum\":" # (2 * AMOUNT - 1_000 : Nat).toText() # ",\"tx_count\":2}");
+        // Newest first.
+        expectRoute(s, "/api/scripthash/" # h # "/txs/mempool", 200, "[{\"txid\":\"" # hex(b.txid) # "\"");
+        let (_, txs) = route(s, "/api/scripthash/" # h # "/txs/mempool");
+        assert occurrences(txs, "\"status\":{\"confirmed\":false}") == 2 and occurrences(txs, "\"txid\":\"" # hex(a.txid)) == 2;
+        expectRoute(s, "/api/scripthash/" # h # "/txs", 404, "/txs/mempool");
+        expectRoute(s, "/api/scripthash/" # h # "/txs/chain", 404, "/txs/mempool");
+        expectRoute(s, "/api/scripthash/" # scripthashHex(OTHER) # "/txs/mempool", 200, "[]");
+        expectRoute(s, "/api/scripthash/" # scripthashHex(OTHER), 200, "\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":0}");
+        switch (Query.utxos(reads(s, Query.REPLY_BYTES), SHA, SCRIPT, null, 10)) {
+          case (#ok u) assert u.mempool == ?{ funded_count = 2; funded_sum = 2 * AMOUNT - 3_000 : Nat; spent_count = 2; spent_sum = 2 * AMOUNT - 1_000 : Nat; tx_count = 2; txids = [b.txid, a.txid] };
+          case (#err e) Runtime.trap(debug_show e);
+        };
+        // A mined and applied: B stays, spending A's output.
+        ignore s.w.upload(s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(72), true), 10, 10_000_000);
+        s.w.notHalted();
+        expectRoute(s, "/api/scripthash/" # h, 200, "\"mempool_stats\":{\"funded_txo_count\":1,\"funded_txo_sum\":" # (AMOUNT - 2_000 : Nat).toText() # ",\"spent_txo_count\":1,\"spent_txo_sum\":" # (AMOUNT - 1_000 : Nat).toText() # ",\"tx_count\":1}");
+        assert s.pool.byScript.size == 1;
+      },
+    );
+    test(
+      "a block whose txids are complete holds a transaction: the view leaves it out",
+      func() {
+        let s = setup(1);
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([out0(a, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(upload(s, [a.full, b.full]), ["admitted", "admitted"]);
+        ignore s.w.blockOf([(a, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(73), true);
+        let p = poolOf(s);
+        let vb = entryOf(s, b.txid).vsize;
+        let xb = viewIn(p, b.txid);
+        assert xb.counted and xb.in_front == ?0 and xb.projected == ?1;
+        let xa = viewIn(p, a.txid);
+        assert not xa.counted and xa.in_front == null and xa.projected == null;
+        let bs = p.blocks();
+        assert bs.size() == 1 and bs[0].count == 1 and bs[0].vsize == vb and bs[0].fees == 1_000;
+        expectRoute(s, "/api/mempool", 200, "{\"count\":1,\"vsize\":" # vb.toText() # ",\"total_fee\":1000,");
+        let h = scripthashHex(SCRIPT);
+        expectRoute(s, "/api/scripthash/" # h, 200, "\"tx_count\":1}");
+      },
+    );
+    test(
+      "an empty mempool: /mempool and /fee-estimates",
+      func() {
+        let s = setup(1);
+        expectRoute(s, "/api/mempool", 200, "{\"count\":0,\"vsize\":0,\"total_fee\":0,\"fee_histogram\":[]}");
+        expectRoute(s, "/api/fee-estimates", 200, "\"25\":0.1,\"144\":0.1,");
+        assert poolOf(s).blocks() == [];
       },
     );
   },

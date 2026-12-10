@@ -33,8 +33,11 @@
 //     that no block whose txids are complete holds, with `mempool` set
 //     (when it was first seen, its vsize) and no block; an output's
 //     spender in the mempool, where the set has the output unspent
-//     (`spender`); the last admitted (`recent`). Not its fee rates or
-//     packages: those are step 2e's.
+//     (`spender`); the last admitted (`recent`). Step 2e: a mempool
+//     transaction's place (its package, whether the ranking counts it,
+//     the vsize ahead of it, its projected block), a script's mempool
+//     (`ScriptUtxos.mempool`), and the projected blocks with the fee
+//     estimates (`mempoolBlocks`).
 //
 // The budget. A query's reply is at most 3 MiB, and it may take 5B
 // instructions; past either it traps, and the caller gets nothing. So
@@ -178,7 +181,17 @@ module {
   // A mempool transaction's record (step 2c): when the mempool first saw
   // it (nanoseconds since the epoch), and its vsize as the mempool's
   // policy counts it (the sigops' vsize where that is larger).
-  public type Unconfirmed = { first_seen : Int; vsize : Nat };
+  // Step 2e: its place in the ranking (null for a lost version).
+  public type Unconfirmed = { first_seen : Int; vsize : Nat; view : ?Esplora.TxView };
+
+  // The projected blocks (step 2e, at most Mempool.PROJECTED, the next
+  // first) and the fee estimates (`/fee-estimates`'), rates in sat/kvB.
+  public type MempoolBlocks = { blocks : [Esplora.ProjectedBlock]; estimates : [Esplora.Estimate] };
+
+  public func mempoolBlocks(r : Reads) : ?MempoolBlocks = do ? {
+    let pool = r.pool!;
+    { blocks = pool.blocks(); estimates = pool.estimates() };
+  };
 
   // The mempool's part (step 2c): how many transactions it holds, and the
   // last it admitted that no block whose txids are complete holds, newest
@@ -198,6 +211,9 @@ module {
   // newest first, `next` the cursor for the page after (null: the last).
   // `height`: the newest block the set applied; `in_progress`: the block
   // it is applying, of which it holds the transactions before its cursor.
+  // `mempool` (step 2e): what the mempool's counted transactions pay it
+  // and spend of it, as `/address/:address`'s mempool_stats, and the
+  // newest of them (at most 50), newest first.
   public type ScriptUtxos = {
     count : Nat;
     balance : Nat;
@@ -205,6 +221,7 @@ module {
     next : ?Outpoint;
     height : Nat;
     in_progress : ?Nat;
+    mempool : ?Esplora.ScriptMempool;
   };
 
   // ------------------------------------------------------------------
@@ -591,7 +608,7 @@ module {
       case (null, null) return null;
     };
     let budget = r.budget;
-    let mempool = ?{ first_seen = e.first_seen; vsize = e.vsize };
+    let mempool = ?{ first_seen = e.first_seen; vsize = e.vsize; view = if (lost) null else pool.view(txid) };
     func fail(err : Error) : ?Tx = ?{
       txid;
       block = null;
@@ -813,6 +830,12 @@ module {
       next = if (listed.size() > limit and shown > 0) ?{ txid = page[shown - 1].txid; vout = page[shown - 1].vout } else null;
       height = switch (r.raw.newest) { case (?(_, h)) h; case null 0 };
       in_progress = do ? { en.state.block!.height };
+      mempool = do ? {
+        let pool = r.pool!;
+        sha.reset();
+        sha.writeBlob(script);
+        pool.script(sha.sum());
+      };
     };
   };
 

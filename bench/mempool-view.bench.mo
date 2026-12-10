@@ -1,0 +1,177 @@
+// What the mempool view costs (step 2e, Mempool.mo), on the synthetic
+// world of bench/mempool.bench.mo: 300 transactions, 2.2 inputs each on
+// average (4 in 5 with two P2WPKH inputs, 1 in 5 with three), two
+// outputs, a fee of 2,000, all spending outputs in the UTXO set:
+//   - admission into a full mempool (the global cap at the bytes of
+//     transactions 100 to 199): 100 fee bumps of transactions 0 to 99
+//     (fee 4,000, not in the mempool), each evicting the lowest ranked;
+//     against bench/mempool.bench.mo's "admission only, 100 txs";
+//   - the reads of a mempool of the 300: the projected blocks (with a
+//     template of 20,000 vB, so that three fill), the fee estimates,
+//     `/mempool`, the lowest ranked transaction's place, and a script that
+//     all 300 pay and spend from;
+//   - the sync: a block mining the first 100 of the 300.
+// A file of its own: bench/mempool.bench.mo's init is near the 40B of a
+// message, mostly signing.
+//
+//   mops toolchain use pocket-ic 15.0.0   # not pinned, so CI doesn't fetch it;
+//   mops bench mempool-view                # leave it out of the commit
+//
+// The work only, as bench/query.bench.mo: the world is small, so its
+// stable memory is a few pages.
+
+import Array "mo:core/Array";
+import List "mo:core/List";
+import Map "mo:core/Map";
+import Nat "mo:core/Nat";
+import Runtime "mo:core/Runtime";
+
+import Bench "mo:bench";
+import Sha256 "mo:sha2/Sha256";
+
+import Mempool "../src/block_explorer/Mempool";
+import B "../test/support/Blocks";
+import Sign "../test/support/Sign";
+import W "../test/support/World";
+
+module {
+
+  public func init() : Bench.Bench {
+    let bench = Bench.Bench();
+    bench.name("The mempool view");
+    bench.description("Mempool.mo's global cap, projected blocks, estimates and reads (step 2e) on a synthetic world");
+
+    bench.rows([
+      "admission only, 100 txs, the cap full",
+      "projected blocks, 3 of 20,000 vB, of 300 txs",
+      "fee estimates, 300 txs",
+      "/mempool, 300 txs",
+      "a tx's place, 300 txs",
+      "a script's mempool, 300 txs",
+      // Last: it adds a block to the world.
+      "a block mining 100 of 300 txs",
+    ]);
+    bench.cols(["instructions"]);
+
+    let KEY = 0x1234_5678_9abc;
+    let script = Sign.p2wpkh(KEY);
+    let d = Sha256.new(#sha256);
+    let w = W.World(12, 0);
+    ignore w.fund(W.p2wpkh(1));
+    let seed = w.take(0);
+    let txs = 300;
+    // 4 in 5 transactions spend two coins, 1 in 5 three.
+    func inputsOf(i : Nat) : Nat = if (i % 5 == 4) 3 else 2;
+    var coins = 0;
+    for (i in Nat.range(0, txs)) coins += inputsOf(i);
+    let fan = w.pay([seed], Array.tabulate<B.Out>(coins, func(_) = (1_000_000, script)), null, 0);
+    ignore w.upload(w.blockOf([fan], W.p2wpkh(3), false), 10, 10_000_000);
+    w.notHalted();
+    let cs = w.takeWhere(func(c) = c.txid == fan.0.txid, coins);
+
+    // Transaction i: its coins, paid to two outputs less a fee of 2,000;
+    // for the first 100, a fee bump (the change less 2,000 more), and the
+    // block that mines them.
+    let raws = List.empty<Blob>();
+    let bumps = List.empty<Blob>();
+    let mined = List.empty<W.Paid>();
+    var next = 0;
+    for (i in Nat.range(0, txs)) {
+      let ins = Array.tabulate<(Blob, Nat, Nat)>(inputsOf(i), func(k) = (cs[next + k].txid, cs[next + k].vout, cs[next + k].amount));
+      next += inputsOf(i);
+      let total = 1_000_000 * ins.size();
+      let outs : [B.Out] = [(total / 2, W.p2wpkh(10 + i)), (total - total / 2 - 2_000 : Nat, script)];
+      let t = Sign.spendP2wpkh(d, KEY, ins, outs);
+      raws.add(t.full);
+      if (i < 100) {
+        bumps.add(Sign.spendP2wpkh(d, KEY, ins, [(total / 2, W.p2wpkh(10 + i)), (total - total / 2 - 4_000 : Nat, script)]).full);
+        mined.add((t, outs, 2_000));
+      };
+    };
+    let all = raws.toArray();
+
+    let base = switch (Mempool.base(w.chain, w.raw, ?w.eng())) {
+      case (#ok b) b;
+      case (#err e) Runtime.trap("base: " # e);
+    };
+
+    // Filtered and its checks collected, every check passing.
+    type Prepared = { m : Mempool.State; items : [Mempool.Item]; col : Mempool.Collected; verdicts : [Bool] };
+    func prepared(m : Mempool.State, raws : [Blob]) : Prepared {
+      let items = m.filter(base, d, raws, true, func() = false);
+      for (it in items.values()) switch (it.outcome) {
+        case (#ok _) {};
+        case (#known) Runtime.trap("known");
+        case (#rejected r) Runtime.trap("rejected: " # r);
+      };
+      let col = Mempool.collect(items);
+      { m; items; col; verdicts = Array.tabulate<Bool>(col.checks.size(), func(_) = true) };
+    };
+    func admitPrepared(p : Prepared) {
+      for (v in p.m.admit(base, base, d, p.items, p.col, p.verdicts, 0, func() = false).values()) switch (v.outcome) {
+        case (#admitted) {};
+        case _ Runtime.trap("not admitted: " # debug_show v.outcome);
+      };
+    };
+
+    // The cap at the bytes of transactions 100 to 199; the bumps of 0 to
+    // 99, each above all of them, with the inputs of its place among them,
+    // so each evicts one.
+    let capped = do {
+      let m = Mempool.new();
+      admitPrepared(prepared(m, all.sliceToArray(100, 200)));
+      m.cap := m.bytes;
+      prepared(m, bumps.toArray());
+    };
+    // The view's mempool: the 300, three blocks of 20,000 vB.
+    let view = Mempool.new();
+    admitPrepared(prepared(view, all));
+    view.template := 4 * 20_000;
+    if (view.countedN != txs) Runtime.trap("counted: " # view.countedN.toText());
+    let viewed = func() : Mempool.Viewer = Mempool.viewer(view, w.chain, w.raw);
+    let lowest = switch (view.ranking.minEntry()) {
+      case (?(_, t)) t;
+      case null Runtime.trap("no ranking");
+    };
+    let scripthash = do {
+      d.reset();
+      d.writeBlob(script);
+      d.sum();
+    };
+
+    bench.runner(
+      func(row, _col) {
+        if (row == "admission only, 100 txs, the cap full") {
+          admitPrepared(capped);
+          let st = capped.m.status();
+          if (st.trimmed < 100 or st.count != 100) Runtime.trap("the cap full: " # st.count.toText() # " left, " # st.trimmed.toText() # " evicted");
+          return;
+        };
+        if (row == "projected blocks, 3 of 20,000 vB, of 300 txs") {
+          let bs = viewed().projection().blocks;
+          if (bs.size() != 3 or not bs[2].full) Runtime.trap("blocks: " # debug_show bs);
+          return;
+        };
+        if (row == "fee estimates, 300 txs") return ignore viewed().estimates();
+        if (row == "/mempool, 300 txs") return ignore viewed().info();
+        if (row == "a tx's place, 300 txs") {
+          if (viewed().view(lowest) == null) Runtime.trap("no view");
+          return;
+        };
+        if (row == "a script's mempool, 300 txs") {
+          let m = viewed().script(scripthash);
+          if (m.tx_count != txs) Runtime.trap("script: " # m.tx_count.toText());
+          return;
+        };
+        if (row == "a block mining 100 of 300 txs") {
+          w.onApply := func(a) = view.applied(w.chain, w.raw, a, 0);
+          ignore w.upload(w.blockOf(mined.toArray(), W.p2wpkh(6), true), 10, 10_000_000);
+          w.notHalted();
+          if (view.status().count != 200) Runtime.trap("left: " # view.status().count.toText());
+          return;
+        };
+      }
+    );
+    bench;
+  };
+};

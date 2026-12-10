@@ -439,6 +439,11 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("mempool_evicted", [], func() = mempool.evicted));
   renderer.addValue(PT.newValue("mempool_gone", [], func() = mempool.status().gone));
   renderer.addValue(PT.newValue("mempool_expired", [], func() = mempool.expired));
+  // Step 2e: evicted by the global cap (with descendants); the ranking's
+  // counted transactions and their vsize.
+  renderer.addValue(PT.newValue("mempool_trimmed", [], func() = mempool.trimmed));
+  renderer.addValue(PT.newValue("mempool_counted", [], func() = mempool.countedN));
+  renderer.addValue(PT.newValue("mempool_counted_vsize", [], func() = mempool.countedVsize));
   // The undo log (step 1e): the floor, the logs in the window and their
   // bytes, whether a block is being undone, the pending frees, and the
   // blocks undone and dropped, ever.
@@ -1475,7 +1480,10 @@ actor BlockExplorer {
   //             band, the admissions per minute;
   //   mempool_page  a page of the mempool's transactions (Mempool.page),
   //             sorted by first seen, fee rate or vsize, from `offset`,
-  //             `limit` of them (at most 100).
+  //             `limit` of them (at most 100);
+  //   mempool_blocks  the projected blocks and the fee estimates (step
+  //             2e, Query.mempoolBlocks: the next 3 blocks a miner's template
+  //             would take, by package fee rate, and `/fee-estimates`).
   //
   // The reply always holds the tip's height, hash and time, and the time
   // of the state it was read from (`state_time`: the replica's block time,
@@ -1500,6 +1508,7 @@ actor BlockExplorer {
     mempool : ?();
     mempool_summary : ?();
     mempool_page : ?{ sort : Mempool.Sort; descending : Bool; offset : Nat; limit : Nat };
+    mempool_blocks : ?();
   };
 
   public type ChainInfo = {
@@ -1539,13 +1548,14 @@ actor BlockExplorer {
     mempool : ?Query.Mempool;
     mempool_summary : ?Mempool.Summary;
     mempool_page : ?Mempool.Page;
+    mempool_blocks : ?Query.MempoolBlocks;
   };
 
   public query func get(req : QueryRequest) : async QueryResponse {
     syncForRecords();
     let en = live();
     let budget = Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = Prim.performanceCounter(0));
-    let pool = mempool.pool(chain, en, Time.now());
+    let pool = mempool.pool(chain, raw, en, Time.now());
     let reads = Query.Reads(chain, raw, en, budget, ?pool);
     let tipBlock = chain.tipBlock();
     let chainInfo = do ? {
@@ -1578,6 +1588,7 @@ actor BlockExplorer {
       let q = req.mempool_page!;
       mempool.page(chain, q.sort, q.descending, q.offset, q.limit);
     };
+    let mempoolBlocks = do ? { req.mempool_blocks!; Query.mempoolBlocks(reads)! };
     let blocks = do ? {
       let q = req.blocks!;
       Query.blocks(chain, raw, en, q.from, q.count);
@@ -1628,6 +1639,7 @@ actor BlockExplorer {
       mempool = mempoolPart;
       mempool_summary = mempoolSummary;
       mempool_page = mempoolPage;
+      mempool_blocks = mempoolBlocks;
     };
   };
 
@@ -1759,7 +1771,7 @@ actor BlockExplorer {
     // update would store, so the routes that read the set (step 1f) and the
     // metrics see it. In a query: kept for this response only.
     let set = live();
-    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, set, Time.now()), sha, renderer.renderExposition, req);
+    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, raw, set, Time.now()), sha, renderer.renderExposition, req);
     // With the instructions so far (`x-instructions`), and for a body over
     // a reply the callback below.
     Esplora.toHttp(r, BlockExplorer.http_request_streaming_callback, Prim.performanceCounter(0));
