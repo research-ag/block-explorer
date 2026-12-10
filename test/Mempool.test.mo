@@ -7,8 +7,9 @@
 //   - admission: parents first, first seen, known, a bad signature and its
 //     child, the policy's and the fee's reasons, the cap, the ancestor
 //     limit;
-//   - inspect: a good batch passes; bad signatures, a missing input, a
-//     batch of known transactions, a budget too small, don't;
+//   - inspect: a good batch passes, and so do bad signatures (the update
+//     rejects them); a missing input, a batch of known transactions, a
+//     budget used up, don't;
 //   - the sync: a transaction in a block whose txids are complete is
 //     confirmed and leaves the routes' view; applied by the raw upload it
 //     is removed, its child stays; a block spending an outpoint of a
@@ -105,7 +106,7 @@ func expectOutcomes(vs : [Mempool.Verdict], expected : [Text]) {
 
 func has(s : Setup, txid : Blob) : Bool = switch (s.pool.get(txid)) { case (?_) true; case null false };
 
-func inspect(s : Setup, raws : [Blob]) : Bool = s.pool.inspect(base(s.w), SHA, raws, 7, func() = 0);
+func inspect(s : Setup, raws : [Blob]) : Bool = s.pool.inspect(base(s.w), SHA, raws, func() = 0);
 
 func hex(txid : Blob) : Text = Header.bytesToHex(Header.reverse32(txid));
 
@@ -285,22 +286,32 @@ suite(
       },
     );
     test(
-      "bad signatures, a missing input, known transactions, a short budget",
+      "bad signatures pass, and the update rejects them",
       func() {
-        let s = setup(4);
+        let s = setup(3);
         let bads = Array.tabulate<B.Tx>(3, func(i) = Sign.spendP2wpkhBadSig(SHA, KEY, [inOf(s.coins[i])], [(AMOUNT - 1_000 : Nat, SCRIPT)]));
-        assert not inspect(s, bads.map<B.Tx, Blob>(func t = t.full));
-        assert not inspect(s, [bads[0].full]);
-        let good = pay([inOf(s.coins[3])], 1_000);
-        let orphan = pay([out0(bads[0], AMOUNT - 1_000)], 1_000);
+        assert inspect(s, bads.map<B.Tx, Blob>(func t = t.full));
+        assert inspect(s, [bads[0].full]);
+        expectOutcomes(upload(s, bads.map<B.Tx, Blob>(func t = t.full)), ["a signature check failed", "a signature check failed", "a signature check failed"]);
+        assert s.pool.status().count == 0;
+      },
+    );
+    test(
+      "a missing input, known transactions, the budget used up",
+      func() {
+        let s = setup(2);
+        let bad = Sign.spendP2wpkhBadSig(SHA, KEY, [inOf(s.coins[0])], [(AMOUNT - 1_000 : Nat, SCRIPT)]);
+        let good = pay([inOf(s.coins[1])], 1_000);
+        let orphan = pay([out0(bad, AMOUNT - 1_000)], 1_000);
         assert not inspect(s, [good.full, orphan.full]);
         expectOutcomes(upload(s, [good.full]), ["admitted"]);
         assert not inspect(s, [good.full]);
-        // No room left for the sample.
+        // The filter stops once inspect's instructions pass INSPECT_LIMIT.
         let fresh = setup(1);
         let t = pay([inOf(fresh.coins[0])], 1_000);
-        assert not fresh.pool.inspect(base(fresh.w), SHA, [t.full], 7, func() = 150_000_000);
-        assert fresh.pool.inspect(base(fresh.w), SHA, [t.full], 7, func() = 10_000_000);
+        let at = Mempool.INSPECT_LIMIT.toNat64();
+        assert not fresh.pool.inspect(base(fresh.w), SHA, [t.full], func() = at + 1);
+        assert fresh.pool.inspect(base(fresh.w), SHA, [t.full], func() = at);
       },
     );
   },

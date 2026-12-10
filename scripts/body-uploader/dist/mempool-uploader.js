@@ -19,7 +19,8 @@
  * alone). An update that inspect refuses is tried once more after
  * RETRY_MS (the replica that took it may lag behind the previous batch),
  * then split in halves; a single transaction refused twice waits like a
- * rejected one.
+ * rejected one. A batch the update finds over its limit (its estimate
+ * plus the filter's instructions) is split in halves at once.
  *
  * Rejections: one for a failing script is final for the process's life
  * (sending it again would cost the verification again). Any other (inputs
@@ -40,7 +41,7 @@
  *   IC_URL=https://icp0.io
  *   CANISTER_ID=                          # required
  *   IDENTITY_JSON=                        # path; if unset, anonymous identity
- *   BATCH_SIZE=20                         # transactions per update, 1..1000
+ *   BATCH_SIZE=100                        # transactions per update, 1..1000
  *   POLL_INTERVAL=10                      # seconds between passes
  *   RETRY_AFTER=600                       # seconds before a stale rejection
  *                                         # is asked about again
@@ -73,7 +74,7 @@ const BATCH_COST = 1800000000n;
 const MAX_BATCH_BYTES = 1_800_000;
 // mempool_txids answers at most this many txids a page.
 const TXIDS_PAGE = 10_000;
-const BATCH_SIZE = Number(process.env.BATCH_SIZE ?? 20);
+const BATCH_SIZE = Number(process.env.BATCH_SIZE ?? 100);
 const POLL_INTERVAL_S = Number(process.env.POLL_INTERVAL ?? 10);
 const RETRY_AFTER_S = Number(process.env.RETRY_AFTER ?? 600);
 const DRY_RUN = process.argv.includes("--dry-run");
@@ -301,8 +302,18 @@ async function push(actor, batch, stats) {
         try {
             stats.calls++;
             const r = await actor.push_mempool(batch.map((t) => t.raw));
-            if ("err" in r)
+            if ("err" in r) {
+                // The update adds its filter's instructions to the batch's estimate
+                // (Mempool.sizeError), which inspect and the precheck don't, so a
+                // batch cut at BATCH_COST can be over the limit there. Nothing was
+                // admitted: its halves go instead. A single transaction is never
+                // over it.
+                if (batch.length > 1 && r.err.includes(OVER_BATCH_LIMIT)) {
+                    await halves(actor, batch, stats);
+                    return;
+                }
                 throw new Error(`push_mempool: ${r.err}`);
+            }
             for (const v of r.ok)
                 record(v, stats);
             stats.sent += batch.length;
@@ -320,13 +331,19 @@ async function push(actor, batch, stats) {
                 reject(batch[0].txid, "refused in inspect");
                 return;
             }
-            const half = Math.ceil(batch.length / 2);
-            await push(actor, batch.slice(0, half), stats);
-            await push(actor, batch.slice(half), stats);
+            await halves(actor, batch, stats);
             return;
         }
     }
 }
+// A batch's first half, then its second: parents still go first.
+async function halves(actor, batch, stats) {
+    const half = Math.ceil(batch.length / 2);
+    await push(actor, batch.slice(0, half), stats);
+    await push(actor, batch.slice(half), stats);
+}
+// The update's #err for a batch over Mempool.BATCH_LIMIT (Mempool.sizeError).
+const OVER_BATCH_LIMIT = "over the batch limit";
 const RETRY_MS = 1_000;
 async function pass(actor) {
     const [{ order, entries }, have] = await Promise.all([nodeMempool(), canisterTxids(actor)]);
