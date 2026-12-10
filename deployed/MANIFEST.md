@@ -6,21 +6,59 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `a6492b5` (#69's head: `main` at `7d0e026`, the squash of #70, plus step 2b's three commits): the checks query `script_checks`, `get`'s `state_time` and `txid_tip` (#70), moc 2.2.8 (#67), bitcoin-primitives#8's interpreter |
-| date | 2026-12-09, 14:01 UTC |
-| canister upgraded | block_explorer, with identity `mrr` (stopped 14:01:35, upgraded 14:01:36–14:01:41, started 14:01:42); header_fetcher unchanged; the verifier created (below) |
+| commit | `19897c0` (`main`, the squash of #75, after #74's `e5a5c27` and #73's `3b3a87c`): step 2c, the mempool (`push_mempool`, `mempool_precheck`, `mempool_txids`, `mempool_entry`, `status`'s `mempool`, the mempool's Esplora routes), bitcoin-primitives at `b254c25` (#73) |
+| date | 2026-12-09, 18:32 UTC |
+| canister upgraded | block_explorer, with identity `me` (stopped 18:32:32, upgraded 18:32:33–18:32:37, started 18:32:39); header_fetcher, the verifier and the frontend unchanged |
 | frontend | assets of `7d0e026` (`main`, the squash of #70) synced 2026-12-09 14:11:05–14:11:14 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `ee0f0d80…ff62`; before them, `e17a213`'s (`main`, the squash of #62) synced 2026-12-09 09:04:31–09:04:38 UTC (`icp sync frontend -e ic`), asset state hash `48d13856…4a58`; before them, `f84eaa5`'s (#62's head) from 22:36 UTC (state hash `e83a8780…a516`), `4cf9be6`'s from 22:28 UTC (state hash `0563c676…5432`), `434162b`'s from 22:17 UTC (state hash `4f656347…715a`), `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
-| module hash | `0x426d0d0f722b7b44b111985b9951747f82a5d0ac78651b1786912b37399871e9` |
-| moc | 2.2.8 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `script-interpreter@7cecd27` (#8), bitcoin (motoko-bitcoin) `main@43430a4`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
+| module hash | `0x8c29489bde6346a87c98454224bb729d15035c6529a0f0292321885546765952` |
+| moc | 2.2.8 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@b254c25` (#73), bitcoin (motoko-bitcoin) `main@43430a4`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `initial-package-16@980917e`) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
 | verifier | `74vyd-jyaaa-aaaag-azlmq-cai` (Rust, Wasm32, stateless: no `.most`), created 2026-12-09 on block_explorer's subnet `lspz2` with identity `mrr`, controllers `mrr` and `me`; module `0xbcee8d5d422034a6f3d0b855cdb538920a58805c014315d022c04f67ab462ad1` (`icp build verifier` of `a6492b5`) |
-| controllers | block_explorer: `mrr` (added 2026-12-09, before this deploy), `me`, `cpbhu-5iaaa-aaaad-aalta-cai` |
-| snapshot before the upgrade | none taken: the stable layout is unchanged, so the back-out is an upgrade back to module `0xa2a480b8…d258` (`e08a1dc`). The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
+| controllers | block_explorer: `mrr` (added 2026-12-09, before the `a6492b5` deploy), `me`, `cpbhu-5iaaa-aaaad-aalta-cai` |
+| snapshot before the upgrade | none taken: the stable layout is unchanged, so the back-out is an upgrade back to module `0x426d0d0f…71e9` (`a6492b5`). The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
 
-> Stable layout **unchanged** from the previous deploy (`e08a1dc`, module
+> Stable layout **unchanged** from the previous deploy (`a6492b5`, module
+> hash `0x426d0d0f…71e9`): `block_explorer.most` is identical, and no
+> migration ran. The mempool is `transient`: the upgrade starts it empty,
+> as the spec allows through step 2e. Since `a6492b5`, main gained #73,
+> #74 and #75. For the canister:
+> - **Step 2c, the mempool, first-seen** (#74): `push_mempool` (a batch
+>   of raw transactions: `inspect`'s filter and sample, admission in the
+>   verifier's callback), `mempool_precheck`, `mempool_txids`,
+>   `mempool_entry`, `status`'s `mempool`; the sync with the raw upload;
+>   the mempool's Esplora routes (`/tx/:txid` and its parts for mempool
+>   transactions, `/mempool/txids`, `/mempool/recent`, outspends naming a
+>   mempool spender).
+> - **bitcoin-primitives at `b254c25`** (#73): a taproot input carries
+>   the spent scripts' hashing in `script_checks`' instruction count
+>   until it's done.
+> - #75 changes only the uploaders.
+>
+> The 221 Motoko tests passed locally on `3a7829d` (#74's head), and CI
+> on `main`. `--stable-compatible` against this directory passed on the
+> `.most` of `mops build`, which is identical, and on the one embedded in
+> the installed Wasm (`icp build` of `19897c0`), identical but for a
+> trailing newline.
+>
+> - **Before and after the upgrade,** all 158 Esplora answers (the same
+>   set as earlier deploys) were byte for byte the same. `status` was
+>   identical but for the new `mempool` record (empty, a cap of 100 MB):
+>   the set's floor 979,355, a window of 100 blocks, no halt, nothing in
+>   progress, newest 979,455. Cycles: 225.5T; idle burn 4.16T a day.
+> - **The mempool on mainnet:** `/mempool/txids` and `/mempool/recent`
+>   answer `[]`, `mempool_txids` an empty page, and `mempool_precheck`
+>   rejects a transaction of block 979,455 (`7d896efe…3d9d`) with
+>   `txn-already-known: in a block`.
+> - **The uploaders** were left running. Block 979,456, the first after
+>   the upgrade, was applied by 18:41 UTC (13,881 outputs, 6,473
+>   inputs), with nothing in progress and no halt; the window's floor
+>   moved to 979,356.
+> - **The mempool uploader** isn't started: it waits for the user's word.
+
+> Before that, `a6492b5`'s stable layout was **unchanged** from the previous deploy (`e08a1dc`, module
 > hash `0xa2a480b8…d258`): `block_explorer.most` is identical, and no
 > migration ran. Since `e08a1dc`, main gained #61, #62, #65, #66, #67,
 > #68 and #70, and #69 adds step 2b. For the canister:
