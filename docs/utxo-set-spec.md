@@ -4124,8 +4124,9 @@ mempool.space's first projected block) wait for the user's word.
     isn't evicted for a later one of it (a later upload may evict it).
     A transaction of the batch that isn't in the store yet ranks as
     `settle` will rank it once it is (its conflict group with the
-    batch's earlier transactions, which a stored version can link), so
-    its child plans room as counted only where it will be.
+    batch's transactions before the one checked, which a stored version
+    can link, even one after the parent), so its child plans room as
+    counted only where it will be.
   - `trimmed` counts them (metric `mempool_trimmed`); one the batch
     sent that the store had, evicted for a later one of it, says so. An undo's return over
     the cap is trimmed the same way.

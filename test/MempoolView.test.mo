@@ -301,6 +301,33 @@ suite(
       },
     );
     test(
+      "the global cap in a batch: a later one of the batch in a parent's group ranks the parent again",
+      func() {
+        let s = setup(5);
+        let (x, y, z) = (inOf(s.coins[0]), inOf(s.coins[1]), inOf(s.coins[2]));
+        // S spends X and Y; V outranks U, which doesn't count; R counts.
+        let sxy = pay([x, y], 1_780);
+        let v = pay([z], 3_000);
+        let u = pay([z, inOf(s.coins[3])], 400);
+        let r = pay([inOf(s.coins[4])], 300);
+        expectOutcomes(upload(s, [sxy.full, v.full, r.full]), ["admitted", "admitted", "admitted"]);
+        expectOutcomes(upload(s, [u.full]), ["admitted"]);
+        assert not viewIn(poolOf(s), u.txid).counted and viewIn(poolOf(s), r.txid).counted;
+        // P (X) is below S: C1, its child, doesn't count, and U goes for
+        // it. B (Y) outranks S, so P counts once B is in: C2, C1's child,
+        // counts, and R goes for it.
+        let p = pay([x], 550);
+        let c1 = pay([out0(p, AMOUNT - 550)], 20_000);
+        let b = pay([y], 2_200);
+        let c2 = pay([out0(c1, AMOUNT - 20_550)], 20_000);
+        s.pool.cap := s.pool.status().bytes + p.full.size() + c1.full.size() + b.full.size() + 2 - u.full.size();
+        let batch = [p.full, c1.full, b.full, c2.full];
+        assert inspect(s, batch);
+        expectOutcomes(upload(s, batch), ["admitted", "admitted", "admitted", "admitted"]);
+        assert has(s, c2.txid) and not has(s, u.txid) and viewIn(poolOf(s), c2.txid).counted;
+      },
+    );
+    test(
       "the global cap in a batch: admission's walk doesn't count what it admitted of the batch",
       func() {
         let s = setup(4);

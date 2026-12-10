@@ -1656,6 +1656,11 @@ module {
             batch.order.add(Blob.compare, txid, batch.passed.size());
             batch.passed.add(Blob.compare, txid, ok);
             for (k in ok.prevouts.values()) batch.spends.add(Blob.compare, k, txid);
+            // One that conflicts with a stored version joins its group
+            // (`groupWithBatch`): who counts there may change, so what's
+            // memoized of the batch (`batchCounted`) is asked again. One
+            // without conflicts shares an outpoint with none.
+            if (ok.conflicts.size() > 0) batch.counted.clear();
             for (k in ok.ancestors.keys()) {
               let a = ok.ancestors[k];
               batch.gains.add(Blob.compare, a, ok.gains[k] + (switch (batch.gains.get(Blob.compare, a)) { case (?n) n; case null 0 }));
