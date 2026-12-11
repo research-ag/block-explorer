@@ -3767,10 +3767,17 @@ word.
   A stream for speed and a pass for completeness.
   - **The stream**
     ([mempool-stream.ts](../scripts/body-uploader/src/mempool-stream.ts))
-    sends each transaction the node accepts as soon as it arrives. There
-    is no batching window: up to MAX_IN_FLIGHT calls are out at once
-    (default 2), and what arrives while all are out goes together in
-    the next call.
+    sends each transaction the node accepts, with up to MAX_IN_FLIGHT
+    calls out at once (default 2) and at most one send every
+    SEND_INTERVAL_MS (default 3 s, since 2026-12-11): what arrives in
+    between, or while all calls are out, goes together in the next.
+    - **Why the interval:** each call pays fees per message, about 17M
+      cycles with the verifier's, whatever it carries. Sending as soon
+      as a call could go, the stream carried about 4 transactions a call
+      on 2026-12-11 (723 calls for 3,045 transactions, 10:57–11:14 UTC),
+      against the 300 "Cost" assumes. Every 3 s it carries about 9 at
+      mainnet's 3 a second. The price: a transaction is admitted, and so
+      first seen, up to 3 s later. 0 restores sending at once.
     - **Arrivals:** Core's ZMQ `rawtx`, through a ZMTP 3.0 subscriber
       of our own ([zmq-sub.ts](../scripts/body-uploader/src/zmq-sub.ts);
       libzmq isn't on the uploader's machine). `rawtx` also announces a
