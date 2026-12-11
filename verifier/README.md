@@ -131,6 +131,10 @@ them; a reinstall starts them again.
   counters, and `post_upgrade` keeps them only if the version is that
   plus one: the IC bumps it once between the two (the replica's
   `upgrade.rs`), and a rollback and the way back are two installs.
+- **Loading a snapshot rewinds them.** It restores stable memory with the
+  rest and runs no hook, so the counters go back to the snapshot's and
+  `since` stays: the calls between the snapshot and its load drop out of
+  the counts. Read `stats` before loading one.
 
 - **Not counted: calls of `verify`.** A query's memory writes are
   discarded even when it runs replicated: the IC keeps only its system
