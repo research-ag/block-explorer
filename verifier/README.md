@@ -11,8 +11,8 @@ itself. Its only state is the counters of `verify_paid` (see
 
 Deployed in step 2b on the explorer's subnet as
 `74vyd-jyaaa-aaaag-azlmq-cai`, where the mempool's update (2c) calls it.
-`verify` is a query that anyone can call for free, and the explorer
-calls it from its update. `verify_paid` takes cycles (see "Paid calls").
+`verify` is a query that anyone can call for free; the explorer calls
+`verify_paid`, which takes cycles (see "Paid calls").
 
 ## Interface
 
@@ -61,11 +61,10 @@ work per verification constant.
 ## Paid calls
 
 `verify_paid` (added 2026-12-11) is an update: a query can't accept
-cycles. The explorer calls `verify` from its update, so the call runs
-replicated and the verifier pays for it. It ran out of cycles on
-2026-12-11, and the mempool admitted nothing for 8 hours. The explorer
-moves to `verify_paid` later (decided 2026-12-11); until then the
-verifier keeps paying for its calls.
+cycles. Until the explorer moved to it (2026-12-11, in a deploy after
+the verifier's), it called `verify` from its update, so the call ran
+replicated and the verifier paid for it. It ran out of cycles on
+2026-12-11, and the mempool admitted nothing for 8 hours.
 
 - **The deposit:** a call must carry 5B cycles (`DEPOSIT`). A guard runs
   before the argument is decoded and rejects a call that carries less;
