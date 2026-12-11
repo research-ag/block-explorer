@@ -159,7 +159,7 @@ function tx(parents, salt) {
 // the test lands it).
 // With `hold`, each mempool lookup waits until the test calls the
 // resolver it pushes there; with `fail`, it throws.
-function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000, sendInterval = 0) {
+function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000, sendInterval = 0, now = () => Date.now()) {
     const mempool = new Map();
     const wtxids = new Map();
     const calls = [];
@@ -182,7 +182,7 @@ function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000, 
                 land: (o) => resolve({ outcomes: new Map(Object.entries(o)), calls: 1 }),
             });
         }),
-        now: () => Date.now(),
+        now,
         log: (m) => logs.push(m),
     };
     const stream = new Stream(deps, maxInFlight, maxBatch, 1_000_000, maxBacklog, undefined, sendInterval);
@@ -590,6 +590,21 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     h0.stream.arrive(ts[3].raw);
     await tick();
     check("interval 0: two calls at once", h0.calls.length === 2, `calls ${h0.calls.length}`);
+    // A wall clock stepped back an hour after a send doesn't hold the next.
+    let clock = Date.now();
+    const hc = harness(2, 100, null, 10_000, 150, () => clock);
+    hc.stream.endRead(new Set(), new Set());
+    hc.stream.go();
+    const cs = [86, 87].map((i) => tx([], i));
+    for (const t of cs)
+        hc.mempool.set(t.txid, []);
+    hc.stream.arrive(cs[0].raw);
+    await tick();
+    clock -= 3_600_000;
+    hc.stream.arrive(cs[1].raw);
+    await sleep(200);
+    check("interval: a clock stepped back doesn't hold the queue", hc.calls.length === 2 && eq(hc.calls[1].txids, [cs[1].txid]), JSON.stringify(hc.calls.map((x) => x.txids)));
+    hc.stream.stop();
 }
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);

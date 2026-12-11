@@ -34,6 +34,7 @@
  *   whole call it's in. Its children in the queue are the pass's.
  */
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 function varint(b, o) {
     need(b, o + 1);
     const b0 = b[o];
@@ -349,7 +350,9 @@ export class Stream {
             return;
         if (this.flying >= this.maxInFlight || this.queue.length === 0)
             return;
-        const wait = this.lastSend + this.sendInterval - this.deps.now();
+        // Elapsed time, not the wall clock: a clock stepped back doesn't hold
+        // the queue. With interval 0 there's no wait.
+        const wait = this.sendInterval > 0 ? this.lastSend + this.sendInterval - performance.now() : 0;
         if (wait > 0) {
             this.timer ??= setTimeout(() => {
                 this.timer = null;
@@ -366,7 +369,7 @@ export class Stream {
             sent = true;
         }
         if (sent)
-            this.lastSend = this.deps.now();
+            this.lastSend = performance.now();
     }
     // The queue's transactions that can go now, in order, up to maxBatch and
     // maxBytes: each whose parents are in the canister or before it in this
