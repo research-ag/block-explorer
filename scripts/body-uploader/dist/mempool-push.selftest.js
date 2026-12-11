@@ -228,5 +228,24 @@ const eqs = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
     await push(c.deps, vs, stats, out);
     check("three versions: in three calls of their own", count(out, "admitted") === 3 && c.log.rejected.size === 0 && c.log.prechecks === 2 && eqs(c.log.pushes, [3, 3, 1, 2, 2, 1, 1]), `pushes ${JSON.stringify(c.log.pushes)}`);
 }
+{
+    // Two versions, and inspect refuses the rest even after the precheck
+    // passed it: the later version is left unsent with them, not sent first.
+    const a1 = txOf(821);
+    const a2 = txOf(822);
+    const c = canister({ group: new Map([[a1.txid, 1], [a2.txid, 1]]) });
+    const inner = c.deps.push;
+    c.deps.push = async (raws) => {
+        if (raws.length === 2 && txidOf(raws[0]) === a1.txid) {
+            c.log.pushes.push(raws.length);
+            throw new Error(REFUSED);
+        }
+        return inner(raws);
+    };
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, [a1, txOf(823), a2], stats, out);
+    check("two versions, the rest refused: the later not sent", out.size === 0 && c.log.rejected.size === 0 && eqs(c.log.pushes, [3, 3, 2, 2]), `pushes ${JSON.stringify(c.log.pushes)}, out ${JSON.stringify([...out])}`);
+}
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);

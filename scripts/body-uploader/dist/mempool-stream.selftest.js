@@ -20,6 +20,16 @@ function check(name, ok, detail = "") {
 }
 const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Until `cond` holds, up to `ms`: whether it did.
+async function until(cond, ms = 2_000) {
+    const end = Date.now() + ms;
+    while (!cond()) {
+        if (Date.now() > end)
+            return false;
+        await sleep(5);
+    }
+    return true;
+}
 // ---------------------------------------------------------------------------
 // parseTx (test/fixtures/Txs.mo's ESPLORA entries)
 // ---------------------------------------------------------------------------
@@ -599,10 +609,10 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     for (const t of cs)
         hc.mempool.set(t.txid, []);
     hc.stream.arrive(cs[0].raw);
-    await tick();
+    check("interval: the first sent before the clock steps back", await until(() => hc.calls.length === 1), `calls ${hc.calls.length}`);
     clock -= 3_600_000;
     hc.stream.arrive(cs[1].raw);
-    await sleep(200);
+    await until(() => hc.calls.length === 2);
     check("interval: a clock stepped back doesn't hold the queue", hc.calls.length === 2 && eq(hc.calls[1].txids, [cs[1].txid]), JSON.stringify(hc.calls.map((x) => x.txids)));
     hc.stream.stop();
 }
