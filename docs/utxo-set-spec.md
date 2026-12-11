@@ -4518,7 +4518,9 @@ their own.
 - **Written** at admission, when the map doesn't have the txid. A
   transaction a reorg displaced writes its record's time too, when the
   undo copies the record into the `returning` queue (its history flags
-  stay transient).
+  stay transient). That entry also keeps the undo's time: LOST_KEPT
+  after it, the entry gives nothing and is deleted, as the queue's entry
+  would, whether or not an upgrade came between.
 - **Read:**
   - **at admission:** a txid the map has takes the map's time, not
     now's. So the uploader's resend after an upgrade restores the times;
@@ -4526,7 +4528,10 @@ their own.
     the map does, is recorded with the map's time, not "not seen": it
     was pending before the upgrade and mined before the resend.
 - **Deleted:**
-  - when its record is written (the record holds the time from then on);
+  - when the block that records it is finished (`#finish`), not when
+    the record is written: an undo of the block in progress truncates
+    the record, and the map still has the time. From then on the record
+    holds it;
   - whenever the mempool forgets it for good: a lost version past
     LOST_KEPT (`expired`), an eviction under the global cap, a
     descendant dropped with its parent;
@@ -4549,9 +4554,11 @@ their own.
   the field.
 - **Tests:** an upgrade simulated by a new mempool over the same map:
   the resend takes the old times, a transaction mined before the resend
-  is recorded with its time, the sweep after LOST_KEPT; the deletes on a
-  record, on `expired` and on eviction; a reorg's displaced transaction
-  through an upgrade.
+  is recorded with its time, the sweep after LOST_KEPT; the deletes at
+  `#finish`, on `expired` and on eviction; the block in progress undone
+  after it recorded one that only the map had; a reorg's displaced
+  transaction through an upgrade, before and after LOST_KEPT from the
+  undo.
 
 **Address queries (decided 2026-12-05).** The explorer serves them from
 Stage 1 on, with the address-linked UTXO set at the start of this
