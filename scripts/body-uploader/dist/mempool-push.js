@@ -63,7 +63,7 @@ function record(deps, v, stats, outcomes) {
         outcomes.set(txid, "known");
     }
     else if ("rejected" in o) {
-        deps.reject(txid, o.rejected);
+        deps.reject(txid, o.rejected, "update");
         stats.rejected.add(o.rejected);
         outcomes.set(txid, "rejected");
     }
@@ -105,7 +105,7 @@ export async function push(deps, batch, stats, outcomes, sifted = false) {
                     return;
                 }
                 stats.refused++;
-                deps.reject(batch[0].txid, "refused in inspect");
+                deps.reject(batch[0].txid, "refused in inspect", "inspect");
                 outcomes.set(batch[0].txid, "rejected");
                 return;
             }
@@ -143,7 +143,7 @@ async function sift(deps, batch, stats, outcomes) {
             outcomes.set(t.txid, "known");
         }
         else if ("rejected" in o) {
-            deps.reject(t.txid, o.rejected);
+            deps.reject(t.txid, o.rejected, "inspect");
             stats.rejected.add(o.rejected);
             outcomes.set(t.txid, "rejected");
         }

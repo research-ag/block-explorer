@@ -44,7 +44,11 @@
  * (sending it again would cost the verification again). Any other (inputs
  * missing, a conflict, the cap, non-final, a refusal in inspect) is stale
  * after RETRY_AFTER seconds: the transaction is asked about again, by the
- * free precheck first.
+ * free precheck first. Each rejection is logged, one line a transaction:
+ * `rejected (update|precheck|inspect) <txid>: <reason>`. Only "update"
+ * ones reached the canister's state; it counts them in `mempool_rejected`,
+ * but for one a later transaction of its batch evicted (trimmed or
+ * evicted, by the reason; see RejectedIn in mempool-push.ts).
  *
  * Bitcoin Core's RPC is plain HTTP with the password in every request, so
  * the node must be local: a BTC_RPC_HOST other than a loopback address is
@@ -309,7 +313,8 @@ function final(reason) {
 }
 const finalRejections = new Map();
 const staleAt = new Map();
-function reject(txid, reason) {
+function reject(txid, reason, where) {
+    log(`rejected (${where}) ${txid}: ${reason}`);
     if (final(reason))
         finalRejections.set(txid, reason);
     else
@@ -409,7 +414,7 @@ async function send(actor, todo, stream, nodeCount, canisterCount) {
                 prechecked.set(batch[k].txid, "known");
             }
             else if ("rejected" in o) {
-                reject(batch[k].txid, o.rejected);
+                reject(batch[k].txid, o.rejected, "precheck");
                 stats.rejected.add(o.rejected);
                 prechecked.set(batch[k].txid, "rejected");
             }

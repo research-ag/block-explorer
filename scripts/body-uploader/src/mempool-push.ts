@@ -31,11 +31,22 @@ export type Tx = { txid: string; raw: Uint8Array };
 export type Outcomes = Map<string, Outcome>;
 type Answer = { ok: Verdict[] } | { err: string };
 
+// Where a transaction was rejected. "update": `push_mempool`'s verdict.
+// The canister counts those in `mempool_rejected`, except one admitted
+// that a later transaction of the batch evicted ("mempool full: evicted
+// for a later transaction…", "txn-mempool-conflict: its conflict group's
+// cap evicted it…"), which it counts as trimmed or evicted. "precheck":
+// the pass's free query before sending. "inspect": the call refused (the
+// precheck then gives the reason), or a single transaction inspect trapped
+// on. The last two never reach the canister's state.
+export type RejectedIn = "update" | "precheck" | "inspect";
+
 export type PushDeps = {
   push: (raws: Uint8Array[]) => Promise<Answer>;
   precheck: (raws: Uint8Array[]) => Promise<Answer>;
-  // A rejection and its reason: the uploader holds it (final or stale).
-  reject: (txid: string, reason: string) => void;
+  // A rejection, its reason and where: the uploader logs it and holds it
+  // (final or stale).
+  reject: (txid: string, reason: string, where: RejectedIn) => void;
   sleep: (ms: number) => Promise<void>;
   retryMs: number;
 };
@@ -84,7 +95,7 @@ function record(deps: PushDeps, v: Verdict, stats: Stats, outcomes: Outcomes): v
   const o = v.outcome;
   if ("admitted" in o) { stats.admitted++; outcomes.set(txid, "admitted"); }
   else if ("known" in o) { stats.known++; outcomes.set(txid, "known"); }
-  else if ("rejected" in o) { deps.reject(txid, o.rejected); stats.rejected.add(o.rejected); outcomes.set(txid, "rejected"); }
+  else if ("rejected" in o) { deps.reject(txid, o.rejected, "update"); stats.rejected.add(o.rejected); outcomes.set(txid, "rejected"); }
 }
 
 // One send: an outcome per txid in `outcomes` (one missing is unsent).
@@ -112,7 +123,7 @@ export async function push(deps: PushDeps, batch: Tx[], stats: Stats, outcomes: 
       if (trappedInInspect(e)) {
         if (batch.length > 1) { await halves(deps, batch, stats, outcomes); return; }
         stats.refused++;
-        deps.reject(batch[0].txid, "refused in inspect");
+        deps.reject(batch[0].txid, "refused in inspect", "inspect");
         outcomes.set(batch[0].txid, "rejected");
         return;
       }
@@ -140,7 +151,7 @@ async function sift(deps: PushDeps, batch: Tx[], stats: Stats, outcomes: Outcome
     const o = v.outcome;
     if ("ok" in o) ok.push(t);
     else if ("known" in o) { stats.known++; outcomes.set(t.txid, "known"); }
-    else if ("rejected" in o) { deps.reject(t.txid, o.rejected); stats.rejected.add(o.rejected); outcomes.set(t.txid, "rejected"); }
+    else if ("rejected" in o) { deps.reject(t.txid, o.rejected, "inspect"); stats.rejected.add(o.rejected); outcomes.set(t.txid, "rejected"); }
   });
   if (ok.length > 0) await push(deps, ok, stats, outcomes, true);
 }
