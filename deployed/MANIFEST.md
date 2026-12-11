@@ -16,9 +16,27 @@ every deploy (the git history of this directory is the deploy log).
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
-| verifier | `74vyd-jyaaa-aaaag-azlmq-cai` (Rust, Wasm32, stateless: no `.most`), created 2026-12-09 on block_explorer's subnet `lspz2` with identity `mrr`, controllers `mrr` and `me`; module `0xbcee8d5d422034a6f3d0b855cdb538920a58805c014315d022c04f67ab462ad1` (`icp build verifier` of `a6492b5`). Created with 1.494T cycles, it ran out on 2026-12-11 at 00:15 UTC (35.4B left, under its 30-day freezing reserve), after some 16.5 hours of the mempool's checks (about 2T a day); every `push_mempool` failed until `icp canister top-up verifier -e ic --identity mrr --amount 30t` at 08:09:05 UTC (30.035T after); 29.964T at 08:49:53: 0.071T in the 41 minutes since the top-up, about 2.5T a day, the uploader's first pass (0.015T by 08:12:13, 30.020T) and the mempool's refill after the upgrade included; from 08:12:13 on, about 2.1T a day |
+| verifier | `74vyd-jyaaa-aaaag-azlmq-cai` (Rust, Wasm32, stateless: no `.most`), created 2026-12-09 on block_explorer's subnet `lspz2` with identity `mrr`, controllers `mrr` and `me`; module `0xd27ec3ccfa4f668f7ddf051a2728d49485812d1cd25fd256d857ffd99dc768b0` (`icp build verifier` of `0fa9715`, #106's head; `b00f204`, main's squash of #106, has the same `verifier/`: adds the paid update `verify_paid`; `verify` unchanged, and block_explorer still calls it), upgraded 2026-12-11 09:56:04–09:56:10 UTC with identity `me` (`icp canister install verifier -e ic --identity me --mode upgrade`), 29.887T cycles before it and 29.880T after; before it, module `0xbcee8d5d422034a6f3d0b855cdb538920a58805c014315d022c04f67ab462ad1` (`icp build verifier` of `a6492b5`), the back-out (stateless: a plain upgrade). Created with 1.494T cycles, it ran out on 2026-12-11 at 00:15 UTC (35.4B left, under its 30-day freezing reserve), after some 16.5 hours of the mempool's checks (about 2T a day); every `push_mempool` failed until `icp canister top-up verifier -e ic --identity mrr --amount 30t` at 08:09:05 UTC (30.035T after); 29.964T at 08:49:53: 0.071T in the 41 minutes since the top-up, about 2.5T a day, the uploader's first pass (0.015T by 08:12:13, 30.020T) and the mempool's refill after the upgrade included; from 08:12:13 on, about 2.1T a day |
 | controllers | block_explorer: `mrr` (added 2026-12-09, before the `a6492b5` deploy), `me`, `cpbhu-5iaaa-aaaad-aalta-cai` |
 | snapshot before the upgrade | none taken. The stable layout is unchanged, so the back-out is a plain upgrade to module `0xdceaa44c…ae91` (`131dd8b`; or `0x0c656a62…309e`, `50b6662`) and a sync of that commit's assets; the mempool, transient, is dropped either way and sent again. (Before `50b6662`, the stable layout gained `doubleSpends`: a plain upgrade back to `0x8f26eb39…0f8f`, `1141299`, is refused, M0169.) The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
+
+> **The verifier, upgraded 2026-12-11 09:56 UTC** to `0fa9715` (#106's
+> head; the verifier's code is #106's first commit, `89c43f4`; `b00f204`,
+> main's squash of #106, has the same `verifier/`), module
+> `0xd27ec3cc…68b0`, the hash `icp build verifier` gave locally:
+> - **What it adds:** `verify_paid`, an update that takes cycles. A call
+>   must carry 5B, else it is rejected before its argument is decoded;
+>   the verifier keeps 5M plus 1 cycle per instruction, plus 5%, and the
+>   IC refunds the rest. `inspect_message` refuses ingress to it.
+>   `verify` is unchanged, a free query, and block_explorer still calls
+>   it (decided 2026-12-11; it moves to `verify_paid` later).
+> - **Checked on mainnet, right after:** `verify` as a query answered
+>   `true` for a mainnet ECDSA check; an ingress call of `verify_paid`
+>   was refused ("Canister rejected the message"); the `candid:service`
+>   metadata lists both methods.
+> - **block_explorer's mempool went on:** `admitted` 12,759 at 09:55:56,
+>   12,903 at 09:56:45, `rejected` 4 both times, no verifier call in
+>   flight. block_explorer and the uploaders were left running.
 
 > Stable layout **unchanged** from the previous deploy (`131dd8b`, module
 > hash `0xdceaa44c…ae91`): `mops build`'s `.most` of `c3314b0` is byte
