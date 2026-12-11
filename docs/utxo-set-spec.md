@@ -3109,7 +3109,7 @@ the frontend follow each step.
 | 2b Script checks, stateless | The verifier deployed; a query that returns a recent transaction's checks | Every input of the last 100 blocks verified on mainnet through queries |
 | 2c The mempool, first-seen | The upload, `inspect`'s filter, admission in the verifier's callback, a store that rejects conflicts, the sync, the mempool uploader | Unconfirmed transactions in `/tx/:txid`, the mempool's txid lists, outspends that name a mempool spender |
 | 2d Conflicts kept | Spent-by sets, conflict groups and their statuses, fee bump or double-spend, the per-group cap | Replacement history and pending double-spends |
-| 2d.1 Double-spends kept | A log on the heap, not transient, of the versions a block double-spent | Those double-spends past 24 hours and across upgrades, `/api/mempool/double-spends` |
+| 2d.1 Double-spends kept | A log on the heap, not transient, of the versions a block double-spent | Those double-spends past 24 hours and across upgrades, `/api/mempool/double-spends`, and (after 2e) the Double-spends page |
 | 2e The mempool view | Package fee rates, the counting rule, eviction under the global cap, the mempool's address index | Fee advice, "how many are in front", `/mempool`, `/fee-estimates`, address `mempool_stats` |
 | 2f The per-transaction record | The Region, written by the raw upload; re-entry after a reorg from the raw buffer | Time pending and history for confirmed transactions |
 | 2g `POST /api/tx` | The HTTP upgrade; single uploads sharing a verifier call | Submitting a transaction over HTTP, into the explorer's mempool only |
@@ -3978,7 +3978,18 @@ upgrade can discard it.
   most, and the cursor never skips any. A record written again keeps its
   place, so a cursor stays where it was (CodeRabbit's second review).
 - **The frontend's transaction page** says a double-spent version is
-  "kept as a double-spend", not "kept 24 hours".
+  "kept as a double-spend", not "kept 24 hours", and links to the list.
+- **The typed query** (after 2e): `get`'s `double_spends = ?{after}`
+  answers a page of the list as the route does (Query.doubleSpends:
+  `after` a txid of it, internal byte order; #not_found for one the log
+  doesn't keep), so the frontend reads it in its one call.
+- **The frontend's Double-spends page** (`#double-spends`, under the
+  Mempool tab, linked from the Mempool page, the Canister page's
+  coverage and a transaction's note): the log's count, size of the 100
+  MB and dropped, from the status; a page of 25, newest first, each
+  with its block, txid, status, winner, first seen, value, fee and fee
+  rate; newest, newer and older, by the last txid of the page before,
+  as the address page's.
 - **The metrics:** `mempool_double_spends`,
   `mempool_double_spends_bytes` (the estimate) and
   `mempool_double_spends_dropped`; the status gains `double_spends`,
@@ -3986,13 +3997,22 @@ upgrade can discard it.
 - **Size:** under 1 KB a record for a typical transaction. In the two
   hours after 2d's deploy, blocks double-spent 5 versions in the
   mempool, about 60 a day: some 20 MB a year, five years to the
-  ceiling.
+  ceiling. Measured after 2d.1's deploy (2026-12-11), more: 576 records
+  in 21 blocks (979,603 to 979,623), 333 KB, about 580 bytes each. 522
+  came in the first two blocks: sweeps raced to new addresses (one
+  output each, the winner paying another script; 55 and 85 winners, up
+  to 16 versions each, up to 100 sat/vB). The other 19 blocks double-spent
+  54, about 2.8 a block, 400 a day: some 85 MB a year at that rate,
+  before such bursts. A sample of 16, the rule computed again from both
+  transactions' outputs, were all double-spends (a payee left out or
+  paid to another script), none a fee bump.
 - **Tests** (test/MempoolConflicts.test.mo, "conflicts kept"): a block whose
   transactions beat a fee bump, a double-spend and its child, and a
   version a block's transaction never in the mempool double-spends.
   Only the two double-spends are kept, and they're read past 24 hours
   (status, versions, the route, the typed query, the list and its
-  pages) and by a new mempool over the same log. A kept double-spend
+  pages, `get`'s `double_spends` part) and by a new mempool over the
+  same log. A kept double-spend
   isn't shown while it's in the mempool again, nor once a block mines
   it; the list says pending, then confirmed. One whose winner's block is
   undone isn't shown until the winner is mined again, at its new height.

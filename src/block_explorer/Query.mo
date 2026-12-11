@@ -37,7 +37,8 @@
 //     transaction's place (its package, whether the ranking counts it,
 //     the vsize ahead of it, its projected block), a script's mempool
 //     (`ScriptUtxos.mempool`), and the projected blocks with the fee
-//     estimates (`mempoolBlocks`).
+//     estimates (`mempoolBlocks`). Step 2d.1's log: a page of the
+//     double-spends it keeps (`doubleSpends`).
 //
 // The budget. A query's reply is at most 3 MiB, and it may take 5B
 // instructions; past either it traps, and the caller gets nothing. So
@@ -194,6 +195,18 @@ module {
     let estimates = pool.estimates();
     if (pool.stopped()) null!;
     { blocks; estimates };
+  };
+
+  // A page of the double-spends the log keeps (step 2d.1), as
+  // `/api/mempool/double-spends`: Mempool.DOUBLE_SPENDS_PAGE of them,
+  // newest first, from the newest or after `after` (a txid of the list,
+  // internal byte order), each with what it is now. An `after` the log
+  // doesn't keep is #not_found. Null without a mempool.
+  public func doubleSpends(r : Reads, after : ?Blob) : ?{ #ok : [Esplora.DoubleSpend]; #err : Error } = do ? {
+    switch (r.pool!.doubleSpends(after)) {
+      case (?page) #ok page;
+      case null #err(#not_found("Not a double-spend the explorer keeps"));
+    };
   };
 
   // The mempool's part (step 2c): how many transactions it holds, and the

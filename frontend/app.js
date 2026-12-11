@@ -205,6 +205,19 @@ const idlFactory = ({ IDL }) => {
   });
   const Estimate = IDL.Record({ target: IDL.Nat, rate: IDL.Nat });
   const MempoolBlocks = IDL.Record({ blocks: IDL.Vec(ProjectedBlock), estimates: IDL.Vec(Estimate) });
+  // A double-spend the explorer keeps (step 2d.1): the version lost, the
+  // transaction that double-spent it and the height of the block that holds
+  // that one now, what the lost one is now, and its figures.
+  const DoubleSpend = IDL.Record({
+    txid: Blob,
+    by: Blob,
+    block_height: IDL.Opt(IDL.Nat),
+    status: IDL.Variant({ double_spent: IDL.Null, confirmed: IDL.Null, pending: IDL.Null }),
+    first_seen: IDL.Int,
+    fee: IDL.Nat,
+    vsize: IDL.Nat,
+    value: IDL.Nat,
+  });
   const TxPage = IDL.Record({ start: IDL.Nat, txs: IDL.Vec(Tx), next: IDL.Opt(IDL.Nat) });
   const Utxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Nat });
   // A script's transactions in the mempool (step 2e).
@@ -293,6 +306,9 @@ const idlFactory = ({ IDL }) => {
     buffered_blocks: IDL.Nat,
     wtxid_blocks: IDL.Nat,
     set: IDL.Opt(SetStatus),
+    // The mempool's status: of its fields, what the double-spends page
+    // shows (step 2d.1's log).
+    mempool: IDL.Opt(IDL.Record({ double_spends: IDL.Nat, double_spends_bytes: IDL.Nat, double_spends_dropped: IDL.Nat })),
   });
   const Loading = IDL.Record({ chunk: IDL.Nat, count: IDL.Nat });
   const WtxidsNext = IDL.Variant({
@@ -362,6 +378,7 @@ const idlFactory = ({ IDL }) => {
     mempool_summary: IDL.Opt(IDL.Null),
     mempool_page: IDL.Opt(IDL.Record({ sort: MempoolSort, descending: IDL.Bool, offset: IDL.Nat, limit: IDL.Nat })),
     mempool_blocks: IDL.Opt(IDL.Null),
+    double_spends: IDL.Opt(IDL.Record({ after: IDL.Opt(Blob) })),
   });
   const QueryResponse = IDL.Record({
     state_time: IDL.Opt(IDL.Nat64),
@@ -377,6 +394,7 @@ const idlFactory = ({ IDL }) => {
     mempool_summary: IDL.Opt(MempoolSummary),
     mempool_page: IDL.Opt(MempoolPage),
     mempool_blocks: IDL.Opt(MempoolBlocks),
+    double_spends: IDL.Opt(IDL.Variant({ ok: IDL.Vec(DoubleSpend), err: Error })),
   });
 
   return IDL.Service({
@@ -492,6 +510,7 @@ function askGet(parts) {
         ]
       : [],
     mempool_blocks: parts.mempool_blocks ? [null] : [],
+    double_spends: parts.double_spends ? [{ after: parts.double_spends.after ? [parts.double_spends.after] : [] }] : [],
   });
 }
 
@@ -778,9 +797,10 @@ function show(kind) {
   shownKind = kind;
   $("status-page").style.display = kind === "status" ? "" : "none";
   $("mempool-page").style.display = kind === "mempool" ? "" : "none";
+  $("ds-page").style.display = kind === "double-spends" ? "" : "none";
   $("nav-status").classList.toggle("active", kind === "status");
-  $("nav-mempool").classList.toggle("active", kind === "mempool");
-  $("nav-explorer").classList.toggle("active", kind !== "status" && kind !== "mempool");
+  $("nav-mempool").classList.toggle("active", kind === "mempool" || kind === "double-spends");
+  $("nav-explorer").classList.toggle("active", kind !== "status" && kind !== "mempool" && kind !== "double-spends");
   $("recent-card").style.display = kind === "home" ? "" : "none";
   $("mempool-card").style.display = kind === "home" ? "" : "none";
   $("block-card").style.display = kind === "home" || kind === "block" ? "" : "none";
@@ -1154,7 +1174,12 @@ function renderSync(s, tip, txidHeight) {
           : "every canonical coinbase",
       ],
       ["Spent or unspent", "while the set can be read; not which confirmed transaction spent an output, only a spender in the mempool"],
-      ["Mempool", "what the mempool uploader sent and the canister admitted; unconfirmed transactions, their spends, the last admitted; conflicting versions side by side, 25 a group, and those lost to a mined one for 24 hours (those it double-spent for good)"],
+      [
+        "Mempool",
+        "what the mempool uploader sent and the canister admitted; unconfirmed transactions, their spends, the last admitted; conflicting versions side by side, 25 a group, and those lost to a mined one for 24 hours (",
+        link("#double-spends", "The double-spends the explorer keeps", "those it double-spent for good"),
+        ")",
+      ],
       ["Address balances", "unspent outputs only: no history, no mempool"],
       ["Block size and weight", `canonical blocks above height ${fmtNat(st.start_height)}`],
       ["Block fees", ...(ratesFrom !== null ? ["blocks ", heightLink(ratesFrom), " and up, as the set applies them"] : ["none yet"])],
@@ -1915,6 +1940,110 @@ $("mp-body").addEventListener("pointerleave", () => {
 });
 
 // ---------------------------------------------------------------------------
+// The double-spends the explorer keeps (step 2d.1): the versions of a
+// transaction the mempool had that a block double-spent, kept across
+// upgrades. Newest first, DS_PAGE a page; an older page is asked for after
+// the last txid of the one before, as the address page's, so the page
+// number lives here, not in the URL.
+// ---------------------------------------------------------------------------
+
+const DS_PAGE = 25; // Mempool.DOUBLE_SPENDS_PAGE
+const DS_CEILING = 100_000_000; // Mempool.LOG_CAP_BYTES
+let dsPage = 0; // the page shown
+let dsCursors = [null]; // the cursor each page shown was asked with
+let dsNext = null; // the last txid shown, when the page was full
+
+const DS_STATUS = {
+  double_spent: ["double-spent", "A block holds the transaction that double-spent it"],
+  pending: ["pending", "No block holds the transaction that double-spent it now: a reorg undid its block"],
+  confirmed: ["confirmed", "A block holds this version itself now, after a reorg"],
+};
+
+async function loadDoubleSpends(page = 0, after = null) {
+  const current = startNav();
+  setStatus($("search-status"), "Loading…");
+  const r = await askView(current, { ...VIEW, double_spends: { after } });
+  if (!r) return null;
+  renderCommon(r);
+  show("double-spends");
+  setUrl("#double-spends");
+  setStatus($("search-status"), "");
+  const sync = opt(r.sync);
+  const log = sync ? opt(sync.status.mempool) : null;
+  setCell("ds-count", log ? fmtNat(log.double_spends) : "—");
+  setCell(
+    "ds-bytes",
+    log ? fmtBytesShort(log.double_spends_bytes) : "—",
+    log ? el("span", { class: "sub" }, `of ${fmtBytesShort(DS_CEILING)}`) : null,
+  );
+  setCell("ds-dropped", log ? fmtNat(log.double_spends_dropped) : "—");
+  const part = opt(r.double_spends);
+  const fail = (text) => {
+    $("ds-body").replaceChildren();
+    $("ds-empty").style.display = "none";
+    $("ds-shown").textContent = "";
+    dsNext = null;
+    $("ds-newest").disabled = page === 0;
+    $("ds-newer").disabled = true;
+    $("ds-older").disabled = true;
+    setStatus($("ds-status"), text, "error");
+    return false;
+  };
+  if (!part) return fail("The canister doesn't answer this part yet (an older module).");
+  const [k, v] = variant(part);
+  // A cursor the log no longer keeps (the ceiling dropped it): only
+  // Newest is left.
+  if (k === "err") return fail(`Double-spends ${errorText(v)}`);
+  dsCursors = [...dsCursors.slice(0, page), after];
+  dsPage = page;
+  dsNext = v.length === DS_PAGE ? v[v.length - 1].txid : null;
+  setStatus($("ds-status"), "");
+  $("ds-body").replaceChildren(...v.map(dsRow));
+  $("ds-empty").style.display = v.length || page > 0 ? "none" : "";
+  const total = log ? fmtNat(log.double_spends) : null;
+  $("ds-shown").textContent = v.length
+    ? page === 0
+      ? `${range("double-spend", 1, v.length)}${total ? ` of ${total}` : ""}, newest first`
+      : `page ${fmtNat(page + 1)}: ${plural(v.length, "double-spend")} older than the page before${total ? `, of ${total}` : ""}`
+    : page > 0
+      ? "none older"
+      : "";
+  $("ds-newest").disabled = page === 0;
+  $("ds-newer").disabled = page === 0;
+  $("ds-older").disabled = dsNext === null;
+  return true;
+}
+
+function dsRow(d) {
+  const hex = hashToHex(d.txid);
+  const byHex = hashToHex(d.by);
+  const seen = nsToSecs(d.first_seen);
+  const [label, title] = DS_STATUS[variant(d.status)[0]] ?? [variant(d.status)[0], ""];
+  const height = opt(d.block_height);
+  const rate = Number(d.fee) / Number(d.vsize);
+  return el(
+    "tr",
+    {},
+    el("td", {}, height !== null ? heightLink(height) : "—"),
+    el("td", {}, link(`#tx=${hex}`, `View transaction ${hex}`, shortHex(hex), "hash")),
+    el("td", { title }, label),
+    el("td", {}, link(`#tx=${byHex}`, `View transaction ${byHex}`, shortHex(byHex), "hash")),
+    el("td", { title: `${fmtTime(seen)} UTC` }, fmtAgo(seen)),
+    el("td", {}, fmtBtc(d.value)),
+    el("td", {}, fmtSats(d.fee)),
+    el("td", { style: `color: ${rateColor(rate)}` }, rate.toFixed(2)),
+  );
+}
+
+$("ds-newest").addEventListener("click", () => urlNamesShown() && loadDoubleSpends(0).catch(queryFailed));
+$("ds-newer").addEventListener("click", () => {
+  if (dsPage > 0 && urlNamesShown()) loadDoubleSpends(dsPage - 1, dsCursors[dsPage - 1]).catch(queryFailed);
+});
+$("ds-older").addEventListener("click", () => {
+  if (dsNext !== null && urlNamesShown()) loadDoubleSpends(dsPage + 1, dsNext).catch(queryFailed);
+});
+
+// ---------------------------------------------------------------------------
 // A block: its header fields, size, weight and fees, and a page of its
 // transactions with their fees.
 // ---------------------------------------------------------------------------
@@ -2482,7 +2611,10 @@ function renderConflicts(c, ck, loss) {
     const how = ck === "replaced" ? "Replaced by " : "Double-spent by ";
     // Step 2d.1: a version a block double-spent is kept for good (till an
     // upgrade discards the log); a replaced one, or a descendant, 24 hours.
-    const kept = ck === "double_spent" && !via ? "kept as a double-spend" : "kept 24 hours from that block";
+    const kept =
+      ck === "double_spent" && !via
+        ? link("#double-spends", "The double-spends the explorer keeps", "kept as a double-spend")
+        : "kept 24 hours from that block";
     const at = h !== null ? [" in block ", heightLink(h), ": lost, and ", kept] : [", which a miner takes in its place: outranked"];
     if (via) notes.push(el("div", {}, "Its ancestor ", txLink(via, shortHex(hashToHex(via))), " lost: ", how.toLowerCase(), txLink(loss.by, shortHex(hashToHex(loss.by))), ...at, "."));
     else notes.push(el("div", {}, how, txLink(loss.by, shortHex(hashToHex(loss.by))), ...at, "."));
@@ -3305,6 +3437,7 @@ async function loadFromUrl() {
   if ((m = h.match(/^#address=(.+)$/))) return loadAddress(m[1]);
   if (h === "#status") return loadStatus();
   if (h === "#mempool") return loadMempool();
+  if (h === "#double-spends") return loadDoubleSpends();
   return loadHome();
 }
 

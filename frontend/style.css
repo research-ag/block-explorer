@@ -733,3 +733,13 @@ button.sort.active.asc::after {
 #mp-body td:first-child {
   white-space: nowrap;
 }
+
+/* The double-spends page: a row a line, the table scrolling in its card
+   where the screen is narrow. */
+#ds-page .block-table th {
+  width: auto;
+  white-space: nowrap;
+}
+#ds-body td {
+  white-space: nowrap;
+}
