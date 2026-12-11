@@ -459,7 +459,7 @@ actor BlockExplorer {
       case (#ok b) b;
       case (#err _) return;
     };
-    let batch = mempool.reentryBatch(raw, REENTRY_BATCH, MEMPOOL_ARG_LIMIT);
+    let batch = mempool.reentryBatch(raw, REENTRY_BATCH, MEMPOOL_ARG_LIMIT, Time.now());
     if (batch.size() == 0) return;
     let items = mempool.filter(b, sha, batch.map<(Blob, Blob), Blob>(func((_, t)) = t), true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
     let take = Mempool.affordable(items, Prim.performanceCounter(0).toNat());

@@ -1853,6 +1853,9 @@ Region, kept forever:
     for "pending longer than that" (over 0xFFFFFD seconds). Up to
     0xFFFFFD, the seconds.
   - **Seen only after the block's header arrived:** stored as 0.
+    So is one seen less than a second before it (decided at 2f): the
+    header's first-seen time is in whole seconds, the count rounds down.
+    0 reads "within a second of the header, or after it".
   - **The transaction's first-seen time:** its mempool entry's (`time`,
     the first admission's; a version that came again keeps it). One an
     undo brought back takes its record's (see "On a reorg" below).
@@ -1862,7 +1865,9 @@ Region, kept forever:
     (`replaces`), what those replaced in turn, as far as the store, the
     journal and the kept versions hold them (64 at most), and what it
     beat in its block (the mempool's spenders of its outpoints that lost
-    to it, not their descendants). Each counted once;
+    to it, not their descendants; a spender of one of its outpoints that
+    an earlier input of it took out, as another's descendant, counts
+    too). Each counted once;
   - **bit 4:** it replaced or beat a double-spend (different outputs),
     not just a fee bump: one of those versions pays other scripts or
     amounts than a fee bump does (`relation`, as 2d's conflicts tell
@@ -1871,7 +1876,9 @@ Region, kept forever:
   - **bit 5:** it was mined with a different witness than we first saw:
     the block's wtxid at its position (while the wtxid upload holds the
     block's) differs from its entry's, or else its bytes in the raw
-    buffer differ;
+    buffer differ. One an undo displaced that a block of the new branch
+    mines before it comes back into the mempool: by the same test
+    against the block it was displaced from;
   - **bit 6:** it signaled replaceability (BIP125): an input's sequence
     below 0xfffffffe, read from the block's bytes as the raw upload
     applies it, so for every transaction, seen or not (the raw
@@ -1894,7 +1901,11 @@ Region, kept forever:
     an upload, whichever first: `Entry.carried`, merged into its next
     record: the larger count, either's flags), or straight into its next
     record when a block of the new branch applies it first. It waits
-    until then, or for LOST_KEPT (24 hours) from the undo.
+    until then, or for LOST_KEPT (24 hours) from the undo: past that it
+    gives nothing, whether or not a block has swept it out yet.
+  - **A block in progress that took one** (its record written from
+    it): if that block is undone, the entry returns to the queue as it
+    was (its time, its LOST_KEPT, whether the re-entry tried it).
 
 ## Initial fill (decided)
 
@@ -3596,7 +3607,10 @@ word.
     uploader sends only what the node has, and the node dropped it, so
     only a direct upload can extend it. 2f's re-entry from the raw
     buffer brings the parent back, and the new branch's spend then drops
-    it with its descendants (built at 2f).
+    it with its descendants (built at 2f), when the re-entry admits the
+    parent. One it rejects (no longer standard, or the mempool full)
+    leaves the child waiting still: see 2f's "Why before the new
+    branch".
 - **The routes** (Esplora's `handleWith`, with the mempool as a `Pool`):
   `/tx/:txid`, `/status`, `/hex`, `/raw` for mempool transactions,
   unconfirmed; the outspends of a mempool transaction's outputs, and a
@@ -4316,10 +4330,19 @@ record".
     - **Why before the new branch:** its blocks then find the displaced
       transactions in the mempool, as for any mempool transaction: one
       a block double-spends is lost with its descendants and logged
-      (2d.1). That ends 2c's "Until 2f, such a child can wait for good".
-      Bitcoin Core re-adds them after connecting the new blocks and
-      evicts the descendants of those that fail; the outcome for the
-      mempool is the same, and the double-spend is logged.
+      (2d.1). That ends 2c's "Until 2f, such a child can wait for good"
+      for a parent the re-entry admits. Bitcoin Core re-adds them after
+      connecting the new blocks and evicts the descendants of those that
+      fail; for those, the outcome for the mempool is the same, and the
+      double-spend is logged.
+    - **Limit: a parent the re-entry rejects** for another reason than
+      the new branch (a policy it no longer meets, such as a version
+      that isn't standard; the mempool full, which Core bypasses on a
+      reorg) leaves its mempool children waiting, as before 2f, until
+      they expire. Core drops them (`removeRecursive`). Not built: a
+      parent the new branch confirms is rejected too, and its children
+      stand, so dropping them would need the set's answer on each
+      parent's outputs.
     - **The cost:** a reorg's blocks are applied after the re-entry, a
       verifier round a batch: about 15 batches for a block of 4,000
       transactions.
@@ -4332,8 +4355,9 @@ record".
     `mempool_reentered`, `mempool_reentry_held`; `status`'s
     `mempool.reentry` (held, the last error).
   - **The frontend:** a confirmed transaction's Block tile says how long
-    it was pending before its block (or not seen, or seen only after
-    its block's header); the Details table's History row says what it
+    it was pending before its block (or not seen, or seen within a
+    second of its block's header or after it); the Details table's
+    History row says what it
     replaced, a double-spend, another witness and its replaceability,
     or why there's no record. The Canister page names the first block
     with records.
@@ -4341,6 +4365,9 @@ record".
     (`--stable-compatible` with deployed/'s .most). Back-out: the
     previous module refuses the upgrade, as it would drop the field
     (M0169): a migration that drops it, or the snapshot taken before.
+  - **The first-seen index** (the Mempool page's sort, the summary's
+    oldest) sorts by first-seen time, ties by admission: a transaction
+    that comes back with its record's time takes its place by it.
   - **What an upgrade still drops:** the mempool, with its first-seen
     times and the `returning` queue. A transaction mined after an
     upgrade that was pending before it is "not seen".
@@ -4348,12 +4375,15 @@ record".
   values; the Region (F₀ at a coinbase, a gap, truncation); the record
   from an entry (time pending, seen after the header, replacements with
   a double-spend, another witness, BIP125), one never seen that beat
-  ours, the coinbase; a reorg above F₀ (the copy back, the truncation, a
-  new branch that takes one first, the re-entry with time and history,
-  the record again); the re-entry's rejections; a displaced parent
-  re-entering before the new branch double-spends it, its child dropped
-  with it; a reorg below F₀; the block in progress undone; the typed
-  query.
+  ours, the coinbase, a spender taken out by an earlier input; a reorg
+  above F₀ (the copy back, the truncation, a new branch that takes one
+  first, the re-entry with time and history, the record again); the
+  re-entry's rejections; a displaced parent re-entering before the new
+  branch double-spends it, its child dropped with it; one mined again
+  with another witness, and one re-entered first in first-seen order; a
+  block in progress that took a returning transaction, undone, and
+  LOST_KEPT before a sweep; a reorg below F₀; the block in progress
+  undone; the typed query.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
   2f".
 

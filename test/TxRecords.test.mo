@@ -8,7 +8,9 @@
 //     replaceability; one never seen; the coinbase;
 //   - a reorg above F₀: the records copied back, the Region truncated,
 //     the displaced transactions re-entering with their first-seen times
-//     and history, and their records written again;
+//     and history (first in first-seen order), and their records written
+//     again; one mined again before it re-enters, with another witness;
+//     a block in progress that took one, undone; LOST_KEPT;
 //   - a reorg below F₀: the reorg's time and no history, the Region
 //     emptied, F₀ set again by the next block;
 //   - the block in progress undone: its records dropped;
@@ -106,7 +108,7 @@ func record(pending : TxRecords.Pending, replaced : Nat, double_spend : Bool, ot
 // The re-entry, as main.mo runs it, the verifier played by Check.verify:
 // a batch, admitted at `now`, marked tried.
 func reenter(s : H.Setup, now : Int) : [Mempool.Verdict] {
-  let batch = s.pool.reentryBatch(s.w.raw, 100, 1_900_000);
+  let batch = s.pool.reentryBatch(s.w.raw, 100, 1_900_000, s.clock.ns);
   let verdicts = uploadAt(s, batch.map<(Blob, Blob), Blob>(func((_, t)) = t), now);
   s.pool.reentryTried(batch.map<(Blob, Blob), Blob>(func((t, _)) = t));
   verdicts;
@@ -280,6 +282,25 @@ suite(
         assert recordOf(s, b2.txid) == ?record(#not_seen, 1, false, false, false);
       },
     );
+    test(
+      "a spender of a later input that an earlier input took out as a descendant: beaten too",
+      func() {
+        let s = setup(2);
+        let at = func(secs : Int) : Int = (blockSeen(s, s.w.tip) - secs : Int) * SEC;
+        // D spends X to SCRIPT; its child C spends D's output and Y, to
+        // OTHER. T spends X, then Y, to SCRIPT: a fee bump of D, a
+        // double-spend of C. X takes out D, and C with it.
+        let d = pay([inOf(s.coins[0])], 1_000);
+        let c = payOther([out0(d, AMOUNT - 1_000), inOf(s.coins[1])], 1_000);
+        expectOutcomes(uploadAt(s, [d.full, c.full], at(60)), ["admitted", "admitted"]);
+        let t = pay([inOf(s.coins[0]), inOf(s.coins[1])], 3_000);
+        let blk = s.w.blockOf([paid(t, [inOf(s.coins[0]), inOf(s.coins[1])], 3_000, SCRIPT)], W.p2wpkh(42), true);
+        ignore s.w.upload(blk, 10, 10_000_000);
+        s.w.notHalted();
+        assert not has(s, d.txid) and not has(s, c.txid);
+        assert recordOf(s, t.txid) == ?record(#not_seen, 2, true, false, false);
+      },
+    );
   },
 );
 
@@ -423,6 +444,99 @@ suite(
         assert not has(s, p.txid) and not has(s, c.txid);
         assert s.pool.log.txs.containsKey(Blob.compare, p.txid) and not s.pool.log.txs.containsKey(Blob.compare, c.txid);
         assert recordOf(s, p2.txid) == ?record(#not_seen, 1, true, false, false);
+      },
+    );
+    test(
+      "mined again on the new branch, not back in the mempool, with another witness; one re-entered first in first-seen order",
+      func() {
+        let s = setup(3);
+        let bs = blockSeen(s, s.w.tip);
+        let at = func(secs : Int) : Int = (bs - secs : Int) * SEC;
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(uploadAt(s, [a.full, b.full], at(600)), ["admitted", "admitted"]);
+        let x1 = s.w.blockOf([], W.p2wpkh(70), false);
+        ignore s.w.upload(x1, 10, 10_000_000);
+        let m = s.w.mark();
+        let x2 = s.w.blockOf([paid(a, [inOf(s.coins[0])], 1_000, SCRIPT), paid(b, [inOf(s.coins[1])], 1_000, SCRIPT)], W.p2wpkh(71), true);
+        ignore s.w.upload(x2, 10, 10_000_000);
+        s.w.notHalted();
+        assert recordOf(s, a.txid) == ?record(#seconds 600, 0, false, false, false);
+        // Y2 holds A with another witness.
+        s.w.back(m);
+        let a2 = Sign.spendP2wpkhNonce(SHA, KEY, [inOf(s.coins[0])], [(AMOUNT - 1_000 : Nat, SCRIPT)], 1);
+        assert a2.txid == a.txid and a2.wtxid != a.wtxid;
+        let y2 = s.w.blockOf([paid(a2, [inOf(s.coins[0])], 1_000, SCRIPT)], W.p2wpkh(72), true);
+        let y3 = s.w.blockOf([], W.p2wpkh(73), false);
+        s.clock.ns := at(-10);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        assert s.pool.status().returning == 2;
+        // Y2 mines A before the re-entry tries it: its time from the record
+        // copied back, another witness than X2's.
+        ignore s.w.upload(y2, 10, 10_000_000);
+        ignore s.w.upload(y3, 10, 10_000_000);
+        s.w.notHalted();
+        assert recordOf(s, a.txid) == ?record(#seconds 600, 0, false, true, false);
+        // Z comes after the undo; then B re-enters, with its record's time:
+        // first in first-seen order.
+        let z = pay([inOf(s.coins[2])], 1_000);
+        expectOutcomes(uploadAt(s, [z.full], at(-20)), ["admitted"]);
+        expectOutcomes(reenter(s, at(-30)), ["admitted"]);
+        let rows = s.pool.page(s.w.chain, #first_seen, false, 0, 10).rows;
+        assert rows.size() == 2 and rows[0].txid == b.txid and rows[0].first_seen == at(600) and rows[1].txid == z.txid;
+        assert s.pool.summary(s.clock.ns).oldest == ?at(600);
+      },
+    );
+    test(
+      "a block in progress that took a returning transaction, undone: it returns again; past LOST_KEPT, it doesn't",
+      func() {
+        let s = setup(2);
+        let bs = blockSeen(s, s.w.tip);
+        let at = func(secs : Int) : Int = (bs - secs : Int) * SEC;
+        let a = pay([inOf(s.coins[0])], 1_000);
+        let b = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(uploadAt(s, [a.full, b.full], at(600)), ["admitted", "admitted"]);
+        let x1 = s.w.blockOf([], W.p2wpkh(74), false);
+        ignore s.w.upload(x1, 10, 10_000_000);
+        let m = s.w.mark();
+        let x2 = s.w.blockOf([paid(a, [inOf(s.coins[0])], 1_000, SCRIPT), paid(b, [inOf(s.coins[1])], 1_000, SCRIPT)], W.p2wpkh(75), true);
+        ignore s.w.upload(x2, 10, 10_000_000);
+        s.w.notHalted();
+        // A longer branch: Y2 holds A, its coinbase one satoshi too many.
+        s.w.back(m);
+        let y2 = s.w.block([(BlockEngine.subsidy(s.w.height + 1) + 1_000 + 1, W.p2wpkh(76))], [a], true);
+        ignore s.w.blockOf([], W.p2wpkh(77), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        assert s.pool.status().returning == 2 and s.pool.status().returning_untried == 2;
+        // Y2 applies A from its returning record, then fails its check and
+        // is undone: A returns again, untried, with its time.
+        B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), y2);
+        ignore B.get(B.pushBoth(SHA, s.w.raw, s.w.chain, s.w.eng(), y2.hash, 0, [#whole(y2.txs[0].full), #whole(y2.txs[1].full)]));
+        var failed : ?Text = null;
+        // Until Y2's undo is done (its records dropped).
+        label run while (s.w.raw.workPending(s.w.chain, s.w.eng())) {
+          switch (s.w.raw.step(s.w.chain, SHA, s.w.eng(), B.steps(1_000))) {
+            case (?why) failed := ?why;
+            case null {};
+          };
+          if (failed != null and s.pool.records.count == 1) break run;
+        };
+        switch failed {
+          case (?why) assert why.contains(#text "the coinbase pays");
+          case null assert false;
+        };
+        switch (s.pool.returning.get(Blob.compare, a.txid)) {
+          case (?r) assert r.time == at(600) and r.hash == x2.hash;
+          case null assert false;
+        };
+        assert s.pool.status().returning == 2 and s.pool.status().returning_untried == 2;
+        // A day later, before any block finishes: neither re-enters, and
+        // an upload of B takes its own time.
+        s.clock.ns += Mempool.LOST_KEPT;
+        assert s.pool.reentryBatch(s.w.raw, 100, 1_900_000, s.clock.ns) == [];
+        expectOutcomes(uploadAt(s, [b.full], s.clock.ns), ["admitted"]);
+        let e = entryOf(s, b.txid);
+        assert e.time == s.clock.ns and e.carried == TxRecords.NO_HISTORY;
       },
     );
     test(

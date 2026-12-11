@@ -484,11 +484,13 @@ module {
     // The journal's transactions by txid: the limits count them as in the
     // mempool, since an undo puts them back (`linked`).
     journaled : Map.Map<Blob, Entry>;
-    // The page indexes (`page`), each key to its txid: by admission (first
-    // seen), by fee rate (`rateOf`) and by vsize, ties in admission order.
-    // 2e's package rates can re-key the fee-rate index: a transaction's key
-    // is then its package's rate, taken out and put back as that changes.
-    byTime : Map.Map<Nat, Blob>;
+    // The page indexes (`page`), each key to its txid: by first-seen time,
+    // by fee rate (`rateOf`) and by vsize, ties in admission order. 2e's
+    // package rates can re-key the fee-rate index: a transaction's key is
+    // then its package's rate, taken out and put back as that changes.
+    // Step 2f: first seen by `time`, not by admission: one an undo
+    // displaced comes back with its record's time, before newer ones.
+    byTime : Map.Map<(Int, Nat), Blob>;
     byRate : Map.Map<(Nat, Nat), Blob>;
     bySize : Map.Map<(Nat, Nat), Blob>;
     // The summary's bands (BANDS): each one's count and vsize.
@@ -521,20 +523,26 @@ module {
     byScript : Map.Map<Blob, Map.Map<Nat, Blob>>;
     // Step 2f: the per-transaction records (main.mo's, stable), written as
     // the raw upload applies each transaction (`recordTx`). For the
-    // transaction at `lastF`: the versions it beat (lost to it, not as
-    // descendants), and whether any was a double-spend. The block whose
-    // first-seen time was read last.
+    // transaction at `lastF`: the versions it beat (its outpoints'
+    // spenders that lost to it, not their descendants), whether any was a
+    // double-spend, and what it took out (each lost version, a descendant
+    // too: one that spends a later input of it was beaten as well). The
+    // block whose first-seen time was read last.
     records : TxRecords.State;
     beaten : List.List<Blob>;
     var beatDouble : Bool;
+    takenOut : Map.Map<Blob, ()>;
     var seen : ?(Blob, Nat);
     // Step 2f: the transactions displaced by an undo of a block applied
     // whole (`Returning`), by txid, until their next record or LOST_KEPT;
     // those the re-entry hasn't tried yet, by height and position; how
-    // many were admitted again.
+    // many were admitted again. Those the block in progress took
+    // (`recordTx`), each with whether the re-entry hadn't tried it: back
+    // if that block is undone.
     returning : Map.Map<Blob, Returning>;
     untried : Map.Map<(Nat, Blob), ()>;
     var reentered : Nat;
+    consumed : List.List<(Returning, Bool)>;
   };
 
   // A mempool with a log and records of its own (tests, benches).
@@ -601,10 +609,12 @@ module {
     records;
     beaten = List.empty();
     var beatDouble = false;
+    takenOut = Map.empty();
     var seen = null;
     returning = Map.empty();
     untried = Map.empty();
     var reentered = 0;
+    consumed = List.empty();
   };
 
   public type Status = {
@@ -2115,7 +2125,7 @@ module {
     // Step 2f: one an undo displaced takes its record's first-seen time
     // and history back: we saw it before its block was, whatever the
     // store held of it since.
-    let (time, carried) = switch (self.returning.get(Blob.compare, txid)) {
+    let (time, carried) = switch (returningOf(self, txid, now)) {
       case (?r) {
         unreturn(self, r);
         self.reentered += 1;
@@ -2281,7 +2291,7 @@ module {
     self.vsize += e.vsize;
     self.fees += e.fee;
     let rate = rateOf(e.fee, e.vsize);
-    self.byTime.add(Nat.compare, e.seq, e.txid);
+    self.byTime.add(compareTime, (e.time, e.seq), e.txid);
     self.byRate.add(comparePair, (rate, e.seq), e.txid);
     self.bySize.add(comparePair, (e.vsize, e.seq), e.txid);
     let b = bandOf(rate);
@@ -2489,7 +2499,7 @@ module {
   // `add`'s page indexes and band, `e` taken out of them.
   func unindex(self : State, e : Entry) {
     let rate = rateOf(e.fee, e.vsize);
-    self.byTime.remove(Nat.compare, e.seq);
+    self.byTime.remove(compareTime, (e.time, e.seq));
     self.byRate.remove(comparePair, (rate, e.seq));
     self.bySize.remove(comparePair, (e.vsize, e.seq));
     let b = bandOf(rate);
@@ -2508,6 +2518,11 @@ module {
   };
 
   func comparePair(a : (Nat, Nat), b : (Nat, Nat)) : Order.Order = switch (Nat.compare(a.0, b.0)) {
+    case (#equal) Nat.compare(a.1, b.1);
+    case o o;
+  };
+
+  func compareTime(a : (Int, Nat), b : (Int, Nat)) : Order.Order = switch (Int.compare(a.0, b.0)) {
     case (#equal) Nat.compare(a.1, b.1);
     case o o;
   };
@@ -2536,9 +2551,17 @@ module {
   public func applied(self : State, chain : Chain.State, raw : RawBlocks.State, a : BlockEngine.Apply, now : Int) {
     switch a {
       case (#spend(f, txid, vout)) spent(self, chain, raw, f, txid, vout);
-      case (#tx t) recordTx(self, chain, raw, t);
+      case (#tx t) recordTx(self, chain, raw, t, now);
       case (#undone u) switch (u.inProgress) {
-        case (?first) TxRecords.truncate(self.records, first);
+        case (?first) {
+          TxRecords.truncate(self.records, first);
+          // What its records took from the returning ones, back.
+          for ((r, untried) in self.consumed.values()) if (not self.returning.containsKey(Blob.compare, r.txid)) {
+            self.returning.add(Blob.compare, r.txid, r);
+            if untried self.untried.add(compareUntried, untriedKey(r), ());
+          };
+          self.consumed.clear();
+        };
         case null displaced(self, chain, u.hash, u.height, u.txCount, now);
       };
       case (#finish) {
@@ -2566,12 +2589,15 @@ module {
         self.journaled.clear();
         self.journalBytes := 0;
         self.lastF := null;
+        self.takenOut.clear();
+        self.consumed.clear();
         expire(self, now);
         expireReturning(self, now);
       };
       case (#undo) {
         restore(self, chain);
         self.lastF := null;
+        self.takenOut.clear();
         // What came back may be over the cap (step 2e).
         trimToCap(self, chain);
         settle(self);
@@ -2620,8 +2646,21 @@ module {
   // never across an undo or a block (`applied`); its outputs, to tell a
   // lost version's relation to it, only when one is lost.
   func spent(self : State, chain : Chain.State, raw : RawBlocks.State, f : Nat, prevTxid : Blob, vout : Nat) {
-    if (self.txs.size() == 0 or vout >= 0x1_0000_0000) return;
-    let spenders = liveSpenders(self, Policy.outpoint(prevTxid, vout.toNat32()));
+    if (vout >= 0x1_0000_0000) return;
+    let mine = self.lastF == ?f and self.takenOut.size() > 0;
+    if (self.txs.size() == 0 and not mine) return;
+    let key = Policy.outpoint(prevTxid, vout.toNat32());
+    // Step 2f: a spender of this input that an earlier input of the same
+    // transaction took out (as a lost version's descendant) was beaten by
+    // it too, for its record.
+    if mine for ((s, _) in spendersAt(self, key).values()) if (self.takenOut.containsKey(Blob.compare, s)) {
+      self.beaten.add(s);
+      switch (self.journaled.get(Blob.compare, s)) {
+        case (?e) if (do ? { relation(e.outputs, appliedOutputs(self, chain, raw, f)!) } != ? #fee_bump) self.beatDouble := true;
+        case null {};
+      };
+    };
+    let spenders = liveSpenders(self, key);
     if (spenders.size() == 0) return;
     if (self.lastF != ?f) {
       self.lastF := ?f;
@@ -2629,6 +2668,7 @@ module {
       self.lastOutputs := null;
       self.beaten.clear();
       self.beatDouble := false;
+      self.takenOut.clear();
     };
     let height = switch (chain.txidAtIndex(f)) { case (?(_, h)) h; case null 0 };
     for (s in spenders.values()) switch (self.txs.get(Blob.compare, s)) {
@@ -2641,7 +2681,10 @@ module {
           self.beaten.add(s);
           if (rel != ? #fee_bump) self.beatDouble := true;
           let gone = subtree(self, s);
-          for (g in gone.values()) removeAll(self, [g], #lost { by = self.lastTxid; height; relation = rel; via = if (g.txid == s) null else ?s });
+          for (g in gone.values()) {
+            removeAll(self, [g], #lost { by = self.lastTxid; height; relation = rel; via = if (g.txid == s) null else ?s });
+            self.takenOut.add(Blob.compare, g.txid, ());
+          };
           self.dropped += gone.size();
         };
       };
@@ -2743,6 +2786,19 @@ module {
     (Nat.min(seen.size(), TxRecords.MAX_REPLACED), double);
   };
 
+  // Whether two blocks hold a transaction with different witnesses, by
+  // (hash, pos): by their wtxids while the wtxid upload holds both, else
+  // by their bytes in the raw buffer (false when it doesn't hold both).
+  func witnessDiffers(raw : RawBlocks.State, a : (Blob, Nat), b : (Blob, Nat)) : Bool {
+    switch (raw.wtxidAt(a.0, a.1), raw.wtxidAt(b.0, b.1)) {
+      case (?x, ?y) x != y;
+      case _ switch (raw.txBytes(a.0, a.1), raw.txBytes(b.0, b.1)) {
+        case (?x, ?y) x != y;
+        case _ false;
+      };
+    };
+  };
+
   // Whether block `hash` holds transaction `pos` with another witness than
   // `e`'s: by the block's wtxid while the wtxid upload holds it, else by
   // its bytes in the raw buffer.
@@ -2765,7 +2821,7 @@ module {
   // witness is another than ours; and its replaceability, from the block's
   // bytes. A coinbase is not seen, without flags. Before the Region's
   // first coinbase, nothing (TxRecords.write).
-  func recordTx(self : State, chain : Chain.State, raw : RawBlocks.State, t : { f : Nat; pos : Nat; hash : Blob; height : Nat; rbf : Bool }) {
+  func recordTx(self : State, chain : Chain.State, raw : RawBlocks.State, t : { f : Nat; pos : Nat; hash : Blob; height : Nat; rbf : Bool }, now : Int) {
     let records = self.records;
     if (t.pos == 0) return TxRecords.write(records, t.f, 0, t.height, TxRecords.notSeen(false));
     if (records.first == null) return;
@@ -2773,9 +2829,17 @@ module {
     let entry = if (mine) self.journaled.get(Blob.compare, self.lastTxid) else null;
     let back : ?Returning = if (self.returning.size() == 0) null else do ? {
       let txid = if mine self.lastTxid else chain.txidAtIndex(t.f)!.0;
-      self.returning.get(Blob.compare, txid)!;
+      returningOf(self, txid, now)!;
     };
-    switch back { case (?r) unreturn(self, r); case null {} };
+    // Taken from the returning ones while its block is in progress: back
+    // if that block is undone (`applied`'s #undone).
+    switch back {
+      case (?r) {
+        self.consumed.add((r, self.untried.containsKey(compareUntried, untriedKey(r))));
+        unreturn(self, r);
+      };
+      case null {};
+    };
     let beaten = if mine self.beaten.toArray() else [];
     let beatDouble = mine and self.beatDouble;
     let (time, h) : (?Int, TxRecords.History) = switch entry {
@@ -2793,7 +2857,9 @@ module {
         let (n, _) = replacedOf(self, null, beaten);
         let h = { replaced = n; double_spend = beatDouble; other_witness = false };
         switch back {
-          case (?r) (?r.time, TxRecords.merge(h, r.history));
+          // Mined again without coming back into the mempool: another
+          // witness than the block it was displaced from.
+          case (?r) (?r.time, TxRecords.merge({ h with other_witness = witnessDiffers(raw, (r.hash, r.pos), (t.hash, t.pos)) }, r.history));
           case null (null, h);
         };
       };
@@ -2882,6 +2948,13 @@ module {
     };
   };
 
+  // Transaction `txid`'s returning entry, unless past LOST_KEPT (the
+  // sweep, `expireReturning`, waits for a block's #finish).
+  func returningOf(self : State, txid : Blob, now : Int) : ?Returning = do ? {
+    let r = self.returning.get(Blob.compare, txid)!;
+    if (r.at + LOST_KEPT <= now) null! else r;
+  };
+
   // The returning transactions past LOST_KEPT, dropped.
   func expireReturning(self : State, now : Int) {
     if (self.returning.size() == 0) return;
@@ -2894,14 +2967,14 @@ module {
   // tried, parents first, at most `max` of them and `maxBytes` of bytes
   // (at least one): each txid with its bytes from the raw buffer. One
   // whose bytes the ring dropped isn't tried: it waits for its next record
-  // only.
-  public func reentryBatch(self : State, raw : RawBlocks.State, max : Nat, maxBytes : Nat) : [(Blob, Blob)] {
+  // only. Nor is one past LOST_KEPT (`now`).
+  public func reentryBatch(self : State, raw : RawBlocks.State, max : Nat, maxBytes : Nat, now : Int) : [(Blob, Blob)] {
     let out = List.empty<(Blob, Blob)>();
     let dropped = List.empty<(Nat, Blob)>();
     var bytes = 0;
     label pick for ((k, _) in self.untried.entries()) {
       if (out.size() >= max) break pick;
-      let ?r = self.returning.get(Blob.compare, k.1) else {
+      let ?r = returningOf(self, k.1, now) else {
         dropped.add(k);
         continue pick;
       };

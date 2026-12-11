@@ -2461,7 +2461,8 @@ function pendingText(record) {
   const [pk, secs] = variant(r.pending);
   if (pk === "not_seen") return "not seen before its block";
   if (pk === "longer") return "pending over 194 days before its block";
-  if (secs === 0n) return "seen only after its block's header";
+  // 0: the header's first-seen time is in whole seconds.
+  if (secs === 0n) return "seen within a second of its block's header, or after it";
   return `pending ${fmtDuration(secs)} before its block`;
 }
 
