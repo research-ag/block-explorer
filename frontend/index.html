@@ -414,6 +414,7 @@
           <h2>Mempool</h2>
           <span class="spacer"></span>
           <span id="mp-note" class="muted"></span>
+          <a class="linkish" href="#double-spends" title="The versions of a transaction the mempool had that a block double-spent, which the explorer keeps">double-spends ›</a>
           <span
             class="muted"
             title="Unconfirmed transactions the mempool uploader sent from a Bitcoin node and the canister admitted. A transaction in a block whose transactions the canister hasn't applied yet stays until they are: it's counted here, and its row names the block. An upgrade empties the mempool, and the uploader sends it again."
@@ -550,6 +551,55 @@
           <button id="mp-next" class="secondary" type="button">next ›</button>
           <span id="mp-range" class="muted"></span>
         </div>
+      </section>
+    </div>
+
+    <!-- The double-spends the explorer keeps (#double-spends, step 2d.1). -->
+
+    <div id="ds-page" style="display: none">
+      <section class="card">
+        <div class="card-head">
+          <h2>Double-spends</h2>
+          <span class="spacer"></span>
+          <a class="linkish" href="#mempool" title="The Mempool page">‹ mempool</a>
+          <span
+            class="muted"
+            title="Versions of a transaction the canister had in its mempool that a block double-spent: the block holds another transaction spending one of the same coins, which leaves out one of its payees or pays more than one of them less. A fee bump, which takes only from one output, isn't one, nor a version lost with its ancestor. The canister keeps them across upgrades, up to 100 MB, the oldest going first. Newest first."
+            >ⓘ</span
+          >
+        </div>
+        <div class="tiles">
+          <div class="tile" title="The double-spends the explorer keeps"><span class="label">Kept</span><span id="ds-count" class="value"></span></div>
+          <div class="tile" title="What they take of the heap, as the canister estimates it, and the ceiling past which the oldest go">
+            <span class="label">Size</span><span id="ds-bytes" class="value"></span>
+          </div>
+          <div class="tile" title="The oldest, dropped past the ceiling"><span class="label">Dropped</span><span id="ds-dropped" class="value"></span></div>
+        </div>
+        <div class="table-wrap">
+          <table class="block-table">
+            <thead>
+              <tr>
+                <th title="The block that holds the transaction that double-spent it; the list is newest first by when a block double-spent them">Block</th>
+                <th>Txid</th>
+                <th title="What the version is now: double-spent while a block holds the transaction that double-spent it; pending if a reorg undid that block; confirmed if a block holds this version itself">Status</th>
+                <th>Double-spent by</th>
+                <th title="When the canister's mempool first saw this version">First seen</th>
+                <th>Value (BTC)</th>
+                <th>Fee</th>
+                <th>sat/vB</th>
+              </tr>
+            </thead>
+            <tbody id="ds-body"></tbody>
+          </table>
+        </div>
+        <div id="ds-empty" class="muted" style="display: none">No double-spends yet.</div>
+        <div class="button-row">
+          <button id="ds-newest" class="secondary" type="button">« newest</button>
+          <button id="ds-newer" class="secondary" type="button">‹ newer</button>
+          <button id="ds-older" class="secondary" type="button">older ›</button>
+          <span id="ds-shown" class="muted"></span>
+        </div>
+        <div id="ds-status" class="status"></div>
       </section>
     </div>
 

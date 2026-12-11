@@ -388,6 +388,16 @@ suite(
         assert route(s, "/api/mempool/double-spends/" # hex(d.txid)) == (200, "[]");
         expectRoute(s, "/api/mempool/double-spends/" # hex(a.txid), 400, "is not a double-spend the explorer keeps");
         expectRoute(s, "/api/mempool/double-spends/xyz", 400, "");
+        // The typed query's part, as the route: E with its figures, a page
+        // after a txid of the list, #not_found for one it doesn't keep.
+        func page(after : ?Blob) : ?{ #ok : [Esplora.DoubleSpend]; #err : Query.Error } = Query.doubleSpends(reads(s, Query.REPLY_BYTES), after);
+        func pageTxids(after : ?Blob) : ?[Blob] = switch (page(after)) { case (?#ok l) ?l.map<Esplora.DoubleSpend, Blob>(func r = r.txid); case _ null };
+        switch (page(null)) {
+          case (?#ok l) assert l.size() == 2 and l[0].by == x.txid and l[0].block_height == h and l[0].status == #double_spent and l[0].first_seen == 5 * SEC and l[0].fee == 1_000;
+          case _ assert false;
+        };
+        assert pageTxids(null) == ?[e.txid, d.txid] and pageTxids(?e.txid) == ?[d.txid] and pageTxids(?d.txid) == ?[];
+        switch (page(?a.txid)) { case (?#err(#not_found _)) {}; case _ assert false };
         // An upgrade: a new mempool over the same log answers the same.
         let m2 = Mempool.keeping(s.pool.log);
         assert m2.status().double_spends == 2 and listed(m2, null) == ?[e.txid, d.txid];

@@ -1494,7 +1494,12 @@ actor BlockExplorer {
   //   mempool_blocks  the projected blocks and the fee estimates (step
   //             2e, Query.mempoolBlocks: the next 3 blocks a miner's template
   //             would take, by package fee rate, and `/fee-estimates`);
-  //             null where the budget ran out while they were read.
+  //             null where the budget ran out while they were read;
+  //   double_spends  a page of the double-spends the explorer keeps (step
+  //             2d.1, Query.doubleSpends, as `/api/mempool/double-spends`):
+  //             25, newest first, after `after` (a txid of the list, internal
+  //             byte order), each with what it is now; #not_found for an
+  //             `after` the log doesn't keep.
   //
   // The reply always holds the tip's height, hash and time, and the time
   // of the state it was read from (`state_time`: the replica's block time,
@@ -1523,6 +1528,7 @@ actor BlockExplorer {
     mempool_summary : ?();
     mempool_page : ?{ sort : Mempool.Sort; descending : Bool; offset : Nat; limit : Nat };
     mempool_blocks : ?();
+    double_spends : ?{ after : ?Blob };
   };
 
   public type ChainInfo = {
@@ -1563,6 +1569,7 @@ actor BlockExplorer {
     mempool_summary : ?Mempool.Summary;
     mempool_page : ?Mempool.Page;
     mempool_blocks : ?Query.MempoolBlocks;
+    double_spends : ?{ #ok : [Esplora.DoubleSpend]; #err : Query.Error };
   };
 
   public query func get(req : QueryRequest) : async QueryResponse {
@@ -1603,6 +1610,7 @@ actor BlockExplorer {
       let q = req.mempool_page!;
       mempool.page(chain, q.sort, q.descending, q.offset, q.limit);
     };
+    let doubleSpendsPage = do ? { Query.doubleSpends(reads, req.double_spends!.after)! };
     let blocks = do ? {
       let q = req.blocks!;
       Query.blocks(chain, raw, en, q.from, q.count);
@@ -1670,6 +1678,7 @@ actor BlockExplorer {
       mempool_summary = mempoolSummary;
       mempool_page = mempoolPage;
       mempool_blocks = mempoolBlocks;
+      double_spends = doubleSpendsPage;
     };
   };
 
