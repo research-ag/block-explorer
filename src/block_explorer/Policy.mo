@@ -37,6 +37,7 @@ import Nat "mo:core/Nat";
 import Nat8 "mo:core/Nat8";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
+import VarArray "mo:core/VarArray";
 
 import BitcoinTx "mo:bitcoin-primitives/Tx";
 import Interpreter "mo:bitcoin-primitives/Interpreter";
@@ -321,7 +322,12 @@ module {
 
   // Consensus's CheckTransaction, and not a coinbase. Its errors are
   // Core's reject reasons.
-  public func checkTx(tx : BitcoinTx.Tx) : ?Text {
+  public func checkTx(tx : BitcoinTx.Tx) : ?Text = checkTxWith(tx, outpoints(tx));
+
+  // `checkTx` given the inputs' outpoints (`outpoints(tx)`): for the
+  // mempool's filter, which keys its reads by them too and so builds them
+  // once.
+  public func checkTxWith(tx : BitcoinTx.Tx, keys : [Blob]) : ?Text {
     if (tx.inputs.size() == 0) return ?"bad-txns-vin-empty";
     if (tx.outputs.size() == 0) return ?"bad-txns-vout-empty";
     if (tx.strippedSize * WITNESS_SCALE_FACTOR > 4_000_000) return ?"bad-txns-oversize";
@@ -334,7 +340,6 @@ module {
     };
     if (BitcoinTx.isCoinbase(tx)) return ?"coinbase";
     // Duplicate inputs, by sorting the outpoints.
-    let keys = tx.inputs.map<BitcoinTx.Input, Blob>(func(i) = outpoint(i.prevTxid, i.prevVout));
     let sorted = keys.sort(Blob.compare);
     var k = 1;
     while (k < sorted.size()) {
@@ -353,12 +358,26 @@ module {
   };
 
   // An outpoint as a key: the txid (internal order) and the vout, 4
-  // bytes little-endian.
+  // bytes little-endian. Its bytes are written into an array in a loop,
+  // the vout's by shifts: a tabulate with a power of 256 for each byte took
+  // 22K (spec, Appendix A, "Calibration, a large transaction").
   public func outpoint(txid : Blob, vout : Nat32) : Blob {
-    let v = vout.toNat();
     let a = txid.toArray();
-    Array.tabulate<Nat8>(36, func(i) = if (i < 32) a[i] else ((v / (256 ** (i - 32 : Nat))) % 256).toNat8()).toBlob();
+    let b = VarArray.repeat<Nat8>(0, 36);
+    var i = 0;
+    while (i < 32) {
+      b[i] := a[i];
+      i += 1;
+    };
+    b[32] := (vout & 0xff).toNat8();
+    b[33] := ((vout >> 8) & 0xff).toNat8();
+    b[34] := ((vout >> 16) & 0xff).toNat8();
+    b[35] := (vout >> 24).toNat8();
+    b.toBlob();
   };
+
+  // Each input's outpoint (`outpoint`), in input order.
+  public func outpoints(tx : BitcoinTx.Tx) : [Blob] = tx.inputs.map<BitcoinTx.Input, Blob>(func(i) = outpoint(i.prevTxid, i.prevVout));
 
   // IsStandardTx, and the non-witness size of at least 65 bytes
   // ("tx-size-small"). Core's reasons.

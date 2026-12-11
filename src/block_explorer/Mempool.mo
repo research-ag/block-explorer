@@ -1144,19 +1144,21 @@ module {
     if (self.txs.containsKey(Blob.compare, txid)) return #known;
     if (batch.passed.containsKey(Blob.compare, txid)) return #rejected "duplicate in the batch";
     if (b.chain.txIndexOf(txid) != null) return #rejected "txn-already-known: in a block";
-    switch (Policy.checkTx(tx)) { case (?e) return #rejected e; case null {} };
+    // Each input's outpoint, built once: the duplicate check's, and the
+    // keys of the batch's and the store's spends.
+    let prevouts = Policy.outpoints(tx);
+    switch (Policy.checkTxWith(tx, prevouts)) { case (?e) return #rejected e; case null {} };
     switch (Policy.standardTx(tx)) { case (?e) return #rejected e; case null {} };
     if (not Policy.final(tx, b.next, b.mtp)) return #rejected "non-final";
     let spent = List.empty<BitcoinTx.Output>();
     let coins = List.empty<(Nat, Nat)>();
     let parents = List.empty<Blob>();
     let conflicts = List.empty<Blob>();
-    let keys = List.empty<Blob>();
     var inSum = 0;
-    for (input in tx.inputs.values()) {
+    for (k in tx.inputs.keys()) {
+      let input = tx.inputs[k];
       if (stop()) return #rejected OVER_UPDATE;
-      let key = Policy.outpoint(input.prevTxid, input.prevVout);
-      keys.add(key);
+      let key = prevouts[k];
       // Conflicts are kept (2d), but not two versions in one batch: their
       // group would be the batch's and the store's at once.
       if (batch.spends.containsKey(Blob.compare, key)) return #rejected CONFLICT_IN_BATCH;
@@ -1192,7 +1194,6 @@ module {
     switch (Policy.trucSize(tx.version, vsize)) { case (?e) return #rejected e; case null {} };
     if (fee < Policy.feeAt(MIN_RELAY_FEE, vsize)) return #rejected "min relay fee not met";
     if (full and not Policy.sequenceLocks(tx, coins.toArray(), b.next, b.mtp)) return #rejected "non-BIP68-final";
-    let prevouts = keys.toArray();
     // Ancestors: each parent and its ancestors.
     let (ancestors, below, gains) = switch (limits(self, batch, txid, parents.toArray())) {
       case (#ok l) l;
