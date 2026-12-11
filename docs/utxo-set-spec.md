@@ -1520,7 +1520,8 @@ mempool sync, or a single one through `POST /api/tx`.
 - **The verifier gets only the checks:** no transactions, no prevouts. The
   explorer computes every signature hash itself, from the transaction and
   the spent outputs in its own UTXO set or mempool.
-- **The verifier** is a stateless Rust canister on the explorer's subnet.
+- **The verifier** is a Rust canister on the explorer's subnet. Its only
+  state is the counters of `verify_paid` (since 2026-12-11).
   - **Speed:** C libsecp256k1 takes about 1.55M instructions per
     check, ECDSA or Schnorr, in a full call (measured in step 2a), about
     34 times less than our Motoko code (about 52M).
@@ -1569,6 +1570,16 @@ mempool sync, or a single one through `POST /api/tx`.
       rises by about 5% of each charge, so the replica charges 5M and 1
       cycle per instruction, as the price assumes. A call that is
       refused or traps gets its deposit back.
+    - **Counters (2026-12-11):** the query `stats` returns, for
+      `verify_paid`, the calls answered and refused, the answered calls'
+      checks and verifications, and the cycles kept, since `since`.
+      They live in stable memory, and an upgrade keeps them if it comes
+      straight from a version that counts (the canister version
+      `pre_upgrade` saved, plus one). After a rollback, the upgrade back
+      starts them again, so `since` begins a stretch with no call
+      uncounted. Calls of `verify` can't be counted: a query's memory
+      writes are discarded even when it runs replicated. Nor can a call
+      that traps.
 - **Admission happens in the callback:**
   - **Inputs re-checked:** other messages can run during the call, so the
     callback first re-checks that each transaction's inputs still exist,

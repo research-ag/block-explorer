@@ -2,11 +2,12 @@
 
 The explorer's signature verifier (step 2a in
 [docs/utxo-set-spec.md](../docs/utxo-set-spec.md), "The update verifies
-every signature, in a Rust canister"). A stateless canister: it takes
-the signature checks the explorer's script interpreter collects
-(bitcoin-primitives' `Interpreter` and `Check`) and returns whether each
-passes. It gets no transactions and no prevouts; the explorer computes
-every signature hash itself.
+every signature, in a Rust canister"). It takes the signature checks
+the explorer's script interpreter collects (bitcoin-primitives'
+`Interpreter` and `Check`) and returns whether each passes. It gets no
+transactions and no prevouts; the explorer computes every signature hash
+itself. Its only state is the counters of `verify_paid` (see
+"Counters").
 
 Deployed in step 2b on the explorer's subnet as
 `74vyd-jyaaa-aaaag-azlmq-cai`, where the mempool's update (2c) calls it.
@@ -18,13 +19,15 @@ calls it from its update. `verify_paid` takes cycles (see "Paid calls").
 [verifier.did](verifier.did):
 
 ```candid
-service : {
+service : () -> {
   verify : (vec Check) -> (vec bool) query;
   verify_paid : (vec Check) -> (vec bool);
+  stats : () -> (Stats) query;
 }
 ```
 
-Both answer the same; `verify_paid` is paid.
+`verify` and `verify_paid` answer the same; `verify_paid` is paid.
+`stats` returns the counters of `verify_paid`.
 
 Four kinds of check, the same as `Check.mo`:
 
@@ -105,6 +108,53 @@ The balance rows are net of the replica's idle burn (about 2M between
 two readings). So the replica charges the verifier 5M and 1 cycle per
 instruction, as `price` assumes: the verifier keeps 5% of each charge.
 
+## Counters
+
+`stats` (added 2026-12-11) returns the counters of `verify_paid` since
+`since` ([src/stats.rs](src/stats.rs)):
+
+- **`calls`:** calls answered; **`refused`:** calls refused for carrying
+  less than the deposit;
+- **`checks`** and **`verifications`:** those of the answered calls, a
+  multisig counting one verification per key;
+- **`cycles`:** the cycles kept, the answered calls' prices.
+
+They live in the first 64 bytes of stable memory, so an upgrade keeps
+them; a reinstall starts them again.
+
+- **`since` starts a stretch in which every call was counted.** An
+  upgrade keeps the counters only if it comes straight from a version
+  that keeps them. A rollback by upgrade to the version before the
+  counters would answer and charge calls without counting them, so the
+  upgrade back starts the counters again, as does the first upgrade to
+  this version. `pre_upgrade` saves the canister version after the
+  counters, and `post_upgrade` keeps them only if the version is that
+  plus one: the IC bumps it once between the two (the replica's
+  `upgrade.rs`), and a rollback and the way back are two installs.
+- **Loading a snapshot rewinds them.** It restores stable memory with the
+  rest and runs no hook, so the counters go back to the snapshot's and
+  `since` stays: the calls between the snapshot and its load drop out of
+  the counts. Read `stats` before loading one.
+
+- **Not counted: calls of `verify`.** A query's memory writes are
+  discarded even when it runs replicated: the IC keeps only its system
+  state (cycles), as the replica's `call_or_task.rs` does for a query.
+  So the explorer's calls aren't counted until it calls `verify_paid`.
+- **Not counted: a call that traps** (more than 2,500 verifications): the
+  trap undoes its writes. A refusal is a reject, which keeps them.
+- **Their cost:** counting comes after the price is taken, so the margin
+  pays for it. A refused call costs the verifier about 35K more, 5.18M
+  (measured as above).
+
+Measured on a local replica, from the deployed version upgraded to this
+one: two paid calls (1 and 100 ECDSA checks) counted 2 calls, 101 checks
+and 174,652,551 cycles, exactly their two charges; two multisigs of 3
+keys added 2 checks and 6 verifications; 5 refused calls counted 5; a
+trapping call and a `verify` counted nothing; a further upgrade kept
+every counter and `since`. A rollback to the deployed version, a paid
+call there, and the upgrade back started the counters again at 0 with a
+new `since`; an upgrade after that kept them.
+
 ## Build
 
 The `secp256k1` crate (0.33, without default features) compiles the C
@@ -131,6 +181,8 @@ cargo test
 ```
 
 - **The interface:** the exported Candid equals `verifier.did`.
+- **The counters:** their stable-memory bytes round-trip, zeroed memory
+  holds none, and they saturate.
 - **ECDSA:** Core's lax DER cases, high S accepted, bad sizes rejected.
 - **Schnorr:** the BIP340 test vectors
   ([tests/data/bip340-test-vectors.csv](tests/data/bip340-test-vectors.csv)).
