@@ -4011,8 +4011,9 @@ upgrade can discard it.
   version a block's transaction never in the mempool double-spends.
   Only the two double-spends are kept, and they're read past 24 hours
   (status, versions, the route, the typed query, the list and its
-  pages, `get`'s `double_spends` part) and by a new mempool over the
-  same log. A kept double-spend
+  pages through `Query.doubleSpends`, which `get`'s `double_spends`
+  part returns; the test doesn't go through `get` in main.mo) and by a
+  new mempool over the same log. A kept double-spend
   isn't shown while it's in the mempool again, nor once a block mines
   it; the list says pending, then confirmed. One whose winner's block is
   undone isn't shown until the winner is mined again, at its new height.
