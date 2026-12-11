@@ -1,9 +1,15 @@
 /**
  * The mempool uploader's stream (step 2c of docs/utxo-set-spec.md): each
  * transaction a Bitcoin Core node accepts into its mempool goes to the
- * canister as soon as it arrives (ZMQ `rawtx`, zmq-sub.ts), with up to
- * `maxInFlight` calls at once. No batching window: what arrives while every
- * call is out goes together in the next.
+ * canister (ZMQ `rawtx`, zmq-sub.ts), with up to `maxInFlight` calls at
+ * once and at most one send every `sendInterval` ms: what arrives in
+ * between, or while every call is out, goes together in the next. A send
+ * makes up to `maxInFlight` calls; one more can't go before the interval
+ * is up, so a call returning early doesn't send what waits. Each call pays
+ * the canister's and the verifier's fees per message (about 17M cycles),
+ * so fewer, fuller calls cost less; the price is up to an interval more
+ * before a transaction is admitted, its first-seen time. With
+ * `sendInterval` 0, a call goes as soon as there's room.
  *
  * - **Arrivals:** `rawtx` also announces each transaction of a block the
  *   node connects. A coinbase is skipped, and so is a txid the stream has
@@ -29,6 +35,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 
 // ---------------------------------------------------------------------------
 // A raw transaction: its txid, its inputs' txids, whether it's a coinbase.
@@ -235,6 +242,9 @@ export class Stream {
   private claimed = new Set<string>();
   private flying = 0;
   private stopped = false;
+  // When the last send went (`deps.now`), and the timer for the next.
+  private lastSend = -Infinity;
+  private timer: ReturnType<typeof setTimeout> | null = null;
   // When the pass's read began (`beginRead`): what arrived before it and
   // isn't in the node's mempool the read found has left it.
   private readAt = -Infinity;
@@ -249,6 +259,7 @@ export class Stream {
     private maxBytes: number,
     private maxBacklog = 10_000,
     private maxBacklogBytes = 64 * 1024 * 1024,
+    private sendInterval = 0,
   ) {}
 
   private unlog(raw: Uint8Array): void {
@@ -336,14 +347,29 @@ export class Stream {
     }
   }
 
-  // Calls out while there's room and something can go.
+  // Calls out while there's room and something can go, once the interval
+  // since the last send is up; before that, the timer comes back then.
   pump(): void {
     if (!this.ready || this.stopped) return;
+    if (this.flying >= this.maxInFlight || this.queue.length === 0) return;
+    // Elapsed time, not the wall clock: a clock stepped back doesn't hold
+    // the queue. With interval 0 there's no wait.
+    const wait = this.sendInterval > 0 ? this.lastSend + this.sendInterval - performance.now() : 0;
+    if (wait > 0) {
+      this.timer ??= setTimeout(() => {
+        this.timer = null;
+        this.pump();
+      }, wait);
+      return;
+    }
+    let sent = false;
     while (this.flying < this.maxInFlight && this.queue.length > 0) {
       const batch = this.take();
-      if (batch.length === 0) return;
+      if (batch.length === 0) break;
       this.fly(batch);
+      sent = true;
     }
+    if (sent) this.lastSend = performance.now();
   }
 
   // The queue's transactions that can go now, in order, up to maxBatch and
@@ -461,6 +487,8 @@ export class Stream {
   // back.
   stop(): void {
     this.stopped = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
   }
   drain(ms: number): Promise<boolean> {
     if (this.flying === 0) return Promise.resolve(true);

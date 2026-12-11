@@ -10,7 +10,11 @@
  *   replica that took it may lag behind the previous call. Refused again,
  *   it goes to the free `mempool_precheck`, which says which transactions
  *   fail and why. Those wait like any rejection, and the rest go in one
- *   call. What inspect refuses of that is left unsent, to the pass.
+ *   call. What inspect refuses of that is left unsent, to the pass. One
+ *   refused as the later of two versions in the batch
+ *   (`CONFLICT_IN_BATCH`), and what in the batch spends it, go again after
+ *   that call, in one of their own (spec, "Admission with conflicts"),
+ *   once each of the rest has an answer.
  *   Splitting in halves instead took about four calls a transaction (a
  *   refusal and its retry at each level). After block 979,538 the
  *   stream's batches of 100 took 375 calls each, minutes apiece with one
@@ -24,7 +28,7 @@
  */
 
 import type { Verdict } from "../block_explorer.did.js";
-import { secondHalf } from "./mempool-stream.js";
+import { parseTx, secondHalf } from "./mempool-stream.js";
 import type { Outcome } from "./mempool-stream.js";
 
 export type Tx = { txid: string; raw: Uint8Array };
@@ -136,8 +140,18 @@ export async function push(deps: PushDeps, batch: Tx[], stats: Stats, outcomes: 
   }
 }
 
+// The canister's reason for the later of two versions in one batch
+// (Mempool.CONFLICT_IN_BATCH): it goes in a batch of its own.
+export const CONFLICT_IN_BATCH = "it conflicts with an earlier transaction of the batch";
+
 // A batch inspect refused twice, by the precheck's verdicts: the rejected
-// wait, the known are in, and the rest go in one call. The precheck sees
+// wait, the known are in, and the rest go in one call. The later of two
+// versions, and what in the batch spends it (rejected as its inputs
+// missing), go after that call, in one of their own: the earlier version
+// is then in the mempool, which keeps conflicts. That call's first can't
+// be refused so again, so this ends. If any of the rest has no answer (left
+// unsent), they're left unsent too: else the later version would come in
+// before the earlier. The precheck sees
 // the batch in order, as inspect does, so a child of a rejected
 // transaction is rejected too (its inputs missing). #err (the set can't be
 // read): all left unsent.
@@ -146,14 +160,26 @@ async function sift(deps: PushDeps, batch: Tx[], stats: Stats, outcomes: Outcome
   const pre = await deps.precheck(batch.map((t) => t.raw));
   if ("err" in pre) { stats.refused += batch.length; return; }
   const ok: Tx[] = [];
+  const later: Tx[] = [];
+  const deferred = new Set<string>();
   pre.ok.forEach((v, k) => {
     const t = batch[k];
     const o = v.outcome;
     if ("ok" in o) ok.push(t);
     else if ("known" in o) { stats.known++; outcomes.set(t.txid, "known"); }
-    else if ("rejected" in o) { deps.reject(t.txid, o.rejected, "inspect"); stats.rejected.add(o.rejected); outcomes.set(t.txid, "rejected"); }
+    else if ("rejected" in o) {
+      if (o.rejected.includes(CONFLICT_IN_BATCH) || (deferred.size > 0 && parseTx(t.raw).parents.some((q) => deferred.has(q)))) {
+        later.push(t);
+        deferred.add(t.txid);
+        return;
+      }
+      deps.reject(t.txid, o.rejected, "inspect");
+      stats.rejected.add(o.rejected);
+      outcomes.set(t.txid, "rejected");
+    }
   });
   if (ok.length > 0) await push(deps, ok, stats, outcomes, true);
+  if (later.length > 0 && ok.every((t) => outcomes.has(t.txid))) await push(deps, later, stats, outcomes);
 }
 
 // A batch's first half, then its second: parents still go first. The

@@ -3,7 +3,7 @@
  * retry, and what follows a refusal, against a fake canister. Run:
  * node dist/mempool-push.selftest.js
  */
-import { INSPECT_INSTRUCTION_LIMIT, OVER_BATCH_LIMIT, newStats, push } from "./mempool-push.js";
+import { CONFLICT_IN_BATCH, INSPECT_INSTRUCTION_LIMIT, OVER_BATCH_LIMIT, newStats, push } from "./mempool-push.js";
 import { parseTx } from "./mempool-stream.js";
 let failures = 0;
 let passed = 0;
@@ -32,6 +32,12 @@ const txOf = (n) => {
     return { txid: parseTx(raw).txid, raw };
 };
 const txidOf = (raw) => parseTx(raw).txid;
+// A transaction spending output 0 of `parent`, made unique by `n`.
+const spending = (parent, n) => {
+    const raw = Buffer.from(txOf(n).raw);
+    Buffer.from(parent, "hex").reverse().copy(raw, 5);
+    return { txid: parseTx(raw).txid, raw };
+};
 // The canister's txid: internal byte order.
 const internal = (txid) => Buffer.from(txid, "hex").reverse();
 const REFUSED = "Call was rejected: Reject code: 4 Reject text: Canister 5alk6 rejected the message: canister_inspect_message explicitly refused message";
@@ -40,9 +46,34 @@ const TRAPPED = `Reject text: Canister 5alk6 trapped: ${INSPECT_INSTRUCTION_LIMI
 // batch with any), and inspect traps on a batch over `trapOver`. With
 // `refuseAll`, inspect refuses every call, though the precheck passes.
 // The update rejects what's in `lateBad` (inspect and the precheck pass
-// it: the canister moved on, or a signature failed).
+// it: the canister moved on, or a signature failed). `group`: versions of
+// one transaction (a txid's group), of which a batch takes the first; a
+// later one fails as CONFLICT_IN_BATCH, and what spends one that fails
+// fails too, its input missing.
 function canister(opts) {
     const bad = opts.bad ?? new Map();
+    const group = opts.group ?? new Map();
+    // The filter's verdicts on a batch, in order: what fails, and why.
+    const fails = (raws) => {
+        const out = new Map();
+        const groups = new Set();
+        for (const r of raws) {
+            const p = parseTx(r);
+            let why = bad.get(p.txid);
+            const g = group.get(p.txid);
+            if (why === undefined && g !== undefined) {
+                if (groups.has(g))
+                    why = `txn-mempool-conflict: ${CONFLICT_IN_BATCH}; send it in a batch of its own`;
+                else
+                    groups.add(g);
+            }
+            if (why === undefined && p.parents.some((q) => out.has(q)))
+                why = "bad-txns-inputs-missingorspent";
+            if (why !== undefined)
+                out.set(p.txid, why);
+        }
+        return out;
+    };
     const lateBad = opts.lateBad ?? new Map();
     const log = { pushes: [], prechecks: 0, sleeps: 0, rejected: new Map(), where: new Map() };
     const deps = {
@@ -50,7 +81,7 @@ function canister(opts) {
             log.pushes.push(raws.length);
             if (opts.trapOver !== undefined && raws.length > opts.trapOver)
                 throw new Error(TRAPPED);
-            if (opts.refuseAll || raws.some((r) => bad.has(txidOf(r))))
+            if (opts.refuseAll || fails(raws).size > 0)
                 throw new Error(REFUSED);
             if (opts.overLimit !== undefined && raws.length > opts.overLimit)
                 return { err: `${OVER_BATCH_LIMIT}: send a smaller batch` };
@@ -65,9 +96,10 @@ function canister(opts) {
             log.prechecks++;
             if (opts.precheckErr)
                 return { err: opts.precheckErr };
+            const failed = fails(raws);
             return {
                 ok: raws.map((r) => {
-                    const why = bad.get(txidOf(r));
+                    const why = failed.get(txidOf(r));
                     return { txid: internal(txidOf(r)), outcome: why ? { rejected: why } : { ok: 1000000n } };
                 }),
             };
@@ -83,6 +115,7 @@ function canister(opts) {
 }
 const count = (o, k) => [...o.values()].filter((v) => v === k).length;
 const sum = (xs) => xs.reduce((a, b) => a + b, 0);
+const eqs = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 {
     // A clean batch: one call.
     const c = canister({});
@@ -170,6 +203,49 @@ const sum = (xs) => xs.reduce((a, b) => a + b, 0);
     check("update rejects: one call, no precheck", stats.calls === 1 && c.log.prechecks === 0 && count(out, "admitted") === 18 && count(out, "rejected") === 2);
     check("update rejects: rejected in the update, with its reasons", c.log.where.get(txOf(705).txid) === "update" && c.log.where.get(txOf(712).txid) === "update" &&
         c.log.rejected.get(txOf(705).txid) === "bad-txns-inputs-missingorspent" && c.log.where.size === 2, JSON.stringify([...c.log.where]));
+}
+{
+    // Two versions of one transaction in a batch, the later with a child:
+    // refused, the retry, the precheck; the rest in one call, then the later
+    // version and its child in one of their own. None waits as rejected.
+    const a1 = txOf(801);
+    const a2 = txOf(802);
+    const child = spending(a2.txid, 803);
+    const batch = [a1, txOf(804), a2, child, txOf(805)];
+    const c = canister({ group: new Map([[a1.txid, 1], [a2.txid, 1]]) });
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, batch, stats, out);
+    check("two versions: four calls, one precheck", stats.calls === 4 && c.log.prechecks === 1 && eqs(c.log.pushes, [5, 5, 3, 2]), `calls ${stats.calls}, pushes ${JSON.stringify(c.log.pushes)}`);
+    check("two versions: all admitted, none rejected", count(out, "admitted") === 5 && c.log.rejected.size === 0, JSON.stringify([...c.log.rejected]));
+}
+{
+    // Three versions: each round sends the first of what's left, so it ends.
+    const vs = [txOf(811), txOf(812), txOf(813)];
+    const c = canister({ group: new Map(vs.map((v) => [v.txid, 1])) });
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, vs, stats, out);
+    check("three versions: in three calls of their own", count(out, "admitted") === 3 && c.log.rejected.size === 0 && c.log.prechecks === 2 && eqs(c.log.pushes, [3, 3, 1, 2, 2, 1, 1]), `pushes ${JSON.stringify(c.log.pushes)}`);
+}
+{
+    // Two versions, and inspect refuses the rest even after the precheck
+    // passed it: the later version is left unsent with them, not sent first.
+    const a1 = txOf(821);
+    const a2 = txOf(822);
+    const c = canister({ group: new Map([[a1.txid, 1], [a2.txid, 1]]) });
+    const inner = c.deps.push;
+    c.deps.push = async (raws) => {
+        if (raws.length === 2 && txidOf(raws[0]) === a1.txid) {
+            c.log.pushes.push(raws.length);
+            throw new Error(REFUSED);
+        }
+        return inner(raws);
+    };
+    const stats = newStats();
+    const out = new Map();
+    await push(c.deps, [a1, txOf(823), a2], stats, out);
+    check("two versions, the rest refused: the later not sent", out.size === 0 && c.log.rejected.size === 0 && eqs(c.log.pushes, [3, 3, 2, 2]), `pushes ${JSON.stringify(c.log.pushes)}, out ${JSON.stringify([...out])}`);
 }
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);
