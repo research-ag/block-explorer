@@ -29,6 +29,7 @@ import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 import Check "mo:bitcoin-primitives/Check";
 import Header "mo:bitcoin-primitives/Header";
+import Script "mo:bitcoin-primitives/Script";
 import RawBlocks "../src/block_explorer/RawBlocks";
 import Mempool "../src/block_explorer/Mempool";
 import Query "../src/block_explorer/Query";
@@ -244,6 +245,76 @@ suite(
         let next = pay([inOf(s.coins[0])], 1_000);
         assert inspect(s, [good.full, next.full]);
         expectOutcomes(upload(s, [good.full, next.full]), ["known", "admitted"]);
+      },
+    );
+    test(
+      "a transaction of more than INSPECT_INPUTS inputs alone: only its first INSPECT_INPUTS coins are looked up",
+      func() {
+        // Taproot coins, spent with a 64-byte witness item each: neither
+        // inspect nor the precheck's filter verifies a signature.
+        let n = Mempool.INSPECT_INPUTS + 20;
+        let w = W.World(12, 0);
+        ignore w.fund(W.p2wpkh(1));
+        let seed = w.take(0);
+        let taproot = Script.witness(1, B.fill(32, 7));
+        let fan = w.pay([seed], Array.tabulate<B.Out>(n + 1, func(_) = (100_000, taproot)), null, 0);
+        ignore w.upload(w.blockOf([fan], W.p2wpkh(3), false), 10, 10_000_000);
+        w.notHalted();
+        let cs = w.takeWhere(func(c) = c.txid == fan.0.txid, n + 1);
+        let pool = Mempool.new();
+        let b = base(w);
+        // `m` of the coins (the k-th replaced by `swap` when given) to one
+        // output of `out`, with a witness item each or none.
+        func spend(m : Nat, swap : ?(Nat, B.In), out : Nat, witness : ?Nat) : Blob {
+          let ins = Array.tabulate<B.In>(
+            m,
+            func(k) = switch swap {
+              case (?(j, x)) if (j == k) x else (cs[k].txid, cs[k].vout);
+              case null (cs[k].txid, cs[k].vout);
+            },
+          );
+          B.tx(SHA, ins, [(out, SCRIPT)], witness, 0).full;
+        };
+        let missing : B.In = (B.fill(32, 99), 0);
+        let paid = n * 100_000 - n * 300 : Nat;
+        func passes(raws : [Blob]) : Bool = pool.inspect(b, SHA, raws);
+        func precheck(raw : Blob) : ?Text = switch (pool.filter(b, SHA, [raw], true, func() = false)[0].outcome) {
+          case (#rejected r) ?r;
+          case _ null;
+        };
+        // Every coin there: both pass.
+        let good = spend(n, null, paid, ?64);
+        assert passes([good]);
+        assert precheck(good) == null;
+        // A missing coin past the first INSPECT_INPUTS: inspect passes it,
+        // the precheck (and the update) don't.
+        let late = spend(n, ?(n - 1 : Nat, missing), paid, ?64);
+        assert passes([late]);
+        assert precheck(late) == ?"bad-txns-inputs-missingorspent";
+        // Among the first INSPECT_INPUTS: inspect doesn't pass it.
+        assert not passes([spend(n, ?(50, missing), paid, ?64)]);
+        assert not passes([spend(n, ?(Mempool.INSPECT_INPUTS - 1 : Nat, missing), paid, ?64)]);
+        // Without witnesses too: the input count is read from both forms.
+        assert passes([spend(n, ?(n - 1 : Nat, missing), paid, null)]);
+        assert not passes([spend(n, ?(50, missing), paid, null)]);
+        // Checks that need every coin are the update's: paying out more
+        // than the coins hold passes inspect.
+        let over = spend(n, null, n * 100_000 + 1, ?64);
+        assert passes([over]);
+        assert precheck(over) == ?"bad-txns-in-belowout";
+        // Those that read no coin aren't: a duplicate input among the last.
+        assert not passes([spend(n, ?(n - 1 : Nat, (cs[0].txid, cs[0].vout)), paid, ?64)]);
+        // At INSPECT_INPUTS inputs exactly, every check: paying out too
+        // much is refused; one more input and it's sampled.
+        let k = Mempool.INSPECT_INPUTS;
+        assert not passes([spend(k, null, k * 100_000 + 1, ?64)]);
+        assert passes([spend(k + 1, null, (k + 1) * 100_000 + 1, ?64)]);
+        // Not in a batch: with another transaction, every coin is looked
+        // up.
+        let other = B.tx(SHA, [(cs[n].txid, cs[n].vout)], [(99_000, SCRIPT)], ?64, 0).full;
+        assert passes([other]);
+        assert passes([good, other]);
+        assert not passes([late, other]);
       },
     );
   },

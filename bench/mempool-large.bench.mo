@@ -7,8 +7,11 @@
 // 2026-12-11. Rows:
 //   - parse and txid: BitcoinTx.parse and the txid's double SHA-256, the
 //     filter's first steps;
-//   - `inspect`: the filter without the header reads, to its end (the
-//     IC's inspect_message traps at 200M);
+//   - `inspect`: since 2026-12-11 sampled for a transaction of more than
+//     Mempool.INSPECT_INPUTS inputs that comes alone, as these do: the
+//     checks that read no coin, and its first INSPECT_INPUTS coins (before,
+//     the filter without the header reads, to its end; the IC's
+//     inspect_message traps at 200M);
 //   - the filter: the precheck's and the update's (`full`);
 //   - collect: the interpreter on every input, the checks the update
 //     gives the verifier.

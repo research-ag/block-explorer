@@ -209,6 +209,14 @@ module {
   // The most transactions in a batch.
   public let MAX_BATCH : Nat = 1_000;
 
+  // The most inputs whose coins `inspect` looks up for a transaction that
+  // comes alone: past them it passes the transaction on its first
+  // INSPECT_INPUTS, and the update checks the rest (`sampled`). A lookup
+  // costs about 0.27M on mainnet, so a transaction of over about 550
+  // inputs couldn't pass `inspect`'s 200M otherwise (spec, Appendix A,
+  // "Calibration, a large transaction").
+  public let INSPECT_INPUTS : Nat = 100;
+
   // The verifications of one verifier call (Check.cost: a multisig unit
   // counts its keys): 3.9B instructions in the verifier.
   public let MAX_VERIFICATIONS : Nat = 2_500;
@@ -1141,15 +1149,10 @@ module {
   // update: a coinbase's maturity and BIP68. `stop()` ends the update's
   // checks at FILTER_LIMIT.
   func checkOne(self : State, b : Base, batch : Batch, raw : Blob, tx : BitcoinTx.Tx, txid : Blob, full : Bool, stop : () -> Bool) : Outcome {
-    if (self.txs.containsKey(Blob.compare, txid)) return #known;
-    if (batch.passed.containsKey(Blob.compare, txid)) return #rejected "duplicate in the batch";
-    if (b.chain.txIndexOf(txid) != null) return #rejected "txn-already-known: in a block";
-    // Each input's outpoint, built once: the duplicate check's, and the
-    // keys of the batch's and the store's spends.
-    let prevouts = Policy.outpoints(tx);
-    switch (Policy.checkTxWith(tx, prevouts)) { case (?e) return #rejected e; case null {} };
-    switch (Policy.standardTx(tx)) { case (?e) return #rejected e; case null {} };
-    if (not Policy.final(tx, b.next, b.mtp)) return #rejected "non-final";
+    let prevouts = switch (checkFront(self, b, batch, tx, txid)) {
+      case (#pass p) p;
+      case (#fail o) return o;
+    };
     let spent = List.empty<BitcoinTx.Output>();
     let coins = List.empty<(Nat, Nat)>();
     let parents = List.empty<Blob>();
@@ -1233,6 +1236,21 @@ module {
       doomed;
       room;
     };
+  };
+
+  // A transaction's checks that read no coin: not in the mempool, the
+  // batch or a block; Core's CheckTransaction and IsStandardTx; final.
+  // #pass with its inputs' outpoints, built once: the duplicate check's,
+  // and the keys of the batch's and the store's spends.
+  func checkFront(self : State, b : Base, batch : Batch, tx : BitcoinTx.Tx, txid : Blob) : { #pass : [Blob]; #fail : Outcome } {
+    if (self.txs.containsKey(Blob.compare, txid)) return #fail(#known);
+    if (batch.passed.containsKey(Blob.compare, txid)) return #fail(#rejected "duplicate in the batch");
+    if (b.chain.txIndexOf(txid) != null) return #fail(#rejected "txn-already-known: in a block");
+    let prevouts = Policy.outpoints(tx);
+    switch (Policy.checkTxWith(tx, prevouts)) { case (?e) return #fail(#rejected e); case null {} };
+    switch (Policy.standardTx(tx)) { case (?e) return #fail(#rejected e); case null {} };
+    if (not Policy.final(tx, b.next, b.mtp)) return #fail(#rejected "non-final");
+    #pass prevouts;
   };
 
   // ------------------------------------------------------------------
@@ -1847,8 +1865,10 @@ module {
   // least one is new, the batch fits. No signature is verified: the update
   // verifies them all (spec, "`inspect` (Motoko) is the spam filter"). The
   // filter runs to the IC's 200M instructions for `inspect`: past them the
-  // message traps, a refusal just the same.
+  // message traps, a refusal just the same. A transaction of more than
+  // INSPECT_INPUTS inputs that comes alone is sampled instead (`sampled`).
   public func inspect(self : State, b : Base, d : Sha256.Digest, raws : [Blob]) : Bool {
+    if (raws.size() == 1 and declaredInputs(raws[0]) > INSPECT_INPUTS) return sampled(self, b, d, raws[0]);
     let items = filter(self, b, d, raws, false, func() = false);
     for (it in items.values()) switch (it.outcome) {
       case (#rejected _) return false;
@@ -1857,6 +1877,39 @@ module {
     if (sizeError(items, 0) != null) return false;
     let (_, fresh) = batchCost(items);
     fresh > 0;
+  };
+
+  // The input count a raw transaction declares, read without parsing it:
+  // after the version, or after a segwit marker and flag. 0 if it can't
+  // be read (the parse rejects such a transaction).
+  func declaredInputs(raw : Blob) : Nat {
+    let #ok(n, taken) = BitcoinTx.readCompactSize(raw, 4) else return 0;
+    if (n > 0) return n;
+    let #ok(m, _) = BitcoinTx.readCompactSize(raw, 4 + taken + 1) else return 0;
+    m;
+  };
+
+  // `inspect` on a transaction that comes alone with more than
+  // INSPECT_INPUTS inputs: the checks that read no coin (`checkFront`), and
+  // that its first INSPECT_INPUTS inputs' coins are there (in the set or
+  // the mempool, as `coinOf` finds them). The others' coins, and the checks
+  // that need every coin (the fee, the inputs' standardness and sigops,
+  // conflicts, the family, the cap), are the update's (decided
+  // 2026-12-11: `inspect` verifies no signature, so its spam filter isn't
+  // tight anyway).
+  func sampled(self : State, b : Base, d : Sha256.Digest, raw : Blob) : Bool {
+    let #ok tx = BitcoinTx.parse(raw) else return false;
+    let txid = BitcoinTx.txid(d, raw, tx);
+    let batch = emptyBatch();
+    switch (checkFront(self, b, batch, tx, txid)) {
+      case (#pass _) {};
+      case (#fail _) return false;
+    };
+    for (k in Nat.range(0, Nat.min(INSPECT_INPUTS, tx.inputs.size()))) {
+      let input = tx.inputs[k];
+      let ?_ = coinOf(self, b, batch, input.prevTxid, input.prevVout, false) else return false;
+    };
+    true;
   };
 
   // ------------------------------------------------------------------
