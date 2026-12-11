@@ -1953,9 +1953,10 @@ actor BlockExplorer {
           mempool.calls -= 1;
         };
       } catch (e) {
-        // The failed call's callback, a message of its own.
+        // The failed call's callback, a message of its own. A rejected
+        // call keeps nothing of the deposit (a trap rolls back its
+        // accept), and `Cycles.refunded()` may not say so here.
         resumed();
-        cost.verifierKept(VERIFIER_DEPOSIT, Cycles.refunded());
         mempool.calls -= groups.size() - answered : Nat;
         return stopped(#err("the verifier call failed: " # e.message()));
       };
