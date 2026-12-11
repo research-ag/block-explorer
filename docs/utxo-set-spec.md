@@ -1649,6 +1649,37 @@ measured); the verifier is Wasm32 (1). 1T cycles = 1 XDR ≈ $1.37; a
 - **Latency:** the uploader's call returns 1–2 rounds later.
 - **Hex bodies:** through `POST /api/tx` the body is hex, which doubles
   the byte fee.
+- **Measured by source (added 2026-12-11):** `/metrics` counts the
+  update messages' cost by source of work (`Cost.mo`, label `source`:
+  `header`, `txids`, `coinbase`, `wtxids`, `raw`, `apply`, `chain`,
+  `reentry`, `reentry_callback`, `mempool`, `mempool_callback`, `load`,
+  `other`). Per source:
+  - `cost_messages_total`: the message parts, a method's message and
+    each message after an `await`;
+  - `cost_instructions_total`: their instructions, the argument's
+    decoding included, the reply's encoding not;
+  - `cost_allocation_bytes_total`: the heap they allocated;
+  - `cost_gc_instructions_total`: the garbage collection at the end of
+    their messages, read at the start of the next part measured;
+  - `cost_argument_bytes_total`: their arguments' bytes.
+
+  For the verifier: `verifier_calls_total`, `verifier_checks_total`, and
+  `verifier_cycles_paid_total`, what `verify_paid` kept.
+  - **A source's cycles,** on a 13-node subnet:
+    - 5M a message part;
+    - 2 an instruction, the collection's included;
+    - for an ingress call, 1.2M plus 2,000 an argument byte;
+    - a step of the chain, a self-call, 260K more;
+    - the mempool's and the re-entry's: what the verifier kept, and
+      260K a verifier call plus 1,000 a byte of its checks (about 150
+      bytes each).
+  - **Storage apart:** from the memory size (the status's "idle cycles
+    burned per day").
+  - **What's left:** the balance (`cycles_balance`) loses more than the
+    sum by what isn't measured: the reply's encoding, a collection after
+    a message not measured, and fees left out above.
+  - **Counters are transient,** so read over a period without an
+    upgrade.
 
 **Rejected alternatives (2026-12-05):**
 - **Everything in Rust:**

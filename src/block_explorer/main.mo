@@ -42,6 +42,7 @@ import DeletionIndex "DeletionIndex";
 import Chain "Chain";
 import Checks "Checks";
 import Coinbases "Coinbases";
+import Cost "Cost";
 import Esplora "Esplora";
 import Mempool "Mempool";
 import Query "Query";
@@ -117,6 +118,17 @@ actor BlockExplorer {
   transient let loadChunkBytes = tracker.newGauge("load_chunk_bytes", [], []);
   transient let pushRawInsns = tracker.newGauge("push_raw_insns", [], []);
   transient let applyStepInsns = tracker.newGauge("apply_step_insns", [], []);
+
+  // What the update messages cost, by source (Cost.mo): messages,
+  // instructions, allocation, the GC after them, argument bytes; and the
+  // verifier's calls and the cycles paid. Counters (`_total`), for rates
+  // over a day without an upgrade.
+  transient let cost = Cost.Meter(tracker, func() = Prim.performanceCounter(0).toNat());
+  func blobsBytes(bs : [Blob]) : Nat {
+    var n = 0;
+    for (b in bs.values()) n += b.size();
+    n;
+  };
 
   // Stop processing further batch entries once the heap reaches this size.
   // Headroom below the 4 GB wasm32 ceiling for the response, the GC and the
@@ -378,6 +390,7 @@ actor BlockExplorer {
 
   // One step, in a self-call of its own.
   func applyStep() {
+    let part = cost.start(true);
     let ?en = live() else return;
     switch (raw.step(chain, sha, en, budget)) {
       case (?why) lastFailedCheck := ?{ time = Time.now(); message = why };
@@ -386,13 +399,17 @@ actor BlockExplorer {
     chainSteps += 1;
     lastStep := ?Time.now();
     applyStepInsns.update(Prim.performanceCounter(0).toNat());
+    cost.stop(part, #apply, 0);
   };
 
   // The loop. Step 2f: a re-entry batch, while one is ready, before any
   // step that applies; a trap in one holds the re-entry, not the chain.
   func runChain() : async () {
+    // The loop's own messages: the first, and each after a step.
+    var part = cost.start(true);
     try {
       while (workPending()) {
+        cost.stop(part, #chain, 0);
         if (reentryReady()) {
           try { await reentryStep() } catch e {
             reentryError := ?{ time = Time.now(); message = e.message() };
@@ -401,7 +418,9 @@ actor BlockExplorer {
         } else {
           await async { applyStep() };
         };
+        part := cost.start(false);
       };
+      cost.stop(part, #chain, 0);
     } catch e {
       lastError := ?{ time = Time.now(); message = e.message() };
     } finally {
@@ -461,16 +480,18 @@ actor BlockExplorer {
 
   // One batch, in a message of its own.
   func reentryStep() : async () {
+    let part = cost.start(true);
     let b = switch (Mempool.base(chain, raw, live())) {
       case (#ok b) b;
-      case (#err _) return;
+      case (#err _) { cost.stop(part, #reentry, 0); return };
     };
     let batch = mempool.reentryBatch(raw, REENTRY_BATCH, MEMPOOL_ARG_LIMIT, Time.now());
-    if (batch.size() == 0) return;
+    if (batch.size() == 0) { cost.stop(part, #reentry, 0); return };
     let items = mempool.filter(b, sha, batch.map<(Blob, Blob), Blob>(func((_, t)) = t), true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
     let take = Mempool.affordable(items, Prim.performanceCounter(0).toNat());
     let tried = Array.tabulate<Blob>(Nat.max(take.size(), 1), func i = batch[i].0);
-    if (take.size() > 0) switch (await* checkAndAdmit(b, take)) {
+    if (take.size() == 0) cost.stop(part, #reentry, 0);
+    if (take.size() > 0) switch (await* checkAndAdmit(b, take, part, #reentry, #reentryCallback, 0)) {
       case (#ok _) {};
       case (#err e) {
         // The verifier's failure holds the re-entry; a set that can't be
@@ -696,10 +717,12 @@ actor BlockExplorer {
 
   // Standard single push: raw 80-byte header in, raw hash out.
   public shared ({ caller }) func push_header(raw_header : Blob) : async Result.Result<Chain.PushOk, Text> {
+    let part = cost.start(true);
     let was = marked();
     let r = chain.push(sha, raw_header, nowSecs(), caller);
     syncAfterHeaders();
     await* startOnMark(was);
+    cost.stop(part, #header, raw_header.size());
     r;
   };
 
@@ -712,6 +735,7 @@ actor BlockExplorer {
   };
 
   public shared ({ caller }) func push_header_hex(raw_hex : Text) : async Result.Result<PushOkHex, Text> {
+    let part = cost.start(true);
     let was = marked();
     let r = chain.push(sha, Header.hexToBlob(raw_hex), nowSecs(), caller).mapOk(func(ok) = {
         height = ok.height;
@@ -721,6 +745,7 @@ actor BlockExplorer {
       }, );
     syncAfterHeaders();
     await* startOnMark(was);
+    cost.stop(part, #header, raw_hex.size());
     r;
   };
 
@@ -757,11 +782,13 @@ actor BlockExplorer {
   // Push a batch of raw 80-byte headers in order. Stops at the first
   // rejection and reports how many were accepted plus the error message.
   public shared ({ caller }) func push_headers(headers : [Blob]) : async Result.Result<BatchPushResult, Text> {
+    let part = cost.start(true);
     if (headers.size() > MAX_PUSH_BATCH) return #err("batch too large: max " # debug_show MAX_PUSH_BATCH # " headers per call");
     let was = marked();
     let r = pushHeadersImpl(headers, caller);
     syncAfterHeaders();
     await* startOnMark(was);
+    cost.stop(part, #header, blobsBytes(headers));
     #ok(r);
   };
 
@@ -793,9 +820,11 @@ actor BlockExplorer {
     txids : [Blob],
     coinbase_tx : Blob,
   ) : async Result.Result<Chain.PushBodyOk, Text> {
+    let part = cost.start(true);
     pushBodyInsnsEntry.update(Prim.performanceCounter(0).toNat());
     let r = chain.pushBodyWithObserver(block_hash_internal, txids, coinbase_tx, ?onMerkleInsns);
     pushBodyInsnsExit.update(Prim.performanceCounter(0).toNat());
+    cost.stop(part, #txids, block_hash_internal.size() + blobsBytes(txids) + coinbase_tx.size());
     r;
   };
 
@@ -815,10 +844,13 @@ actor BlockExplorer {
     txids : [Blob],
     proof : [Blob],
   ) : async Result.Result<Chain.BodyChunkOk, Text> {
+    let part = cost.start(true);
     pushBodyChunkInsnsEntry.update(Prim.performanceCounter(0).toNat());
     pushBodyChunkTxids.update(txids.size());
     let r = chain.pushBodyChunkWithObserver(block_hash_internal, start, txids, proof, ?onVerifyInsns);
     pushBodyChunkInsnsExit.update(Prim.performanceCounter(0).toNat());
+    let startBytes = switch start { case (#coinbase_tx c) c.size(); case (#offset _) 0 };
+    cost.stop(part, #txids, block_hash_internal.size() + startBytes + blobsBytes(txids) + blobsBytes(proof));
     r;
   };
 
@@ -830,6 +862,7 @@ actor BlockExplorer {
   // real failure (returned in last_error). Already-indexed bodies are
   // counted as duplicates and don't halt the batch.
   public func push_bodies(batch : [(Blob, [Blob], Blob)]) : async Result.Result<BodyBatchResult, Text> {
+    let part = cost.start(true);
     if (batch.size() == 0) return #err("empty batch");
     pushBodyInsnsEntry.update(Prim.performanceCounter(0).toNat());
     var accepted = 0;
@@ -848,6 +881,9 @@ actor BlockExplorer {
     heapAfterTxidsBatch.update(Prim.rts_heap_size());
     batchSizeTxids.update(accepted + duplicate);
     pushBodyInsnsExit.update(Prim.performanceCounter(0).toNat());
+    var bytes = 0;
+    for ((h, txids, c) in batch.values()) bytes += h.size() + blobsBytes(txids) + c.size();
+    cost.stop(part, #txids, bytes);
     #ok({ accepted; duplicate; last_error = lastErr });
   };
 
@@ -863,14 +899,20 @@ actor BlockExplorer {
   // the first failure; any entries verified before that point stay in
   // the region. Returns the number accepted. Open to any caller.
   public func push_coinbases_backfill(start_height : Nat, coinbases : [Blob]) : async Result.Result<{ accepted : Nat }, Text> {
-    chain.pushCoinbasesBackfill(start_height, coinbases);
+    let part = cost.start(true);
+    let r = chain.pushCoinbasesBackfill(start_height, coinbases);
+    cost.stop(part, #coinbase, blobsBytes(coinbases));
+    r;
   };
 
   // Backfill one fork block's coinbase (anytime, any order). Validated
   // against the fork body's first txid and the length pin. Idempotent.
   // Open to any caller.
   public func push_fork_coinbase(block_hash_internal : Blob, coinbase : Blob) : async Result.Result<(), Text> {
-    chain.pushForkCoinbase(block_hash_internal, coinbase);
+    let part = cost.start(true);
+    let r = chain.pushForkCoinbase(block_hash_internal, coinbase);
+    cost.stop(part, #coinbase, block_hash_internal.size() + coinbase.size());
+    r;
   };
 
   // Raw (witness-stripped) coinbase bytes of the canonical block at
@@ -1063,7 +1105,11 @@ actor BlockExplorer {
     wtxids : [Blob],
     proof : [Blob],
   ) : async Result.Result<RawBlocks.WtxidOk, Text> {
-    raw.pushWtxidsSet(chain, sha, block_hash_internal, start, wtxids, proof, true, live());
+    let part = cost.start(true);
+    let r = raw.pushWtxidsSet(chain, sha, block_hash_internal, start, wtxids, proof, true, live());
+    let startBytes = switch start { case (#first f) f.w.size() + f.reserved.size(); case (#offset _) 0 };
+    cost.stop(part, #wtxids, block_hash_internal.size() + startBytes + blobsBytes(wtxids) + blobsBytes(proof));
+    r;
   };
 
   // The next raw chunk of the block `expected_next` names in `raw`, from
@@ -1077,9 +1123,17 @@ actor BlockExplorer {
     pos : Nat,
     entries : [RawBlocks.Entry],
   ) : async Result.Result<RawBlocks.RawOk, Text> {
+    let part = cost.start(true);
     let r = raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, live());
     switch engine { case (?_) pushRawInsns.update(Prim.performanceCounter(0).toNat()); case null {} };
     ignore await* startChain();
+    var bytes = block_hash_internal.size();
+    for (e in entries.values()) bytes += switch e {
+      case (#whole b or #head b) b.size();
+      case (#tail t) t.bytes.size() + t.midstate.size();
+      case (#middle m) m.bytes.size() + m.midstate.size();
+    };
+    cost.stop(part, #raw, bytes);
     r;
   };
 
@@ -1087,7 +1141,12 @@ actor BlockExplorer {
   // pending (`inspect` accepts the call only then): for a chain that
   // stopped, which `status` shows (`set.applying`), or a re-entry held
   // (step 2f, `mempool.reentry`). Whether it started.
-  public func resume() : async Bool { await* startChain() };
+  public func resume() : async Bool {
+    let part = cost.start(true);
+    let r = await* startChain();
+    cost.stop(part, #other, 0);
+    r;
+  };
 
   // Step 1d: snapshot chunk `index`, the next one (`expected_next` says
   // #loading), with its proof against the pinned root (Snapshot.verify).
@@ -1098,8 +1157,10 @@ actor BlockExplorer {
   // load is the second exception to "one round per call", after the reorg
   // push.
   public func load_chunk(index : Nat, chunk : Blob, proof : [Blob]) : async Result.Result<BlockEngine.LoadOk, Text> {
+    let part = cost.start(true);
     let ?e = engine else return #err("no UTXO set");
     let r = e.loadChunk(chain, sha, index, chunk, proof, true);
+    cost.stop(part, #load, chunk.size() + blobsBytes(proof));
     switch r {
       case (#ok ok) {
         loadChunkInsns.update(Prim.performanceCounter(0).toNat());
@@ -1836,6 +1897,7 @@ actor BlockExplorer {
   // verifier call failed). A call from a canister has no `inspect`: its
   // count and bytes are checked here first, before the filter's work.
   public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
+    let part = cost.start(true);
     if (txs.size() > Mempool.MAX_BATCH) return #err("over " # Mempool.MAX_BATCH.toText() # " transactions");
     var bytes = 0;
     for (t in txs.values()) bytes += t.size();
@@ -1846,7 +1908,7 @@ actor BlockExplorer {
     };
     let items = mempool.filter(b, sha, txs, true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
     switch (Mempool.sizeError(items, Prim.performanceCounter(0).toNat())) { case (?e) return #err e; case null {} };
-    await* checkAndAdmit(b, items);
+    await* checkAndAdmit(b, items, part, #mempool, #mempoolCallback, bytes);
   };
 
   // The checks of `items` (the filter's, on base `b`): collected, verified
@@ -1854,36 +1916,53 @@ actor BlockExplorer {
   // in the callback, in order (Mempool.admit). #err: nothing was admitted
   // (the verifier call failed, or the set can't be read after it).
   // `push_mempool`'s, and the re-entry's (step 2f).
-  func checkAndAdmit(b : Mempool.Base, items : [Mempool.Item]) : async* Result.Result<[Mempool.Verdict], Text> {
+  // `part`: the caller's message as measured from its start (Cost.Meter),
+  // stopped as `source` before the first await; each message after an
+  // await is measured as `callback`.
+  func checkAndAdmit(b : Mempool.Base, items : [Mempool.Item], part : Cost.Part, source : Cost.Source, callback : Cost.Source, argumentBytes : Nat) : async* Result.Result<[Mempool.Verdict], Text> {
+    var p = part;
+    var s = source;
+    var arg = argumentBytes;
+    func stopped<T>(x : T) : T { cost.stop(p, s, arg); x };
+    func resumed() { p := cost.start(false); s := callback; arg := 0 };
     let col = Mempool.collect(items);
     let groups = Mempool.groups(col.checks);
     let verdicts = List.empty<Bool>();
     if (groups.size() > 0) {
       mempool.calls += groups.size();
       let calls = List.empty<async [Bool]>();
-      for (g in groups.values()) calls.add((with cycles = VERIFIER_DEPOSIT) verifier.verify_paid(g));
+      for (g in groups.values()) {
+        calls.add((with cycles = VERIFIER_DEPOSIT) verifier.verify_paid(g));
+        cost.verifierCall(g.size());
+      };
       var answered = 0;
       try {
         for (i in groups.keys()) {
+          stopped(());
           let r = await calls.at(i);
+          resumed();
+          cost.verifierKept(VERIFIER_DEPOSIT, Cycles.refunded());
           answered += 1;
           if (r.size() != groups[i].size()) {
             mempool.calls -= groups.size() - i : Nat;
-            return #err("the verifier answered " # r.size().toText() # " verdicts for " # groups[i].size().toText() # " checks");
+            return stopped(#err("the verifier answered " # r.size().toText() # " verdicts for " # groups[i].size().toText() # " checks"));
           };
           for (v in r.values()) verdicts.add(v);
           mempool.calls -= 1;
         };
       } catch (e) {
+        // The failed call's callback, a message of its own.
+        resumed();
+        cost.verifierKept(VERIFIER_DEPOSIT, Cycles.refunded());
         mempool.calls -= groups.size() - answered : Nat;
-        return #err("the verifier call failed: " # e.message());
+        return stopped(#err("the verifier call failed: " # e.message()));
       };
     };
     let b2 = switch (Mempool.base(chain, raw, live())) {
       case (#ok b) b;
-      case (#err e) return #err("after the verifier call: " # e);
+      case (#err e) return stopped(#err("after the verifier call: " # e));
     };
-    #ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64()));
+    stopped(#ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64())));
   };
 
   // What `push_mempool` would make of a batch now, without the signatures:
