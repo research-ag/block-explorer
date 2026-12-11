@@ -159,7 +159,7 @@ function tx(parents, salt) {
 // the test lands it).
 // With `hold`, each mempool lookup waits until the test calls the
 // resolver it pushes there; with `fail`, it throws.
-function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000) {
+function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000, sendInterval = 0) {
     const mempool = new Map();
     const wtxids = new Map();
     const calls = [];
@@ -185,7 +185,7 @@ function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000) 
         now: () => Date.now(),
         log: (m) => logs.push(m),
     };
-    const stream = new Stream(deps, maxInFlight, maxBatch, 1_000_000, maxBacklog);
+    const stream = new Stream(deps, maxInFlight, maxBatch, 1_000_000, maxBacklog, undefined, sendInterval);
     return { stream, mempool, wtxids, node, calls, logs };
 }
 const tick = () => sleep(5);
@@ -553,6 +553,43 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     h.calls[0].land(admitted([b.txid, d.txid]));
     await tick();
     check("the summary counts it", /, 1 dropped as gone from the node's mempool;/.test(h.stream.summary()));
+}
+{
+    // With a send interval: the first send goes at once; what arrives within
+    // the interval waits and goes together, in one call, once it's up; a call
+    // returning early doesn't send before then; stop() cancels the timer.
+    const h = harness(2, 100, null, 10_000, 150);
+    h.stream.endRead(new Set(), new Set());
+    h.stream.go();
+    const ts = [81, 82, 83, 84, 85].map((i) => tx([], i));
+    for (const t of ts)
+        h.mempool.set(t.txid, []);
+    h.stream.arrive(ts[0].raw);
+    await tick();
+    check("interval: the first goes at once", h.calls.length === 1 && eq(h.calls[0].txids, [ts[0].txid]), JSON.stringify(h.calls.map((x) => x.txids)));
+    h.stream.arrive(ts[1].raw);
+    h.stream.arrive(ts[2].raw);
+    await tick();
+    h.calls[0].land(admitted([ts[0].txid]));
+    await tick();
+    check("interval: the next wait, a call back or not", h.calls.length === 1 && h.stream.queued === 2, `calls ${h.calls.length}, queued ${h.stream.queued}`);
+    await sleep(200);
+    check("interval: then go together", h.calls.length === 2 && eq(h.calls[1].txids, [ts[1].txid, ts[2].txid]), JSON.stringify(h.calls.map((x) => x.txids)));
+    h.stream.arrive(ts[3].raw);
+    await tick();
+    h.stream.stop();
+    await sleep(200);
+    check("interval: none after stop", h.calls.length === 2, `calls ${h.calls.length}`);
+    // At 0, as before: each goes as soon as there's room.
+    const h0 = harness(2);
+    h0.stream.endRead(new Set(), new Set());
+    h0.stream.go();
+    h0.mempool.set(ts[4].txid, []).set(ts[3].txid, []);
+    h0.stream.arrive(ts[4].raw);
+    await tick();
+    h0.stream.arrive(ts[3].raw);
+    await tick();
+    check("interval 0: two calls at once", h0.calls.length === 2, `calls ${h0.calls.length}`);
 }
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);

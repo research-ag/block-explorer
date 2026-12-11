@@ -8,14 +8,15 @@
  * Design: a stream for speed, and a pass for completeness.
  *
  * - **The stream** (mempool-stream.ts) sends each transaction the node
- *   accepts as soon as it arrives, with up to MAX_IN_FLIGHT calls out at
- *   once and no batching window: what arrives while all of them are out
- *   goes together in the next. Arrivals come from the node's ZMQ `rawtx`
- *   (zmq-sub.ts, at ZMQ_URL), or, while that's not connected or not set,
- *   from a poll of `getrawmempool` every FAST_POLL_MS. A child goes in the
- *   same call as its parent or after the parent's call returned with it
- *   in; a parent rejected leaves its children to the pass. No precheck:
- *   it would cost a round trip, and fresh transactions pass it.
+ *   accepts, with up to MAX_IN_FLIGHT calls out at once and at most one
+ *   send every SEND_INTERVAL_MS: what arrives in between, or while all
+ *   calls are out, goes together in the next. Arrivals come from the
+ *   node's ZMQ `rawtx` (zmq-sub.ts, at ZMQ_URL), or, while that's not
+ *   connected or not set, from a poll of `getrawmempool` every
+ *   FAST_POLL_MS. A child goes in the same call as its parent or after the
+ *   parent's call returned with it in; a parent rejected leaves its
+ *   children to the pass. No precheck: it would cost a round trip, and
+ *   fresh transactions pass it.
  * - **The pass,** every PASS_INTERVAL seconds, is stateless towards the
  *   canister. It reads the node's mempool (`getrawmempool true`) and the
  *   canister's (`mempool_txids`), and sends what the node has and the
@@ -66,6 +67,9 @@
  *   BATCH_SIZE=100                        # transactions per update, 1..1000
  *   MAX_IN_FLIGHT=2                       # the stream's calls out at once,
  *                                         # 0..64; 0: no stream
+ *   SEND_INTERVAL_MS=3000                 # the stream's sends at most this
+ *                                         # often, 0..60000; 0: as soon as
+ *                                         # a call can go
  *   ZMQ_URL=                              # tcp://host:port of the node's
  *                                         # zmqpubrawtx; unset: the poll
  *   ZMQ_URL_CMD=                          # a shell command that prints it,
@@ -115,6 +119,7 @@ const MAX_BATCH_BYTES = 1_800_000;
 const TXIDS_PAGE = 10_000;
 const BATCH_SIZE = Number(process.env.BATCH_SIZE ?? 100);
 const MAX_IN_FLIGHT = Number(process.env.MAX_IN_FLIGHT ?? 2);
+const SEND_INTERVAL_MS = Number(process.env.SEND_INTERVAL_MS ?? 3000);
 const ZMQ_URL = process.env.ZMQ_URL ?? "";
 const ZMQ_URL_CMD = process.env.ZMQ_URL_CMD ?? "";
 const FAST_POLL_MS = Number(process.env.FAST_POLL_MS ?? 1000);
@@ -139,6 +144,10 @@ if (!Number.isInteger(BATCH_SIZE) || BATCH_SIZE < 1 || BATCH_SIZE > MAX_BATCH) {
 }
 if (!Number.isInteger(MAX_IN_FLIGHT) || MAX_IN_FLIGHT < 0 || MAX_IN_FLIGHT > 64) {
     console.error(`MAX_IN_FLIGHT must be an integer in 0..64, got ${process.env.MAX_IN_FLIGHT}`);
+    process.exit(2);
+}
+if (!Number.isInteger(SEND_INTERVAL_MS) || SEND_INTERVAL_MS < 0 || SEND_INTERVAL_MS > 60_000) {
+    console.error(`SEND_INTERVAL_MS must be an integer in 0..60000, got ${process.env.SEND_INTERVAL_MS}`);
     process.exit(2);
 }
 for (const [name, v] of [["FAST_POLL_MS", FAST_POLL_MS], ["PASS_INTERVAL", PASS_INTERVAL_S], ["DELAY_SECONDS", DELAY_S]]) {
@@ -467,7 +476,7 @@ function makeStream(actor) {
         },
         now: () => Date.now(),
         log,
-    }, MAX_IN_FLIGHT, BATCH_SIZE, MAX_BATCH_BYTES);
+    }, MAX_IN_FLIGHT, BATCH_SIZE, MAX_BATCH_BYTES, undefined, undefined, SEND_INTERVAL_MS);
 }
 // ZMQ_URL_CMD's output, the address to connect to.
 function resolver() {
@@ -673,7 +682,7 @@ async function main() {
     const streaming = MAX_IN_FLIGHT > 0 && !DRY_RUN && !ONCE;
     log(`  batches of ${BATCH_SIZE}, a pass every ${PASS_INTERVAL_S}s, stale rejections again after ${RETRY_AFTER_S}s; ` +
         (streaming
-            ? `the stream: ${MAX_IN_FLIGHT} calls out at most, from ${ZMQ_URL || ZMQ_URL_CMD ? `ZMQ (${ZMQ_URL || ZMQ_URL_CMD}), else ` : ""}a poll every ${FAST_POLL_MS} ms`
+            ? `the stream: ${MAX_IN_FLIGHT} calls out at most, a send every ${SEND_INTERVAL_MS} ms at most, from ${ZMQ_URL || ZMQ_URL_CMD ? `ZMQ (${ZMQ_URL || ZMQ_URL_CMD}), else ` : ""}a poll every ${FAST_POLL_MS} ms`
             : "no stream"));
     if (OLD_POLL_INTERVAL !== undefined && process.env.PASS_INTERVAL === undefined) {
         log(`  POLL_INTERVAL=${OLD_POLL_INTERVAL} isn't read any more: the pass runs every ${PASS_INTERVAL_S}s; set PASS_INTERVAL to change it`);
