@@ -4022,6 +4022,9 @@ upgrade can discard it.
   review of #98 asked for the ceiling, the winner's current block and
   the list's bound.
 - **Bench:** Appendix A, "Calibration, step 2d.1".
+- **Deployed:** the log with `50b6662` (2026-12-10, 21:08 UTC); `get`'s
+  part and the Double-spends page with `c3314b0` (2026-12-11, 08:48 UTC,
+  the log's 597 records kept through it; `deployed/MANIFEST.md`).
 
 **2e. The mempool view.** "The mempool view" and the global cap.
 - **Package fee rates,** with each transaction's unconfirmed ancestors.
