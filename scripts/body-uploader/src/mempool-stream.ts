@@ -35,6 +35,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 
 // ---------------------------------------------------------------------------
 // A raw transaction: its txid, its inputs' txids, whether it's a coinbase.
@@ -351,7 +352,9 @@ export class Stream {
   pump(): void {
     if (!this.ready || this.stopped) return;
     if (this.flying >= this.maxInFlight || this.queue.length === 0) return;
-    const wait = this.lastSend + this.sendInterval - this.deps.now();
+    // Elapsed time, not the wall clock: a clock stepped back doesn't hold
+    // the queue. With interval 0 there's no wait.
+    const wait = this.sendInterval > 0 ? this.lastSend + this.sendInterval - performance.now() : 0;
     if (wait > 0) {
       this.timer ??= setTimeout(() => {
         this.timer = null;
@@ -366,7 +369,7 @@ export class Stream {
       this.fly(batch);
       sent = true;
     }
-    if (sent) this.lastSend = this.deps.now();
+    if (sent) this.lastSend = performance.now();
   }
 
   // The queue's transactions that can go now, in order, up to maxBatch and
