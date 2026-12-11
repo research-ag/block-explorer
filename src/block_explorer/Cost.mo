@@ -89,18 +89,22 @@ module {
 
   /// A method measured across its awaits (`begin`, `pause` before each
   /// await, `resume` after it, `end`): the part running, its source, its
-  /// argument bytes (the first part's), and the instruction counter at the
-  /// last pause.
+  /// argument bytes (the first part's), and at the last pause the
+  /// instruction counter and the offset (see Meter).
   public type Measure = {
     var part : Part;
     var source : Source;
     var argumentBytes : Nat;
     var paused : Nat;
+    var offset : Nat;
   };
 
   // `instructions`: the message's instruction counter so far
-  // (`performanceCounter(0)`; a test's own outside the IC).
-  public class Meter(tracker : PT.Tracker, instructions : () -> Nat) {
+  // (`performanceCounter(0)`; a test's own outside the IC). `offset`: the
+  // call context's counter less the message's (`performanceCounter(1)`
+  // less `(0)`), the instructions of the call context's earlier messages:
+  // the same within a message, and higher in each new one.
+  public class Meter(tracker : PT.Tracker, instructions : () -> Nat, offset : () -> Nat) {
     let counters : [Counters] = SOURCES.map<Source, Counters>(
       func s {
         let l = [("source", name(s))];
@@ -161,6 +165,7 @@ module {
       var source = s;
       var argumentBytes = 0;
       var paused = 0;
+      var offset = 0;
     };
 
     /// Before an `await`: the part ends.
@@ -168,16 +173,16 @@ module {
       stop(m.part, m.source, m.argumentBytes);
       m.argumentBytes := 0;
       m.paused := instructions();
+      m.offset := offset();
     };
 
-    /// After the `await`, a part as `s`: from the new message's start (the
-    /// callback's setup and the reply's decoding included) if the counter
-    /// is below the pause's, else (the await didn't yield) from the pause.
+    /// After the `await`, a part as `s`: in a new message (the offset went
+    /// up), from its start, the callback's setup and the reply's decoding
+    /// included; in the same one (the await didn't yield), from the pause.
     public func resume(m : Measure, s : Source) {
       seeGc();
-      let now = instructions();
       m.part := {
-        instructions = if (now < m.paused) 0 else m.paused;
+        instructions = if (offset() > m.offset) 0 else m.paused;
         allocation = Prim.rts_total_allocation();
       };
       m.source := s;

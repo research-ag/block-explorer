@@ -123,7 +123,16 @@ actor BlockExplorer {
   // instructions, allocation, the GC after them, argument bytes; and the
   // verifier's calls and the cycles paid. Counters (`_total`), for rates
   // over a day without an upgrade.
-  transient let cost = Cost.Meter(tracker, func() = Prim.performanceCounter(0).toNat());
+  transient let cost = Cost.Meter(
+    tracker,
+    func() = Prim.performanceCounter(0).toNat(),
+    // The call context's earlier messages: the two counters read back to
+    // back, so that within a message the difference doesn't change.
+    func() {
+      let message = Prim.performanceCounter(0);
+      (Prim.performanceCounter(1) - message).toNat();
+    },
+  );
   func blobsBytes(bs : [Blob]) : Nat {
     var n = 0;
     for (b in bs.values()) n += b.size();
