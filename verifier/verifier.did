@@ -27,6 +27,13 @@ type Check = variant {
 
 service : {
   // Whether each check passes, in order. Traps if the checks need more
-  // than 2,500 verifications (a multisig counts one per key).
+  // than 2,500 verifications (a multisig counts one per key). Free as a
+  // query; called as an update, the verifier pays.
   verify : (vec Check) -> (vec bool) query;
+  // `verify` for the cycles the call carries: it must carry 5B, else it
+  // is rejected before the argument is decoded. The verifier keeps what
+  // the call cost it (5M plus 1 cycle per instruction) plus 5%, and the
+  // rest is refunded; a trap refunds everything. Not callable by ingress,
+  // which carries no cycles.
+  verify_paid : (vec Check) -> (vec bool);
 };
