@@ -111,8 +111,7 @@ instruction, as `price` assumes: the verifier keeps 5% of each charge.
 ## Counters
 
 `stats` (added 2026-12-11) returns the counters of `verify_paid` since
-`since`, the install or the first upgrade to a version that keeps them
-([src/stats.rs](src/stats.rs)):
+`since` ([src/stats.rs](src/stats.rs)):
 
 - **`calls`:** calls answered; **`refused`:** calls refused for carrying
   less than the deposit;
@@ -122,6 +121,16 @@ instruction, as `price` assumes: the verifier keeps 5% of each charge.
 
 They live in the first 64 bytes of stable memory, so an upgrade keeps
 them; a reinstall starts them again.
+
+- **`since` starts a stretch in which every call was counted.** An
+  upgrade keeps the counters only if it comes straight from a version
+  that keeps them. A rollback by upgrade to the version before the
+  counters would answer and charge calls without counting them, so the
+  upgrade back starts the counters again, as does the first upgrade to
+  this version. `pre_upgrade` saves the canister version after the
+  counters, and `post_upgrade` keeps them only if the version is that
+  plus one: the IC bumps it once between the two (the replica's
+  `upgrade.rs`), and a rollback and the way back are two installs.
 
 - **Not counted: calls of `verify`.** A query's memory writes are
   discarded even when it runs replicated: the IC keeps only its system
@@ -138,7 +147,9 @@ one: two paid calls (1 and 100 ECDSA checks) counted 2 calls, 101 checks
 and 174,652,551 cycles, exactly their two charges; two multisigs of 3
 keys added 2 checks and 6 verifications; 5 refused calls counted 5; a
 trapping call and a `verify` counted nothing; a further upgrade kept
-every counter and `since`.
+every counter and `since`. A rollback to the deployed version, a paid
+call there, and the upgrade back started the counters again at 0 with a
+new `since`; an upgrade after that kept them.
 
 ## Build
 

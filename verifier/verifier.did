@@ -29,7 +29,9 @@ type Check = variant {
 // Calls of `verify` are not counted (a query's memory writes are
 // discarded, even when it runs replicated), nor is a call that traps.
 type Stats = record {
-  // When counting started (nanoseconds since 1970).
+  // When counting started (nanoseconds since 1970): the install, or an
+  // upgrade that didn't come straight from a version that counts (such
+  // as the way back from a rollback). Every call since then is counted.
   since : nat64;
   // Calls answered.
   calls : nat64;
@@ -43,8 +45,7 @@ type Stats = record {
   cycles : nat;
 };
 
-// No init argument; the install, or the first upgrade to this version,
-// starts the counters.
+// No init argument; the install starts the counters.
 service : () -> {
   // Whether each check passes, in order. Traps if the checks need more
   // than 2,500 verifications (a multisig counts one per key). Free as a

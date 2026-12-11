@@ -115,24 +115,45 @@ fn load_stats() -> Option<Stats> {
 // Changes the counters, starting them at the current time if there are
 // none.
 fn count(f: impl FnOnce(&mut Stats)) {
-    let mut s = load_stats().unwrap_or_else(|| Stats::new(ic_cdk::api::time()));
+    let mut s = load_stats().unwrap_or_else(start);
     f(&mut s);
+    save(0, &s.to_bytes());
+}
+
+fn start() -> Stats {
+    Stats::new(ic_cdk::api::time())
+}
+
+fn save(offset: u64, bytes: &[u8]) {
     if ic_cdk::stable::stable_size() == 0 {
         ic_cdk::stable::stable_grow(1).unwrap_or_else(|e| ic_cdk::trap(format!("stable_grow: {e}")));
     }
-    ic_cdk::stable::stable_write(0, &s.to_bytes());
+    ic_cdk::stable::stable_write(offset, bytes);
 }
 
-// Counting starts at the install, or at the first upgrade to a version
-// that keeps the counters; a later upgrade keeps them.
+// Counting starts at the install. An upgrade keeps the counters only if
+// it comes straight from a version that keeps them (stats::handed_off);
+// otherwise it starts them again, so that `since` begins a stretch in
+// which every call was counted.
 #[ic_cdk::init]
 fn init() {
-    count(|_| ());
+    save(0, &start().to_bytes());
+}
+
+#[ic_cdk::pre_upgrade]
+fn pre_upgrade() {
+    save(stats::HANDOFF_AT, &ic_cdk::api::canister_version().to_le_bytes());
 }
 
 #[ic_cdk::post_upgrade]
 fn post_upgrade() {
-    count(|_| ());
+    let mut saved = [0u8; 8];
+    if ic_cdk::stable::stable_size() > 0 {
+        ic_cdk::stable::stable_read(stats::HANDOFF_AT, &mut saved);
+    }
+    let kept = load_stats()
+        .filter(|_| stats::handed_off(u64::from_le_bytes(saved), ic_cdk::api::canister_version()));
+    save(0, &kept.unwrap_or_else(start).to_bytes());
 }
 
 // An ingress message carries no cycles, so a `verify_paid` one is

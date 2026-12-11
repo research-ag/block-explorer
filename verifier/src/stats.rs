@@ -1,5 +1,12 @@
 //! The counters of `verify_paid`, which the query `stats` returns. They
-//! live in the first 64 bytes of stable memory, so an upgrade keeps them.
+//! live in the first 64 bytes of stable memory, so an upgrade keeps them;
+//! the next 8 bytes hold the canister version `pre_upgrade` saw.
+//!
+//! An upgrade keeps them only if it comes straight from a version that
+//! keeps them (`handed_off`). A version that doesn't count (the one before
+//! the counters) may run in between, after a rollback by upgrade: it
+//! answers and charges calls without counting them, so the counters start
+//! again, and `since` begins a stretch in which every call was counted.
 //!
 //! Only `verify_paid` is counted. A query can't count: when it runs
 //! replicated (`verify` called by another canister or by ingress), the IC
@@ -34,6 +41,19 @@ const TAG: &[u8; 8] = b"VSTATS01";
 
 /// The bytes the counters take at the start of stable memory.
 pub const SIZE: usize = 64;
+
+/// Where `pre_upgrade` saves the canister version, after the counters.
+pub const HANDOFF_AT: u64 = SIZE as u64;
+
+/// Whether an upgrade comes straight from a version that keeps the
+/// counters: the IC bumps the canister version once between
+/// `pre_upgrade` and `post_upgrade` (the replica's `upgrade.rs`), so the
+/// version `post_upgrade` sees is the saved one plus one. A rollback and
+/// the upgrade back are two installs; a skipped `pre_upgrade` leaves an
+/// older version saved, or none (0).
+pub fn handed_off(saved: u64, version: u64) -> bool {
+    saved != 0 && saved.wrapping_add(1) == version
+}
 
 impl Stats {
     pub fn new(since: u64) -> Self {
@@ -113,6 +133,16 @@ mod tests {
         let mut b = Stats::new(1).to_bytes();
         b[7] = b'2';
         assert_eq!(Stats::from_bytes(&b), None);
+    }
+
+    #[test]
+    fn only_a_straight_upgrade_keeps_the_counters() {
+        assert!(handed_off(7, 8));
+        // Rolled back to a version that doesn't count, and upgraded back.
+        assert!(!handed_off(7, 9));
+        assert!(!handed_off(7, 7));
+        // No pre_upgrade has run: the first upgrade to this version.
+        assert!(!handed_off(0, 1));
     }
 
     #[test]

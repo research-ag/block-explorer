@@ -1545,11 +1545,14 @@ mempool sync, or a single one through `POST /api/tx`.
       refused or traps gets its deposit back.
     - **Counters (2026-12-11):** the query `stats` returns, for
       `verify_paid`, the calls answered and refused, the answered calls'
-      checks and verifications, and the cycles kept, since the install
-      or the first upgrade that kept them; they live in stable memory,
-      so an upgrade keeps them. Calls of `verify` can't be counted: a
-      query's memory writes are discarded even when it runs replicated.
-      Nor can a call that traps.
+      checks and verifications, and the cycles kept, since `since`.
+      They live in stable memory, and an upgrade keeps them if it comes
+      straight from a version that counts (the canister version
+      `pre_upgrade` saved, plus one). After a rollback, the upgrade back
+      starts them again, so `since` begins a stretch with no call
+      uncounted. Calls of `verify` can't be counted: a query's memory
+      writes are discarded even when it runs replicated. Nor can a call
+      that traps.
 - **Admission happens in the callback:**
   - **Inputs re-checked:** other messages can run during the call, so the
     callback first re-checks that each transaction's inputs still exist,
