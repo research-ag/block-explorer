@@ -325,5 +325,11 @@ actor {
       var elementIndex : Nat__402453670
     };
   stable var spentIndex : ?State__315104457;
+  stable txRecords :
+    {
+      var count : Nat;
+      var first : ?{f : Nat; height : Nat};
+      region : Region__649326705
+    };
   stable var undoLog : ?State__211981919
 };
