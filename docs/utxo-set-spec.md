@@ -1500,6 +1500,33 @@ mempool sync, or a single one through `POST /api/tx`.
   - **One call** holds up to 2,500 verifications (3.9B instructions,
     measured), a batch's worth or one large transaction's, so both
     sides stay within one round.
+  - **Paid calls (decided 2026-12-11):** the explorer calls
+    `verify_paid`, an update that takes cycles. Until then the verifier
+    paid for each of the explorer's calls itself, about 2.1 to 2.5T
+    cycles a day. It ran out at 00:15 UTC that day, and until a top-up
+    at 08:09 the mempool admitted nothing.
+    - **The price:** what the call cost the verifier, 5M for the message
+      and 1 cycle per instruction it counted (decoding the argument
+      included), plus 5%. The 5% pays for its idle burn (about 9B a
+      day) and leaves room for a small rise in the IC's fees.
+    - **The deposit:** a call must carry 5B, more than any call within
+      2,500 verifications costs (about 4.6B at most). The verifier keeps
+      the price and the IC refunds the rest. With less, the verifier
+      rejects the call before decoding the argument, which costs it at
+      most the 5M; a trap (over 2,500 verifications) also refunds
+      everything.
+    - **Ingress** carries no cycles, so the verifier's `inspect_message`
+      refuses ingress to `verify_paid`, at no cost.
+    - **`verify` stays free,** a query for scripts such as step 2b's
+      check. Called as an update, by ingress or from a canister, it runs
+      replicated and the verifier pays, as before: up to about 3.9B a
+      call. So anyone can still drain the verifier that way; kept open
+      by decision.
+    - **Measured on a local replica:** 1 ECDSA check is charged 7.5M,
+      100 checks 167M, 2,500 checks 4.04B, and the verifier's balance
+      rises by about 5% of each charge, so the replica charges 5M and 1
+      cycle per instruction, as the price assumes. A call that is
+      refused or traps gets its deposit back.
 - **Admission happens in the callback:**
   - **Inputs re-checked:** other messages can run during the call, so the
     callback first re-checks that each transaction's inputs still exist,
@@ -1542,6 +1569,9 @@ measured); the verifier is Wasm32 (1). 1T cycles = 1 XDR ≈ $1.37; a
   or about 14M when the update shares the verifier call.
 - **Per day, at 500k transactions,** mostly in batches: about 4T cycles,
   $6.
+- **Who pays (since 2026-12-11):** the explorer, all of it. It pays the
+  verifier's share through `verify_paid`, plus 5% (see "Paid calls"
+  above).
 - **Comparison:** verifying the same signatures in Motoko in the update
   (Wasm64, 2 cycles per instruction) would add about 115T cycles ($155)
   a day.
@@ -3282,7 +3312,9 @@ the frontend follow each step.
 **2b. Script checks, stateless.** No new stable state.
 - **The verifier** is deployed on the explorer's subnet, where 2c calls
   it. Its method is a query: anyone can call it for free, and the
-  explorer's inter-canister call runs it replicated.
+  explorer's inter-canister call runs it replicated. Since 2026-12-11
+  the explorer calls the paid update `verify_paid` instead (see "Paid
+  calls").
 - **The explorer gains a query** that returns a transaction's checks and
   its instruction count, for a transaction whose prevouts it serves (the
   rule in "Spent outputs of recent transactions"). It stays after 2b

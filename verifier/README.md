@@ -2,23 +2,29 @@
 
 The explorer's signature verifier (step 2a in
 [docs/utxo-set-spec.md](../docs/utxo-set-spec.md), "The update verifies
-every signature, in a Rust canister"). A stateless canister with one
-query: it takes the signature checks the explorer's script interpreter
-collects (bitcoin-primitives' `Interpreter` and `Check`) and returns
-whether each passes. It gets no transactions and no prevouts; the
-explorer computes every signature hash itself.
+every signature, in a Rust canister"). A stateless canister: it takes
+the signature checks the explorer's script interpreter collects
+(bitcoin-primitives' `Interpreter` and `Check`) and returns whether each
+passes. It gets no transactions and no prevouts; the explorer computes
+every signature hash itself.
 
 Deployed in step 2b on the explorer's subnet as
 `74vyd-jyaaa-aaaag-azlmq-cai`, where the mempool's update (2c) calls it.
-Its method is a query: anyone can call it for free.
+`verify` is a query that anyone can call for free; the explorer calls
+`verify_paid`, which takes cycles (see "Paid calls").
 
 ## Interface
 
 [verifier.did](verifier.did):
 
 ```candid
-service : { verify : (vec Check) -> (vec bool) query }
+service : {
+  verify : (vec Check) -> (vec bool) query;
+  verify_paid : (vec Check) -> (vec bool);
+}
 ```
+
+Both answer the same; `verify_paid` is paid.
 
 Four kinds of check, the same as `Check.mo`:
 
@@ -48,6 +54,51 @@ key or signature) is a failing check, not a trap. An ECDSA signature
 over 519 bytes fails at once: no script can pass one (a push holds at
 most 520 bytes, the hash-type byte included), and the bound keeps the
 work per verification constant.
+
+## Paid calls
+
+`verify_paid` (added 2026-12-11) is an update: a query can't accept
+cycles. Until then the explorer called `verify` from its update, so the
+call ran replicated and the verifier paid for it. It ran out of cycles
+on 2026-12-11, and the mempool admitted nothing for 8 hours.
+
+- **The deposit:** a call must carry 5B cycles (`DEPOSIT`). A guard runs
+  before the argument is decoded and rejects a call that carries less;
+  the IC refunds its cycles, and the call costs the verifier at most the
+  message fee.
+- **The price:** after verifying, the verifier keeps `price`, what the
+  call cost it plus 5% (`MARGIN_PERCENT`): 5M for the message
+  (`MESSAGE_FEE`) and 1 cycle per instruction counted so far
+  (`CYCLES_PER_INSTRUCTION`, the rate of a Wasm32 canister on a 13-node
+  subnet), decoding included. The reply's encoding, a few thousand
+  instructions, comes after and is left to the margin. The rest of the
+  deposit comes back with the reply.
+- **The deposit covers any call within the cap:** at most 1.7M per
+  verification and 100M to decode, about 4.6B with the margin (tested).
+  An argument that costs more to decode than that pays the whole
+  deposit, and the verifier pays the rest.
+- **A trap** (over 2,500 verifications) refunds everything.
+- **Ingress** carries no cycles: `inspect_message` refuses ingress to
+  `verify_paid`, which costs nothing, and accepts it for `verify`.
+- **`verify` stays free and open.** Called as an update, by ingress or
+  from a canister, it runs replicated and the verifier pays, up to about
+  3.9B a call.
+
+Measured on a local replica (icp-cli 1.9.0, a Motoko canister calling
+with cycles):
+
+| Call | Charged | The verifier's balance |
+|---|---|---|
+| 1 ECDSA | 7.5M | about +0.4M |
+| 100 ECDSA | 167M | +7.9M |
+| 1,000 ECDSA | 1.62B | +77M |
+| 2,500 ECDSA | 4.04B | +190M |
+| 2,501 ECDSA (traps) | 0 | −46M (decoding) |
+| Less than the deposit | 0 | at most −5M |
+
+The balance rows are net of the replica's idle burn (about 2M between
+two readings). So the replica charges the verifier 5M and 1 cycle per
+instruction, as `price` assumes: the verifier keeps 5% of each charge.
 
 ## Build
 
