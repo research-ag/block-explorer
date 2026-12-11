@@ -44,7 +44,9 @@
  * (sending it again would cost the verification again). Any other (inputs
  * missing, a conflict, the cap, non-final, a refusal in inspect) is stale
  * after RETRY_AFTER seconds: the transaction is asked about again, by the
- * free precheck first.
+ * free precheck first. Each rejection is logged, one line a transaction:
+ * `rejected (update|precheck|inspect) <txid>: <reason>`. Only "update"
+ * ones are in the canister's `mempool_rejected`.
  *
  * Bitcoin Core's RPC is plain HTTP with the password in every request, so
  * the node must be local: a BTC_RPC_HOST other than a loopback address is
@@ -94,7 +96,7 @@ import { idlFactory } from "../block_explorer.did.js";
 import type { _SERVICE } from "../block_explorer.did.js";
 import { Stream, parseTx, passTodo } from "./mempool-stream.js";
 import { Tally, displayHex, newStats, push } from "./mempool-push.js";
-import type { Outcomes, PushDeps } from "./mempool-push.js";
+import type { Outcomes, PushDeps, RejectedIn } from "./mempool-push.js";
 import { ZmqSub } from "./zmq-sub.js";
 
 // ---------------------------------------------------------------------------
@@ -325,7 +327,8 @@ function final(reason: string): boolean {
 const finalRejections = new Map<string, string>();
 const staleAt = new Map<string, { at: number; reason: string }>();
 
-function reject(txid: string, reason: string): void {
+function reject(txid: string, reason: string, where: RejectedIn): void {
+  log(`rejected (${where}) ${txid}: ${reason}`);
   if (final(reason)) finalRejections.set(txid, reason);
   else staleAt.set(txid, { at: Date.now() + RETRY_AFTER_S * 1000, reason });
 }
@@ -412,7 +415,7 @@ async function send(actor: _SERVICE, todo: string[], stream: Stream | null, node
       const o = v.outcome;
       if ("ok" in o) ok.push({ ...batch[k], cost: o.ok });
       else if ("known" in o) { stats.known++; prechecked.set(batch[k].txid, "known"); }
-      else if ("rejected" in o) { reject(batch[k].txid, o.rejected); stats.rejected.add(o.rejected); prechecked.set(batch[k].txid, "rejected"); }
+      else if ("rejected" in o) { reject(batch[k].txid, o.rejected, "precheck"); stats.rejected.add(o.rejected); prechecked.set(batch[k].txid, "rejected"); }
     });
     stream?.settle(prechecked);
     if (DRY_RUN) { stats.sent += ok.length; continue; }

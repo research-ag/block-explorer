@@ -6,7 +6,7 @@
 
 import { INSPECT_INSTRUCTION_LIMIT, OVER_BATCH_LIMIT, newStats, push } from "./mempool-push.js";
 import { parseTx } from "./mempool-stream.js";
-import type { Outcomes, PushDeps, Tx } from "./mempool-push.js";
+import type { Outcomes, PushDeps, RejectedIn, Tx } from "./mempool-push.js";
 import type { Verdict } from "../block_explorer.did.js";
 
 let failures = 0;
@@ -45,16 +45,24 @@ const TRAPPED = `Reject text: Canister 5alk6 trapped: ${INSPECT_INSTRUCTION_LIMI
 // A fake canister: the filter rejects what's in `bad` (inspect refuses a
 // batch with any), and inspect traps on a batch over `trapOver`. With
 // `refuseAll`, inspect refuses every call, though the precheck passes.
-function canister(opts: { bad?: Map<string, string>; trapOver?: number; refuseAll?: boolean; overLimit?: number; precheckErr?: string }) {
+// The update rejects what's in `lateBad` (inspect and the precheck pass
+// it: the canister moved on, or a signature failed).
+function canister(opts: { bad?: Map<string, string>; lateBad?: Map<string, string>; trapOver?: number; refuseAll?: boolean; overLimit?: number; precheckErr?: string }) {
   const bad = opts.bad ?? new Map<string, string>();
-  const log = { pushes: [] as number[], prechecks: 0, sleeps: 0, rejected: new Map<string, string>() };
+  const lateBad = opts.lateBad ?? new Map<string, string>();
+  const log = { pushes: [] as number[], prechecks: 0, sleeps: 0, rejected: new Map<string, string>(), where: new Map<string, RejectedIn>() };
   const deps: PushDeps = {
     push: async (raws) => {
       log.pushes.push(raws.length);
       if (opts.trapOver !== undefined && raws.length > opts.trapOver) throw new Error(TRAPPED);
       if (opts.refuseAll || raws.some((r) => bad.has(txidOf(r)))) throw new Error(REFUSED);
       if (opts.overLimit !== undefined && raws.length > opts.overLimit) return { err: `${OVER_BATCH_LIMIT}: send a smaller batch` };
-      return { ok: raws.map((r): Verdict => ({ txid: internal(txidOf(r)), outcome: { admitted: null } })) };
+      return {
+        ok: raws.map((r): Verdict => {
+          const why = lateBad.get(txidOf(r));
+          return { txid: internal(txidOf(r)), outcome: why ? { rejected: why } : { admitted: null } };
+        }),
+      };
     },
     precheck: async (raws) => {
       log.prechecks++;
@@ -66,7 +74,10 @@ function canister(opts: { bad?: Map<string, string>; trapOver?: number; refuseAl
         }),
       };
     },
-    reject: (txid, reason) => void log.rejected.set(txid, reason),
+    reject: (txid, reason, where) => {
+      log.rejected.set(txid, reason);
+      log.where.set(txid, where);
+    },
     sleep: async () => void log.sleeps++,
     retryMs: 1_000,
   };
@@ -99,6 +110,7 @@ const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
   check("refused: the 97 others admitted", count(out, "admitted") === 97 && stats.admitted === 97 && stats.sent === 97);
   check("refused: the three wait with the precheck's reasons", count(out, "rejected") === 3 && c.log.rejected.get(txOf(5).txid) === "txn-already-known: in a block" && c.log.rejected.get(txOf(99).txid) === "bad-txns-inputs-missingorspent");
   check("refused: none unexplained", stats.refused === 0 && stats.sifted === 1);
+  check("refused: the three rejected in inspect", [5, 50, 99].every((n) => c.log.where.get(txOf(n).txid) === "inspect"));
 }
 
 {
@@ -143,7 +155,7 @@ const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
   const stats = newStats();
   const out: Outcomes = new Map();
   await push(c.deps, [txOf(500)], stats, out);
-  check("trap, alone: refused", stats.calls === 2 && out.get(txOf(500).txid) === "rejected" && c.log.rejected.get(txOf(500).txid) === "refused in inspect" && stats.refused === 1);
+  check("trap, alone: refused", stats.calls === 2 && out.get(txOf(500).txid) === "rejected" && c.log.rejected.get(txOf(500).txid) === "refused in inspect" && c.log.where.get(txOf(500).txid) === "inspect" && stats.refused === 1);
 }
 
 {
@@ -154,6 +166,22 @@ const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
   const out: Outcomes = new Map();
   await push(c.deps, batch, stats, out);
   check("over the batch limit: halves", count(out, "admitted") === 60 && stats.calls === 3 && c.log.sleeps === 0, `pushes ${JSON.stringify(c.log.pushes)}`);
+}
+
+{
+  // Two of 20 pass inspect but the update rejects them: one call, no
+  // precheck; the two are rejected in the update, with its reasons.
+  const lateBad = new Map([[txOf(705).txid, "bad-txns-inputs-missingorspent"], [txOf(712).txid, "mandatory-script-verify-flag-failed (a signature check failed)"]]);
+  const c = canister({ lateBad });
+  const batch = Array.from({ length: 20 }, (_, i) => txOf(i + 701));
+  const stats = newStats();
+  const out: Outcomes = new Map();
+  await push(c.deps, batch, stats, out);
+  check("update rejects: one call, no precheck", stats.calls === 1 && c.log.prechecks === 0 && count(out, "admitted") === 18 && count(out, "rejected") === 2);
+  check("update rejects: rejected in the update, with its reasons",
+    c.log.where.get(txOf(705).txid) === "update" && c.log.where.get(txOf(712).txid) === "update" &&
+    c.log.rejected.get(txOf(705).txid) === "bad-txns-inputs-missingorspent" && c.log.where.size === 2,
+    JSON.stringify([...c.log.where]));
 }
 
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
