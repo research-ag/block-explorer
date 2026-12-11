@@ -4032,9 +4032,24 @@ upgrade can discard it.
   - on an unconfirmed transaction's page, its projected block: 1, 2, 3
     or later.
 
-**Done (2026-12-10), not deployed yet.** Built and tested; the deploy, the
-frontend's sync and the mainnet check (the fee advice against
-mempool.space's first projected block) wait for the user's word.
+**Done (2026-12-10).** Deployed 2026-12-11 (main `131dd8b`, block_explorer
+upgraded 08:07 UTC, the frontend synced 08:09; `deployed/MANIFEST.md`), and
+the mainnet check ran:
+- **The fee advice against mempool.space's first projected block**
+  (08:18:45 UTC, both at tip 979,659): ours was full, 998,953 vB, 2,122
+  transactions, package rates 1.000 to 141.618 sat/vB, 2,129,190 sat in
+  fees; mempool.space's 997,950 vB, 2,518 transactions, 1.005 to 141.618,
+  2,174,275 sat. Target 1 answered 1 sat/vB. The 0.005 between the floors
+  is what our node doesn't relay: of mempool.space's first block, 107
+  transactions (6.6% by vsize) weren't ours, and 105 of them weren't in
+  the node's mempool either. Core 26.2 refuses them (of those sampled: a
+  version 3, a non-standard output, two whose parent it doesn't hold), so
+  ours reaches down to 1.000 to fill.
+- **Targets 2 and up answered 0.1:** our second block wasn't full
+  (394,409 vB), as the node relays from 1 sat/vB, while mempool.space's
+  second block reached down to 0.228. So below the first block the
+  advice is the min relay fee wherever the network's mempool holds
+  transactions under 1 sat/vB, as "Left as they were" says of the first.
 - **The decisions** (the user, 2026-12-10):
   - **The global cap: 100 MB** of raw transactions
     (`Mempool.CAP_BYTES`, as 2c had it).
