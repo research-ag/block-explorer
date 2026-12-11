@@ -3253,12 +3253,13 @@ stay the public API; `get_view` and the other queries stay as they are.
   to it;
 - conflict groups, ranking, fee advice and the mempool sync;
 - the per-transaction record;
-- `POST /api/tx` through the HTTP upgrade (open).
+- `POST /api/tx` through the HTTP upgrade (open);
+- first-seen times kept across upgrades (optional, 2h).
 
 **Stage 2 in steps (2026-12-08).** Like Stage 1, Stage 2 is built and
-deployed in seven steps. Each step either deploys nothing or ends in
-something that can be checked on mainnet on its own. The typed query and
-the frontend follow each step.
+deployed in seven steps; 2d.1 and the optional 2h came later. Each step
+either deploys nothing or ends in something that can be checked on
+mainnet on its own. The typed query and the frontend follow each step.
 
 | Step | What's built | What it delivers |
 |---|---|---|
@@ -3270,6 +3271,7 @@ the frontend follow each step.
 | 2e The mempool view | Package fee rates, the counting rule, eviction under the global cap, the mempool's address index | Fee advice, "how many are in front", `/mempool`, `/fee-estimates`, address `mempool_stats` |
 | 2f The per-transaction record | The Region, written by the raw upload; re-entry after a reorg from the raw buffer | Time pending and history for confirmed transactions |
 | 2g `POST /api/tx` | The HTTP upgrade; single uploads sharing a verifier call | Submitting a transaction over HTTP, into the explorer's mempool only |
+| 2h First-seen kept (optional) | A stable map of the mempool's first-seen times, read at admission and by the raw upload | Times pending that an upgrade doesn't shorten |
 
 **Why this order:**
 - **The interpreter meets real transactions before anything depends on
@@ -3291,7 +3293,8 @@ the frontend follow each step.
 - **The one permanent piece comes late** (2f). The per-transaction
   record is kept forever, so it waits until 2d has settled the history it
   holds. From 2f on, a dropped mempool loses first-seen times that would
-  have gone into it.
+  have gone into it. That loss was accepted when the steps were planned;
+  2h, optional and added 2026-12-11, keeps the times.
 - **Each open question sits in one step:** the per-group cap N and
   valid spam in 2d, the global cap's value in 2e, `POST /api/tx` in 2g.
 - **2g needs only 2c,** so it can move earlier.
@@ -4507,8 +4510,13 @@ record".
     oldest) sorts by first-seen time, ties by admission: a transaction
     that comes back with its record's time takes its place by it.
   - **What an upgrade still drops:** the mempool, with its first-seen
-    times and the `returning` queue. A transaction mined after an
-    upgrade that was pending before it is "not seen".
+    times and the `returning` queue. A transaction pending across an
+    upgrade is sent again by the uploader and takes that admission's
+    time, so its time pending is understated: 21 to 170 seconds for
+    transactions of 979,676, the first block after the 10:43 upgrade of
+    2026-12-11. One mined before it's sent again is "not seen". (Until
+    2026-12-11 this line said both were "not seen".) Step 2h keeps the
+    times.
 - **Tests** (`test/TxRecords.test.mo`): the encoding and its reserved
   values; the Region (F₀ at a coinbase, a gap, truncation); the record
   from an entry (time pending, seen after the header, replacements with
@@ -4534,6 +4542,64 @@ record".
 - **The reply** is the txid, once admitted. The explorer doesn't relay:
   a transaction sent here reaches the network only if someone else
   broadcasts it.
+
+**2h. First-seen times kept (optional, added 2026-12-11).** Not
+scheduled. The mempool stays transient, so its format can still change
+without a migration; only its first-seen times are kept, in a map of
+their own.
+- **Why:** the steps' plan accepted that an upgrade drops first-seen
+  times (see "Why this order"). From 2f on, they go into permanent
+  records. After every upgrade, the next block or two are recorded with
+  times pending of seconds, or "not seen" (see 2f, "What an upgrade still
+  drops").
+- **The map:** a stable field, txid → first-seen time (`Entry.time`, in
+  ns, so the first-seen index keeps its order). On the heap, about 100
+  bytes an entry: about 20 MB at the global cap, 100 MB of transactions
+  of about 500 bytes each.
+- **Written** at admission, when the map doesn't have the txid. A
+  transaction a reorg displaced writes its record's time too, when the
+  undo copies the record into the `returning` queue (its history flags
+  stay transient). That entry also keeps the undo's time: LOST_KEPT
+  after it, the entry gives nothing and is deleted, as the queue's entry
+  would, whether or not an upgrade came between.
+- **Read:**
+  - **at admission:** a txid the map has takes the map's time, not
+    now's. So the uploader's resend after an upgrade restores the times;
+  - **by the raw upload:** a transaction the mempool doesn't hold, but
+    the map does, is recorded with the map's time, not "not seen": it
+    was pending before the upgrade and mined before the resend.
+- **Deleted:**
+  - when the block that records it is finished (`#finish`), not when
+    the record is written: an undo of the block in progress truncates
+    the record, and the map still has the time. From then on the record
+    holds it;
+  - whenever the mempool forgets it for good: a lost version past
+    LOST_KEPT (`expired`), an eviction under the global cap, a
+    descendant dropped with its parent;
+  - **after an upgrade,** for txids the resend didn't bring back: a
+    sweep in bounded slices, LOST_KEPT after the upgrade. Only an
+    upgrade leaves entries the mempool doesn't hold, since every other
+    way out deletes them.
+- **Where the time comes from:** our own clock, as now. The node's
+  mempool knows when each transaction entered it, and the uploader
+  could send that. But anyone can upload and no relay is trusted (see
+  "Admission"), so a time an uploader sends can't go into a permanent
+  record.
+- **Not chosen:** a stable mempool. It would keep everything, the
+  history flags included, but freeze the store's format behind
+  migrations.
+- **Cost:** a map insert at each admission and a delete at each
+  departure, a few thousand instructions each: under 0.01T cycles a day.
+- **The upgrade:** adds the map's stable field. Back-out as for 2f: the
+  previous module refuses the upgrade (M0169), so a migration that drops
+  the field.
+- **Tests:** an upgrade simulated by a new mempool over the same map:
+  the resend takes the old times, a transaction mined before the resend
+  is recorded with its time, the sweep after LOST_KEPT; the deletes at
+  `#finish`, on `expired` and on eviction; the block in progress undone
+  after it recorded one that only the map had; a reorg's displaced
+  transaction through an upgrade, before and after LOST_KEPT from the
+  undo.
 
 **Address queries (decided 2026-12-05).** The explorer serves them from
 Stage 1 on, with the address-linked UTXO set at the start of this
