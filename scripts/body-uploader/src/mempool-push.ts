@@ -31,9 +31,12 @@ export type Tx = { txid: string; raw: Uint8Array };
 export type Outcomes = Map<string, Outcome>;
 type Answer = { ok: Verdict[] } | { err: string };
 
-// Where a transaction was rejected. "update": `push_mempool`'s verdict,
-// the only kind the canister counts (`mempool_rejected`). "precheck": the
-// pass's free query before sending. "inspect": the call refused (the
+// Where a transaction was rejected. "update": `push_mempool`'s verdict.
+// The canister counts those in `mempool_rejected`, except one admitted
+// that a later transaction of the batch evicted ("mempool full: evicted
+// for a later transaction…", "txn-mempool-conflict: its conflict group's
+// cap evicted it…"), which it counts as trimmed or evicted. "precheck":
+// the pass's free query before sending. "inspect": the call refused (the
 // precheck then gives the reason), or a single transaction inspect trapped
 // on. The last two never reach the canister's state.
 export type RejectedIn = "update" | "precheck" | "inspect";

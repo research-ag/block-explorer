@@ -46,7 +46,9 @@
  * after RETRY_AFTER seconds: the transaction is asked about again, by the
  * free precheck first. Each rejection is logged, one line a transaction:
  * `rejected (update|precheck|inspect) <txid>: <reason>`. Only "update"
- * ones are in the canister's `mempool_rejected`.
+ * ones reached the canister's state; it counts them in `mempool_rejected`,
+ * but for one a later transaction of its batch evicted (trimmed or
+ * evicted, by the reason; see RejectedIn in mempool-push.ts).
  *
  * Bitcoin Core's RPC is plain HTTP with the password in every request, so
  * the node must be local: a BTC_RPC_HOST other than a loopback address is
