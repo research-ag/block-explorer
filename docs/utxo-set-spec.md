@@ -1445,7 +1445,8 @@ mempool sync, or a single one through `POST /api/tx`.
 - **What it checks:**
   - it parses every transaction;
   - it checks that every input exists, in the UTXO set, the mempool or
-    earlier in the batch;
+    earlier in the batch (for a transaction of more than 100 inputs that
+    comes alone, its first 100: "Large transactions, sampled" below);
   - it applies the fee rules and the rest of Core's policy.
 
   It verifies no signature (decided 2026-12-10, see "No sample in
@@ -1461,6 +1462,32 @@ mempool sync, or a single one through `POST /api/tx`.
   - **A batch** with a share f of bad signatures passed with a chance of
     about (1 − f)³, so a few bad transactions among good ones usually
     passed.
+- **Large transactions, sampled (decided 2026-12-11).** A transaction
+  of more than `INSPECT_INPUTS` (100) inputs that comes alone, a batch
+  of one, has only its first 100 inputs' coins looked up
+  (`Mempool.sampled`). `inspect` passes it on those, and on the checks
+  that read no coin (`checkFront`: not known, CheckTransaction with its
+  duplicate inputs, IsStandardTx, final). The other inputs' coins, and
+  the checks that need every coin (the fee, the inputs' standardness and
+  sigops, conflicts, the family, the cap), are left to the update.
+  - **Why:** a lookup costs about 0.27M on mainnet, so a transaction of
+    more than about 550 inputs couldn't pass the 200M. `inspect`
+    verifies no signature, so its spam filter isn't tight anyway; a real
+    solution is for later.
+  - **What it opens:** what was open already, for larger transactions:
+    one of up to the standard weight, with made-up signatures, or with
+    made-up coins after its first 100. One with made-up coins is
+    rejected in the update's filter at the first, before the verifier
+    call.
+  - **In a batch** every coin is looked up: the uploader halves a batch
+    that `inspect` refuses down to single transactions, and it prechecks
+    every transaction in full (`mempool_precheck`) first, so it needs no
+    change.
+  - **The first 100, not a random sample:** the same cost, and
+    deterministic, so the tests and `mempool_inspect` give `inspect`'s
+    verdict exactly. A random sample (seeded by the time: `inspect` runs
+    on one node) would catch made-up coins after the first 100 more
+    often.
 - **Worst-case checks per input** (Check.cost, by which the verifier's
   calls are cut):
   - 1 for a single signature, or a taproot key path;
@@ -3800,13 +3827,15 @@ word.
   (`bench/mempool-large.bench.mo`): Appendix A, "Calibration, a large
   transaction".
 - **Limits:**
-  - **A large single transaction** can't pass `inspect` once its checks
-    take more than the IC's 200M: some hundreds of inputs on mainnet
-    (one of 400 passed, one of 683 didn't; two of 1,197 and 1,203
-    Taproot inputs were refused on 2026-12-11, about 480M each by
-    Appendix A, "Calibration, a large transaction"). `POST /api/tx`
-    (2g) and the uploader can't send it, even alone. `mempool_inspect`
-    says how far over 200M one is.
+  - **A large single transaction** couldn't pass `inspect` once its
+    checks took more than the IC's 200M: some hundreds of inputs on
+    mainnet (one of 400 passed, one of 683 didn't; two of 1,197 and
+    1,203 Taproot inputs were refused on 2026-12-11, about 480M each by
+    Appendix A, "Calibration, a large transaction"). Since 2026-12-11
+    one of more than 100 inputs that comes alone is sampled ("Large
+    transactions, sampled"), so every standard transaction fits: the
+    largest, about 1,740 Taproot inputs, takes about 110M.
+    `mempool_inspect` says what a batch takes.
   - **A call from another canister** skips `inspect`.
     The update checks the count and bytes first. After that, its work
     is bounded by the batch's 1.8B and the verifier's 2,500 checks a
@@ -5403,6 +5432,16 @@ refused in `inspect` on 2026-12-11).
 
   119K an input on the bench, 37K less; on mainnet about 0.36M, so
   1,200 inputs take about 435M, and about 550 fit.
+- **Sampled since then (2026-12-11, step 2c's "Large transactions,
+  sampled"):** `inspect` on a transaction of more than 100 inputs that
+  comes alone looks up only its first 100 coins. On the bench 20.7M at
+  400 inputs, 33.8M at 683, 58.4M at 1,200: 46K an input for its
+  parsing, txid and CheckTransaction, and 3.1M for the 100 lookups. On
+  mainnet, with the lookups at about 0.27M, about 83M at 1,200 inputs;
+  the largest standard transaction, about 1,740 Taproot key-path inputs
+  in 400,000 weight units, about 110M. The precheck's and the update's
+  filter still look up every coin (148.4M at 1,200 on the bench, about
+  0.44B on mainnet, under the update's FILTER_LIMIT of 0.9B).
 - **No signature is in `inspect`:** collect, the interpreter with each
   input's BIP341 signature hash, is the update's (140K an input), and
   the Schnorr checks are the verifier's.
