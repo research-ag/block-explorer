@@ -138,6 +138,12 @@ module {
       lastSource := s;
     };
 
+    /// `stop`, then `x`: for a method's return.
+    public func stopped<T>(p : Part, s : Source, argumentBytes : Nat, x : T) : T {
+      stop(p, s, argumentBytes);
+      x;
+    };
+
     /// A call of `verify_paid` with `checks` checks, sent.
     public func verifierCall(checks : Nat) {
       verifierCalls.add(1);

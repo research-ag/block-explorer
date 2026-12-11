@@ -89,6 +89,22 @@ suite(
       },
     );
     test(
+      "stopped: a return measured, its value passed on",
+      func() {
+        let tracker = PT.Tracker.new();
+        var counter = 0;
+        let meter = Cost.Meter(tracker, func() = counter);
+        let p = meter.start(true);
+        counter := 40;
+        let r : { #err : Text } = meter.stopped(p, #header, 81, #err "refused");
+        assert r == #err "refused";
+        let t = render(tracker);
+        assert value(t, "cost_messages_total{source=\"header\"}") == 1;
+        assert value(t, "cost_instructions_total{source=\"header\"}") == 40;
+        assert value(t, "cost_argument_bytes_total{source=\"header\"}") == 81;
+      },
+    );
+    test(
       "source names",
       func() {
         assert Cost.name(#reentryCallback) == "reentry_callback";

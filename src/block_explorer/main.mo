@@ -391,7 +391,7 @@ actor BlockExplorer {
   // One step, in a self-call of its own.
   func applyStep() {
     let part = cost.start(true);
-    let ?en = live() else return;
+    let ?en = live() else return cost.stop(part, #apply, 0);
     switch (raw.step(chain, sha, en, budget)) {
       case (?why) lastFailedCheck := ?{ time = Time.now(); message = why };
       case null {};
@@ -783,7 +783,7 @@ actor BlockExplorer {
   // rejection and reports how many were accepted plus the error message.
   public shared ({ caller }) func push_headers(headers : [Blob]) : async Result.Result<BatchPushResult, Text> {
     let part = cost.start(true);
-    if (headers.size() > MAX_PUSH_BATCH) return #err("batch too large: max " # debug_show MAX_PUSH_BATCH # " headers per call");
+    if (headers.size() > MAX_PUSH_BATCH) return cost.stopped(part, #header, blobsBytes(headers), #err("batch too large: max " # debug_show MAX_PUSH_BATCH # " headers per call"));
     let was = marked();
     let r = pushHeadersImpl(headers, caller);
     syncAfterHeaders();
@@ -863,7 +863,7 @@ actor BlockExplorer {
   // counted as duplicates and don't halt the batch.
   public func push_bodies(batch : [(Blob, [Blob], Blob)]) : async Result.Result<BodyBatchResult, Text> {
     let part = cost.start(true);
-    if (batch.size() == 0) return #err("empty batch");
+    if (batch.size() == 0) return cost.stopped(part, #txids, 0, #err("empty batch"));
     pushBodyInsnsEntry.update(Prim.performanceCounter(0).toNat());
     var accepted = 0;
     var duplicate = 0;
@@ -1158,7 +1158,7 @@ actor BlockExplorer {
   // push.
   public func load_chunk(index : Nat, chunk : Blob, proof : [Blob]) : async Result.Result<BlockEngine.LoadOk, Text> {
     let part = cost.start(true);
-    let ?e = engine else return #err("no UTXO set");
+    let ?e = engine else return cost.stopped(part, #load, chunk.size() + blobsBytes(proof), #err("no UTXO set"));
     let r = e.loadChunk(chain, sha, index, chunk, proof, true);
     cost.stop(part, #load, chunk.size() + blobsBytes(proof));
     switch r {
@@ -1898,16 +1898,18 @@ actor BlockExplorer {
   // count and bytes are checked here first, before the filter's work.
   public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
     let part = cost.start(true);
-    if (txs.size() > Mempool.MAX_BATCH) return #err("over " # Mempool.MAX_BATCH.toText() # " transactions");
     var bytes = 0;
     for (t in txs.values()) bytes += t.size();
-    if (bytes > MEMPOOL_ARG_LIMIT) return #err("over " # MEMPOOL_ARG_LIMIT.toText() # " bytes");
+    // A refusal, measured as the message it is.
+    func refused(e : Text) : Result.Result<[Mempool.Verdict], Text> = cost.stopped(part, #mempool, bytes, #err e);
+    if (txs.size() > Mempool.MAX_BATCH) return refused("over " # Mempool.MAX_BATCH.toText() # " transactions");
+    if (bytes > MEMPOOL_ARG_LIMIT) return refused("over " # MEMPOOL_ARG_LIMIT.toText() # " bytes");
     let b = switch (Mempool.base(chain, raw, live())) {
       case (#ok b) b;
-      case (#err e) return #err e;
+      case (#err e) return refused(e);
     };
     let items = mempool.filter(b, sha, txs, true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
-    switch (Mempool.sizeError(items, Prim.performanceCounter(0).toNat())) { case (?e) return #err e; case null {} };
+    switch (Mempool.sizeError(items, Prim.performanceCounter(0).toNat())) { case (?e) return refused(e); case null {} };
     await* checkAndAdmit(b, items, part, #mempool, #mempoolCallback, bytes);
   };
 
