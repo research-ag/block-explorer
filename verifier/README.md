@@ -66,8 +66,11 @@ verifier keeps paying for its calls.
 
 - **The deposit:** a call must carry 5B cycles (`DEPOSIT`). A guard runs
   before the argument is decoded and rejects a call that carries less;
-  the IC refunds its cycles, and the call costs the verifier at most the
-  message fee.
+  the IC refunds its cycles, and the call costs the verifier 5.15M, the
+  message fee and the guard's instructions. Its caller pays more: at
+  least 5.35M, with an empty argument and a one-way call (measured; the
+  IC charges the caller for its response's execution even when the
+  callback isn't executed).
 - **The price:** after verifying, the verifier keeps `price`, what the
   call cost it plus 5% (`MARGIN_PERCENT`): 5M for the message
   (`MESSAGE_FEE`) and 1 cycle per instruction counted so far
@@ -96,7 +99,7 @@ with cycles):
 | 1,000 ECDSA | 1.62B | +77M |
 | 2,500 ECDSA | 4.04B | +190M |
 | 2,501 ECDSA (traps) | 0 | −46M (decoding) |
-| Less than the deposit | 0 | at most −5M |
+| Less than the deposit | 0 | −5.15M |
 
 The balance rows are net of the replica's idle burn (about 2M between
 two readings). So the replica charges the verifier 5M and 1 cycle per

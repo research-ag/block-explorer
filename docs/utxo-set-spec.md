@@ -1515,9 +1515,21 @@ mempool sync, or a single one through `POST /api/tx`.
     - **The deposit:** a call must carry 5B, more than any call within
       2,500 verifications costs (about 4.6B at most). The verifier keeps
       the price and the IC refunds the rest. With less, the verifier
-      rejects the call before decoding the argument, which costs it at
-      most the 5M; a trap (over 2,500 verifications) also refunds
-      everything.
+      rejects the call before decoding the argument, which costs it
+      5.15M (the 5M and the guard's instructions); a trap (over 2,500
+      verifications) also refunds everything.
+    - **Calls without cycles cost their caller more** (measured on a
+      local replica, 2026-12-11): 5.35M a call for the caller, against
+      the verifier's 5.15M, with the 6-byte empty argument and ic-cdk's
+      one-way call, the cheapest. A call that awaits its answer costs
+      5.47M. The IC has no one-way call: the caller prepays its
+      response's execution with the call and is charged the 5M even
+      when its callback isn't executed (`early_finish`, in the
+      replica's `response.rs`). A best-effort call with a timeout of 1
+      or 0 seconds costs the same: the verifier, on the same subnet,
+      runs it in time. Only a caller on a subnet with the free cost
+      schedule, a rented application subnet or a cloud engine, pays
+      nothing.
     - **Ingress** carries no cycles, so the verifier's `inspect_message`
       refuses ingress to `verify_paid`, at no cost.
     - **`verify` stays free,** a query for scripts such as step 2b's
