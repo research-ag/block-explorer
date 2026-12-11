@@ -6,21 +6,93 @@ every deploy (the git history of this directory is the deploy log).
 
 | field | value |
 |---|---|
-| commit | `50b6662` (`main`, the squash of #100: buddy-alloc pinned from mops 0.0.1), on `d26e4b8` (the squash of #98): step 2d.1, double-spends kept (a version a block double-spent kept on the heap, in the persistent field `doubleSpends`, up to 100 MB, the oldest dropped first; `/api/mempool/double-spends[/:last_seen_txid]`; `status`'s mempool gains `double_spends`, `double_spends_bytes`, `double_spends_dropped`), on `1141299` (deployed before) |
-| date | 2026-12-10, 21:08 UTC |
-| canister upgraded | block_explorer, with identity `me` (`icp deploy block_explorer -e ic --identity me --mode upgrade --no-create`, 21:08:01–21:08:23), the apply chain idle (`work_pending` false, nothing running); the uploaders on the DAppNode left running; header_fetcher and the verifier unchanged |
-| frontend | assets of `50b6662` (`main`; its `frontend/` is `d26e4b8`'s, the squash of #98) synced 2026-12-10 21:10:02–21:10:08 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `b60ca7f3…c66a`; before them, assets of `1141299` (`main`, the squash of #96) synced 2026-12-10 13:45:12–13:45:18 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `dc12d8d3…91f8`; before them, `b203fc7`'s (#93's head; `f689e16`, `main`'s squash of #93, has the same `frontend/`) synced 2026-12-10 11:36:26–11:36:32 UTC (`icp sync frontend -e ic --identity me`, 7 assets), asset state hash `c252a4e1…5268`; before them, `9ce4bf5`'s (#93's head) synced 11:12:47–11:12:53 UTC, state hash `0561457e…5537`; before them, `fe95fdf`'s (#93's first head) synced 11:06:12–11:06:18 UTC, state hash `0936da82…e6a2`; before them, `a789620`'s (`main`, the squash of #86) synced 2026-12-10 09:17:14–09:17:21 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `2ba36f55…558c`; before them, `704ced1`'s (#86's head) synced 2026-12-10 08:59:56–09:00:02 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `ca7220f1…fdc6`; before them, `5783db7`'s (#86's first head) synced 08:29:47–08:29:53 UTC, before the upgrade (until it, the Mempool page said "the canister didn't answer it"), state hash `0bdc4a22…1e11`; before them, `2384b57`'s (`main`, the squash of #83) synced 2026-12-10 07:45:52–07:45:59 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `f3c1d890…2289`; before them, `7d0e026`'s (`main`, the squash of #70) synced 2026-12-09 14:11:05–14:11:14 UTC (`icp sync frontend -e ic --identity me`, 7 assets), asset state hash `ee0f0d80…ff62`; before them, `e17a213`'s (`main`, the squash of #62) synced 2026-12-09 09:04:31–09:04:38 UTC (`icp sync frontend -e ic`), asset state hash `48d13856…4a58`; before them, `f84eaa5`'s (#62's head) from 22:36 UTC (state hash `e83a8780…a516`), `4cf9be6`'s from 22:28 UTC (state hash `0563c676…5432`), `434162b`'s from 22:17 UTC (state hash `4f656347…715a`), `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
-| module hash | `0x0c656a62cca56106a2a7f5d20daa2612ae6ab974244792aca0116d4c2630309e` |
+| commit | `131dd8b` (`main`, the squash of #99): step 2e, the mempool view (package fee rates and the counting rule by package; projected blocks, "how many are in front" and the fee advice; the global cap of 100 MB evicting the lowest package rates; an address index of the mempool; `/api/mempool`, `/api/fee-estimates`, `mempool_stats` and `/txs/mempool` in the address and scripthash routes; the typed query's `mempool_blocks`, a transaction's `view` and a script's `mempool`; the Mempool page's "Next block" card), on `50b6662` (deployed before; the squash of #100: buddy-alloc pinned from mops 0.0.1, on `d26e4b8` (the squash of #98): step 2d.1, double-spends kept (a version a block double-spent kept on the heap, in the persistent field `doubleSpends`, up to 100 MB, the oldest dropped first; `/api/mempool/double-spends[/:last_seen_txid]`; `status`'s mempool gains `double_spends`, `double_spends_bytes`, `double_spends_dropped`), on `1141299`) |
+| date | 2026-12-11, 08:07 UTC |
+| canister upgraded | block_explorer, with identity `me` (`icp deploy block_explorer -e ic --identity me --mode upgrade --no-create`, 08:06:55–08:07:17), the apply chain idle (`work_pending` false, nothing running); the uploaders on the DAppNode left running; header_fetcher unchanged; the verifier's module unchanged, topped up with 30T cycles from `mrr` at 08:09:05 (see below) |
+| frontend | assets of `131dd8b` (`main`, the squash of #99) synced 2026-12-11 08:09:18–08:09:25 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `f84e02d5…d461`; before them, assets of `50b6662` (`main`; its `frontend/` is `d26e4b8`'s, the squash of #98) synced 2026-12-10 21:10:02–21:10:08 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `b60ca7f3…c66a`; before them, assets of `1141299` (`main`, the squash of #96) synced 2026-12-10 13:45:12–13:45:18 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `dc12d8d3…91f8`; before them, `b203fc7`'s (#93's head; `f689e16`, `main`'s squash of #93, has the same `frontend/`) synced 2026-12-10 11:36:26–11:36:32 UTC (`icp sync frontend -e ic --identity me`, 7 assets), asset state hash `c252a4e1…5268`; before them, `9ce4bf5`'s (#93's head) synced 11:12:47–11:12:53 UTC, state hash `0561457e…5537`; before them, `fe95fdf`'s (#93's first head) synced 11:06:12–11:06:18 UTC, state hash `0936da82…e6a2`; before them, `a789620`'s (`main`, the squash of #86) synced 2026-12-10 09:17:14–09:17:21 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `2ba36f55…558c`; before them, `704ced1`'s (#86's head) synced 2026-12-10 08:59:56–09:00:02 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `ca7220f1…fdc6`; before them, `5783db7`'s (#86's first head) synced 08:29:47–08:29:53 UTC, before the upgrade (until it, the Mempool page said "the canister didn't answer it"), state hash `0bdc4a22…1e11`; before them, `2384b57`'s (`main`, the squash of #83) synced 2026-12-10 07:45:52–07:45:59 UTC (`icp sync frontend -e ic --identity me`, 7 assets), after the block_explorer upgrade, asset state hash `f3c1d890…2289`; before them, `7d0e026`'s (`main`, the squash of #70) synced 2026-12-09 14:11:05–14:11:14 UTC (`icp sync frontend -e ic --identity me`, 7 assets), asset state hash `ee0f0d80…ff62`; before them, `e17a213`'s (`main`, the squash of #62) synced 2026-12-09 09:04:31–09:04:38 UTC (`icp sync frontend -e ic`), asset state hash `48d13856…4a58`; before them, `f84eaa5`'s (#62's head) from 22:36 UTC (state hash `e83a8780…a516`), `4cf9be6`'s from 22:28 UTC (state hash `0563c676…5432`), `434162b`'s from 22:17 UTC (state hash `4f656347…715a`), `fbc9b85`'s (#55's head, whose `frontend/` main has since `2bda36d`) from 20:00 UTC (state hash `5b4f99f1…2cd1`), `5fc5131`'s from 19:18 UTC (state hash `c7a45a74…1967`), `b231247`'s from 17:58 UTC (state hash `5683e4b8…4aed`), `1d3f706`'s from 17:40 UTC (state hash `de6e6276…0097`), and `cf7b2fa`'s (#55's head before its rebase onto main) from 16:04 UTC, state hash `47e6d522…d4e9`. Its module is unchanged (`0xcd768dc1…32bd`, the static-site recipe's) |
+| module hash | `0xdceaa44c77ab507e545ae0c8db6b8ced23935a2d4e1a732d2a5e9f3cecb9ae91` |
 | moc | 2.2.8 (core 2.7.2, sha2 0.4.0, merkle `74fe77f`, bitcoin-primitives `main@b254c25` (#73), bitcoin (motoko-bitcoin) `main@43430a4`, esplora `main@d1d6b5c`, stable-trie `claude/map-leaf-index-572505@f1ddcb0`, buddy-alloc `0.0.1` (mops; its `lib.mo` is `980917e`'s but for a doc comment)) |
 | moc flags | `--max-stable-pages 2097152` (128 GiB) — block_explorer only |
 | block_explorer | `5alk6-kyaaa-aaaag-ay2sq-cai` |
 | header_fetcher | `5hkmk-haaaa-aaaag-ay2sa-cai` |
 | frontend (assets) | `5jibc-4qaaa-aaaag-ay2ta-cai` |
-| verifier | `74vyd-jyaaa-aaaag-azlmq-cai` (Rust, Wasm32, stateless: no `.most`), created 2026-12-09 on block_explorer's subnet `lspz2` with identity `mrr`, controllers `mrr` and `me`; module `0xbcee8d5d422034a6f3d0b855cdb538920a58805c014315d022c04f67ab462ad1` (`icp build verifier` of `a6492b5`) |
+| verifier | `74vyd-jyaaa-aaaag-azlmq-cai` (Rust, Wasm32, stateless: no `.most`), created 2026-12-09 on block_explorer's subnet `lspz2` with identity `mrr`, controllers `mrr` and `me`; module `0xbcee8d5d422034a6f3d0b855cdb538920a58805c014315d022c04f67ab462ad1` (`icp build verifier` of `a6492b5`). Created with 1.494T cycles, it ran out on 2026-12-11 at 00:15 UTC (35.4B left, under its 30-day freezing reserve), after some 16.5 hours of the mempool's checks (about 2T a day); every `push_mempool` failed until `icp canister top-up verifier -e ic --identity mrr --amount 30t` at 08:09:05 UTC (30.035T after) |
 | controllers | block_explorer: `mrr` (added 2026-12-09, before the `a6492b5` deploy), `me`, `cpbhu-5iaaa-aaaad-aalta-cai` |
-| snapshot before the upgrade | none taken. The stable layout gained `doubleSpends`, so a plain upgrade back to module `0x8f26eb39…0f8f` (`1141299`) is refused (M0169: `doubleSpends` can't be dropped implicitly). The back-out is `1141299` with an explicit migration that drops it (the double-spends kept are lost), and a sync of `1141299`'s assets. The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
+| snapshot before the upgrade | none taken. The stable layout is unchanged, so the back-out is a plain upgrade to module `0x0c656a62…309e` (`50b6662`) and a sync of `50b6662`'s assets; the mempool, transient, is dropped either way and sent again. (Before `50b6662`, the stable layout gained `doubleSpends`: a plain upgrade back to `0x8f26eb39…0f8f`, `1141299`, is refused, M0169.) The `e66dd27` deploy's snapshot, `00000000000000040000000000c0c6a50101` (75.6 GiB, the canister on `c3a9230` at 979,275), is still there |
 
-> Stable layout **changed** from the previous deploy (`1141299`, module
+> Stable layout **unchanged** from the previous deploy (`50b6662`, module
+> hash `0x0c656a62…309e`): `icp build`'s `.most` of `131dd8b` is byte for
+> byte this directory's. 2e's view is transient, as the mempool is: the
+> upgrade dropped both, and the uploader sent the mempool again. #99, the
+> mempool view:
+> - **Package fee rates:** a transaction with its unconfirmed ancestors
+>   in the store. A conflict group ranks by package; a version is
+>   counted if it and each of its ancestors win their groups.
+> - **Projected blocks and the fee advice:** three blocks of 1,000,000
+>   vB by package rate, "how many are in front" of a transaction, and
+>   `/api/fee-estimates` for every Esplora target from depth (1 to 3
+>   from the projected blocks, 4 and up where that many blocks end;
+>   past the mempool's depth, and for a block that takes everything,
+>   the min relay fee, 0.1 sat/vB).
+> - **The global cap, 100 MB** of raw transactions, now evicts the
+>   lowest package rates first (with their descendants); a newcomer that
+>   would rank lowest is refused, "mempool full".
+> - **An address index of the mempool:** `mempool_stats` in
+>   `/api/address/:address` and `/api/scripthash/:hash`, and their
+>   `/txs/mempool`; `/api/mempool` with electrs's fee histogram.
+> - **The Candid interface only adds opt fields** and the record fields
+>   that come with them: `get`'s request gains `mempool_blocks`, its
+>   response `mempool_blocks`, a transaction's `view` (its package,
+>   counted, the vsize in front, its projected block) and a script's
+>   `mempool`; `status`'s mempool gains `trimmed`. `didc check` of the new
+>   interface against the live one passed before the upgrade.
+> - **The frontend:** the Mempool page's "Next block" card (the rate to
+>   get in, blocks 2 and 3, the estimates), lines on the fee histogram
+>   where each projected block ends, a transaction's projected block and
+>   the vsize ahead of it, and an address's unconfirmed transactions.
+>
+> CI passed on #99's last head (`a7b7fa0`: 279 tests, the upgrade check
+> against this directory's `.most`), after a close and reopen of the PR
+> made GitHub rebuild its merge ref (a push had left it on an older
+> head, and no `pull_request` run started). CodeRabbit approved
+> `210d913` (the same tree) after ten rounds of fixes.
+>
+> - **The verifier was out of cycles** from 2026-12-11 00:15 UTC: its
+>   1.494T from 2026-12-09 lasted some 16.5 hours of the mempool's
+>   checks, about 2T a day. Every `push_mempool` failed (IC0207 from the
+>   verifier call), so the mempool held 3 transactions before the
+>   upgrade. Topped up with 30T from `mrr` at 08:09:05 (30.035T after,
+>   the cycles ledger's fee 0.0001T); admissions resumed at once: 3,759
+>   transactions by 08:17:58, 20 rejected.
+> - **Before and after the upgrade,** all 158 Esplora answers were byte
+>   for byte the same (no block fell in between: the tip stayed at
+>   979,658). Cycles: 204.5T (4.16T a day idle).
+> - **The uploaders** on the DAppNode were left running: no method they
+>   call changed.
+> - **The fee check** (2026-12-11 08:18:45, both at tip 979,659, our
+>   mempool 1.39M vB counted): our next block was full, 998,953 vB,
+>   2,122 transactions, 2,129,190 sat in fees, package rates 1.000 to
+>   141.618 sat/vB, the highest left out 1.001; mempool.space's first
+>   projected block 997,950 vB, 2,518 transactions, 2,174,275 sat, rates
+>   1.005 to 141.618 (median 1.51; its recommended fees: fastest 2,
+>   half-hour 2, hour 1, economy 1). Same top rate, fees 2.1% apart,
+>   the floor 1.000 against 1.005: `/api/fee-estimates` answered 1 for
+>   target 1. Targets 2 and up answered 0.1: our second block isn't full
+>   (394,409 vB), since the node that feeds the mempool (Core 26.2)
+>   relays from 1 sat/vB, while mempool.space's second block reaches
+>   down to 0.228. Of mempool.space's first block at 08:20 (2,318
+>   transactions), 107 (66,080 vB, 6.6%) weren't ours, nor did they come
+>   in the next minutes; 2 of them were in the node's mempool. Our node
+>   refuses the rest by its policy: of those sampled with
+>   `testmempoolaccept`, a v3 transaction (`version`), a non-standard
+>   output (`scriptpubkey`) and two whose parent it doesn't hold
+>   (`missing-inputs`); 9 more had been mined in 979,660 meanwhile.
+> - **On mainnet, right after:** an address's `mempool_stats`
+>   (`bc1qj72f…tqgk`: 1 output funded, 41,108 sat, 1 transaction) was
+>   mempool.space's, and its `/txs/mempool` listed the transaction;
+>   `/txs` stays 404. The served `app.js` is `131dd8b`'s, byte for byte.
+
+> Before that, `50b6662`'s stable layout **changed** from the previous deploy (`1141299`, module
 > hash `0x8f26eb39…0f8f`): one new stable value, `doubleSpends` (the
 > double-spend log), which starts empty; no migration ran. Otherwise the
 > signature only renames buddy-alloc's types (the hashes in `Ptr__…` and
