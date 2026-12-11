@@ -3926,9 +3926,10 @@ frontend's sync and the mainnet check wait for the user's word.
   - **two versions in one batch** (`txn-mempool-conflict: it conflicts
     with an earlier transaction of the batch`): their group would be the
     batch's and the store's at once. The uploader sends it after the
-    rest, with what in the batch spends it, in a call of its own
-    (`mempool-push.ts`, since 2026-12-11; it was held as rejected
-    before);
+    rest, with what in the batch spends it, in a call of its own, once
+    each of the rest has an answer; else it's left unsent with them, to
+    the pass (`mempool-push.ts`, since 2026-12-11; it was held as
+    rejected before);
   - **a conflict with a transaction a block holds** whose txids are
     complete (`bad-txns-inputs-missingorspent`, as Core: the input is
     spent);

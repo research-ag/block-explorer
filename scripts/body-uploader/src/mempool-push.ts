@@ -13,7 +13,8 @@
  *   call. What inspect refuses of that is left unsent, to the pass. One
  *   refused as the later of two versions in the batch
  *   (`CONFLICT_IN_BATCH`), and what in the batch spends it, go again after
- *   that call, in one of their own (spec, "Admission with conflicts").
+ *   that call, in one of their own (spec, "Admission with conflicts"),
+ *   once each of the rest has an answer.
  *   Splitting in halves instead took about four calls a transaction (a
  *   refusal and its retry at each level). After block 979,538 the
  *   stream's batches of 100 took 375 calls each, minutes apiece with one
@@ -148,7 +149,9 @@ export const CONFLICT_IN_BATCH = "it conflicts with an earlier transaction of th
 // versions, and what in the batch spends it (rejected as its inputs
 // missing), go after that call, in one of their own: the earlier version
 // is then in the mempool, which keeps conflicts. That call's first can't
-// be refused so again, so this ends. The precheck sees
+// be refused so again, so this ends. If any of the rest has no answer (left
+// unsent), they're left unsent too: else the later version would come in
+// before the earlier. The precheck sees
 // the batch in order, as inspect does, so a child of a rejected
 // transaction is rejected too (its inputs missing). #err (the set can't be
 // read): all left unsent.
@@ -176,7 +179,7 @@ async function sift(deps: PushDeps, batch: Tx[], stats: Stats, outcomes: Outcome
     }
   });
   if (ok.length > 0) await push(deps, ok, stats, outcomes, true);
-  if (later.length > 0) await push(deps, later, stats, outcomes);
+  if (later.length > 0 && ok.every((t) => outcomes.has(t.txid))) await push(deps, later, stats, outcomes);
 }
 
 // A batch's first half, then its second: parents still go first. The
