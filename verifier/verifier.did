@@ -1,6 +1,6 @@
-// The verifier: stateless, it verifies the signature checks the explorer's
-// script interpreter collects (bitcoin-primitives' Check.mo), and nothing
-// else. See README.md.
+// The verifier: it verifies the signature checks the explorer's script
+// interpreter collects (bitcoin-primitives' Check.mo), and nothing else;
+// its only state is the counters of `verify_paid`. See README.md.
 
 // One signature of a legacy CHECKMULTISIG, with its own signature hash. An
 // empty `sig` matches no key.
@@ -25,7 +25,27 @@ type Check = variant {
   taptweak : record { internal : blob; tweak : blob; output : blob; odd : bool };
 };
 
-service : {
+// The counters of `verify_paid`, kept in stable memory across upgrades.
+// Calls of `verify` are not counted (a query's memory writes are
+// discarded, even when it runs replicated), nor is a call that traps.
+type Stats = record {
+  // When counting started (nanoseconds since 1970).
+  since : nat64;
+  // Calls answered.
+  calls : nat64;
+  // Calls refused for carrying less than the deposit.
+  refused : nat64;
+  // The answered calls' checks, and their verifications (a multisig
+  // counts one per key).
+  checks : nat64;
+  verifications : nat64;
+  // The cycles kept: the answered calls' prices.
+  cycles : nat;
+};
+
+// No init argument; the install, or the first upgrade to this version,
+// starts the counters.
+service : () -> {
   // Whether each check passes, in order. Traps if the checks need more
   // than 2,500 verifications (a multisig counts one per key). Free as a
   // query; called as an update, the verifier pays.
@@ -36,4 +56,6 @@ service : {
   // rest is refunded; a trap refunds everything. Not callable by ingress,
   // which carries no cycles.
   verify_paid : (vec Check) -> (vec bool);
+  // The counters of `verify_paid`.
+  stats : () -> (Stats) query;
 };

@@ -1,12 +1,16 @@
-//! The verifier canister: stateless. It verifies the signature checks the
-//! explorer's script interpreter collects and returns whether each passes:
-//! for free in the query `verify`, and for the cycles a call carries in
-//! the update `verify_paid`. See README.md and verifier.did.
+//! The verifier canister. It verifies the signature checks the explorer's
+//! script interpreter collects and returns whether each passes: for free
+//! in the query `verify`, and for the cycles a call carries in the update
+//! `verify_paid`. Its only state is the counters of `verify_paid`
+//! (stats.rs), which the query `stats` returns. See README.md and
+//! verifier.did.
 
 pub mod check;
 pub mod dump;
+pub mod stats;
 
 pub use check::{Check, Signed};
+pub use stats::Stats;
 
 /// Verifications per call, a multisig counting one per key: about 3.9B
 /// instructions at most (README.md has the measurements), within the 5B
@@ -67,20 +71,68 @@ fn verify(checks: Vec<Check>) -> Vec<bool> {
 // The guard runs before the argument is decoded, so that a call without
 // the deposit costs the verifier only the message fee. It rejects the
 // call, and the IC refunds the cycles it carries.
+// The refusal is counted: a reject, unlike a trap, keeps the writes.
 fn deposit_attached() -> Result<(), String> {
-    deposit_check(ic_cdk::api::msg_cycles_available())
+    let r = deposit_check(ic_cdk::api::msg_cycles_available());
+    if r.is_err() {
+        count(Stats::count_refused);
+    }
+    r
 }
 
 /// `verify`, paid: the call must carry `DEPOSIT` cycles, and the verifier
 /// keeps the `price` of the instructions spent so far (decoding the
 /// argument included), at most what the call carries. The reply's
-/// encoding comes after and is left to the margin. A trap (more than
-/// `MAX_VERIFICATIONS`) refunds everything.
+/// encoding comes after and is left to the margin, and so are the
+/// counters' few thousand instructions. A trap (more than
+/// `MAX_VERIFICATIONS`) refunds everything and counts nothing.
 #[ic_cdk::update(guard = "deposit_attached")]
 fn verify_paid(checks: Vec<Check>) -> Vec<bool> {
     let verdicts = verify_all(&checks).unwrap_or_else(|e| ic_cdk::trap(e));
-    ic_cdk::api::msg_cycles_accept(price(ic_cdk::api::performance_counter(0)));
+    let kept = ic_cdk::api::msg_cycles_accept(price(ic_cdk::api::performance_counter(0)));
+    let verifications = checks.iter().map(Check::cost).sum::<usize>() as u64;
+    count(|s| s.count_call(checks.len() as u64, verifications, kept));
     verdicts
+}
+
+/// The counters of `verify_paid` (stats.rs).
+#[ic_cdk::query]
+fn stats() -> Stats {
+    load_stats().unwrap_or_default()
+}
+
+// The counters in stable memory: None before the first install or upgrade
+// of a version that keeps them.
+fn load_stats() -> Option<Stats> {
+    if ic_cdk::stable::stable_size() == 0 {
+        return None;
+    }
+    let mut b = [0u8; stats::SIZE];
+    ic_cdk::stable::stable_read(0, &mut b);
+    Stats::from_bytes(&b)
+}
+
+// Changes the counters, starting them at the current time if there are
+// none.
+fn count(f: impl FnOnce(&mut Stats)) {
+    let mut s = load_stats().unwrap_or_else(|| Stats::new(ic_cdk::api::time()));
+    f(&mut s);
+    if ic_cdk::stable::stable_size() == 0 {
+        ic_cdk::stable::stable_grow(1).unwrap_or_else(|e| ic_cdk::trap(format!("stable_grow: {e}")));
+    }
+    ic_cdk::stable::stable_write(0, &s.to_bytes());
+}
+
+// Counting starts at the install, or at the first upgrade to a version
+// that keeps the counters; a later upgrade keeps them.
+#[ic_cdk::init]
+fn init() {
+    count(|_| ());
+}
+
+#[ic_cdk::post_upgrade]
+fn post_upgrade() {
+    count(|_| ());
 }
 
 // An ingress message carries no cycles, so a `verify_paid` one is
