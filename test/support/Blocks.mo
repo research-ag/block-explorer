@@ -73,10 +73,14 @@ module {
 
   // A transaction spending `ins` (empty scriptSigs) to `outs`. With
   // `witness = ?w`, each input has one witness item of w bytes (w >= 1).
-  public func tx(d : Sha256.Digest, ins : [In], outs : [Out], witness : ?Nat, lock : Nat) : Tx {
+  public func tx(d : Sha256.Digest, ins : [In], outs : [Out], witness : ?Nat, lock : Nat) : Tx = txSeq(d, ins, outs, witness, lock, 0xffff_ffff);
+
+  // As `tx`, each input's sequence `seq` (below 0xfffffffe: it signals
+  // replaceability, BIP125).
+  public func txSeq(d : Sha256.Digest, ins : [In], outs : [Out], witness : ?Nat, lock : Nat, seq : Nat) : Tx {
     let parts = List.empty<Blob>();
     parts.add(cs(ins.size()));
-    for ((t, v) in ins.values()) parts.add(join([t, le(v, 4), "\00\ff\ff\ff\ff"]));
+    for ((t, v) in ins.values()) parts.add(join([t, le(v, 4), "\00", le(seq, 4)]));
     parts.add(cs(outs.size()));
     for ((a, s) in outs.values()) parts.add(join([le(a, 8), cs(s.size()), s]));
     let body = join(parts.toArray());

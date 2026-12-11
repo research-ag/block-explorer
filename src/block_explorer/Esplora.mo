@@ -257,6 +257,7 @@ import Chain "Chain";
 import Coinbases "Coinbases";
 import RawBlocks "RawBlocks";
 import HeaderValue "HeaderValue";
+import TxRecords "TxRecords";
 import UtxoKey "UtxoKey";
 import UtxoSet "UtxoSet";
 
@@ -645,6 +646,10 @@ module {
     // the routes).
     stopped : () -> Bool;
     doubleSpends : (lastSeen : ?Blob) -> ?[DoubleSpend];
+    // Step 2f: the record of the transaction at F `f` (TxRecords), and
+    // the height of the first block with records (null while there's none).
+    record : (f : Nat) -> ?TxRecords.Record;
+    recordsFrom : () -> ?Nat;
   };
 
   public type PoolTx = { tx : BitcoinTx.Tx; prevouts : [?Types.TxOut]; fee : Nat };

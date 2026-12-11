@@ -144,11 +144,23 @@ module {
   };
 
   // `#spend(f, txid, vout)`: the transaction at F `f` spends output `vout`
-  // of `txid`, as `applyTx` spends it. `#finish`: the block in progress is
-  // applied whole (`finishBlock`), so its spends stand. `#undo`: an undo
-  // step begins (`undoStep`); the block in progress, if any, is the first
-  // to be undone, so its spends so far don't stand.
-  public type Apply = { #spend : (Nat, Blob, Nat); #finish; #undo };
+  // of `txid`, as `applyTx` spends it. `#tx`: the transaction at F `f`,
+  // position `pos` of block `hash` at `height`, is applied, after its
+  // spends; `rbf`, it signals replaceability (BIP125) (step 2f: its
+  // record). `#finish`: the block in progress is applied whole
+  // (`finishBlock`), so its spends stand. `#undo`: an undo step begins
+  // (`undoStep`); the block in progress, if any, is the first to be
+  // undone, so its spends so far don't stand. `#undone`: an undo is done
+  // with block `hash` at `height`, of `txCount` transactions: the block in
+  // progress (`inProgress`, its F), or one applied whole (null), whose
+  // transactions re-enter the mempool (step 2f).
+  public type Apply = {
+    #spend : (Nat, Blob, Nat);
+    #tx : { f : Nat; pos : Nat; hash : Blob; height : Nat; rbf : Bool };
+    #finish;
+    #undo;
+    #undone : { hash : Blob; height : Nat; txCount : Nat; inProgress : ?Nat };
+  };
 
   // An `onApply` that does nothing.
   public func noApply(_ : Apply) {};
@@ -243,6 +255,9 @@ module {
   // were checked against their hashes already, and parsed in the update.
   public type IO = {
     segwit : Bool;
+    // An input's sequence is below 0xfffffffe: it signals replaceability
+    // (BIP125).
+    rbf : Bool;
     inputs : [(Blob, Nat)]; // previous txid (internal order), vout
     outputs : [(Nat, Blob)]; // amount, script
     outputsEnd : Nat;
@@ -271,14 +286,17 @@ module {
     let ?nIn = cs() else return null;
     if (at + nIn * 41 > n) return null;
     let inputs = VarArray.repeat<(Blob, Nat)>(("", 0), nIn);
+    var rbf = false;
     var i = 0;
     while (i < nIn) {
       if (at + 36 > n) return null;
       inputs[i] := (slice(raw, at, 32), readLE(raw, at + 32, 4));
       at += 36;
       let ?sl = cs() else return null;
-      at += sl + 4;
-      if (at > n) return null;
+      at += sl;
+      if (at + 4 > n) return null;
+      if (readLE(raw, at, 4) < 0xffff_fffe) rbf := true;
+      at += 4;
       i += 1;
     };
     let ?nOut = cs() else return null;
@@ -295,7 +313,7 @@ module {
       at += len;
       i += 1;
     };
-    ?{ segwit; inputs = inputs.toArray(); outputs = outputs.toArray(); outputsEnd = at };
+    ?{ segwit; rbf; inputs = inputs.toArray(); outputs = outputs.toArray(); outputsEnd = at };
   };
 
   // ---------------------------------------------------------------------
@@ -428,6 +446,7 @@ module {
       b.rates.add(feeRate(fee, weight));
       b.rates.add(Nat.min(weight, MAX_RATE).toNat32());
     };
+    self.onApply(#tx { f; pos = b.applied; hash = b.hash; height = b.height; rbf = not isCoinbase and io.rbf });
     b.applied += 1;
     b.cursor := null;
     #done;
@@ -532,11 +551,16 @@ module {
     };
     let popped = log.pop();
     self.index.drop(popped.hash, popped.height);
+    var inProgress : ?Nat = null;
     switch (self.state.block) {
-      case (?b) if (b.hash == popped.hash) self.state.block := null;
+      case (?b) if (b.hash == popped.hash) {
+        inProgress := ?b.firstTx;
+        self.state.block := null;
+      };
       case null {};
     };
     log.undone += 1;
+    self.onApply(#undone { hash = popped.hash; height = popped.height; txCount = popped.txStarts.size(); inProgress });
     #done(popped);
   };
 

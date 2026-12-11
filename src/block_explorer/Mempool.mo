@@ -56,6 +56,13 @@
 //     block is undone, they come back. Applied whole, the lost ones are
 //     kept for LOST_KEPT (`gone`), and so is the transaction itself if it
 //     replaced or beat any.
+//
+// The per-transaction record (step 2f, TxRecords.mo): each transaction
+// the raw upload applies gets its time pending and history from its entry,
+// which its spends just put into the journal (`recordTx`). An undo of a
+// block applied whole copies its records back (`displaced`): its
+// transactions wait as `Returning` for the re-entry (main.mo, through
+// `filter` and `admit` as an upload), or for a block of the new branch.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -82,8 +89,10 @@ import BlockEngine "BlockEngine";
 import Chain "Chain";
 import Checks "Checks";
 import Esplora "Esplora";
+import HeaderValue "HeaderValue";
 import Policy "Policy";
 import RawBlocks "RawBlocks";
+import TxRecords "TxRecords";
 import UtxoSet "UtxoSet";
 
 module {
@@ -294,6 +303,9 @@ module {
     // Step 2e: the scripts it pays or spends from (the address index),
     // each by its scripthash, with what it does to it.
     scripts : [(Blob, Touch)];
+    // Step 2f: the history its record carried back after an undo of its
+    // block (`Returning`), merged into its next record.
+    carried : TxRecords.History;
   };
 
   // A transaction's place in the ranking (step 2e, "The mempool view"):
@@ -331,6 +343,21 @@ module {
   // one relates to it (null if its outputs couldn't be read), and the
   // ancestor that lost when this is its descendant.
   public type Lost = { by : Blob; height : Nat; relation : ?Esplora.Relation; via : ?Blob };
+
+  // Step 2f: a transaction of a block applied whole that an undo displaced,
+  // back from its record: its block (whose bytes the raw buffer keeps),
+  // its position and height; its first-seen time (ns) and history, from
+  // its record (the reorg's time and none where the block has no record);
+  // when its block was undone (it waits LOST_KEPT for its next record).
+  public type Returning = {
+    txid : Blob;
+    hash : Blob;
+    pos : Nat;
+    height : Nat;
+    time : Int;
+    history : TxRecords.History;
+    at : Int;
+  };
 
   // A version kept after its block (`gone`): lost, or the mined one it
   // lost to (#mined, its height) when that one replaced or beat any;
@@ -492,14 +519,31 @@ module {
     // The address index: each scripthash's transactions, by admission's
     // number.
     byScript : Map.Map<Blob, Map.Map<Nat, Blob>>;
+    // Step 2f: the per-transaction records (main.mo's, stable), written as
+    // the raw upload applies each transaction (`recordTx`). For the
+    // transaction at `lastF`: the versions it beat (lost to it, not as
+    // descendants), and whether any was a double-spend. The block whose
+    // first-seen time was read last.
+    records : TxRecords.State;
+    beaten : List.List<Blob>;
+    var beatDouble : Bool;
+    var seen : ?(Blob, Nat);
+    // Step 2f: the transactions displaced by an undo of a block applied
+    // whole (`Returning`), by txid, until their next record or LOST_KEPT;
+    // those the re-entry hasn't tried yet, by height and position; how
+    // many were admitted again.
+    returning : Map.Map<Blob, Returning>;
+    untried : Map.Map<(Nat, Blob), ()>;
+    var reentered : Nat;
   };
 
-  // A mempool with a log of its own (tests, benches).
-  public func new() : State = keeping(newLog());
+  // A mempool with a log and records of its own (tests, benches).
+  public func new() : State = keeping(newLog(), TxRecords.new());
 
-  // A mempool that keeps its double-spends in `log`: main.mo's, which an
-  // upgrade keeps.
-  public func keeping(log : Log) : State = {
+  // A mempool that keeps its double-spends in `log` and writes the
+  // per-transaction records into `records`: main.mo's, which an upgrade
+  // keeps.
+  public func keeping(log : Log, records : TxRecords.State) : State = {
     log;
     var logCap = LOG_CAP_BYTES;
     txs = Map.empty();
@@ -554,6 +598,13 @@ module {
     var trimmed = 0;
     trimmedNow = Map.empty();
     byScript = Map.empty();
+    records;
+    beaten = List.empty();
+    var beatDouble = false;
+    var seen = null;
+    returning = Map.empty();
+    untried = Map.empty();
+    var reentered = 0;
   };
 
   public type Status = {
@@ -580,6 +631,12 @@ module {
     double_spends : Nat;
     double_spends_bytes : Nat;
     double_spends_dropped : Nat;
+    // Step 2f: the transactions an undo displaced that wait for their next
+    // record, those the re-entry hasn't tried yet, and those re-entered
+    // since the last upgrade.
+    returning : Nat;
+    returning_untried : Nat;
+    reentered : Nat;
   };
 
   public func status(self : State) : Status = {
@@ -601,6 +658,9 @@ module {
     double_spends = self.log.txs.size();
     double_spends_bytes = self.log.bytes;
     double_spends_dropped = self.log.dropped;
+    returning = self.returning.size();
+    returning_untried = self.untried.size();
+    reentered = self.reentered;
   };
 
   // ------------------------------------------------------------------
@@ -1725,6 +1785,26 @@ module {
     (cost, fresh);
   };
 
+  // Step 2f, the re-entry's batch: the longest prefix of `items` before
+  // the first the filter stopped at (OVER_UPDATE), whose estimate with
+  // `spent` (the filter's) fits BATCH_LIMIT, the first whatever it costs.
+  public func affordable(items : [Item], spent : Nat) : [Item] {
+    var cost = spent;
+    var n = 0;
+    label scan while (n < items.size()) {
+      switch (items[n].outcome) {
+        case (#rejected r) if (r == OVER_UPDATE) break scan;
+        case (#ok ok) {
+          if (n > 0 and cost + ok.cost > BATCH_LIMIT) break scan;
+          cost += ok.cost;
+        };
+        case (#known) {};
+      };
+      n += 1;
+    };
+    Array.tabulate<Item>(n, func i = items[i]);
+  };
+
   // Whether the batch's size is one an update takes: 1 to MAX_BATCH
   // transactions, at most BATCH_LIMIT by its estimate unless it holds one.
   // `spent`: the instructions the update has spent so far (the filter's).
@@ -2023,14 +2103,25 @@ module {
     // A kept version that comes again keeps when it was first seen, its
     // admission's number (`seqFor`), and its history: what it replaced
     // and what replaced it, when it came.
-    let (time, history) = switch (self.gone.get(Blob.compare, txid)) {
+    let (seen, history, kept) = switch (self.gone.get(Blob.compare, txid)) {
       case (?g) {
         let by = self.replacedBy.get(Blob.compare, txid);
         forget(self, txid);
         switch by { case (?b) self.replacedBy.add(Blob.compare, txid, b); case null {} };
-        (g.entry.time, g.entry.replaces);
+        (g.entry.time, g.entry.replaces, g.entry.carried);
       };
-      case null (now, []);
+      case null (now, [], TxRecords.NO_HISTORY);
+    };
+    // Step 2f: one an undo displaced takes its record's first-seen time
+    // and history back: we saw it before its block was, whatever the
+    // store held of it since.
+    let (time, carried) = switch (self.returning.get(Blob.compare, txid)) {
+      case (?r) {
+        unreturn(self, r);
+        self.reentered += 1;
+        (r.time, TxRecords.merge(kept, r.history));
+      };
+      case null (seen, kept);
     };
     let e : Entry = {
       txid;
@@ -2051,6 +2142,7 @@ module {
       coreRefuses = refuses;
       view = newView(ok);
       scripts = scriptsOf(d, ok.tx.outputs, ok.spent);
+      carried;
     };
     if (seq == self.seq) self.seq += 1;
     add(self, e);
@@ -2437,9 +2529,18 @@ module {
   // LOST_KEPT from the block that applied their conflict). A lost version
   // the block double-spent goes into the log too (step 2d.1), not its
   // descendants.
+  //
+  // Step 2f: each transaction applied gets its record (`recordTx`). The
+  // records of the block in progress, undone, are dropped; a block applied
+  // whole, undone, copies its records back (`displaced`).
   public func applied(self : State, chain : Chain.State, raw : RawBlocks.State, a : BlockEngine.Apply, now : Int) {
     switch a {
       case (#spend(f, txid, vout)) spent(self, chain, raw, f, txid, vout);
+      case (#tx t) recordTx(self, chain, raw, t);
+      case (#undone u) switch (u.inProgress) {
+        case (?first) TxRecords.truncate(self.records, first);
+        case null displaced(self, chain, u.hash, u.height, u.txCount, now);
+      };
       case (#finish) {
         for ((e, fate) in self.journal.values()) {
           if (not self.txs.containsKey(Blob.compare, e.txid)) release(self, e);
@@ -2466,6 +2567,7 @@ module {
         self.journalBytes := 0;
         self.lastF := null;
         expire(self, now);
+        expireReturning(self, now);
       };
       case (#undo) {
         restore(self, chain);
@@ -2525,6 +2627,8 @@ module {
       self.lastF := ?f;
       self.lastTxid := switch (chain.txidAtIndex(f)) { case (?(t, _)) t; case null "" };
       self.lastOutputs := null;
+      self.beaten.clear();
+      self.beatDouble := false;
     };
     let height = switch (chain.txidAtIndex(f)) { case (?(_, h)) h; case null 0 };
     for (s in spenders.values()) switch (self.txs.get(Blob.compare, s)) {
@@ -2534,6 +2638,8 @@ module {
           self.removed += 1;
         } else {
           let rel = do ? { relation(e.outputs, appliedOutputs(self, chain, raw, f)!) };
+          self.beaten.add(s);
+          if (rel != ? #fee_bump) self.beatDouble := true;
           let gone = subtree(self, s);
           for (g in gone.values()) removeAll(self, [g], #lost { by = self.lastTxid; height; relation = rel; via = if (g.txid == s) null else ?s });
           self.dropped += gone.size();
@@ -2565,6 +2671,263 @@ module {
     self.lastOutputs := outs;
     outs;
   };
+
+  // ------------------------------------------------------------------
+  // Step 2f: the per-transaction records, and the re-entry of what an
+  // undo displaced.
+  // ------------------------------------------------------------------
+
+  // The versions `recordTx` walks, at most, for a transaction's count of
+  // earlier versions (TxRecords.MAX_REPLACED caps it).
+  let REPLACED_WALK : Nat = 64;
+
+  // The first-seen time (s) of block `hash`, from its header record: the
+  // last one read is kept.
+  func blockSeenOf(self : State, chain : Chain.State, hash : Blob) : Nat {
+    switch (self.seen) {
+      case (?(h, s)) if (h == hash) return s;
+      case null {};
+    };
+    let s = switch (chain.byHashInternal(hash)) {
+      case (?b) HeaderValue.firstSeenOf(b.value).toNat();
+      case null 0;
+    };
+    self.seen := ?(hash, s);
+    s;
+  };
+
+  // A version, wherever the mempool has it: the store, the journal, or
+  // kept.
+  func anyVersion(self : State, txid : Blob) : ?Entry = switch (self.txs.get(Blob.compare, txid)) {
+    case (?e) ?e;
+    case null switch (self.journaled.get(Blob.compare, txid)) {
+      case (?e) ?e;
+      case null switch (self.gone.get(Blob.compare, txid)) {
+        case (?g) ?g.entry;
+        case null null;
+      };
+    };
+  };
+
+  // The earlier versions of a transaction that pays `outputs` (null if
+  // unknown): `roots` (what it replaced, what it beat) and what each of
+  // those replaced in turn, as far as the mempool has them, up to
+  // REPLACED_WALK; how many (capped), and whether one of them paid other
+  // scripts or amounts than a fee bump does (`relation`).
+  func replacedOf(self : State, outputs : ?[BitcoinTx.Output], roots : [Blob]) : (Nat, Bool) {
+    if (roots.size() == 0) return (0, false);
+    let seen = Map.empty<Blob, ()>();
+    let queue = List.empty<Blob>();
+    for (r in roots.values()) if (not seen.containsKey(Blob.compare, r)) {
+      seen.add(Blob.compare, r, ());
+      queue.add(r);
+    };
+    var double = false;
+    var i = 0;
+    while (i < queue.size() and i < REPLACED_WALK) {
+      switch (anyVersion(self, queue.at(i))) {
+        case (?v) {
+          switch outputs {
+            case (?o) if (relation(v.outputs, o) == #double_spend) double := true;
+            case null {};
+          };
+          for (r in v.replaces.values()) if (not seen.containsKey(Blob.compare, r)) {
+            seen.add(Blob.compare, r, ());
+            queue.add(r);
+          };
+        };
+        case null {};
+      };
+      i += 1;
+    };
+    (Nat.min(seen.size(), TxRecords.MAX_REPLACED), double);
+  };
+
+  // Whether block `hash` holds transaction `pos` with another witness than
+  // `e`'s: by the block's wtxid while the wtxid upload holds it, else by
+  // its bytes in the raw buffer.
+  func otherWitness(raw : RawBlocks.State, e : Entry, hash : Blob, pos : Nat) : Bool {
+    switch (raw.wtxidAt(hash, pos)) {
+      case (?w) w != e.wtxid;
+      case null switch (raw.txBytes(hash, pos)) {
+        case (?b) b != e.raw;
+        case null false;
+      };
+    };
+  };
+
+  // The record of the transaction the raw upload applied (`t`), after its
+  // spends. Its first-seen time and history: its mempool entry's, which
+  // its spends took out into the journal, and the record an undo brought
+  // back (`Returning`); where it has neither, not seen. Its flags: the
+  // versions it replaced (its entry's, and theirs) and those it beat in the
+  // block, whether any of them was a double-spend; whether the block's
+  // witness is another than ours; and its replaceability, from the block's
+  // bytes. A coinbase is not seen, without flags. Before the Region's
+  // first coinbase, nothing (TxRecords.write).
+  func recordTx(self : State, chain : Chain.State, raw : RawBlocks.State, t : { f : Nat; pos : Nat; hash : Blob; height : Nat; rbf : Bool }) {
+    let records = self.records;
+    if (t.pos == 0) return TxRecords.write(records, t.f, 0, t.height, TxRecords.notSeen(false));
+    if (records.first == null) return;
+    let mine = self.lastF == ?t.f;
+    let entry = if (mine) self.journaled.get(Blob.compare, self.lastTxid) else null;
+    let back : ?Returning = if (self.returning.size() == 0) null else do ? {
+      let txid = if mine self.lastTxid else chain.txidAtIndex(t.f)!.0;
+      self.returning.get(Blob.compare, txid)!;
+    };
+    switch back { case (?r) unreturn(self, r); case null {} };
+    let beaten = if mine self.beaten.toArray() else [];
+    let beatDouble = mine and self.beatDouble;
+    let (time, h) : (?Int, TxRecords.History) = switch entry {
+      case (?e) {
+        let (n, double) = replacedOf(self, ?e.outputs, e.replaces.concat(beaten));
+        let h = TxRecords.merge(e.carried, { replaced = n; double_spend = double or beatDouble; other_witness = otherWitness(raw, e, t.hash, t.pos) });
+        // One admitted again after the reorg's header, before the undo
+        // brought its record back: the record's time.
+        switch back {
+          case (?r) (?r.time, TxRecords.merge(h, r.history));
+          case null (?e.time, h);
+        };
+      };
+      case null {
+        let (n, _) = replacedOf(self, null, beaten);
+        let h = { replaced = n; double_spend = beatDouble; other_witness = false };
+        switch back {
+          case (?r) (?r.time, TxRecords.merge(h, r.history));
+          case null (null, h);
+        };
+      };
+    };
+    TxRecords.write(
+      records,
+      t.f,
+      t.pos,
+      t.height,
+      {
+        pending = switch time {
+          case (?x) TxRecords.pendingOf(blockSeenOf(self, chain, t.hash), x);
+          case null #not_seen;
+        };
+        replaced = h.replaced;
+        double_spend = h.double_spend;
+        other_witness = h.other_witness;
+        rbf = t.rbf;
+      },
+    );
+  };
+
+  // Where the re-entry's queue has `r`: by height and position, so
+  // parents come first.
+  func untriedKey(r : Returning) : (Nat, Blob) = (r.height * 1_000_000 + r.pos, r.txid);
+
+  func compareUntried(a : (Nat, Blob), b : (Nat, Blob)) : Order.Order = switch (Nat.compare(a.0, b.0)) {
+    case (#equal) Blob.compare(a.1, b.1);
+    case o o;
+  };
+
+  // `r` out of the returning transactions.
+  func unreturn(self : State, r : Returning) {
+    self.returning.remove(Blob.compare, r.txid);
+    self.untried.remove(compareUntried, untriedKey(r));
+  };
+
+  // The F of block `hash`'s coinbase, by its body (a block undone has
+  // one, demoted or canonical again); else where the Region's records of
+  // the newest block, of `txCount` transactions, begin.
+  func firstOf(self : State, chain : Chain.State, hash : Blob, txCount : Nat) : ?Nat {
+    switch (chain.firstTxOfHash(hash)) {
+      case (?f) return ?f;
+      case null {};
+    };
+    let ?s = self.records.first else return null;
+    ?(s.f + self.records.count - Nat.min(txCount, self.records.count));
+  };
+
+  // Block `hash` at `height`, applied whole, is undone: its transactions
+  // but the coinbase return (`Returning`), each with its record's
+  // first-seen time and history (one not seen before the block: the
+  // block's first-seen time), or the undo's time and none where the Region
+  // doesn't cover the block. Then the Region is truncated to the block's
+  // first F, and emptied when that is at or below F₀ (TxRecords.truncate).
+  func displaced(self : State, chain : Chain.State, hash : Blob, height : Nat, txCount : Nat, now : Int) {
+    let first = firstOf(self, chain, hash, txCount);
+    if (txCount > 1) {
+      let blockSeen = blockSeenOf(self, chain, hash);
+      let txids = chain.blockTxids(hash, 1, txCount - 1 : Nat);
+      for (k in txids.keys()) {
+        let pos = k + 1;
+        let txid = txids[k];
+        let (time, history) = switch (do ? { TxRecords.get(self.records, first! + pos)! }) {
+          case (?r) (
+            switch (TxRecords.timeOf(blockSeen, r.pending)) {
+              case (?x) x;
+              case null blockSeen * 1_000_000_000;
+            },
+            TxRecords.historyOf(r),
+          );
+          case null (now, TxRecords.NO_HISTORY);
+        };
+        switch (self.returning.get(Blob.compare, txid)) {
+          case (?old) unreturn(self, old);
+          case null {};
+        };
+        let r : Returning = { txid; hash; pos; height; time; history; at = now };
+        self.returning.add(Blob.compare, txid, r);
+        self.untried.add(compareUntried, untriedKey(r), ());
+      };
+    };
+    switch first {
+      case (?f) TxRecords.truncate(self.records, f);
+      case null {};
+    };
+  };
+
+  // The returning transactions past LOST_KEPT, dropped.
+  func expireReturning(self : State, now : Int) {
+    if (self.returning.size() == 0) return;
+    let old = List.empty<Returning>();
+    for (r in self.returning.values()) if (r.at + LOST_KEPT <= now) old.add(r);
+    for (r in old.values()) unreturn(self, r);
+  };
+
+  // The re-entry (main.mo): the next returning transactions it hasn't
+  // tried, parents first, at most `max` of them and `maxBytes` of bytes
+  // (at least one): each txid with its bytes from the raw buffer. One
+  // whose bytes the ring dropped isn't tried: it waits for its next record
+  // only.
+  public func reentryBatch(self : State, raw : RawBlocks.State, max : Nat, maxBytes : Nat) : [(Blob, Blob)] {
+    let out = List.empty<(Blob, Blob)>();
+    let dropped = List.empty<(Nat, Blob)>();
+    var bytes = 0;
+    label pick for ((k, _) in self.untried.entries()) {
+      if (out.size() >= max) break pick;
+      let ?r = self.returning.get(Blob.compare, k.1) else {
+        dropped.add(k);
+        continue pick;
+      };
+      switch (raw.txBytes(r.hash, r.pos)) {
+        case (?b) {
+          if (out.size() > 0 and bytes + b.size() > maxBytes) break pick;
+          bytes += b.size();
+          out.add((r.txid, b));
+        };
+        case null dropped.add(k);
+      };
+    };
+    for (k in dropped.values()) self.untried.remove(compareUntried, k);
+    out.toArray();
+  };
+
+  // The re-entry tried `txids`: admitted, known, or rejected.
+  public func reentryTried(self : State, txids : [Blob]) {
+    for (t in txids.values()) switch (self.returning.get(Blob.compare, t)) {
+      case (?r) self.untried.remove(compareUntried, untriedKey(r));
+      case null {};
+    };
+  };
+
+  // Whether the re-entry has transactions to try.
+  public func reentryPending(self : State) : Bool = self.untried.size() > 0;
 
   // `e` kept after its block, for LOST_KEPT: lost, or mined.
   func remember(self : State, e : Entry, fate : { #mined : Nat; #lost : Lost }, now : Int) {
@@ -3726,6 +4089,8 @@ module {
       rbf = func(txid : Blob) : Esplora.Rbf = rbf(self, chain, txid, now);
       replacements = func() : [Esplora.Replacement] = replacements(self, now);
       doubleSpends = func(lastSeen : ?Blob) : ?[Esplora.DoubleSpend] = doubleSpends(self, chain, lastSeen);
+      record = func(f : Nat) : ?TxRecords.Record = TxRecords.get(self.records, f);
+      recordsFrom = func() : ?Nat = do ? { self.records.first!.height };
     };
   };
 

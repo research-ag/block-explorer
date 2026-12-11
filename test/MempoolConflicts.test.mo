@@ -399,7 +399,7 @@ suite(
         assert pageTxids(null) == ?[e.txid, d.txid] and pageTxids(?e.txid) == ?[d.txid] and pageTxids(?d.txid) == ?[];
         switch (page(?a.txid)) { case (?#err(#not_found _)) {}; case _ assert false };
         // An upgrade: a new mempool over the same log answers the same.
-        let m2 = Mempool.keeping(s.pool.log);
+        let m2 = Mempool.keeping(s.pool.log, s.pool.records);
         assert m2.status().double_spends == 2 and listed(m2, null) == ?[e.txid, d.txid];
         assert do ? { m2.conflicts(s.w.chain, d.txid, later)!.status } == ?#double_spent { by = a2.txid; height = h; via = null };
         assert m2.pool(s.w.chain, s.w.raw, ?s.w.eng(), later, func() = false).gone(e.txid) != null;

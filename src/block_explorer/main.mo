@@ -48,6 +48,7 @@ import Query "Query";
 import RawBlocks "RawBlocks";
 import RawProgress "RawProgress";
 import SnapshotPin "SnapshotPin";
+import TxRecords "TxRecords";
 import UndoLog "UndoLog";
 import UtxoSet "UtxoSet";
 
@@ -294,10 +295,18 @@ actor BlockExplorer {
   // them, and one that drops this field discards them.
   let doubleSpends : Mempool.Log = Mempool.newLog();
 
+  // Step 2f: the per-transaction records (TxRecords.mo), a Region kept
+  // forever: each transaction the raw upload applies gets its time pending
+  // and history, from its mempool entry. The upgrade that adds this field
+  // starts it empty; the first block applied after it sets F₀.
+  let txRecords : TxRecords.State = TxRecords.new();
+
   // Steps 2c and 2d: the mempool (Mempool.mo), conflicts kept. On the heap
   // and transient: an upgrade drops it (allowed through step 2e), and the
   // mempool uploader sends the node's whole mempool again at its start.
-  transient let mempool = Mempool.keeping(doubleSpends);
+  // From step 2f on, an upgrade loses the first-seen times of what it
+  // holds (the records of what is mined later say "not seen").
+  transient let mempool = Mempool.keeping(doubleSpends, txRecords);
 
   // The verifier canister (verifier/, step 2b) on the explorer's subnet:
   // `verify` answers whether each check passes. The explorer takes its
@@ -351,9 +360,14 @@ actor BlockExplorer {
   // The last failed check a step found (the block is flagged and undone).
   transient var lastFailedCheck : ?{ time : Int; message : Text } = null;
 
-  func workPending() : Bool = switch (live()) {
-    case (?en) raw.workPending(chain, en);
-    case null false;
+  // Work for the chain: what the raw upload stored (`raw.workPending`, which
+  // syncs the set first), or the re-entry (step 2f, below).
+  func workPending() : Bool {
+    let applying = switch (live()) {
+      case (?en) raw.workPending(chain, en);
+      case null false;
+    };
+    applying or reentryReady();
   };
 
   // One step, in a self-call of its own.
@@ -368,9 +382,20 @@ actor BlockExplorer {
     applyStepInsns.update(Prim.performanceCounter(0).toNat());
   };
 
+  // The loop. Step 2f: a re-entry batch, while one is ready, before any
+  // step that applies; a trap in one holds the re-entry, not the chain.
   func runChain() : async () {
     try {
-      while (workPending()) { await async { applyStep() } };
+      while (workPending()) {
+        if (reentryReady()) {
+          try { await reentryStep() } catch e {
+            reentryError := ?{ time = Time.now(); message = e.message() };
+            reentryHeld := true;
+          };
+        } else {
+          await async { applyStep() };
+        };
+      };
     } catch e {
       lastError := ?{ time = Time.now(); message = e.message() };
     } finally {
@@ -380,9 +405,11 @@ actor BlockExplorer {
 
   // Start the chain, without awaiting it, if the flag is null and work is
   // pending. If the send fails, the flag is cleared again. Whether it
-  // started.
+  // started. A held re-entry is let go first.
   func startChain() : async* Bool {
-    if (chainStarted != null or not workPending()) return false;
+    if (chainStarted != null) return false;
+    reentryHeld := false;
+    if (not workPending()) return false;
     chainStarted := ?Time.now();
     try {
       ignore runChain();
@@ -394,9 +421,67 @@ actor BlockExplorer {
     };
   };
 
-  // Every start (the upgrade can't make calls itself): start the chain if
-  // work is left.
-  ignore Timer.setTimer<system>(#seconds 0, func() : async () { ignore await* startChain() });
+  // ---------------------------------------------------------------------
+  // The re-entry (step 2f): the transactions of a block applied whole that
+  // an undo displaced come back from the raw buffer through the admission
+  // checks, as an upload would (`push_mempool`), with their records'
+  // first-seen times and history (Mempool.Returning). Part of the chain,
+  // before what it applies: once the undo is done, the displaced
+  // transactions re-enter before the new branch's blocks are applied, so
+  // that a block of it that double-spends one drops it with its
+  // descendants (and logs it), as for any mempool transaction. One batch a
+  // self-call: at most REENTRY_BATCH transactions, parents first
+  // (Mempool.reentryBatch), the filter's prefix within Mempool.BATCH_LIMIT
+  // (Mempool.affordable). Each transaction is tried once: admitted, known,
+  // or rejected; one whose bytes the ring dropped isn't tried. Ready while
+  // there's one to try and the set can be read (not while a block is
+  // undone). A verifier call that fails holds it (the batch isn't
+  // tried), so that applying goes on; the next start of the chain lets it
+  // go (`startChain`: the next push_raw, or `resume`).
+  // ---------------------------------------------------------------------
+
+  transient let REENTRY_BATCH : Nat = 300;
+  transient var reentryHeld = false;
+  // Why the re-entry was last held: a verifier failure or a trap.
+  transient var reentryError : ?{ time : Int; message : Text } = null;
+
+  func reentryReady() : Bool {
+    if (reentryHeld or not mempool.reentryPending()) return false;
+    switch (Mempool.base(chain, raw, live())) {
+      case (#ok _) true;
+      case (#err _) false;
+    };
+  };
+
+  // One batch, in a message of its own.
+  func reentryStep() : async () {
+    let b = switch (Mempool.base(chain, raw, live())) {
+      case (#ok b) b;
+      case (#err _) return;
+    };
+    let batch = mempool.reentryBatch(raw, REENTRY_BATCH, MEMPOOL_ARG_LIMIT);
+    if (batch.size() == 0) return;
+    let items = mempool.filter(b, sha, batch.map<(Blob, Blob), Blob>(func((_, t)) = t), true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
+    let take = Mempool.affordable(items, Prim.performanceCounter(0).toNat());
+    let tried = Array.tabulate<Blob>(Nat.max(take.size(), 1), func i = batch[i].0);
+    if (take.size() > 0) switch (await* checkAndAdmit(b, take)) {
+      case (#ok _) {};
+      case (#err e) {
+        // The verifier's failure holds the re-entry; a set that can't be
+        // read after the call (a header push displaced the newest
+        // applied block) makes it wait for the undo.
+        switch (Mempool.base(chain, raw, live())) {
+          case (#ok _) {
+            reentryError := ?{ time = Time.now(); message = e };
+            reentryHeld := true;
+          };
+          case (#err _) {};
+        };
+        return;
+      };
+    };
+    mempool.reentryTried(tried);
+  };
 
   // Whether a block is being undone (the mark).
   func marked() : Bool = switch undoLog {
@@ -454,6 +539,16 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("mempool_double_spends", [], func() = doubleSpends.txs.size));
   renderer.addValue(PT.newValue("mempool_double_spends_bytes", [], func() = doubleSpends.bytes));
   renderer.addValue(PT.newValue("mempool_double_spends_dropped", [], func() = doubleSpends.dropped));
+  // Step 2f: the per-transaction records and the height of their first
+  // block (0 while there's none); the transactions an undo displaced that
+  // wait for their next record, those the re-entry hasn't tried, those
+  // re-entered since the last upgrade, and whether the re-entry is held.
+  renderer.addValue(PT.newValue("tx_records", [], func() = txRecords.count));
+  renderer.addValue(PT.newValue("tx_records_from", [], func() = switch (txRecords.first) { case (?s) s.height; case null 0 }));
+  renderer.addValue(PT.newValue("mempool_returning", [], func() = mempool.status().returning));
+  renderer.addValue(PT.newValue("mempool_returning_untried", [], func() = mempool.status().returning_untried));
+  renderer.addValue(PT.newValue("mempool_reentered", [], func() = mempool.reentered));
+  renderer.addValue(PT.newValue("mempool_reentry_held", [], func() = if reentryHeld 1 else 0));
   // The undo log (step 1e): the floor, the logs in the window and their
   // bytes, whether a block is being undone, the pending frees, and the
   // blocks undone and dropped, ever.
@@ -984,7 +1079,8 @@ actor BlockExplorer {
 
   // Start the chain that applies by hand, when none runs and work is
   // pending (`inspect` accepts the call only then): for a chain that
-  // stopped, which `status` shows (`set.applying`). Whether it started.
+  // stopped, which `status` shows (`set.applying`), or a re-entry held
+  // (step 2f, `mempool.reentry`). Whether it started.
   public func resume() : async Bool { await* startChain() };
 
   // Step 1d: snapshot chunk `index`, the next one (`expected_next` says
@@ -1023,7 +1119,13 @@ actor BlockExplorer {
   // applies (see `Applying`).
   // `mempool` is optional so that clients built against this interface
   // still decode the status of a canister without the mempool (a rollback).
-  public type Status = RawBlocks.Status and { set : ?SetStatus; mempool : ?Mempool.Status };
+  public type Status = RawBlocks.Status and { set : ?SetStatus; mempool : ?MempoolStatus };
+
+  // Step 2f: the re-entry, whether it's held (a verifier call failed; the
+  // next start of the chain lets it go) and why it was last held.
+  public type MempoolStatus = Mempool.Status and {
+    reentry : { held : Bool; last_error : ?{ time : Int; message : Text } };
+  };
 
   // The chain that applies, since the canister's last start (times in ns
   // since the epoch): `running_since`, the flag (null: no chain runs); its
@@ -1061,7 +1163,12 @@ actor BlockExplorer {
         };
         case null null;
       };
-      mempool = ?mempool.status()
+      mempool = ?{
+        mempool.status() with reentry = {
+          held = reentryHeld;
+          last_error = reentryError;
+        }
+      };
     };
   };
 
@@ -1274,7 +1381,7 @@ actor BlockExplorer {
         let (hash, pos, entries) = fetch();
         isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, live()));
       };
-      case (#resume _) chainStarted == null and workPending();
+      case (#resume _) chainStarted == null and (workPending() or mempool.reentryPending());
       case (#load_chunk _) true;
       // Step 2c: the mempool's filter, without the signatures
       // (Mempool.inspect).
@@ -1467,8 +1574,9 @@ actor BlockExplorer {
   //             and forks, and txid_status;
   //   sync      the uploads and the UTXO set: status, expected_next,
   //             cycles_balance, the deletion index's coverage (the
-  //             lowest height whose transactions have prevouts) and
-  //             `rates_from` (the lowest whose fee fields are served);
+  //             lowest height whose transactions have prevouts),
+  //             `rates_from` (the lowest whose fee fields are served) and
+  //             `records_from` (the lowest with per-transaction records);
   //   uploaders uploader_leaderboard(top);
   //   blocks    canonical blocks from a height (null: the tip) down, with
   //             their size, weight and fee fields (at most 100);
@@ -1545,6 +1653,9 @@ actor BlockExplorer {
     cycles : Nat;
     spent_index_from : ?Nat;
     rates_from : ?Nat;
+    // Step 2f: the height of the first block with per-transaction records
+    // (null while there's none).
+    records_from : ?Nat;
   };
 
   public type BlockDetail = {
@@ -1598,6 +1709,7 @@ actor BlockExplorer {
         cycles = Cycles.balance();
         spent_index_from = do ? { spentIndex!.coveredFrom(undoLog!)! };
         rates_from = ratesFrom;
+        records_from = do ? { txRecords.first!.height };
       };
     };
     let uploaders = do ? { leaderboard(req.uploaders!) };
@@ -1731,6 +1843,15 @@ actor BlockExplorer {
     };
     let items = mempool.filter(b, sha, txs, true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
     switch (Mempool.sizeError(items, Prim.performanceCounter(0).toNat())) { case (?e) return #err e; case null {} };
+    await* checkAndAdmit(b, items);
+  };
+
+  // The checks of `items` (the filter's, on base `b`): collected, verified
+  // by the verifier, at most Mempool.MAX_VERIFICATIONS a call, and admitted
+  // in the callback, in order (Mempool.admit). #err: nothing was admitted
+  // (the verifier call failed, or the set can't be read after it).
+  // `push_mempool`'s, and the re-entry's (step 2f).
+  func checkAndAdmit(b : Mempool.Base, items : [Mempool.Item]) : async* Result.Result<[Mempool.Verdict], Text> {
     let col = Mempool.collect(items);
     let groups = Mempool.groups(col.checks);
     let verdicts = List.empty<Bool>();
@@ -1826,4 +1947,9 @@ actor BlockExplorer {
       case (#err why) Runtime.trap(why);
     };
   };
+
+  // Every start (the upgrade can't make calls itself): start the chain if
+  // work is left. Last in the actor: the chain may start the re-entry
+  // (step 2f), which uses what's defined above.
+  ignore Timer.setTimer<system>(#seconds 0, func() : async () { ignore await* startChain() });
 };

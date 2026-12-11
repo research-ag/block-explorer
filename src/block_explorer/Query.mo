@@ -68,6 +68,7 @@ import Chain "Chain";
 import Esplora "Esplora";
 import HeaderValue "HeaderValue";
 import RawBlocks "RawBlocks";
+import TxRecords "TxRecords";
 import UtxoKey "UtxoKey";
 import UtxoSet "UtxoSet";
 
@@ -177,7 +178,23 @@ module {
     // what it replaced and what replaced it. Null when there's nothing to
     // tell, or where the budget ends.
     conflicts : ?Esplora.Conflicts;
+    // Step 2f: a confirmed transaction's record (`TxRecord`), where the
+    // raw upload applied it: #not_found before the records start (the
+    // text names the first block with records), #unavailable while the
+    // set can't say. Null for one not in the best chain's indexed blocks,
+    // where its body isn't answered, or without the mempool.
+    record : ?{ #ok : TxRecord; #err : Error };
   };
+
+  // A confirmed transaction's record (step 2f, TxRecords): how long it was
+  // pending before its block (seconds: our first-seen time of the block
+  // minus the transaction's, 0 when seen only after the block's header;
+  // #longer: over about 194 days; #not_seen: not seen before the block,
+  // as the coinbase), and its history: the earlier versions it replaced
+  // (capped at 15), whether it replaced or beat a double-spend, whether it
+  // was mined with another witness than we first saw, and whether it
+  // signaled replaceability (BIP125).
+  public type TxRecord = TxRecords.Record;
 
   // A mempool transaction's record (step 2c): when the mempool first saw
   // it (nanoseconds since the epoch), and its vsize as the mempool's
@@ -434,6 +451,7 @@ module {
       spent_missing = null;
       mempool = null;
       conflicts = null;
+      record = null;
     };
 
     // The bytes: their size first, where the raw buffer says it (a
@@ -550,7 +568,35 @@ module {
       spent_missing = spentMissing;
       mempool = null;
       conflicts = null;
+      record = recordOf(r, b, pos, f);
     };
+  };
+
+  // What a record takes of the reply, at most.
+  public let RECORD_BYTES : Nat = 24;
+
+  // Step 2f: the record of transaction `pos` of canonical block `b`, at F
+  // `f`, once the set has applied it. Null without the mempool, or where
+  // the budget ends.
+  func recordOf(r : Reads, b : Chain.StoredBlock, pos : Nat, f : ?Nat) : ?{ #ok : TxRecord; #err : Error } {
+    let ?pool = r.pool else return null;
+    if (not r.budget.fits(RECORD_BYTES, 0)) return null;
+    r.budget.take(RECORD_BYTES);
+    ?(
+      switch (r.ready()) {
+        case (#err e) #err e;
+        case (#ok en) if (not Esplora.appliedAt(r.raw, en, b.height, pos)) #err(Esplora.notAppliedAt(r.raw, b.height)) else switch f {
+          case null #err(#internal("transaction " # pos.toText() # " of block " # b.height.toText() # " isn't in the txid index"));
+          case (?f) switch (pool.record(f)) {
+            case (?x) #ok x;
+            case null #err(#not_found(switch (pool.recordsFrom()) {
+              case (?h) "No record: the records start at block " # h.toText();
+              case null "No record: none kept yet";
+            }));
+          };
+        };
+      }
+    );
   };
 
   // A transaction's body: its fields, each input's prevout and each
@@ -645,6 +691,7 @@ module {
       spent_missing = null;
       mempool;
       conflicts = null;
+      record = null;
     }, false);
     let size = e.raw.size();
     let bytes_ = bodyBytes(size);
@@ -708,6 +755,7 @@ module {
       spent_missing = spentMissing;
       mempool;
       conflicts = null;
+      record = null;
     }, not lost);
   };
 
@@ -764,6 +812,7 @@ module {
       spent_missing = null;
       mempool = null;
       conflicts = null;
+      record = null;
     }, false);
     if (txid.size() != 32) return none(#invalid("a txid is 32 bytes, " # txid.size().toText() # " given"), []);
     let forks = r.chain.txLocations(txid).forks.map<Chain.TxForkLoc, TxBlock>(
