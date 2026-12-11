@@ -4354,6 +4354,8 @@ record".
   re-entering before the new branch double-spends it, its child dropped
   with it; a reorg below F₀; the block in progress undone; the typed
   query.
+- **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
+  2f".
 
 **2g. `POST /api/tx`.** Still open (see the list above).
 - **The upgrade:** `http_request` answers with an upgrade, and
@@ -5233,6 +5235,29 @@ signing):
   scripthashes' changes, and the index its scripthashes: a few hundred
   bytes. At the 100 MB cap (about 250,000 transactions), under 0.2 GB,
   under 0.01T cycles a day.
+
+### Calibration, step 2f (2026-12-11)
+
+The same bench (`bench/mempool.bench.mo`, PocketIC 15.0.0), its block
+rows now writing each transaction's record; 2e's column from above.
+
+| Row | 2e | 2f |
+|---|---|---|
+| a block of 1 transaction, an empty mempool | 4.14M | 4.14M |
+| a block mining 1 of 25 versions (24 lost) | 6.74M | 7.38M |
+| a block double-spending 1 transaction, kept | | 4.30M |
+
+- **A transaction the mempool didn't have** costs its record's write
+  and nothing more: a 4-byte store, a page grown every 16,384
+  records.
+- **A version that beat 24 others** costs 0.63M more: the replacement
+  walk (`replacedOf`) reads each version it beat, as kept, and its
+  relation to the winner, for the count and the double-spend flag. It
+  stops at 64 versions (`REPLACED_WALK`), so about 1.7M at most; the
+  count stops at 15.
+- **The re-entry** isn't benched: its batches go through the
+  admission's path, `filter` to `admit`, as `push_mempool`'s at 2e (a
+  batch of 300 in the upload's 649.8M).
 
 ### Calibration, storing apart from applying (2026-12-09)
 
