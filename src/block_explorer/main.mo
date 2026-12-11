@@ -1324,6 +1324,7 @@ actor BlockExplorer {
       #resume : () -> ();
       #push_mempool : () -> (txs : [Blob]);
       #mempool_precheck : () -> (txs : [Blob]);
+      #mempool_inspect : () -> (txs : [Blob]);
       #mempool_txids : () -> (start : ?Blob, max : Nat);
       #mempool_entry : () -> (txid : Blob);
       #get : () -> (req : QueryRequest);
@@ -1387,11 +1388,7 @@ actor BlockExplorer {
       // (Mempool.inspect).
       case (#push_mempool fetch) {
         if (arg.size() > MEMPOOL_ARG_LIMIT) return false;
-        let txs = fetch();
-        switch (Mempool.base(chain, raw, live())) {
-          case (#ok b) mempool.inspect(b, sha, txs);
-          case (#err _) false;
-        };
+        inspectMempool(fetch());
       };
       case (#push_coinbases_backfill fetch) {
         let (start_height, coinbases) = fetch();
@@ -1887,6 +1884,26 @@ actor BlockExplorer {
   // each transaction's outcome by the filter, #ok with its estimated cost
   // in the update. The uploader sends what passes, in batches whose costs
   // sum to at most Mempool.BATCH_LIMIT. #err: the set can't be read.
+  // `inspect`'s verdict on a `push_mempool` of `txs`, after its check of
+  // the argument's size (MEMPOOL_ARG_LIMIT).
+  func inspectMempool(txs : [Blob]) : Bool = switch (Mempool.base(chain, raw, live())) {
+    case (#ok b) mempool.inspect(b, sha, txs);
+    case (#err _) false;
+  };
+
+  // What `inspect` would make of a `push_mempool` of `txs` now, and the
+  // instructions it would take: the IC ends an `inspect` at 200M
+  // instructions, a refusal like `false`, so a batch whose count is over
+  // 200M is refused whatever `passes` says. The count is from the query's
+  // start, its argument's decoding included, as `inspect`'s is; a query
+  // has 5B, so this one runs to the end where `inspect` would stop.
+  // Leaves out `inspect`'s check of the argument's size, at most
+  // MEMPOOL_ARG_LIMIT bytes.
+  public query func mempool_inspect(txs : [Blob]) : async { passes : Bool; instructions : Nat } {
+    let passes = inspectMempool(txs);
+    { passes; instructions = Prim.performanceCounter(0).toNat() };
+  };
+
   public query func mempool_precheck(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
     let b = switch (Mempool.base(chain, raw, live())) {
       case (#ok b) b;

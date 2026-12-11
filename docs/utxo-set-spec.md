@@ -3527,6 +3527,9 @@ word.
   - `mempool_precheck`, a query: the update's filter without the
     scripts, each transaction's outcome, `#ok` with its cost estimate.
     The uploader sends only what passes it.
+  - `mempool_inspect`, a query (2026-12-11): what `inspect` makes of a
+    batch (`passes`) and the instructions it takes, counted to its end
+    (a query has 5B) where `inspect` stops at the IC's 200M.
   - `mempool_txids(start, max)`, a query: the store's txids in txid
     order, in pages of up to 10,000 (with those confirmed and not yet
     applied).
@@ -3793,12 +3796,17 @@ word.
   stream's rules against a fake node and canister).
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
   2c". Without the sample, `inspect` takes a batch of 300 on the bench
-  at 157M.
+  at 157M. A single transaction of hundreds of inputs
+  (`bench/mempool-large.bench.mo`): Appendix A, "Calibration, a large
+  transaction".
 - **Limits:**
   - **A large single transaction** can't pass `inspect` once its checks
     take more than the IC's 200M: some hundreds of inputs on mainnet
-    (one of 400 passed, one of 683 didn't). `POST /api/tx` (2g) and the
-    uploader can't send it, even alone.
+    (one of 400 passed, one of 683 didn't; two of 1,197 and 1,203
+    Taproot inputs were refused on 2026-12-11, about 480M each by
+    Appendix A, "Calibration, a large transaction"). `POST /api/tx`
+    (2g) and the uploader can't send it, even alone. `mempool_inspect`
+    says how far over 200M one is.
   - **A call from another canister** skips `inspect`.
     The update checks the count and bytes first. After that, its work
     is bounded by the batch's 1.8B and the verifier's 2,500 checks a
@@ -5335,6 +5343,55 @@ rows now writing each transaction's record; 2e's column from above.
 - **The re-entry** isn't benched: its batches go through the
   admission's path, `filter` to `admit`, as `push_mempool`'s at 2e (a
   batch of 300 in the upload's 649.8M).
+
+### Calibration, a large transaction (2026-12-11)
+
+What one transaction of many inputs costs the filter
+(`bench/mempool-large.bench.mo`, PocketIC 15.0.0, the synthetic world):
+N Taproot key-path inputs (a 64-byte witness item each, verified by
+nothing here) to one output, at 400 and 683 inputs (one of each was
+tried on mainnet, step 2c) and 1,200 (two of about that many were
+refused in `inspect` on 2026-12-11).
+
+| Row | 400 | 683 | 1,200 |
+|---|---|---|---|
+| parse and txid | 11.3M | 19.3M | 33.9M |
+| `inspect` | 59.6M | 104.0M | 187.5M |
+| the filter (`full`, the precheck's and the update's) | 61.4M | 107.1M | 193.0M |
+| collect (the interpreter on every input) | 56.2M | 95.8M | 168.2M |
+
+`inspect`'s parts at 1,200 inputs, those a bench can call one by one:
+
+| Part | Instructions | An input |
+|---|---|---|
+| `BitcoinTx.parse` | 26.1M | 21.7K |
+| the txid | 7.9M | 6.5K |
+| `Policy.checkTx` (each input's outpoint built, then sorted) | 38.3M | 31.9K |
+| `Policy.outpoint` again, each input's key in the filter | 26.5M | 22.1K |
+| the coins' lookups (`txIndexOf`, the set's `get`) | 37.0M | 30.8K |
+| `Policy.standardInputs` | 12.0M | 10.0K |
+| `Policy.sigopCost` | 9.8M | 8.2K |
+| `costOf` | 3.4M | 2.8K |
+| `Policy.standardTx` | 0.3M | |
+| the rest: the mempool's spenders, the family's and the cap's checks (an empty mempool) | 26.4M | 22.0K |
+
+- **Linear:** 156K an input on the bench, at all three sizes.
+- **The coins' lookups are the heaviest part on mainnet:** `inspect`
+  takes about 0.4M an input there (step 2c), 2.5 times the bench. The
+  bench's set is a few pages, while each of mainnet's lookups reads
+  stable pages of its own. So mainnet's lookups take about 0.27M an
+  input, two thirds of it (an inference: the difference is put on the
+  lookups, the only part that reads the set).
+- **So 1,200 inputs take about 480M on mainnet,** 2.4 times the 200M;
+  about 500 inputs fit.
+- **`Policy.outpoint` is the heaviest part of the work itself:** 22K an
+  outpoint (an `Array.tabulate` over 36 bytes, a power for each), and
+  the filter builds each input's twice, in `checkTx` and for its key:
+  53M of the bench's 187M at 1,200 inputs, about a tenth of mainnet's
+  cost.
+- **No signature is in `inspect`:** collect, the interpreter with each
+  input's BIP341 signature hash, is the update's (140K an input), and
+  the Schnorr checks are the verifier's.
 
 ### Calibration, storing apart from applying (2026-12-09)
 
