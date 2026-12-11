@@ -309,11 +309,17 @@ actor BlockExplorer {
   transient let mempool = Mempool.keeping(doubleSpends, txRecords);
 
   // The verifier canister (verifier/, step 2b) on the explorer's subnet:
-  // `verify` answers whether each check passes. The explorer takes its
-  // verdicts only as replies to its own calls. A constant: every method is
-  // open, so no call may change it.
+  // `verify_paid` answers whether each check passes, for the cycles the
+  // call carries. The explorer takes its verdicts only as replies to its
+  // own calls. A constant: every method is open, so no call may change it.
   transient let VERIFIER = "74vyd-jyaaa-aaaag-azlmq-cai";
-  transient let verifier = actor (VERIFIER) : actor { verify : query [Checks.Check] -> async [Bool] };
+  transient let verifier = actor (VERIFIER) : actor { verify_paid : [Checks.Check] -> async [Bool] };
+
+  // What each verifier call carries, the verifier's DEPOSIT: it keeps
+  // what the call cost it plus 5% (at most about 4.6B, for
+  // Mempool.MAX_VERIFICATIONS), and the rest comes back with the reply.
+  // With less, it rejects the call; a failed call refunds everything.
+  transient let VERIFIER_DEPOSIT : Nat = 5_000_000_000;
 
   // What the raw upload does, for the mempool's sync (Mempool.applied):
   // the time, for how long a lost version is kept (step 2d).
@@ -1826,12 +1832,12 @@ actor BlockExplorer {
   // says which); it verifies no signature. The update repeats
   // the filter, transaction by transaction, collects every input's checks
   // (the interpreter, under Mempool.FLAGS), has the verifier verify them,
-  // at most Mempool.MAX_VERIFICATIONS a call, and admits in the callback,
-  // in batch order, each transaction whose checks all pass and whose
-  // inputs are still there. #err: nothing was admitted (the set can't be
-  // read, the batch is over its limit, or the verifier call failed). A
-  // call from a canister has no `inspect`: its count and bytes are
-  // checked here first, before the filter's work.
+  // at most Mempool.MAX_VERIFICATIONS a call and paid (VERIFIER_DEPOSIT),
+  // and admits in the callback, in batch order, each transaction whose
+  // checks all pass and whose inputs are still there. #err: nothing was
+  // admitted (the set can't be read, the batch is over its limit, or the
+  // verifier call failed). A call from a canister has no `inspect`: its
+  // count and bytes are checked here first, before the filter's work.
   public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
     if (txs.size() > Mempool.MAX_BATCH) return #err("over " # Mempool.MAX_BATCH.toText() # " transactions");
     var bytes = 0;
@@ -1858,7 +1864,7 @@ actor BlockExplorer {
     if (groups.size() > 0) {
       mempool.calls += groups.size();
       let calls = List.empty<async [Bool]>();
-      for (g in groups.values()) calls.add(verifier.verify(g));
+      for (g in groups.values()) calls.add((with cycles = VERIFIER_DEPOSIT) verifier.verify_paid(g));
       var answered = 0;
       try {
         for (i in groups.keys()) {
