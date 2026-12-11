@@ -105,6 +105,37 @@ suite(
       },
     );
     test(
+      "a measure across awaits: the new message from its start, the same from the pause",
+      func() {
+        let tracker = PT.Tracker.new();
+        var counter = 0;
+        let meter = Cost.Meter(tracker, func() = counter);
+        let m = meter.begin(#mempool);
+        m.argumentBytes := 500;
+        counter := 100;
+        meter.pause(m);
+        // A new message: its counter starts again, below the pause's.
+        counter := 20;
+        meter.resume(m, #mempoolCallback);
+        counter := 50;
+        meter.pause(m);
+        // The same message (the await didn't yield): from the pause.
+        counter := 70;
+        meter.resume(m, #mempoolCallback);
+        counter := 90;
+        let r = meter.ended(m, 7);
+        assert r == 7;
+        let t = render(tracker);
+        assert value(t, "cost_messages_total{source=\"mempool\"}") == 1;
+        assert value(t, "cost_instructions_total{source=\"mempool\"}") == 100;
+        assert value(t, "cost_argument_bytes_total{source=\"mempool\"}") == 500;
+        assert value(t, "cost_messages_total{source=\"mempool_callback\"}") == 2;
+        // 50 from the new message's start, then 90 - 50 from the pause.
+        assert value(t, "cost_instructions_total{source=\"mempool_callback\"}") == 90;
+        assert value(t, "cost_argument_bytes_total{source=\"mempool_callback\"}") == 0;
+      },
+    );
+    test(
       "source names",
       func() {
         assert Cost.name(#reentryCallback) == "reentry_callback";

@@ -87,6 +87,17 @@ module {
   /// start, so that the argument's decoding counts) and the allocation.
   public type Part = { instructions : Nat; allocation : Nat };
 
+  /// A method measured across its awaits (`begin`, `pause` before each
+  /// await, `resume` after it, `end`): the part running, its source, its
+  /// argument bytes (the first part's), and the instruction counter at the
+  /// last pause.
+  public type Measure = {
+    var part : Part;
+    var source : Source;
+    var argumentBytes : Nat;
+    var paused : Nat;
+  };
+
   // `instructions`: the message's instruction counter so far
   // (`performanceCounter(0)`; a test's own outside the IC).
   public class Meter(tracker : PT.Tracker, instructions : () -> Nat) {
@@ -141,6 +152,43 @@ module {
     /// `stop`, then `x`: for a method's return.
     public func stopped<T>(p : Part, s : Source, argumentBytes : Nat, x : T) : T {
       stop(p, s, argumentBytes);
+      x;
+    };
+
+    /// A method's measure, from its start, as `s`.
+    public func begin(s : Source) : Measure = {
+      var part = start(true);
+      var source = s;
+      var argumentBytes = 0;
+      var paused = 0;
+    };
+
+    /// Before an `await`: the part ends.
+    public func pause(m : Measure) {
+      stop(m.part, m.source, m.argumentBytes);
+      m.argumentBytes := 0;
+      m.paused := instructions();
+    };
+
+    /// After the `await`, a part as `s`: from the new message's start (the
+    /// callback's setup and the reply's decoding included) if the counter
+    /// is below the pause's, else (the await didn't yield) from the pause.
+    public func resume(m : Measure, s : Source) {
+      seeGc();
+      let now = instructions();
+      m.part := {
+        instructions = if (now < m.paused) 0 else m.paused;
+        allocation = Prim.rts_total_allocation();
+      };
+      m.source := s;
+    };
+
+    /// At the method's return.
+    public func end(m : Measure) = stop(m.part, m.source, m.argumentBytes);
+
+    /// `end`, then `x`.
+    public func ended<T>(m : Measure, x : T) : T {
+      end(m);
       x;
     };
 

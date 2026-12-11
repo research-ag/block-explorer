@@ -406,10 +406,10 @@ actor BlockExplorer {
   // step that applies; a trap in one holds the re-entry, not the chain.
   func runChain() : async () {
     // The loop's own messages: the first, and each after a step.
-    var part = cost.start(true);
+    let m = cost.begin(#chain);
     try {
       while (workPending()) {
-        cost.stop(part, #chain, 0);
+        cost.pause(m);
         if (reentryReady()) {
           try { await reentryStep() } catch e {
             reentryError := ?{ time = Time.now(); message = e.message() };
@@ -418,11 +418,13 @@ actor BlockExplorer {
         } else {
           await async { applyStep() };
         };
-        part := cost.start(false);
+        cost.resume(m, #chain);
       };
-      cost.stop(part, #chain, 0);
+      cost.end(m);
     } catch e {
+      cost.resume(m, #chain);
       lastError := ?{ time = Time.now(); message = e.message() };
+      cost.end(m);
     } finally {
       chainStarted := null;
     };
@@ -480,18 +482,17 @@ actor BlockExplorer {
 
   // One batch, in a message of its own.
   func reentryStep() : async () {
-    let part = cost.start(true);
+    let m = cost.begin(#reentry);
     let b = switch (Mempool.base(chain, raw, live())) {
       case (#ok b) b;
-      case (#err _) { cost.stop(part, #reentry, 0); return };
+      case (#err _) return cost.end(m);
     };
     let batch = mempool.reentryBatch(raw, REENTRY_BATCH, MEMPOOL_ARG_LIMIT, Time.now());
-    if (batch.size() == 0) { cost.stop(part, #reentry, 0); return };
+    if (batch.size() == 0) return cost.end(m);
     let items = mempool.filter(b, sha, batch.map<(Blob, Blob), Blob>(func((_, t)) = t), true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
     let take = Mempool.affordable(items, Prim.performanceCounter(0).toNat());
     let tried = Array.tabulate<Blob>(Nat.max(take.size(), 1), func i = batch[i].0);
-    if (take.size() == 0) cost.stop(part, #reentry, 0);
-    if (take.size() > 0) switch (await* checkAndAdmit(b, take, part, #reentry, #reentryCallback, 0)) {
+    if (take.size() > 0) switch (await* checkAndAdmit(b, take, m, #reentryCallback)) {
       case (#ok _) {};
       case (#err e) {
         // The verifier's failure holds the re-entry; a set that can't be
@@ -504,10 +505,11 @@ actor BlockExplorer {
           };
           case (#err _) {};
         };
-        return;
+        return cost.end(m);
       };
     };
     mempool.reentryTried(tried);
+    cost.end(m);
   };
 
   // Whether a block is being undone (the mark).
@@ -1897,11 +1899,12 @@ actor BlockExplorer {
   // verifier call failed). A call from a canister has no `inspect`: its
   // count and bytes are checked here first, before the filter's work.
   public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
-    let part = cost.start(true);
+    let m = cost.begin(#mempool);
     var bytes = 0;
     for (t in txs.values()) bytes += t.size();
+    m.argumentBytes := bytes;
     // A refusal, measured as the message it is.
-    func refused(e : Text) : Result.Result<[Mempool.Verdict], Text> = cost.stopped(part, #mempool, bytes, #err e);
+    func refused(e : Text) : Result.Result<[Mempool.Verdict], Text> = cost.ended(m, #err e);
     if (txs.size() > Mempool.MAX_BATCH) return refused("over " # Mempool.MAX_BATCH.toText() # " transactions");
     if (bytes > MEMPOOL_ARG_LIMIT) return refused("over " # MEMPOOL_ARG_LIMIT.toText() # " bytes");
     let b = switch (Mempool.base(chain, raw, live())) {
@@ -1910,7 +1913,7 @@ actor BlockExplorer {
     };
     let items = mempool.filter(b, sha, txs, true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
     switch (Mempool.sizeError(items, Prim.performanceCounter(0).toNat())) { case (?e) return refused(e); case null {} };
-    await* checkAndAdmit(b, items, part, #mempool, #mempoolCallback, bytes);
+    cost.ended(m, await* checkAndAdmit(b, items, m, #mempoolCallback));
   };
 
   // The checks of `items` (the filter's, on base `b`): collected, verified
@@ -1918,15 +1921,9 @@ actor BlockExplorer {
   // in the callback, in order (Mempool.admit). #err: nothing was admitted
   // (the verifier call failed, or the set can't be read after it).
   // `push_mempool`'s, and the re-entry's (step 2f).
-  // `part`: the caller's message as measured from its start (Cost.Meter),
-  // stopped as `source` before the first await; each message after an
-  // await is measured as `callback`.
-  func checkAndAdmit(b : Mempool.Base, items : [Mempool.Item], part : Cost.Part, source : Cost.Source, callback : Cost.Source, argumentBytes : Nat) : async* Result.Result<[Mempool.Verdict], Text> {
-    var p = part;
-    var s = source;
-    var arg = argumentBytes;
-    func stopped<T>(x : T) : T { cost.stop(p, s, arg); x };
-    func resumed() { p := cost.start(false); s := callback; arg := 0 };
+  // `m`: the caller's measure (Cost.Measure), paused at each await and
+  // resumed as `callback`; the caller ends it.
+  func checkAndAdmit(b : Mempool.Base, items : [Mempool.Item], m : Cost.Measure, callback : Cost.Source) : async* Result.Result<[Mempool.Verdict], Text> {
     let col = Mempool.collect(items);
     let groups = Mempool.groups(col.checks);
     let verdicts = List.empty<Bool>();
@@ -1937,35 +1934,54 @@ actor BlockExplorer {
         calls.add((with cycles = VERIFIER_DEPOSIT) verifier.verify_paid(g));
         cost.verifierCall(g.size());
       };
+      // After a failure: its message, and the first call not awaited.
+      var failure : ?(Text, Nat) = null;
       var answered = 0;
       try {
-        for (i in groups.keys()) {
-          stopped(());
+        label answers for (i in groups.keys()) {
+          cost.pause(m);
           let r = await calls.at(i);
-          resumed();
+          cost.resume(m, callback);
           cost.verifierKept(VERIFIER_DEPOSIT, Cycles.refunded());
           answered += 1;
+          mempool.calls -= 1;
           if (r.size() != groups[i].size()) {
-            mempool.calls -= groups.size() - i : Nat;
-            return stopped(#err("the verifier answered " # r.size().toText() # " verdicts for " # groups[i].size().toText() # " checks"));
+            failure := ?("the verifier answered " # r.size().toText() # " verdicts for " # groups[i].size().toText() # " checks", i + 1);
+            break answers;
           };
           for (v in r.values()) verdicts.add(v);
-          mempool.calls -= 1;
         };
       } catch (e) {
         // The failed call's callback, a message of its own. A rejected
         // call keeps nothing of the deposit (a trap rolls back its
         // accept), and `Cycles.refunded()` may not say so here.
-        resumed();
-        mempool.calls -= groups.size() - answered : Nat;
-        return stopped(#err("the verifier call failed: " # e.message()));
+        cost.resume(m, callback);
+        mempool.calls -= 1;
+        failure := ?("the verifier call failed: " # e.message(), answered + 1);
+      };
+      switch failure {
+        case (?(e, from)) {
+          // The calls after it, sent already: awaited only for what they
+          // keep of the deposit (Cost), their answers dropped.
+          for (j in Nat.range(from, groups.size())) {
+            cost.pause(m);
+            try {
+              ignore await calls.at(j);
+              cost.resume(m, callback);
+              cost.verifierKept(VERIFIER_DEPOSIT, Cycles.refunded());
+            } catch (_) cost.resume(m, callback);
+            mempool.calls -= 1;
+          };
+          return #err e;
+        };
+        case null {};
       };
     };
     let b2 = switch (Mempool.base(chain, raw, live())) {
       case (#ok b) b;
-      case (#err e) return stopped(#err("after the verifier call: " # e));
+      case (#err e) return #err("after the verifier call: " # e);
     };
-    stopped(#ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64())));
+    #ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64()));
   };
 
   // What `push_mempool` would make of a batch now, without the signatures:
