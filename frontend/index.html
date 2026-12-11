@@ -353,7 +353,7 @@
       <div class="card-head">
         <h2>Address</h2>
         <span class="spacer"></span>
-        <span class="muted" title="Unspent outputs only, as the UTXO set holds them: no transaction history (spent outputs, past payments) and no mempool (unconfirmed payments don't show).">unspent outputs only ⓘ</span>
+        <span class="muted" title="Unspent outputs only, as the UTXO set holds them: no transaction history (spent outputs, past payments). The mempool's unconfirmed transactions are apart (Unconfirmed): what they pay the address and spend of it.">unspent outputs only ⓘ</span>
       </div>
       <div class="hashline">
         <span id="addr-text" class="hash"></span><button class="copy-btn" data-copy-target="addr-text" title="Copy">⎘</button>
@@ -363,7 +363,16 @@
         <div class="tile"><span class="label">Unspent outputs</span><span id="addr-count" class="value"></span></div>
         <div class="tile"><span class="label">Type</span><span id="addr-type" class="value"></span></div>
         <div class="tile"><span class="label">As of</span><span id="addr-height" class="value"></span></div>
+        <div class="tile" title="The mempool's transactions that pay this address or spend from it (those its ranking counts), and what they pay it and spend of it">
+          <span class="label">Unconfirmed</span><span id="addr-mempool" class="value"></span>
+        </div>
       </div>
+      <details id="addr-pending-more" class="more" style="display: none">
+        <summary>Unconfirmed transactions, the newest first</summary>
+        <table class="block-table">
+          <tbody id="addr-pending"></tbody>
+        </table>
+      </details>
       <details class="more">
         <summary>Details</summary>
         <table class="block-table">
@@ -443,16 +452,61 @@
 
       <section class="card">
         <div class="card-head">
+          <h2>Next block</h2>
+          <span class="spacer"></span>
+          <span id="nb-note" class="muted"></span>
+          <span
+            class="muted"
+            title="A projection, not a forecast: the blocks a miner's template would take from the canister's mempool now, filled the way Bitcoin Core fills one: by package fee rate (a transaction with its unconfirmed ancestors), up to 4 million weight units, a package that doesn't fit leaving room for smaller ones. What a block whose transactions the canister has but hasn't applied holds is left out, and so are the versions a conflict's ranking doesn't count. What arrives meanwhile isn't foreseen."
+            >ⓘ</span
+          >
+        </div>
+        <div class="tiles">
+          <div
+            class="tile"
+            title="The lowest package fee rate the next block took, and the highest it had to leave out: a rate above that gets in, one between depends on its size. Not full, the next block takes everything, from the minimum relay fee."
+          >
+            <span class="label">Fee rate to get in</span><span id="nb-rate" class="value"></span>
+          </div>
+          <div class="tile" title="The next block's virtual size and its transactions">
+            <span class="label">Size</span><span id="nb-vsize" class="value"></span>
+          </div>
+          <div class="tile" title="What the next block's transactions pay in fees, and their package fee rates">
+            <span class="label">Fees</span><span id="nb-fees" class="value"></span>
+          </div>
+          <div class="tile" title="The block after it: its package fee rates, virtual size and transactions">
+            <span class="label">Block 2</span><span id="nb-2" class="value"></span>
+          </div>
+          <div class="tile" title="The third block: its package fee rates, virtual size and transactions">
+            <span class="label">Block 3</span><span id="nb-3" class="value"></span>
+          </div>
+        </div>
+        <details class="more">
+          <summary>Fee estimates, as /api/fee-estimates</summary>
+          <table class="block-table wide">
+            <thead>
+              <tr><th>Within</th><th>Fee rate</th></tr>
+            </thead>
+            <tbody id="nb-estimates"></tbody>
+          </table>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
           <h2>Fee rates</h2>
           <span class="spacer"></span>
           <span id="mp-hist-note" class="muted"></span>
           <span
             class="muted"
-            title="The virtual size of the transactions in each fee-rate band, in sat/vB: each transaction's own fee rate, its fee over its vsize. Rates counting a transaction's unconfirmed ancestors (packages), the next block's rate and fee advice come later (step 2e)."
+            title="The virtual size of the transactions in each fee-rate band, in sat/vB: each transaction's own fee rate, its fee over its vsize. The dashed lines mark where the next one, two and three projected blocks end, by package fee rate (with a transaction's unconfirmed ancestors): a parent whose child pays for it is taken with the child, though its own rate is lower."
             >ⓘ</span
           >
         </div>
-        <div id="mp-hist" class="hist"></div>
+        <div class="hist-wrap">
+          <div id="mp-hist" class="hist"></div>
+          <div id="mp-hist-lines" class="hist-lines"></div>
+        </div>
         <div id="mp-hist-empty" class="muted" style="display: none">No transactions yet.</div>
         <details class="more">
           <summary>Per band, as a table</summary>

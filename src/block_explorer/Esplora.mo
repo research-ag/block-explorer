@@ -203,10 +203,25 @@
 //                                            record kept again keeps its
 //                                            place)
 //
+// The mempool view (step 2e), by package fee rate (a transaction with its
+// ancestors in the mempool), over the transactions the ranking counts and
+// no block whose txids are complete holds:
+//   GET /api/mempool                      -> json {count, vsize, total_fee,
+//                                            fee_histogram}, as electrs's
+//   GET /api/fee-estimates                -> json {"1": sat/vB, ...,
+//                                            "1008": ...}: 1 to 3 from the
+//                                            projected blocks, the others
+//                                            from the ranking's depth
+//   GET /api/address/:address,            -> mempool_stats: what the
+//       /api/scripthash/:hash                mempool's transactions pay the
+//                                            script and spend of it
+//   GET /api/address/:address/txs/mempool -> json [tx, ...], the newest 50,
+//   GET /api/scripthash/:hash/txs/mempool    newest first
+//
 // Not implemented (would require full tx / address history):
 //   /tx/:txid and /block/:hash/txs below the undo log's window (but
-//   coinbases), /address/:address/txs[/...], /scripthash/:hash/txs[/...],
-//   /mempool (the summary), POST /tx, /fee-estimates, /asset/...
+//   coinbases), /address/:address/txs[/chain[/...]],
+//   /scripthash/:hash/txs[/chain[/...]], POST /tx, /asset/...
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -618,6 +633,17 @@ module {
     conflicts : (txid : Blob) -> ?Conflicts;
     rbf : (txid : Blob) -> Rbf;
     replacements : () -> [Replacement];
+    // Step 2e, the mempool view: `/mempool`, the projected blocks,
+    // `/fee-estimates`, a transaction's place, a scripthash's mempool.
+    info : () -> MempoolInfo;
+    blocks : () -> [ProjectedBlock];
+    estimates : () -> [Estimate];
+    view : (txid : Blob) -> ?TxView;
+    script : (scripthash : Blob) -> ScriptMempool;
+    // A read of the view stopped where the typed query's budget ran out:
+    // what it and every read after it answer is incomplete (never, for
+    // the routes).
+    stopped : () -> Bool;
     doubleSpends : (lastSeen : ?Blob) -> ?[DoubleSpend];
   };
 
@@ -628,6 +654,62 @@ module {
   // counts it (the sigops' where larger), and the output each input spends,
   // as it was when admitted.
   public type PoolEntry = { raw : Blob; fee : Nat; first_seen : Int; vsize : Nat; prevouts : [Types.TxOut] };
+
+  // ------------------------------------------------------------------
+  // The mempool view (step 2e; spec, "The mempool view"). Rates are
+  // package fee rates in sat/kvB; what a block whose txids are complete
+  // holds is left out, and the transactions the ranking doesn't count.
+  // ------------------------------------------------------------------
+
+  // A projected block (Mempool.project): its transactions' vsize, count
+  // and fees; the lowest and highest package rate it took; whether it's
+  // full (packages were left for the next); the highest rate that didn't
+  // fit (`dropped`).
+  public type ProjectedBlock = { vsize : Nat; count : Nat; fees : Nat; min_rate : Nat; max_rate : Nat; full : Bool; dropped : ?Nat };
+
+  // A mempool transaction's place: its package (itself with its ancestors
+  // in the mempool), whether the ranking counts it, the vsize counted
+  // ahead of it (null while more than two blocks wait to be applied, or
+  // past a walk of Mempool.IN_FRONT_WALK in its fee-rate band), and
+  // its projected block (1 for the next; null past the projected ones, or
+  // not counted).
+  public type TxView = { package_fee : Nat; package_vsize : Nat; counted : Bool; in_front : ?Nat; projected : ?Nat };
+
+  // `/fee-estimates`: the rate that gets into `target` blocks.
+  public type Estimate = { target : Nat; rate : Nat };
+
+  // `/mempool`: count, vsize and fees, and electrs's fee histogram
+  // (each bin's lowest rate and its vsize, the highest rates first).
+  public type MempoolInfo = { count : Nat; vsize : Nat; fees : Nat; histogram : [(Nat, Nat)] };
+
+  // A scripthash's transactions in the mempool: what they pay it and
+  // spend of it, how many, and the newest (Mempool.SCRIPT_TXS), newest
+  // first.
+  public type ScriptMempool = { funded_count : Nat; funded_sum : Nat; spent_count : Nat; spent_sum : Nat; tx_count : Nat; txids : [Blob] };
+
+  // A rate in sat/kvB as Esplora's sat/vB (a JSON number).
+  func satVb(r : Nat) : Text = decimal(r, 1000, 3);
+
+  // `/api/mempool`, as electrs's.
+  func mempoolJson(m : MempoolInfo) : Text {
+    var out = "{\"count\":" # m.count.toText() # ",\"vsize\":" # m.vsize.toText() # ",\"total_fee\":" # m.fees.toText() # ",\"fee_histogram\":[";
+    for (i in m.histogram.keys()) {
+      let (r, v) = m.histogram[i];
+      if (i > 0) out #= ",";
+      out #= "[" # satVb(r) # "," # v.toText() # "]";
+    };
+    out # "]}";
+  };
+
+  // `/api/fee-estimates`, as electrs's: target -> sat/vB.
+  func estimatesJson(es : [Estimate]) : Text {
+    var out = "{";
+    for (i in es.keys()) {
+      if (i > 0) out #= ",";
+      out #= "\"" # es[i].target.toText() # "\":" # satVb(es[i].rate);
+    };
+    out # "}";
+  };
 
   // ------------------------------------------------------------------
   // Conflicts (step 2d; spec, "Conflicts are kept").
@@ -1051,13 +1133,18 @@ module {
 
   // The script's summary (`/address/:address`, `/scripthash/:hash`): its
   // UTXOs as everything it was paid, nothing spent, no transaction count
-  // (see "The UTXO set" above).
-  func summaryOf(key : { #address : Text; #scripthash : Text }, r : ?UtxoSet.Record) : Types.ScriptSummary {
+  // (see "The UTXO set" above); the mempool's as electrs's (step 2e: the
+  // counted transactions, what a block whose txids are complete holds left
+  // out).
+  func summaryOf(key : { #address : Text; #scripthash : Text }, r : ?UtxoSet.Record, mp : ?ScriptMempool) : Types.ScriptSummary {
     let (count, balance) = switch r { case (?r) (r.count, r.balance); case null (0, 0) };
     {
       key;
       chainStats = { fundedTxoCount = count; fundedTxoSum = balance; spentTxoCount = 0; spentTxoSum = 0; txCount = null };
-      mempoolStats = { fundedTxoCount = 0; fundedTxoSum = 0; spentTxoCount = 0; spentTxoSum = 0; txCount = ?0 };
+      mempoolStats = switch mp {
+        case (?m) ({ fundedTxoCount = m.funded_count; fundedTxoSum = m.funded_sum; spentTxoCount = m.spent_count; spentTxoSum = m.spent_sum; txCount = ?m.tx_count });
+        case null ({ fundedTxoCount = 0; fundedTxoSum = 0; spentTxoCount = 0; spentTxoSum = 0; txCount = ?0 });
+      };
     };
   };
 
@@ -1125,9 +1212,9 @@ module {
     json(200, body);
   };
 
-  // `/api/address/:address[/utxo]` and `/api/scripthash/:hash[/utxo]`
-  // (p: the path after /api).
-  func scriptRoute(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, sha : Sha256.Digest, p : [Text], url : Text) : Response {
+  // `/api/address/:address[/utxo|/txs/mempool]` and
+  // `/api/scripthash/:hash[/utxo|/txs/mempool]` (p: the path after /api).
+  func scriptRoute(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, pool : ?Pool, sha : Sha256.Digest, p : [Text], url : Text) : Response {
     // Parse errors first, then the set, then the lookup: electrs's order.
     let byAddress = p[0] == "address";
     let lookup : { #script : Blob; #scripthash : Blob } = if (byAddress) switch (Parse.address(Address.MAINNET, p[1])) {
@@ -1137,6 +1224,19 @@ module {
     } else switch (Parse.scripthash(p[1])) {
       case (?h) #scripthash h;
       case null return error(#invalidScripthash);
+    };
+    let hash = switch lookup {
+      case (#script s) {
+        sha.reset();
+        sha.writeBlob(s);
+        sha.sum();
+      };
+      case (#scripthash h) h;
+    };
+    // The mempool's transactions (step 2e): the set isn't read.
+    if (p.size() == 4) {
+      let ?pl = pool else return notFound(HISTORY_NOT_KEPT # p[0] # "/:" # p[0] # "/txs/mempool is not served");
+      return mempoolTxs(pl, pl.script(hash).txids);
     };
     let en = switch (readySet(chain, raw, set)) {
       case (#ok en) en;
@@ -1148,9 +1248,32 @@ module {
     };
     if (p.size() == 2) {
       let key = if (byAddress) #address(p[1]) else #scripthash(p[1]);
-      return json(200, Json.scriptSummary(summaryOf(key, r)));
+      let mp = switch pool { case (?pl) ?pl.script(hash); case null null };
+      return json(200, Json.scriptSummary(summaryOf(key, r, mp)));
     };
     utxoPage(chain, en, r, url);
+  };
+
+  let HISTORY_NOT_KEPT = "Address history is not kept (the explorer keeps the unspent outputs only): /";
+
+  // Mempool transactions' JSON, as `/tx/:txid` has each (unconfirmed);
+  // one gone since is left out.
+  func mempoolTxs(pl : Pool, txids : [Blob]) : Response {
+    var out = "[";
+    var first = true;
+    var size = 1;
+    for (txid in txids.values()) switch (pl.tx(txid)) {
+      case (?m) {
+        let body = Json.tx(Address.MAINNET, { txid; tx = m.tx; prevouts = m.prevouts; fee = m.fee; status = #unconfirmed });
+        size += body.size() + 1;
+        if (size > MAX_BODY) return tooLarge("Transactions JSON", size);
+        if (not first) out #= ",";
+        out #= body;
+        first := false;
+      };
+      case null {};
+    };
+    json(200, out # "]");
   };
 
   // `/api/tx/:txid/outspend/:vout` and `/api/tx/:txid/outspends` (p: the
@@ -1562,11 +1685,18 @@ module {
       return plain(200, hashHex(chain.blockTxidsOf(b, index, 1)[0]));
     };
 
-    // /api/address/:address[/utxo], /api/scripthash/:hash[/utxo]
+    // /api/address/:address[/utxo], /api/scripthash/:hash[/utxo], their
+    // /txs/mempool (step 2e)
     if (p[0] == "address" or p[0] == "scripthash") {
-      if (p.size() == 2 or (p.size() == 3 and p[2] == "utxo")) return scriptRoute(chain, raw, set, sha, p, req.url);
-      if (p.size() >= 3 and p[2] == "txs") return notFound("Address history is not kept (the explorer keeps the unspent outputs only): /" # p[0] # "/:" # p[0] # "/txs is not served");
+      if (p.size() == 2 or (p.size() == 3 and p[2] == "utxo") or (p.size() == 4 and p[2] == "txs" and p[3] == "mempool")) return scriptRoute(chain, raw, set, pool, sha, p, req.url);
+      if (p.size() >= 3 and p[2] == "txs") return notFound(HISTORY_NOT_KEPT # p[0] # "/:" # p[0] # "/txs is not served" # (switch pool { case null ""; case (?_) "; its /txs/mempool is" }));
       return notFound("not found");
+    };
+
+    // /api/mempool, /api/fee-estimates (step 2e)
+    if (p.size() == 1 and (p[0] == "mempool" or p[0] == "fee-estimates")) {
+      let ?pl = pool else return notFound("not found");
+      return json(200, if (p[0] == "mempool") mempoolJson(pl.info()) else estimatesJson(pl.estimates()));
     };
 
     // /api/mempool/double-spends[/:last_seen_txid] (step 2d.1)

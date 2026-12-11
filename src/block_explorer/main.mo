@@ -444,6 +444,11 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("mempool_evicted", [], func() = mempool.evicted));
   renderer.addValue(PT.newValue("mempool_gone", [], func() = mempool.status().gone));
   renderer.addValue(PT.newValue("mempool_expired", [], func() = mempool.expired));
+  // Step 2e: evicted by the global cap (with descendants); the ranking's
+  // counted transactions and their vsize.
+  renderer.addValue(PT.newValue("mempool_trimmed", [], func() = mempool.trimmed));
+  renderer.addValue(PT.newValue("mempool_counted", [], func() = mempool.countedN));
+  renderer.addValue(PT.newValue("mempool_counted_vsize", [], func() = mempool.countedVsize));
   // Step 2d.1: the double-spends kept, their heap (estimated), and those
   // the ceiling dropped (since the log began, across upgrades).
   renderer.addValue(PT.newValue("mempool_double_spends", [], func() = doubleSpends.txs.size));
@@ -1485,7 +1490,11 @@ actor BlockExplorer {
   //             band, the admissions per minute;
   //   mempool_page  a page of the mempool's transactions (Mempool.page),
   //             sorted by first seen, fee rate or vsize, from `offset`,
-  //             `limit` of them (at most 100).
+  //             `limit` of them (at most 100);
+  //   mempool_blocks  the projected blocks and the fee estimates (step
+  //             2e, Query.mempoolBlocks: the next 3 blocks a miner's template
+  //             would take, by package fee rate, and `/fee-estimates`);
+  //             null where the budget ran out while they were read.
   //
   // The reply always holds the tip's height, hash and time, and the time
   // of the state it was read from (`state_time`: the replica's block time,
@@ -1495,8 +1504,11 @@ actor BlockExplorer {
   // that is behind: its state time is older than one it already has.
   //
   // The parts are read in this order: the fixed ones, then the script's
-  // UTXOs, the transactions, and the block's page last, which ends early
-  // where the budget (Query.Budget: reply bytes and instructions) runs out.
+  // UTXOs, the transactions, and the block's page, which ends early where
+  // the budget (Query.Budget: reply bytes and instructions) runs out; last,
+  // what the mempool view adds (`mempool_blocks`, each transaction's
+  // place, the script's mempool), from what the parts asked for left of
+  // the budget, each null where it runs out.
   // ---------------------------------------------------------------------
 
   public type QueryRequest = {
@@ -1510,6 +1522,7 @@ actor BlockExplorer {
     mempool : ?();
     mempool_summary : ?();
     mempool_page : ?{ sort : Mempool.Sort; descending : Bool; offset : Nat; limit : Nat };
+    mempool_blocks : ?();
   };
 
   public type ChainInfo = {
@@ -1549,13 +1562,15 @@ actor BlockExplorer {
     mempool : ?Query.Mempool;
     mempool_summary : ?Mempool.Summary;
     mempool_page : ?Mempool.Page;
+    mempool_blocks : ?Query.MempoolBlocks;
   };
 
   public query func get(req : QueryRequest) : async QueryResponse {
     syncForRecords();
     let en = live();
     let budget = Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = Prim.performanceCounter(0));
-    let pool = mempool.pool(chain, en, Time.now());
+    // The view's reads stop where the budget runs out (Mempool.viewer).
+    let pool = mempool.pool(chain, raw, en, Time.now(), func() = budget.instructionsLeft() == 0);
     let reads = Query.Reads(chain, raw, en, budget, ?pool);
     let tipBlock = chain.tipBlock();
     let chainInfo = do ? {
@@ -1609,11 +1624,11 @@ actor BlockExplorer {
         );
       };
     };
-    let script = do ? {
+    let scriptRead = do ? {
       let q = req.script!;
-      Query.utxos(reads, sha, q.script, q.after, switch (q.max) { case (?m) m; case null Query.UTXO_LIMIT });
+      Query.utxosOnly(reads, sha, q.script, q.after, switch (q.max) { case (?m) m; case null Query.UTXO_LIMIT });
     };
-    let txs = do ? { Query.txs(reads, req.txs!) };
+    let txsRead = do ? { Query.txsUnplaced(reads, req.txs!) };
     let block = do ? {
       switch (found!) {
         case (#err e) #err e;
@@ -1623,6 +1638,22 @@ actor BlockExplorer {
             case null d;
           }
         );
+      };
+    };
+    // Last, what the mempool view adds, from what the parts asked for
+    // left of the budget: the projected blocks, the transactions' places,
+    // the script's mempool; each null where the budget ran out.
+    let mempoolBlocks = do ? { req.mempool_blocks!; Query.mempoolBlocks(reads)! };
+    let txs = do ? {
+      switch (txsRead!) {
+        case (#ok read) #ok(read.map<Query.Unplaced, Query.Tx>(func(x) = Query.placed(reads, x)));
+        case (#err e) #err e;
+      };
+    };
+    let script = do ? {
+      switch (scriptRead!) {
+        case (#ok u) #ok({ u with mempool = Query.scriptMempool(reads, sha, req.script!.script) });
+        case (#err e) #err e;
       };
     };
     {
@@ -1638,6 +1669,7 @@ actor BlockExplorer {
       mempool = mempoolPart;
       mempool_summary = mempoolSummary;
       mempool_page = mempoolPage;
+      mempool_blocks = mempoolBlocks;
     };
   };
 
@@ -1747,7 +1779,8 @@ actor BlockExplorer {
   // Null if the mempool doesn't hold it (the raw upload applied it, or it
   // never came).
   public query func mempool_entry(txid : Blob) : async ?Mempool.Info {
-    mempool.info(chain, raw, txid);
+    // Its view stops where the typed query's would (Query.INSTRUCTIONS).
+    mempool.info(chain, raw, txid, func() = Prim.performanceCounter(0) >= Query.INSTRUCTIONS);
   };
 
   // ---------------------------------------------------------------------
@@ -1769,7 +1802,7 @@ actor BlockExplorer {
     // update would store, so the routes that read the set (step 1f) and the
     // metrics see it. In a query: kept for this response only.
     let set = live();
-    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, set, Time.now()), sha, renderer.renderExposition, req);
+    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, raw, set, Time.now(), func() = false), sha, renderer.renderExposition, req);
     // With the instructions so far (`x-instructions`), and for a body over
     // a reply the callback below.
     Esplora.toHttp(r, BlockExplorer.http_request_streaming_callback, Prim.performanceCounter(0));
