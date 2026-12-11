@@ -2006,6 +2006,21 @@ module {
     };
   };
 
+  // F of the coinbase of any block by internal hash (canonical: from its
+  // header record; fork: from its body), or null if its body is not known.
+  // A block displaced by a reorg keeps its F in its demoted body.
+  public func firstTxOfHash(self : State, hash : Blob) : ?Nat {
+    switch (byHashInternal(self, hash)) {
+      case null null;
+      case (?b) if (b.isCanonical) {
+        if (b.height < self.bodiesNextHeight) ?HeaderValue.firstTxIndexOf(b.value) else null;
+      } else switch (forkBodyOf(self, b.hash)) {
+        case (?body) ?body.firstTxIndex;
+        case null null;
+      };
+    };
+  };
+
   // tx_count of a stored block (canonical or fork), or null if its body is
   // not known. A canonical block counts only once its body is complete: the
   // block of a chunked upload in progress has none yet.

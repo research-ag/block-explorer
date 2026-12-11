@@ -1888,28 +1888,69 @@ Region, kept forever:
 - **Mempool stage only (decided):** the chain stage doesn't write it (see
   "Implementation stages" below). The Region starts with the mempool, and
   F₀ is the F of the first block applied after the mempool runs.
+- **The encoding (decided at 2f):** a little-endian Nat32, bytes 0–2 its
+  bits 0–23, byte 3 its bits 24–31 (`TxRecords.encode`).
 - **Seconds pending:** 3 bytes cover 194 days. The block's first-seen time
   is already in its header record, so the absolute time is that minus
   this value.
-  - **Reserved values:** one for "not seen before the block" (the
-    coinbase, and transactions we never had), and one for "pending longer
-    than that".
+  - **Reserved values (decided at 2f):** 0xFFFFFF for "not seen before
+    the block" (the coinbase, and transactions we never had), 0xFFFFFE
+    for "pending longer than that" (over 0xFFFFFD seconds). Up to
+    0xFFFFFD, the seconds.
   - **Seen only after the block's header arrived:** stored as 0.
-- **History flags (proposal):**
+    So is one seen less than a second before it (decided at 2f): the
+    header's first-seen time is in whole seconds, the count rounds down.
+    0 reads "within a second of the header, or after it".
+  - **The transaction's first-seen time:** its mempool entry's (`time`,
+    the first admission's; a version that came again keeps it). One an
+    undo brought back takes its record's (see "On a reorg" below).
+- **History flags (decided at 2f):**
   - **bits 0–3:** how many earlier versions this transaction replaced,
-    capped at 15;
+    capped at 15. The versions the mempool knows: what its entry replaced
+    (`replaces`), what those replaced in turn, as far as the store, the
+    journal and the kept versions hold them (64 at most), and what it
+    beat in its block (the mempool's spenders of its outpoints that lost
+    to it, not their descendants; a spender of one of its outpoints that
+    an earlier input of it took out, as another's descendant, counts
+    too). Each counted once;
   - **bit 4:** it replaced or beat a double-spend (different outputs),
-    not just a fee bump;
-  - **bit 5:** it was mined with a different witness than we first saw;
-  - **bit 6:** it signaled replaceability (BIP125). That's in its inputs'
-    sequence numbers, but the raw transaction is kept only for 100
-    blocks;
-  - **bit 7:** reserved.
+    not just a fee bump: one of those versions pays other scripts or
+    amounts than a fee bump does (`relation`, as 2d's conflicts tell
+    it), or is one it beat whose relation couldn't be read (as 2d.1's
+    log takes it);
+  - **bit 5:** it was mined with a different witness than we first saw:
+    the block's wtxid at its position (while the wtxid upload holds the
+    block's) differs from its entry's, or else its bytes in the raw
+    buffer differ. One an undo displaced that a block of the new branch
+    mines before it comes back into the mempool: by the same test
+    against the block it was displaced from;
+  - **bit 6:** it signaled replaceability (BIP125): an input's sequence
+    below 0xfffffffe, read from the block's bytes as the raw upload
+    applies it, so for every transaction, seen or not (the raw
+    transaction is kept only for 100 blocks). 0 for a coinbase;
+  - **bit 7:** reserved, 0; reads ignore it.
+- **A transaction we never had:** not seen; its flags say what it beat
+  and its replaceability. **A coinbase:** not seen, no flags.
 - **Size:** recent blocks average about 4,050 transactions (Appendix A,
   "Address churn": 16,330,316 in 4,032 blocks), so about 213M a year and
   about 850 MB a year.
 - **On a reorg:** the displaced transactions' records are copied back into
   their mempool entries before the Region is truncated.
+  - **Where they wait (decided at 2f):** the mempool's `returning`
+    queue (`Mempool.Returning`), by txid: each displaced transaction but
+    the coinbase, with its block (whose bytes the raw buffer keeps), its
+    position and height, its first-seen time and its history (bits
+    0–5). A record "not seen" gives its block's first-seen time: we
+    first saw it in that block. Transient, as the mempool.
+  - **Copied into the entry** when it is admitted again (the re-entry or
+    an upload, whichever first: `Entry.carried`, merged into its next
+    record: the larger count, either's flags), or straight into its next
+    record when a block of the new branch applies it first. It waits
+    until then, or for LOST_KEPT (24 hours) from the undo: past that it
+    gives nothing, whether or not a block has swept it out yet.
+  - **A block in progress that took one** (its record written from
+    it): if that block is undone, the entry returns to the queue as it
+    was (its time, its LOST_KEPT, whether the re-entry tried it).
 
 ## Initial fill (decided)
 
@@ -3456,7 +3497,7 @@ upload to admission, with a simpler store.
   - after a reorg, the confirmed marks of the displaced blocks are
     undone. Their transactions come back through the uploader, since the
     node takes them back into its own mempool. Re-entry from the raw
-    buffer waits for 2f.
+    buffer waits for 2f (built there).
 - **The mempool uploader** on the DAppNode reads the node's mempool,
   sends new transactions in batches, parents first, and retries what
   stale state rejected. At its start it sends the whole mempool, so it
@@ -3613,7 +3654,10 @@ word.
     uploader sends only what the node has, and the node dropped it, so
     only a direct upload can extend it. 2f's re-entry from the raw
     buffer brings the parent back, and the new branch's spend then drops
-    it with its descendants.
+    it with its descendants (built at 2f), when the re-entry admits the
+    parent. One it rejects (no longer standard, or the mempool full)
+    leaves the child waiting still: see 2f's "Why before the new
+    branch".
 - **The routes** (Esplora's `handleWith`, with the mempool as a `Pool`):
   `/tx/:txid`, `/status`, `/hex`, `/raw` for mempool transactions,
   unconfirmed; the outspends of a mempool transaction's outputs, and a
@@ -3955,7 +3999,9 @@ frontend's sync and the mainnet check wait for the user's word.
     passes for a fee bump, and a fee bump that adds a payee for a
     double-spend only if it pays another one less.
   - **Lost stays lost** after an undo of the block that mined its
-    conflict, until it comes again (2f's re-entry would bring it).
+    conflict, until it comes again. 2f's re-entry brings back what the
+    block held, not a version it beat: that one comes again only through
+    an upload.
   - **Transient:** an upgrade drops the conflicts, the kept versions and
     the replacement history, as 2c's store (but 2d.1 keeps the versions
     a block double-spent).
@@ -4292,6 +4338,101 @@ record".
     not start at the old F₀.
 - **Routes:** a confirmed transaction's time pending and history, in the
   typed query. Esplora has no such field.
+- **Built** (`TxRecords.mo`; `Mempool.mo`'s "Step 2f" section;
+  `main.mo`):
+  - **The Region** (`TxRecords.State`, main.mo's stable `txRecords`):
+    F₀ with its block's height, and the count of records. The first
+    coinbase written sets F₀: a block in progress at the upgrade gets
+    no records. A write below the end drops what's above it (an undo
+    that didn't truncate, defensively); a gap is filled with "not
+    seen".
+  - **The engine reports** each transaction applied, after its spends
+    (`BlockEngine.Apply`'s `#tx`: its F, position and block, and its
+    replaceability, which `parseIO` reads), and each block whose undo
+    is done (`#undone`: its hash, height and count, and its F if it was
+    the block in progress). `Mempool.applied` writes the record
+    (`recordTx`): the transaction's entry is in the journal, where its
+    spends put it (`lastF`), with the versions it beat (`beaten`,
+    `beatDouble`).
+  - **The block in progress undone:** its records go (truncated to its
+    F). Its spends come back as since 2c; its transactions aren't
+    displaced.
+  - **A block applied whole undone** (`displaced`): its transactions but
+    the coinbase go into `returning`, each with its record, or with the
+    undo's time and no history where the Region doesn't cover the
+    block. Then the Region is truncated to the block's F, from its body
+    (`Chain.firstTxOfHash`: a demoted block keeps it), and emptied at or
+    below F₀.
+  - **The re-entry** (main.mo, decided at 2f): part of the apply chain,
+    before any step that applies, while a returning transaction is
+    untried and the set can be read (so after the undo). Batches of at
+    most 300 transactions and MEMPOOL_ARG_LIMIT bytes, parents first
+    (by height and position), the filter's prefix within BATCH_LIMIT
+    (`Mempool.affordable`), then `push_mempool`'s path
+    (`checkAndAdmit`). The bytes come from the raw buffer
+    (`RawBlocks.txBytes`); one whose bytes left the ring isn't tried,
+    and waits for its record only. Each is tried once. A verifier
+    failure holds the re-entry, so that applying goes on, until the
+    chain's next start (the next `push_raw`, or `resume`).
+    - **Why before the new branch:** its blocks then find the displaced
+      transactions in the mempool, as for any mempool transaction: one
+      a block double-spends is lost with its descendants and logged
+      (2d.1). That ends 2c's "Until 2f, such a child can wait for good"
+      for a parent the re-entry admits. Bitcoin Core re-adds them after
+      connecting the new blocks and evicts the descendants of those that
+      fail; for those, the outcome for the mempool is the same, and the
+      double-spend is logged.
+    - **Limit: a parent the re-entry rejects** for another reason than
+      the new branch (a policy it no longer meets, such as a version
+      that isn't standard; the mempool full, which Core bypasses on a
+      reorg) leaves its mempool children waiting, as before 2f, until
+      they expire. Core drops them (`removeRecursive`). Not built: a
+      parent the new branch confirms is rejected too, and its children
+      stand, so dropping them would need the set's answer on each
+      parent's outputs.
+    - **The cost:** a reorg's blocks are applied after the re-entry, a
+      verifier round a batch: about 15 batches for a block of 4,000
+      transactions.
+  - **Routes:** `get`'s `Tx.record`, for a transaction of a block whose
+    txids are indexed: `#ok` the record; `#err #not_found` before the
+    records start, naming the first block with records; `#unavailable`
+    while the set is in transition or hasn't applied it. Null for a
+    mempool transaction. `SyncInfo.records_from`. Metrics `tx_records`,
+    `tx_records_from`, `mempool_returning`, `mempool_returning_untried`,
+    `mempool_reentered`, `mempool_reentry_held`; `status`'s
+    `mempool.reentry` (held, the last error).
+  - **The frontend:** a confirmed transaction's Block tile says how long
+    it was pending before its block (or not seen, or seen within a
+    second of its block's header or after it); the Details table's
+    History row says what it
+    replaced, a double-spend, another witness and its replaceability,
+    or why there's no record. The Canister page names the first block
+    with records.
+  - **The upgrade:** adds the stable field `txRecords` and nothing else
+    (`--stable-compatible` with deployed/'s .most). Back-out: the
+    previous module refuses the upgrade, as it would drop the field
+    (M0169): a migration that drops it, or the snapshot taken before.
+  - **The first-seen index** (the Mempool page's sort, the summary's
+    oldest) sorts by first-seen time, ties by admission: a transaction
+    that comes back with its record's time takes its place by it.
+  - **What an upgrade still drops:** the mempool, with its first-seen
+    times and the `returning` queue. A transaction mined after an
+    upgrade that was pending before it is "not seen".
+- **Tests** (`test/TxRecords.test.mo`): the encoding and its reserved
+  values; the Region (F₀ at a coinbase, a gap, truncation); the record
+  from an entry (time pending, seen after the header, replacements with
+  a double-spend, another witness, BIP125), one never seen that beat
+  ours, the coinbase, a spender taken out by an earlier input; a reorg
+  above F₀ (the copy back, the truncation, a new branch that takes one
+  first, the re-entry with time and history, the record again); the
+  re-entry's rejections; a displaced parent re-entering before the new
+  branch double-spends it, its child dropped with it; one mined again
+  with another witness, and one re-entered first in first-seen order; a
+  block in progress that took a returning transaction, undone, and
+  LOST_KEPT before a sweep; a reorg below F₀; the block in progress
+  undone; the typed query.
+- **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
+  2f".
 
 **2g. `POST /api/tx`.** Still open (see the list above).
 - **The upgrade:** `http_request` answers with an upgrade, and
@@ -5171,6 +5312,29 @@ signing):
   scripthashes' changes, and the index its scripthashes: a few hundred
   bytes. At the 100 MB cap (about 250,000 transactions), under 0.2 GB,
   under 0.01T cycles a day.
+
+### Calibration, step 2f (2026-12-11)
+
+The same bench (`bench/mempool.bench.mo`, PocketIC 15.0.0), its block
+rows now writing each transaction's record; 2e's column from above.
+
+| Row | 2e | 2f |
+|---|---|---|
+| a block of 1 transaction, an empty mempool | 4.14M | 4.14M |
+| a block mining 1 of 25 versions (24 lost) | 6.74M | 7.38M |
+| a block double-spending 1 transaction, kept | | 4.30M |
+
+- **A transaction the mempool didn't have** costs its record's write
+  and nothing more: a 4-byte store, a page grown every 16,384
+  records.
+- **A version that beat 24 others** costs 0.63M more: the replacement
+  walk (`replacedOf`) reads each version it beat, as kept, and its
+  relation to the winner, for the count and the double-spend flag. It
+  stops at 64 versions (`REPLACED_WALK`), so about 1.7M at most; the
+  count stops at 15.
+- **The re-entry** isn't benched: its batches go through the
+  admission's path, `filter` to `admit`, as `push_mempool`'s at 2e (a
+  batch of 300 in the upload's 649.8M).
 
 ### Calibration, storing apart from applying (2026-12-09)
 

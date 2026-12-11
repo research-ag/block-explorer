@@ -79,20 +79,24 @@ module {
 
   // A version-2 transaction spending P2WPKH coins of `key`, each
   // (txid, vout, amount), to `outs`, every input signed (SIGHASH_ALL).
-  public func spendP2wpkh(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false, 0);
+  public func spendP2wpkh(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false, 0, 0xffff_ffff);
+
+  // As `spendP2wpkh`, each input's sequence 0xfffffffd: it signals
+  // replaceability (BIP125).
+  public func spendP2wpkhRbf(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false, 0, 0xffff_fffd);
 
   // As `spendP2wpkh`, signed with another nonce: the same txid, another
   // witness (and wtxid).
-  public func spendP2wpkhNonce(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], nonce : Nat) : B.Tx = spendWith(d, key, ins, outs, false, nonce);
+  public func spendP2wpkhNonce(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], nonce : Nat) : B.Tx = spendWith(d, key, ins, outs, false, nonce, 0xffff_ffff);
 
   // As `spendP2wpkh`, each signature made for another hash: well-formed,
   // and failing its check.
-  public func spendP2wpkhBadSig(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, true, 0);
+  public func spendP2wpkhBadSig(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, true, 0, 0xffff_ffff);
 
-  func spendWith(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], bad : Bool, nonce : Nat) : B.Tx {
+  func spendWith(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], bad : Bool, nonce : Nat, seq : Nat) : B.Tx {
     let pub = publicKey(key);
     let pkh = Interpreter.hash160(pub);
-    let unsigned = B.tx(d, ins.map<(Blob, Nat, Nat), B.In>(func((t, v, _)) = (t, v)), outs, null, 0);
+    let unsigned = B.txSeq(d, ins.map<(Blob, Nat, Nat), B.In>(func((t, v, _)) = (t, v)), outs, null, 0, seq);
     let tx = switch (BitcoinTx.parse(unsigned.stripped)) {
       case (#ok t) t;
       case (#err e) Runtime.trap("Sign.spendP2wpkh: " # e);

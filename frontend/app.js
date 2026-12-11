@@ -158,6 +158,16 @@ const idlFactory = ({ IDL }) => {
     in_front: IDL.Opt(IDL.Nat),
     projected: IDL.Opt(IDL.Nat),
   });
+  // A confirmed transaction's record (step 2f): seconds pending before its
+  // block (or longer than 3 bytes hold, or not seen before it), and its
+  // history.
+  const TxRecord = IDL.Record({
+    pending: IDL.Variant({ seconds: IDL.Nat, longer: IDL.Null, not_seen: IDL.Null }),
+    replaced: IDL.Nat,
+    double_spend: IDL.Bool,
+    other_witness: IDL.Bool,
+    rbf: IDL.Bool,
+  });
   const Tx = IDL.Record({
     txid: Blob,
     block: IDL.Opt(TxBlock),
@@ -169,6 +179,7 @@ const idlFactory = ({ IDL }) => {
     spent_missing: IDL.Opt(Error),
     mempool: IDL.Opt(IDL.Record({ first_seen: IDL.Int, vsize: IDL.Nat, view: IDL.Opt(TxView) })),
     conflicts: IDL.Opt(Conflicts),
+    record: IDL.Opt(IDL.Variant({ ok: TxRecord, err: Error })),
   });
   const Recent = IDL.Record({ txid: Blob, fee: IDL.Nat, vsize: IDL.Nat, value: IDL.Nat, first_seen: IDL.Int });
   const Mempool = IDL.Record({ count: IDL.Nat, recent: IDL.Vec(Recent) });
@@ -356,6 +367,7 @@ const idlFactory = ({ IDL }) => {
     cycles: IDL.Nat,
     spent_index_from: IDL.Opt(IDL.Nat),
     rates_from: IDL.Opt(IDL.Nat),
+    records_from: IDL.Opt(IDL.Nat),
   });
   const BlockDetail = IDL.Record({
     info: BlockInfo,
@@ -1078,6 +1090,7 @@ function renderSync(s, tip, txidHeight) {
   const rawProgress = opt(st.in_progress);
   const spentFrom = opt(s.spent_index_from);
   const ratesFrom = opt(s.rates_from);
+  const recordsFrom = opt(s.records_from);
 
   // The one-line summary next to the heading.
   let state;
@@ -1183,6 +1196,12 @@ function renderSync(s, tip, txidHeight) {
       ["Address balances", "unspent outputs only: no history, no mempool"],
       ["Block size and weight", `canonical blocks above height ${fmtNat(st.start_height)}`],
       ["Block fees", ...(ratesFrom !== null ? ["blocks ", heightLink(ratesFrom), " and up, as the set applies them"] : ["none yet"])],
+      [
+        "Time pending",
+        ...(recordsFrom !== null
+          ? ["transactions of blocks ", heightLink(recordsFrom), " and up: how long each was in the mempool before its block, and its replacement history"]
+          : ["none yet (from the first block applied after the records began)"]),
+      ],
       [
         "One query",
         `at most ${LIMITS.replyBytes} of transactions and UTXOs and ${LIMITS.instructions} instructions: a page ends early where they run out; ` +
@@ -2432,6 +2451,44 @@ function txBlockCell(b) {
   return [heightLink(b.height), `, position ${fmtNat(b.position)}, `, fmtTime(b.time), " UTC — ", blockLink(b.hash)];
 }
 
+// Step 2f: a confirmed transaction's time pending before its block, by
+// its record: our first-seen time of the block minus its own. Null when
+// there's no record.
+function pendingText(record) {
+  if (!record) return null;
+  const [k, r] = variant(record);
+  if (k !== "ok") return null;
+  const [pk, secs] = variant(r.pending);
+  if (pk === "not_seen") return "not seen before its block";
+  if (pk === "longer") return "pending over 194 days before its block";
+  // 0: the header's first-seen time is in whole seconds.
+  if (secs === 0n) return "seen within a second of its block's header, or after it";
+  return `pending ${fmtDuration(secs)} before its block`;
+}
+
+// "40 s", "5 min 3 s", "2 h 5 min", "3 days 4 h".
+function fmtDuration(secs) {
+  const t = Number(secs);
+  if (t < 60) return `${t} s`;
+  if (t < 3600) return `${Math.floor(t / 60)} min ${t % 60} s`;
+  if (t < 86400) return `${Math.floor(t / 3600)} h ${Math.floor((t % 3600) / 60)} min`;
+  return `${plural(Math.floor(t / 86400), "day")} ${Math.floor((t % 86400) / 3600)} h`;
+}
+
+// Step 2f: a confirmed transaction's history, by its record: what it
+// replaced, whether a double-spend, another witness, its replaceability;
+// or why there's no record.
+function historyCell(record) {
+  const [k, r] = variant(record);
+  if (k !== "ok") return [missing(errorText(r))];
+  const parts = [];
+  if (r.replaced > 0n) parts.push(`replaced ${plural(r.replaced, "earlier version")}${r.replaced >= 15n ? " or more" : ""}`);
+  if (r.double_spend) parts.push(el("span", { class: "warn" }, "replaced or beat a double-spend"));
+  if (r.other_witness) parts.push("mined with another witness than first seen");
+  parts.push(r.rbf ? "signaled replaceability (BIP125)" : "didn't signal replaceability");
+  return parts.flatMap((p, i) => (i ? ["; ", p] : [p]));
+}
+
 // `tip` as renderBlock's.
 // A mempool transaction's place (step 2e): its projected block (1 for the
 // next, of 3), by its package fee rate (with its unconfirmed ancestors),
@@ -2458,6 +2515,8 @@ function renderTx(tx, tip) {
   const conflicts = opt(tx.conflicts);
   const [ck, loss] = conflicts ? variant(conflicts.status) : ["pending", null];
   const losing = ck === "replaced" || ck === "double_spent";
+  // Step 2f: a confirmed transaction's record.
+  const record = opt(tx.record);
   // Lost to a mined transaction: kept a while, never mined itself.
   const lostAt = losing ? opt(loss.height) : null;
 
@@ -2485,7 +2544,14 @@ function renderTx(tx, tip) {
     setCell("tx-view-block-hash", "—");
   } else if (block) {
     setCell("tx-view-status-cell", el("span", { class: "ok" }, `${plural(tip - block.height + 1n, "confirmation")}`));
-    setCell("tx-view-block", heightLink(block.height), el("span", { class: "sub" }, `transaction ${fmtNat(block.position)}, ${fmtAgo(block.time)}`));
+    // A coinbase is never pending: no line, no history.
+    const pending = block.position === 0n ? null : pendingText(record);
+    setCell(
+      "tx-view-block",
+      heightLink(block.height),
+      el("span", { class: "sub" }, `transaction ${fmtNat(block.position)}, ${fmtAgo(block.time)}`),
+      pending ? el("span", { class: "sub" }, pending) : null,
+    );
     setCell("tx-view-block-hash", blockLink(block.hash));
   } else {
     setCell("tx-view-status-cell", el("span", { class: "warn" }, bk === "err" ? errorText(body) : "not in the best chain"));
@@ -2496,6 +2562,9 @@ function renderTx(tx, tip) {
   setCell("tx-view-index", index !== null ? fmtNat(index) : "—");
   $("tx-view-forks-row").style.display = tx.forks.length ? "" : "none";
   setCell("tx-view-forks", ...tx.forks.flatMap((f, i) => [i ? el("br") : null, ...txBlockCell(f)]));
+  const history = record && !pool && block && block.position !== 0n;
+  $("tx-view-history-row").style.display = history ? "" : "none";
+  if (history) setCell("tx-view-history", ...historyCell(record));
   renderConflicts(conflicts, ck, loss);
 
   const limits = [];
