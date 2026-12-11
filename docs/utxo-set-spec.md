@@ -5384,11 +5384,25 @@ refused in `inspect` on 2026-12-11).
   lookups, the only part that reads the set).
 - **So 1,200 inputs take about 480M on mainnet,** 2.4 times the 200M;
   about 500 inputs fit.
-- **`Policy.outpoint` is the heaviest part of the work itself:** 22K an
-  outpoint (an `Array.tabulate` over 36 bytes, a power for each), and
-  the filter builds each input's twice, in `checkTx` and for its key:
-  53M of the bench's 187M at 1,200 inputs, about a tenth of mainnet's
-  cost.
+- **`Policy.outpoint` was the heaviest part of the work itself:** 22K
+  an outpoint (an `Array.tabulate` over 36 bytes, a power for each),
+  and the filter built each input's twice, in `checkTx` and for its
+  key: 53M of the bench's 187M at 1,200 inputs, about a tenth of
+  mainnet's cost.
+- **Since then (2026-12-11) it takes 7.6K,** its bytes written into an
+  array in a loop, the vout's by shifts; and the filter builds each
+  input's once and gives them to the duplicate check
+  (`Policy.checkTxWith`). The bench's rows that change:
+
+  | Row | 400 | 683 | 1,200 |
+  |---|---|---|---|
+  | `inspect` | 44.7M | 78.6M | 143.0M |
+  | the filter (`full`) | 46.6M | 81.8M | 148.4M |
+  | `Policy.checkTx` (its outpoints and their sort) | | | 21.0M |
+  | `Policy.outpoint`, each input's once | | | 9.1M |
+
+  119K an input on the bench, 37K less; on mainnet about 0.36M, so
+  1,200 inputs take about 435M, and about 550 fit.
 - **No signature is in `inspect`:** collect, the interpreter with each
   input's BIP341 signature hash, is the update's (140K an input), and
   the Schnorr checks are the verifier's.

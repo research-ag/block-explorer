@@ -6,6 +6,7 @@
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
+import Blob "mo:core/Blob";
 import Nat "mo:core/Nat";
 import Nat8 "mo:core/Nat8";
 import Nat32 "mo:core/Nat32";
@@ -120,6 +121,26 @@ suite(
         assert Policy.checkTx(plain([input(1, 0, "", 0), input(1, 0, "", 0)], [OUT])) == ?"bad-txns-inputs-duplicate";
         assert Policy.checkTx(plain([input(1, 0, "", 0)], [{ value = 2_100_000_000_000_001 : Nat64; script = P2WPKH }])) == ?"bad-txns-vout-toolarge";
         assert Policy.checkTx(plain([input(1, 0, "", 0), input(1, 1, "", 0)], [OUT])) == null;
+      },
+    );
+    test(
+      "outpoint: the txid, then the vout's 4 bytes little-endian",
+      func() {
+        // As the 2c version built it, a tabulate with a power of 256 a byte.
+        func slow(txid : Blob, vout : Nat32) : Blob {
+          let v = vout.toNat();
+          let a = txid.toArray();
+          Array.tabulate<Nat8>(36, func(i) = if (i < 32) a[i] else ((v / (256 ** (i - 32 : Nat))) % 256).toNat8()).toBlob();
+        };
+        let txid = B.fill(32, 7);
+        assert Policy.outpoint(txid, 0x1234_5678) == B.join([txid, "\78\56\34\12"]);
+        let vouts : [Nat32] = [0, 1, 0xff, 0x100, 0xffff, 0x1_0000, 0x7fff_ffff, 0x8000_0000, 0xffff_fffe, 0xffff_ffff];
+        for (v in vouts.values()) {
+          assert Policy.outpoint(txid, v) == slow(txid, v);
+        };
+        let t = plain([input(1, 0, "", 0), input(2, 0xffff_ffff, "", 0), input(3, 300, "", 0)], [OUT]);
+        assert Policy.outpoints(t) == t.inputs.map<BitcoinTx.Input, Blob>(func(i) = slow(i.prevTxid, i.prevVout));
+        assert Policy.checkTxWith(t, Policy.outpoints(t)) == Policy.checkTx(t);
       },
     );
     test(
