@@ -93,6 +93,7 @@ import Checks "Checks";
 import Esplora "Esplora";
 import HashIndex "HashIndex";
 import HeaderValue "HeaderValue";
+import OutputSet "OutputSet";
 import Policy "Policy";
 import RawBlocks "RawBlocks";
 import TxRecords "TxRecords";
@@ -436,11 +437,6 @@ module {
   // The double-spends a page of the list holds (`doubleSpends`).
   public let DOUBLE_SPENDS_PAGE : Nat = 25;
 
-  // A transaction's outputs that `spentBy` holds, in outpoint key order:
-  // the first `n` of `vs`. Kept in place: a transaction a block confirmed
-  // can have hundreds of outputs spent in the mempool.
-  public type Spent = { var vs : [var Nat32]; var n : Nat };
-
   public type State = {
     // The double-spends kept (step 2d.1), which outlive this state, and
     // their ceiling (LOG_CAP_BYTES; tests set a smaller one). The ceiling
@@ -458,7 +454,7 @@ module {
     // outpoint key order: a hash index has no range to read a
     // transaction's children from.
     spentBy : HashIndex.HashIndex<[(Blob, Nat)]>;
-    spentOuts : HashIndex.HashIndex<Spent>;
+    spentOuts : HashIndex.HashIndex<OutputSet.OutputSet>;
     recent : List.List<Blob>;
     var bytes : Nat;
     var vsize : Nat;
@@ -1097,7 +1093,7 @@ module {
   // only those, however many outputs it has.
   func childrenOf(self : State, txid : Blob) : [Blob] {
     let out = List.empty<Blob>();
-    for ((_, l) in spentOf(self, txid).values()) {
+    for (l in spentOf(self, txid)) {
       for ((c, _) in l.values()) {
         if (self.txs.containsKey(c) and out.find(func(x : Blob) : Bool = x == c) == null) out.add(c);
       };
@@ -1139,7 +1135,7 @@ module {
     var i = 0;
     while (i < queue.size()) {
       let t = queue.at(i);
-      for ((_, l) in spentOf(self, t).values()) {
+      for (l in spentOf(self, t)) {
         for ((c, _) in l.values()) {
           if (counts(c) and seen.find(func(x : Blob) : Bool = x == c) == null) {
             seen.add(c);
@@ -1575,15 +1571,13 @@ module {
     (txid, vout);
   };
 
-  // The order of outpoint keys among one txid's: by the index's bytes,
-  // little-endian, as `Blob.compare` orders the keys.
-  func keyOrder(v : Nat32) : Nat32 = (v << 24) | ((v << 8) & 0xFF_0000) | ((v >> 8) & 0xFF00) | (v >> 24);
-
-  // The spent outputs of `txid`, with their spenders, in outpoint key
-  // order.
-  func spentOf(self : State, txid : Blob) : [(Nat32, [(Blob, Nat)])] = switch (self.spentOuts.get(txid)) {
-    case (?s) Array.tabulate<(Nat32, [(Blob, Nat)])>(s.n, func i = (s.vs[i], spendersAt(self, Policy.outpoint(txid, s.vs[i]))));
-    case null [];
+  // The spenders of each spent output of `txid`, in outpoint key order,
+  // each looked up as the walk comes to it: a walk that stops at a limit
+  // reads no more of a transaction with many. Nothing may change the
+  // mempool while it runs.
+  func spentOf(self : State, txid : Blob) : Iter.Iter<[(Blob, Nat)]> = switch (self.spentOuts.get(txid)) {
+    case (?s) s.values().map(func(v : Nat32) : [(Blob, Nat)] = spendersAt(self, Policy.outpoint(txid, v)));
+    case null Iter.empty();
   };
 
   // The spenders of outpoint `key`: the store's and the journal's.
@@ -1593,37 +1587,16 @@ module {
   };
 
   // `key`'s output into (it has no spender yet) or out of (it has none
-  // left) its transaction's spent outputs, which stay in outpoint key
-  // order: the ones after it shift.
+  // left) its transaction's spent outputs (OutputSet.mo).
   func markSpent(self : State, key : Blob, spent : Bool) {
     let (txid, vout) = splitOutpoint(key);
     let ?s = self.spentOuts.get(txid) else {
-      if (spent) self.spentOuts.add(txid, { var vs = VarArray.repeat<Nat32>(vout, 1); var n = 1 });
+      if (spent) self.spentOuts.add(txid, OutputSet.singleton(vout));
       return;
     };
-    if (spent) {
-      if (s.n == s.vs.size()) {
-        let old = s.vs;
-        s.vs := VarArray.tabulate<Nat32>(2 * s.n, func i = if (i < old.size()) old[i] else 0);
-      };
-      let o = keyOrder(vout);
-      var i = s.n;
-      while (i > 0 and keyOrder(s.vs[i - 1]) > o) {
-        s.vs[i] := s.vs[i - 1];
-        i -= 1;
-      };
-      s.vs[i] := vout;
-      s.n += 1;
-    } else {
-      var i = 0;
-      while (i < s.n and s.vs[i] != vout) i += 1;
-      if (i == s.n) return;
-      while (i + 1 < s.n) {
-        s.vs[i] := s.vs[i + 1];
-        i += 1;
-      };
-      s.n -= 1;
-      if (s.n == 0) self.spentOuts.remove(txid);
+    if (spent) s.add(vout) else {
+      s.delete(vout);
+      if (s.isEmpty()) self.spentOuts.remove(txid);
     };
   };
 
