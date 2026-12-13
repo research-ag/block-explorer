@@ -3604,9 +3604,11 @@ word.
   - `mempool_inspect`, a query (2026-12-11): what `inspect` makes of a
     batch (`passes`) and the instructions it takes, counted to its end
     (a query has 5B) where `inspect` stops at the IC's 200M.
-  - `mempool_txids(start, max)`, a query: the store's txids in txid
-    order, in pages of up to 10,000 (with those confirmed and not yet
-    applied).
+  - `mempool_txids(start, max)`, a query: the store's txids in pages of
+    up to 10,000 (with those confirmed and not yet applied). In txid
+    order at first; in first-seen order since the store became a hash
+    index (2026-12-13), with `next` an opaque cursor (the next one's
+    first-seen time and number).
   - `mempool_entry(txid)`, a query: when it was first seen, its fee and
     sizes, its parents and children, and whether a block whose txids are
     complete holds it, with the same witness or another.

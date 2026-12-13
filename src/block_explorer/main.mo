@@ -25,6 +25,7 @@ import Principal "mo:core/Principal";
 import Result "mo:core/Result";
 import Runtime "mo:core/Runtime";
 import Time "mo:core/Time";
+import Random "mo:core/Random";
 import Timer "mo:core/Timer";
 
 import Prim "mo:⛔";
@@ -2025,9 +2026,10 @@ actor BlockExplorer {
     #ok(Mempool.verdicts(mempool.filter(b, sha, txs, true, func() = false)));
   };
 
-  // The mempool's txids (internal byte order) in txid order, from `start`
-  // or the first, at most `max` (up to 10,000), and where the next page
-  // starts.
+  // The mempool's txids (internal byte order), at most `max` (up to
+  // 10,000), from `start` (a previous page's `next`; null: the first), and
+  // the cursor where the next page starts. In first-seen order, not txid
+  // order (`Mempool.txids`): the cursor is opaque.
   public query func mempool_txids(start : ?Blob, max : Nat) : async { txids : [Blob]; next : ?Blob } {
     mempool.txids(start, Nat.min(max, 10_000));
   };
@@ -2077,6 +2079,11 @@ actor BlockExplorer {
       case (#err why) Runtime.trap(why);
     };
   };
+
+  // Every start: the mempool's hash indexes get a secret seed from
+  // `raw_rand`, so that nobody can choose txids that pile into one run of a
+  // table (Mempool.SEED until then; the mempool starts empty).
+  ignore Timer.setTimer<system>(#seconds 0, func() : async () { mempool.reseed(await Random.nat64()) });
 
   // Every start (the upgrade can't make calls itself): start the chain if
   // work is left. Last in the actor: the chain may start the re-entry

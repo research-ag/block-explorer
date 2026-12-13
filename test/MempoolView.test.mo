@@ -38,6 +38,7 @@ let {
   pay;
   out0;
   upload;
+  uploadAt;
   expectOutcomes;
   has;
   inspect;
@@ -117,6 +118,36 @@ suite(
           case (?i) assert i.view == ?xa;
           case null assert false;
         };
+      },
+    );
+    test(
+      "txids (mempool_txids): every transaction once, page by page, in first-seen order",
+      func() {
+        let s = setup(5);
+        let ts = Array.tabulate<B.Tx>(5, func i = pay([inOf(s.coins[i])], 1_000 + i));
+        // Admitted one at a time, a nanosecond apart: first seen in order.
+        for (i in ts.keys()) expectOutcomes(uploadAt(s, [ts[4 - i].full], i), ["admitted"]);
+        let want = Array.tabulate<Blob>(5, func i = ts[4 - i].txid);
+        var got : [Blob] = [];
+        var start : ?Blob = null;
+        var pages = 0;
+        label paging loop {
+          let p = s.pool.txids(start, 2);
+          got := got.concat(p.txids);
+          pages += 1;
+          switch (p.next) {
+            case (?n) { assert n.size() == 16; start := ?n };
+            case null break paging;
+          };
+        };
+        assert pages == 3 and got == want;
+        // One page holds them all; a start that isn't a cursor (a txid, as
+        // the cursor was before) starts from the first.
+        assert s.pool.txids(null, 10) == { txids = want; next = null };
+        assert s.pool.txids(?ts[0].txid, 10).txids == want;
+        // The Esplora list stays in txid order.
+        let sorted = want.sort(Blob.compare);
+        assert poolOf(s).txids() == ?sorted;
       },
     );
     test(
