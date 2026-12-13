@@ -27,30 +27,31 @@ chain and the mempool.
   - An input lookup touches 1 page; spending or creating an output writes 1
     page.
   - The heap stays under ~0.4 GB.
-- **Estimates, against today's measured costs:**
+- **Estimates for the UTXO set and mempool**, like for like against
+  today's measured costs. The chain side of block_explorer (txid trie,
+  headers, records) is left out:
 
   | | today | new (est.) | ratio |
   |---|---:|---:|---:|
   | canister execution per admitted tx | 13.6M | 2.9–3.3M | ~4.4× |
   | all-in per admitted tx (ingress, fees, verifier) | 20.2M | 9.5–10.1M | ~2× |
-  | mempool path per day (incl. blocks and storage, new) | 4.90T | ~3.3T | 1.5× |
-  | system per day, block_explorer's mempool feed stopped | 12.8T | ~11.1T | −13% |
+  | per block (feed and apply) | 23.0G | ~4.3–4.7G | ~5× |
+  | **UTXO set and mempool per day** | **8.4T** | **~3.2T** | **~2.6× (−61%)** |
+  | the same without the verifier, which both pay alike | 7.2T | ~2.0T | ~3.6× |
 
-- **Recommendation: no-go as a cost play for the mempool alone.**
-  - The canister's own work drops ~4×. But ingress and the verifier don't
-    change, and they are about two thirds of the new per-tx cost.
-  - block_explorer keeps its own UTXO set, blocks and 4.2T/day of storage.
-  - It is worth building only as the pilot for a wasm32 UTXO set that
-    block_explorer would later use too.
-  - If the user wants it anyway, go through Gate A first: a PocketIC
-    prototype, no mainnet spend. See "Go/no-go".
-  - Cheaper wins first:
-    - **Sampling the signature checks** (see "Signature checks") works on
-      block_explorer as it is, ~1.1T/day.
-    - **Storage is block_explorer's biggest line, 4.2T/day.** On
-      2026-12-11, about half of it (~2.1T/day) was a 75.6 GiB snapshot
-      from 2026-12-08. If that snapshot is still there, deleting it (on the
-      user's word) saves more than this rewrite would.
+- **Recommendation: go to Gate A,** a PocketIC prototype with no mainnet
+  spend. See "Go/no-go".
+  - The estimates meet the go criteria. Gate A checks them before any
+    mainnet spend.
+  - **The mempool lines are like for like:** the same code and the same
+    stream. They drop from 4.90T to ~2.35T a day, or 3.3× without the
+    verifier.
+  - **The block lines include some scope.** Today's apply also keeps the
+    address index and the per-transaction records, and the raw upload
+    keeps the last 100 raw blocks. Part of the ~5× per block is that.
+  - **Per transaction, ingress and the verifier are two thirds of the new
+    cost.** Sampling the signature checks would cut the verifier's share,
+    in either canister (see "Signature checks").
 
 ## Step 1: what a page costs
 
@@ -485,37 +486,65 @@ touched is a new page. Its GC traces that heap.
 
 | cycles per block | today (measured) | new (est.) |
 |---|---:|---:|
-| apply (execution) | 16.9G | ~2.6G (~2.5–2.7B instructions) |
-| raw, txids, wtxids, chain (execution and ingress) | 9.4G | — |
-| ingress of the block | (in the line above) | ~1.6G (stripped, ~0.8 MB) |
-| **per block** | **26.3G** | **~4.3–4.7G** |
-| per day (~140 blocks) | 3.70T | ~0.65T |
+| block feed: the raw upload today (execution and ingress), the stripped block's ingress new | 6.1G | ~1.6G (~0.8 MB) |
+| apply (execution) | 16.9G | ~2.7–3.1G (~2.5–2.7B instructions + GC) |
+| **per block** | **23.0G** | **~4.3–4.7G** |
+| per day (~140 blocks) | 3.23T | ~0.63T |
 
-Today's block path also serves the explorer: raw blocks, txids, the
-address index. The new figure covers only what the mempool needs.
+- **Left out:** today's txids, wtxids and chain, 3.3G a block. They belong
+  to the chain side.
+- **Scope:** today's apply also keeps the address index and the
+  per-transaction records. The new figure covers only what the mempool
+  needs.
 
-### Per day: the cost-by-source window (4.44 h, 44,911 admitted, 26 blocks)
+### Per day: the UTXO set and mempool
 
-| source | today T/day | new canister T/day (est.) |
+**The window:** the cost-by-source counters over 4.44 h (44,911 admitted,
+26 blocks), for the parts of block_explorer that serve the UTXO set and the
+mempool.
+
+**Left out:**
+- the chain side: header, txids, wtxids and chain, 0.47T/day;
+- the rest of the storage: the txid trie, headers, records and the
+  snapshot, ~3.9T/day.
+
+| source | today T/day | new T/day (est.) |
 |---|---:|---:|
-| header, txids, wtxids, raw, apply, chain | 3.70 | (block_explorer keeps these) |
-| blocks for the new canister | — | 0.65 |
+| block feed: the raw upload today, stripped blocks new | 0.86 | 0.23 |
+| block apply | 2.37 | 0.40 |
 | mempool (first message) | 2.30 | 0.83 |
 | mempool_callback | 1.36 | 0.28 |
 | verifier | 1.24 | 1.24 |
-| storage | 4.17 | 0.26 |
-| **measured total** | **12.77** (balance drop 12.72) | **3.26** |
+| storage (see below) | ~0.29 | 0.26 |
+| **total** | **~8.4** | **~3.2** |
+| total without the verifier | ~7.2 | ~2.0 |
 
-- **If block_explorer's mempool feed stops** (the canister stays alive):
-  12.77 − 4.90 + 3.26 ≈ **11.1T/day**. That saves ~1.6T/day (13%).
-- **The fill** (see below) costs ~13.6T once, so it pays back in ~8–9 days.
-- **After the stable-read fix (#12444) rolls out** (est.), today's
-  per-transaction cost rises:
+**What the storage line holds:**
+- **today:** the UTXO set (10.6 GB), the undo ring (0.27 GB), the last
+  100 raw blocks and the mempool;
+- **new:** the ~9.4 GB above.
+
+**Caveats:**
+- **Like for like?** The mempool lines are: the same code and the same
+  stream, 4.90 → ~2.35T/day.
+  - The block lines are not quite. Today's apply also keeps the address
+    index (the address-linked set) and the per-transaction records, and
+    the raw upload keeps the last 100 raw blocks for the hex and raw
+    routes. The new canister does none of that.
+  - So part of the ~5× per block is scope, not design.
+- **The fill** costs ~13.6T once, ~2.6 days of the ~5.2T/day saved.
+- **After the stable-read fix (#12444) rolls out** (est.), today's side
+  rises:
   - ~7.5 trie pages × ~2.5 inputs × 160K cycles (wasm64) ≈ +3M a
-    transaction, so ~23M.
-  - The mempool path's saving grows to ~2.4T/day.
-  - block_explorer's block apply rises too. The new canister doesn't
-    change that.
+    transaction, so ~23M, +0.73T/day.
+  - Today's apply rises too.
+  - The gap widens to ≥ 2.8×. The new figures already price every read.
+- **Beside a running block_explorer,** the saving shows on the bill only
+  for the work block_explorer stops doing.
+  - Stopping its mempool feed saves 4.90T/day there, against the new
+    canister's ~3.2T/day.
+  - Its UTXO apply goes on as long as it serves address queries from its
+    own set.
 
 ### Reorg
 
@@ -536,7 +565,8 @@ uploader processes at `SEND_INTERVAL_MS=10000`, for ≥ 4 hours.
    13.6M.
 2. All-in per admitted tx ≤ 11M, including the new canister's own
    verifier.
-3. Block apply ≤ 5G cycles a block all-in. Storage ≤ 12 GB.
+3. Block feed and apply ≤ 5G cycles a block. Storage ≤ 12 GB. The UTXO
+   set and mempool together ≤ 4.2T/day, half of today's 8.4T.
 4. Parity:
    - the admitted set matches block_explorer's, except for races between
      the two feeds (≤ 0.1%);
