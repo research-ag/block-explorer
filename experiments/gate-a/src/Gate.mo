@@ -1,0 +1,636 @@
+// Gate A: the wasm32 mempool canister's prototype, for the bench only
+// (docs/mempool-canister-plan.md, "Go/no-go"). moc 1.16.x,
+// --legacy-persistence --incremental-gc.
+//
+// - The UTXO set: UtxoPages, a salted table of 64 KiB pages in a Region.
+// - Blocks: `push_block(header, txs)`, the transactions stripped of their
+//   witnesses, checked against the header's parent (the tip) and merkle
+//   root, and applied whole in one message: spends, new groups, an undo
+//   record, and the mempool's events (Mempool.applied), as block_explorer's
+//   block engine sends them.
+// - The mempool: block_explorer's Mempool.mo (PR #121's hash indexes),
+//   with `push_mempool`, `mempool_precheck` and `mempool_txids` as
+//   block_explorer has them. The verifier is a stub that says yes.
+// - The bench's setup: `fill_synthetic` (made-up groups in every page the
+//   replay touches), `add_coins` (the replay's real prevouts), `set_tip`
+//   and `set_headers` (the tip and the heights BIP68 asks about).
+// - `stats`: instructions by part, the garbage collector's, heap, table.
+import Array "mo:core/Array";
+import Blob "mo:core/Blob";
+import List "mo:core/List";
+import Map "mo:core/Map";
+import Nat "mo:core/Nat";
+import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
+import Principal "mo:core/Principal";
+import Region "mo:core/Region";
+import Result "mo:core/Result";
+import Runtime "mo:core/Runtime";
+import Text "mo:core/Text";
+import Time "mo:core/Time";
+import VarArray "mo:core/VarArray";
+
+import Sha256 "mo:sha2/Sha256";
+import BitcoinTx "mo:bitcoin-primitives/Tx";
+
+import Prim "mo:⛔";
+
+import UtxoPages "UtxoPages";
+import Chain "mempool/Chain";
+import Checks "mempool/Checks";
+import Mempool "mempool/Mempool";
+import RawBlocks "mempool/RawBlocks";
+import BlockEngine "mempool/BlockEngine";
+
+persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Principal }) {
+  // ------------------------------------------------------------------
+  // State: the table, the headers, the undo log (Regions); the tip.
+  // ------------------------------------------------------------------
+
+  let table = UtxoPages.new(init.salt, init.buckets);
+
+  // Per height: hash 32, median time past 4, time 4.
+  let HEADER_BYTES : Nat64 = 40;
+  let headers = Region.new();
+  var tipHeight : Nat = 0;
+  var tipHash : Blob = "";
+  var tipMtp : Nat32 = 0;
+  var times : [Nat32] = []; // the last 11 blocks' times, oldest first
+  var fCount : Nat = 0; // transactions applied, block_explorer's F
+
+  // Undo records, appended: per block (height, hash, offset, bytes).
+  let undo = Region.new();
+  var undoEnd : Nat64 = 0;
+  var undoIndex : [(Nat, Blob, Nat64, Nat64)] = [];
+
+  // The buckets the synthetic fill wrote.
+  let filled = VarArray.repeat<Nat8>(0, init.buckets / 8 + 1);
+
+  transient let zero32 : Blob = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00";
+  transient let sha = Sha256.new(#sha256);
+  transient let raw = RawBlocks.new();
+  transient let mempool = Mempool.new();
+  transient let verifier = actor (Principal.toText(init.verifier)) : actor {
+    verify_paid : [Checks.Check] -> async [Bool];
+  };
+
+  // ------------------------------------------------------------------
+  // Measures.
+  // ------------------------------------------------------------------
+
+  type Source = { #first; #callback; #block; #other };
+  transient var lastGc : (Nat, Nat) = (0, 0);
+  transient var lastSource : Source = #other;
+  transient let gc = { var first = 0; var callback = 0; var block = 0; var other = 0 };
+  transient let m = {
+    var pushCalls = 0;
+    var pushTxs = 0;
+    var admitted = 0;
+    var known = 0;
+    var rejected = 0;
+    var firstInstructions = 0;
+    var callbackInstructions = 0;
+    var verifierCalls = 0;
+    var checks = 0;
+    var blockCalls = 0;
+    var blockInstructions = 0;
+    var blockTxs = 0;
+    var blockInputs = 0;
+    var blockOutputs = 0;
+    var lastFirst = 0;
+    var lastCallback = 0;
+    var lastBlock = 0;
+    var rejections : [Text] = [];
+  };
+
+  func instructions() : Nat = Prim.nat64ToNat(Prim.performanceCounter(0));
+
+  // The garbage collection at the end of the last message, the last
+  // part's (as block_explorer's Cost.mo reads it).
+  func seeGc() {
+    let now = (Prim.rts_collector_instructions(), Prim.rts_mutator_instructions());
+    if (now != lastGc) {
+      lastGc := now;
+      switch lastSource {
+        case (#first) gc.first += now.0;
+        case (#callback) gc.callback += now.0;
+        case (#block) gc.block += now.0;
+        case (#other) gc.other += now.0;
+      };
+    };
+  };
+
+  // ------------------------------------------------------------------
+  // Headers.
+  // ------------------------------------------------------------------
+
+  func ensureHeaders(height : Nat) {
+    let need = (Prim.natToNat64(height) + 1) * HEADER_BYTES;
+    let have = Region.size(headers) * UtxoPages.PAGE;
+    if (need > have) ignore Region.grow(headers, (need - have + UtxoPages.PAGE - 1) / UtxoPages.PAGE + 16);
+  };
+
+  func storeHeader(height : Nat, hash : Blob, mtp : Nat32, time : Nat32) {
+    ensureHeaders(height);
+    let at = Prim.natToNat64(height) * HEADER_BYTES;
+    Region.storeBlob(headers, at, hash);
+    Region.storeNat32(headers, at + 32, mtp);
+    Region.storeNat32(headers, at + 36, time);
+  };
+
+  func hashAt(height : Nat) : ?Blob {
+    if (height > tipHeight) return null;
+    let at = Prim.natToNat64(height) * HEADER_BYTES;
+    if (at + HEADER_BYTES > Region.size(headers) * UtxoPages.PAGE) return null;
+    let h = Region.loadBlob(headers, at, 32);
+    if (h == zero32) null else ?h;
+  };
+
+  func mtpAt(height : Nat) : ?Nat32 {
+    if (height > tipHeight) return null;
+    let at = Prim.natToNat64(height) * HEADER_BYTES;
+    if (at + HEADER_BYTES > Region.size(headers) * UtxoPages.PAGE) return null;
+    ?Region.loadNat32(headers, at + 32);
+  };
+
+  // What Mempool.mo reads of the chain (mempool/Chain.mo).
+  transient let chain = Chain.new(hashAt, mtpAt, func(txid : Blob) : ?Nat = UtxoPages.hasTx(table, txid));
+
+  func median(ts : [Nat32]) : Nat32 {
+    let s = ts.sort(Nat32.compare);
+    s[s.size() / 2];
+  };
+
+  func le32(b : Blob, i : Nat) : Nat32 {
+    Prim.natToNat32(Prim.nat8ToNat(b[i]) + 256 * Prim.nat8ToNat(b[i + 1]) + 65536 * Prim.nat8ToNat(b[i + 2]) + 16777216 * Prim.nat8ToNat(b[i + 3]));
+  };
+
+  func slice(b : Blob, from : Nat, n : Nat) : Blob = Prim.arrayToBlob(Prim.Array_tabulate<Nat8>(n, func i = b[from + i]));
+
+  func sha256d(b : Blob) : Blob {
+    sha.reset();
+    sha.writeBlob(b);
+    sha.sumDouble();
+  };
+
+  func merkleRoot(txids : [Blob]) : Blob {
+    var level = txids;
+    while (level.size() > 1) {
+      let n = level.size();
+      level := Array.tabulate<Blob>(
+        (n + 1) / 2,
+        func i {
+          let a = level[2 * i];
+          let b = if (2 * i + 1 < n) level[2 * i + 1] else a;
+          sha.reset();
+          sha.writeBlob(a);
+          sha.writeBlob(b);
+          sha.sumDouble();
+        },
+      );
+    };
+    level[0];
+  };
+
+  // ------------------------------------------------------------------
+  // The base the mempool reads.
+  // ------------------------------------------------------------------
+
+  func base() : Result.Result<Mempool.Base, Text> {
+    Mempool.base(chain, raw, func(txid : Blob, vout : Nat32) : ?Mempool.SetCoin = UtxoPages.get(table, txid, vout), Prim.nat32ToNat(tipMtp), (table.spends, table.creates, table.undone));
+  };
+
+  func syncChain() {
+    raw.newest := if (tipHash == "") null else ?(tipHash, tipHeight);
+    chain.bodiesNextHeight := tipHeight + 1;
+  };
+
+  // ------------------------------------------------------------------
+  // Blocks.
+  // ------------------------------------------------------------------
+
+  // Undo bytes, appended at `undoEnd`.
+  func putUndo(b : Blob) {
+    let need = undoEnd + Prim.natToNat64(b.size());
+    let have = Region.size(undo) * UtxoPages.PAGE;
+    if (need > have) ignore Region.grow(undo, (need - have + UtxoPages.PAGE - 1) / UtxoPages.PAGE + 16);
+    Region.storeBlob(undo, undoEnd, b);
+    undoEnd := need;
+  };
+  func putUndo32(x : Nat32) {
+    let need = undoEnd + 4;
+    let have = Region.size(undo) * UtxoPages.PAGE;
+    if (need > have) ignore Region.grow(undo, 16);
+    Region.storeNat32(undo, undoEnd, x);
+    undoEnd := need;
+  };
+  func putUndo64(x : Nat64) {
+    let need = undoEnd + 8;
+    let have = Region.size(undo) * UtxoPages.PAGE;
+    if (need > have) ignore Region.grow(undo, 16);
+    Region.storeNat64(undo, undoEnd, x);
+    undoEnd := need;
+  };
+
+  func spendable(script : Blob) : Bool = script.size() <= 10_000 and not (script.size() > 0 and script[0] == 0x6a);
+
+  // `parse`: parsing, txids and the merkle root; `table`: spends,
+  // creations and the undo record; `mempool`: Mempool.applied.
+  public type BlockResult = { height : Nat; txs : Nat; inputs : Nat; outputs : Nat; instructions : Nat; mempool_removed : Nat; parse : Nat; table : Nat; mempool : Nat; mempool_by_event : [Nat] };
+
+  // A block on the tip: its header and its transactions without witnesses.
+  public func push_block(header : Blob, txs : [Blob]) : async BlockResult {
+    seeGc();
+    if (header.size() != 80) Runtime.trap("a header is 80 bytes");
+    if (tipHash != "" and slice(header, 4, 32) != tipHash) Runtime.trap("the block's parent isn't the tip");
+    let hash = sha256d(header);
+    let parsed = txs.map<Blob, BitcoinTx.Tx>(func r = switch (BitcoinTx.parse(r)) { case (#ok t) t; case (#err e) Runtime.trap("a transaction doesn't parse: " # e) });
+    let txids = Array.tabulate<Blob>(txs.size(), func k = BitcoinTx.txid(sha, txs[k], parsed[k]));
+    if (merkleRoot(txids) != slice(header, 36, 32)) Runtime.trap("the merkle root doesn't match");
+    let parseDone = instructions();
+    var inMempool = 0;
+    let byEvent = VarArray.repeat<Nat>(0, 3); // #spend, #tx, #finish
+    func applied(a : BlockEngine.Apply) {
+      let c = Prim.performanceCounter(0);
+      Mempool.applied(mempool, chain, raw, a, now);
+      let d = Prim.nat64ToNat(Prim.performanceCounter(0) - c);
+      inMempool += d;
+      let i = switch a { case (#spend _) 0; case (#tx _) 1; case _ 2 };
+      byEvent[i] += d;
+    };
+    let height = tipHeight + 1;
+    let now = Time.now();
+    let mempoolBefore = mempool.txs.size;
+    chain.applying := ?{ hash; height; first = fCount; txids };
+    raw.applying := ?{ hash; raws = txs };
+    let undoStart = undoEnd;
+    putUndo32(Prim.natToNat32(txs.size()));
+    var inputs = 0;
+    var outputs = 0;
+    for (k in parsed.keys()) {
+      let tx = parsed[k];
+      let txid = txids[k];
+      // The txid, its output count (for the undo of its groups) and its
+      // input count, then each input's outpoint and coin.
+      putUndo(txid);
+      putUndo32(Prim.natToNat32(tx.outputs.size()));
+      putUndo32(Prim.natToNat32(if (k > 0) tx.inputs.size() else 0));
+      if (k > 0) for (input in tx.inputs.values()) {
+        let ?c = UtxoPages.spend(table, input.prevTxid, input.prevVout) else Runtime.trap("a spent output isn't in the set");
+        putUndo(input.prevTxid);
+        putUndo32(input.prevVout);
+        putUndo64(c.value);
+        putUndo32(Prim.natToNat32(c.height * 2 + (if (c.coinbase) 1 else 0)));
+        putUndo32(Prim.natToNat32(c.script.size()));
+        putUndo(c.script);
+        applied(#spend(fCount + k, input.prevTxid, Prim.nat32ToNat(input.prevVout)));
+        inputs += 1;
+      };
+      // Its outputs, by chunk of 64.
+      let outs = tx.outputs;
+      var chunk = 0;
+      while (chunk * 64 < outs.size()) {
+        let group = List.empty<UtxoPages.Out>();
+        var v = chunk * 64;
+        while (v < outs.size() and v < (chunk + 1) * 64) {
+          let o = outs[v];
+          if (spendable(o.script)) group.add((Prim.natToNat8(v % 64), o.value, o.script));
+          v += 1;
+        };
+        if (group.size() > 0) {
+          UtxoPages.create(table, txid, Prim.natToNat32(chunk), height, k == 0, group.toArray());
+          outputs += group.size();
+        };
+        chunk += 1;
+      };
+      let rbf = k > 0 and tx.inputs.any(func(i : { prevTxid : Blob; prevVout : Nat32; scriptSig : Blob; sequence : Nat32 }) : Bool = i.sequence < 0xffff_fffe);
+      applied(#tx { f = fCount + k; pos = k; hash; height; rbf });
+    };
+    applied(#finish);
+    let loopDone = instructions();
+    undoIndex := undoIndex.concat([(height, hash, undoStart, undoEnd - undoStart)]);
+    // The new tip.
+    let time = le32(header, 68);
+    times := if (times.size() < 11) times.concat([time]) else Array.tabulate<Nat32>(11, func i = if (i < 10) times[i + 1] else time);
+    tipMtp := median(times);
+    tipHeight := height;
+    tipHash := hash;
+    storeHeader(height, hash, tipMtp, time);
+    fCount += txs.size();
+    chain.applying := null;
+    raw.applying := null;
+    syncChain();
+    let used = instructions();
+    m.blockCalls += 1;
+    m.blockInstructions += used;
+    m.lastBlock := used;
+    m.blockTxs += txs.size();
+    m.blockInputs += inputs;
+    m.blockOutputs += outputs;
+    lastSource := #block;
+    {
+      height;
+      txs = txs.size();
+      inputs;
+      outputs;
+      instructions = used;
+      mempool_removed = mempoolBefore - Nat.min(mempoolBefore, mempool.txs.size);
+      parse = parseDone;
+      table = loopDone - parseDone - inMempool : Nat;
+      mempool = inMempool;
+      mempool_by_event = Array.fromVarArray(byEvent);
+    };
+  };
+
+  // The newest block undone: its groups deleted, its spends restored, and
+  // the mempool told as block_explorer's engine tells it (#undo, then
+  // #undone). The instructions.
+  public func undo_block() : async Nat {
+    seeGc();
+    if (undoIndex.size() == 0) Runtime.trap("nothing to undo");
+    let (height, hash, start, _) = undoIndex[undoIndex.size() - 1];
+    if (height != tipHeight) Runtime.trap("the undo log isn't at the tip");
+    var at = start;
+    let n = Prim.nat32ToNat(Region.loadNat32(undo, at));
+    at += 4;
+    let txs = List.empty<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)])>();
+    var k = 0;
+    while (k < n) {
+      let txid = Region.loadBlob(undo, at, 32);
+      let nOut = Prim.nat32ToNat(Region.loadNat32(undo, at + 32));
+      let nIn = Prim.nat32ToNat(Region.loadNat32(undo, at + 36));
+      at += 40;
+      let ins = Array.tabulate<(Blob, Nat32, UtxoPages.Coin)>(
+        nIn,
+        func _ {
+          let prev = Region.loadBlob(undo, at, 32);
+          let vout = Region.loadNat32(undo, at + 32);
+          let value = Region.loadNat64(undo, at + 36);
+          let hc = Prim.nat32ToNat(Region.loadNat32(undo, at + 44));
+          let len = Prim.nat32ToNat(Region.loadNat32(undo, at + 48));
+          let script = Region.loadBlob(undo, at + 52, len);
+          at += 52 + Prim.natToNat64(len);
+          (prev, vout, { value; script; height = hc / 2; coinbase = hc % 2 == 1 });
+        },
+      );
+      txs.add((txid, nOut, ins));
+      k += 1;
+    };
+    let all = txs.toArray();
+    chain.applying := ?{ hash; height; first = fCount - n; txids = all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0) };
+    Mempool.applied(mempool, chain, raw, #undo, Time.now());
+    var i = all.size();
+    while (i > 0) {
+      i -= 1;
+      let (txid, nOut, ins) = all[i];
+      var chunk = 0;
+      while (chunk * 64 < nOut) { UtxoPages.removeGroup(table, txid, Prim.natToNat32(chunk)); chunk += 1 };
+      var j = ins.size();
+      while (j > 0) {
+        j -= 1;
+        let (prev, vout, c) = ins[j];
+        UtxoPages.restore(table, prev, vout, c);
+      };
+    };
+    Mempool.applied(mempool, chain, raw, #undone { hash; height; txCount = n; inProgress = null }, Time.now());
+    chain.applying := null;
+    undoIndex := Array.tabulate<(Nat, Blob, Nat64, Nat64)>(undoIndex.size() - 1, func j = undoIndex[j]);
+    undoEnd := start;
+    fCount -= n;
+    tipHeight -= 1;
+    tipHash := switch (hashAt(tipHeight)) { case (?h) h; case null "" };
+    times := if (times.size() > 1) Array.tabulate<Nat32>(times.size() - 1, func j = times[j]) else times;
+    tipMtp := switch (mtpAt(tipHeight)) { case (?x) x; case null tipMtp };
+    syncChain();
+    lastSource := #block;
+    instructions();
+  };
+
+  // ------------------------------------------------------------------
+  // The mempool, as block_explorer's push_mempool and checkAndAdmit.
+  // ------------------------------------------------------------------
+
+  public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
+    seeGc();
+    if (txs.size() > Mempool.MAX_BATCH) return #err("over " # Mempool.MAX_BATCH.toText() # " transactions");
+    let b = switch (base()) { case (#ok b) b; case (#err e) return #err e };
+    let items = Mempool.filter(mempool, b, sha, txs, true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
+    switch (Mempool.sizeError(items, instructions())) { case (?e) return #err e; case null {} };
+    let col = Mempool.collect(items);
+    let groups = Mempool.groups(col.checks);
+    let calls = List.empty<async [Bool]>();
+    for (g in groups.values()) {
+      calls.add(verifier.verify_paid(g));
+      m.verifierCalls += 1;
+      m.checks += g.size();
+    };
+    let first = instructions();
+    m.pushCalls += 1;
+    m.pushTxs += txs.size();
+    m.firstInstructions += first;
+    m.lastFirst := first;
+    lastSource := #first;
+    let verdicts = List.empty<Bool>();
+    for (c in calls.values()) {
+      let r = await c;
+      for (v in r.values()) verdicts.add(v);
+    };
+    seeGc();
+    let b2 = switch (base()) { case (#ok b) b; case (#err e) return #err e };
+    let out = Mempool.admit(mempool, b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64());
+    for (v in out.values()) switch (v.outcome) {
+      case (#admitted) m.admitted += 1;
+      case (#known) m.known += 1;
+      case (#rejected r) {
+        m.rejected += 1;
+        if (m.rejections.size() < 50) m.rejections := m.rejections.concat([r]);
+      };
+      case (#ok _) {};
+    };
+    // Without a verifier call, the admission ran in the first message.
+    let cb = if (calls.size() == 0) instructions() - first : Nat else instructions();
+    m.callbackInstructions += cb;
+    m.lastCallback := cb;
+    lastSource := #callback;
+    #ok out;
+  };
+
+  public query func mempool_precheck(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
+    let b = switch (base()) { case (#ok b) b; case (#err e) return #err e };
+    #ok(Mempool.verdicts(Mempool.filter(mempool, b, sha, txs, true, func() = false)));
+  };
+
+  public query func mempool_txids(start : ?Blob, max : Nat) : async { txids : [Blob]; next : ?Blob } {
+    Mempool.txids(mempool, start, Nat.min(max, 10_000));
+  };
+
+  // ------------------------------------------------------------------
+  // The bench's setup.
+  // ------------------------------------------------------------------
+
+  // The buckets of outpoints `keys` (txid, vout), each filled with `per`
+  // made-up groups unless filled before. The pages filled.
+  public func fill_synthetic(keys : [(Blob, Nat32)], per : Nat, seed : Nat64) : async Nat {
+    var n = 0;
+    for ((txid, vout) in keys.values()) {
+      let (lo, _) = UtxoPages.hash(table, txid, vout >> 6);
+      let p = UtxoPages.bucketOf(table, lo);
+      let i = Prim.nat64ToNat(p);
+      let bit = Prim.natToNat8(1) << Prim.natToNat8(i % 8);
+      if (filled[i / 8] & bit == 0) {
+        filled[i / 8] |= bit;
+        if (UtxoPages.isEmpty(table, p)) {
+          ignore UtxoPages.fillSynthetic(table, p, per, seed);
+          n += 1;
+        };
+      };
+    };
+    n;
+  };
+
+  // Real outputs: (txid, vout, value, script, height, coinbase).
+  public func add_coins(coins : [(Blob, Nat32, Nat64, Blob, Nat32, Bool)]) : async () {
+    for ((txid, vout, value, script, height, coinbase) in coins.values()) {
+      UtxoPages.add(table, txid, vout, { value; script; height = Prim.nat32ToNat(height); coinbase });
+    };
+  };
+
+  // The tip the replay starts from, with the last 11 blocks' times.
+  public func set_tip(height : Nat, hash : Blob, lastTimes : [Nat32]) : async () {
+    tipHeight := height;
+    tipHash := hash;
+    times := lastTimes;
+    tipMtp := median(lastTimes);
+    storeHeader(height, hash, tipMtp, lastTimes[lastTimes.size() - 1]);
+    syncChain();
+  };
+
+  // Heights' hashes and median times past, for BIP68.
+  public func set_headers(hs : [(Nat, Blob, Nat32)]) : async () {
+    for ((h, hash, mtp) in hs.values()) storeHeader(h, hash, mtp, mtp);
+  };
+
+  // The set's counters back to 0 after the setup (the mempool's version).
+  public func reset_counts() : async () {
+    table.spends := 0;
+    table.creates := 0;
+    table.undone := 0;
+  };
+
+  // The table's operations on `keys` (coins in the set), each part's
+  // instructions: hashing, lookups, spends each restored.
+  public func bench_table(keys : [(Blob, Nat32)]) : async (Nat, Nat, Nat) {
+    let c0 = instructions();
+    for ((t, v) in keys.values()) ignore UtxoPages.hash(table, t, v >> 6);
+    let c1 = instructions();
+    for ((t, v) in keys.values()) ignore UtxoPages.get(table, t, v);
+    let c2 = instructions();
+    for ((t, v) in keys.values()) switch (UtxoPages.spend(table, t, v)) {
+      case (?c) { UtxoPages.restore(table, t, v, c); table.undone -= 1 };
+      case null {};
+    };
+    (c1 - c0 : Nat, c2 - c1 : Nat, instructions() - c2 : Nat);
+  };
+
+  // Gate A's variant: settle the mempool once a block (Mempool.spent).
+  public func set_defer(b : Bool) : async () { mempool.deferSettle := b };
+
+  // A digest of the mempool's ranking (keys and txids, in order), to
+  // compare two runs.
+  public query func mempool_digest() : async (Nat, Blob) {
+    let d = Sha256.new(#sha256);
+    var n = 0;
+    for ((k, r) in mempool.ranking.entries()) {
+      d.writeBlob(Text.encodeUtf8(debug_show (k, r.1, r.2)));
+      d.writeBlob(r.0);
+      n += 1;
+    };
+    (n, d.sum());
+  };
+
+  // A message that does nothing with its argument: the fixed costs.
+  public func noop(_ : [Blob]) : async () {};
+
+  public type Stats = {
+    push_calls : Nat;
+    push_txs : Nat;
+    admitted : Nat;
+    known : Nat;
+    rejected : Nat;
+    first_instructions : Nat;
+    callback_instructions : Nat;
+    gc_first : Nat;
+    gc_callback : Nat;
+    gc_block : Nat;
+    gc_other : Nat;
+    verifier_calls : Nat;
+    checks : Nat;
+    block_calls : Nat;
+    block_instructions : Nat;
+    block_txs : Nat;
+    block_inputs : Nat;
+    block_outputs : Nat;
+    last_first : Nat;
+    last_callback : Nat;
+    last_block : Nat;
+    heap : Nat;
+    max_live : Nat;
+    memory : Nat;
+    allocated : Nat;
+    groups : Nat;
+    outputs : Nat;
+    pages : Nat;
+    overflow_pages : Nat;
+    compactions : Nat;
+    collisions : Nat;
+    mempool_txs : Nat;
+    mempool_bytes : Nat;
+    tip : Nat;
+    rejections : [Text];
+  };
+
+  public query func stats() : async Stats {
+    {
+      push_calls = m.pushCalls;
+      push_txs = m.pushTxs;
+      admitted = m.admitted;
+      known = m.known;
+      rejected = m.rejected;
+      first_instructions = m.firstInstructions;
+      callback_instructions = m.callbackInstructions;
+      gc_first = gc.first;
+      gc_callback = gc.callback;
+      gc_block = gc.block;
+      gc_other = gc.other;
+      verifier_calls = m.verifierCalls;
+      checks = m.checks;
+      block_calls = m.blockCalls;
+      block_instructions = m.blockInstructions;
+      block_txs = m.blockTxs;
+      block_inputs = m.blockInputs;
+      block_outputs = m.blockOutputs;
+      last_first = m.lastFirst;
+      last_callback = m.lastCallback;
+      last_block = m.lastBlock;
+      heap = Prim.rts_heap_size();
+      max_live = Prim.rts_max_live_size();
+      memory = Prim.rts_memory_size();
+      allocated = Prim.rts_total_allocation();
+      groups = table.groups;
+      outputs = table.outputs;
+      pages = Prim.nat64ToNat(table.pages);
+      overflow_pages = table.overflowPages;
+      compactions = table.compactions;
+      collisions = table.collisions;
+      mempool_txs = mempool.txs.size;
+      mempool_bytes = mempool.bytes;
+      tip = tipHeight;
+      rejections = m.rejections;
+    };
+  };
+
+  // Page `p`'s groups and bytes, for checking the fill.
+  public query func page_use(p : Nat) : async (Nat, Nat) = async UtxoPages.pageUse(table, Prim.natToNat64(p));
+
+  public query func coin(txid : Blob, vout : Nat32) : async ?UtxoPages.Coin = async UtxoPages.get(table, txid, vout);
+};

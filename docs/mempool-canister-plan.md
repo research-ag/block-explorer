@@ -1,8 +1,9 @@
 # A separate wasm32 mempool canister: plan (experiment)
 
-Status: a plan, 2026-12-13. Nothing here is built beyond the benches in
-`experiments/page-cost/`. block_explorer (`5alk6-…`, wasm64, EOP) stays as
-it is; anything deployed from this plan goes to a **new** canister.
+Status: a plan, 2026-12-13, with Gate A built and measured on Linux
+PocketIC (`experiments/gate-a/`, "Gate A: measured"). Nothing is deployed.
+block_explorer (`5alk6-…`, wasm64, EOP) stays as it is; anything deployed
+from this plan goes to a **new** canister.
 
 The question is whether the mempool, rebuilt as its own wasm32 canister, is
 cheaper than block_explorer's mempool by enough to be worth running. The
@@ -26,7 +27,8 @@ chain and the mempool.
   - It holds ~162.7M outputs in ~9 GB.
   - An input lookup touches 1 page; spending or creating an output writes 1
     page.
-  - The heap stays under ~0.4 GB.
+  - The heap was estimated under ~0.4 GB. Gate A measured ~0.8 GB at the
+    mempool cap, with the raw transactions still on the heap.
 - **Estimates for the UTXO set and mempool**, like for like against
   today's measured costs. The chain side of block_explorer (txid trie,
   headers, records) is left out:
@@ -39,17 +41,36 @@ chain and the mempool.
   | **UTXO set and mempool per day** | **8.4T** | **~3.2T** | **~2.6× (−61%)** |
   | the same without the verifier, which both pay alike | 7.2T | ~2.0T | ~3.6× |
 
-- **Recommendation: go to Gate A,** a PocketIC prototype with no mainnet
-  spend. See "Go/no-go".
-  - The estimates meet the go criteria. Gate A checks them before any
-    mainnet spend.
+- **Gate A measured them** on Linux PocketIC: 10 mainnet blocks and the
+  live mempool, replayed on the full-size table. See "Gate A: measured".
+
+  | | today | Gate A |
+  |---|---:|---:|
+  | canister execution per admitted tx | 13.6M | **3.2M** (4.2×) |
+  | all-in per admitted tx | 20.2M | ~9.9M (4.8M + the verifier's 5.11M) |
+  | per block (feed and apply) | 23.0G | **5.0G**, with a fix to Mempool.mo's settle (7.9G without) |
+  | **UTXO set and mempool per day** | **8.4T** | **~3.4T (2.5×, −60%)** |
+  | the same without the verifier | 7.2T | ~2.1T (3.4×) |
+  | heap at the mempool cap | | ~0.8 GB |
+
+- **Gate A passes criteria 1, 3 and 5:** the block at its 5G bound, the
+  heap with little margin.
+- **It found a hot spot that block_explorer has too.** Mempool.mo settles
+  the mempool after every input a block spends. On blocks of chained
+  runes mints, that cost up to 10.8G a block. Settling once a block gives
+  the same mempool for 3–7× less on those blocks.
+- **Recommendation: go to Gate B** (mainnet, ~20T, on the user's word),
+  after two changes: the settle fix, and raw transactions in the arena
+  Region for heap margin. See "Verdict".
+- **What the ratios hold:**
   - **The mempool lines are like for like:** the same code and the same
-    stream. They drop from 4.90T to ~2.35T a day, or 3.3× without the
+    stream. They drop from 4.90T to ~2.41T a day, or 3.1× without the
     verifier.
   - **The block lines include some scope.** Today's apply also keeps the
-    address index and the per-transaction records, and the raw upload
-    keeps the last 100 raw blocks. Part of the ~5× per block is that.
-  - **Per transaction, ingress and the verifier are two thirds of the new
+    address index, and the raw upload keeps the last 100 raw blocks. Part
+    of the ~4.6× per block is that. The settle fix would lower today's
+    apply too.
+  - **Per transaction, the verifier and ingress are over half of the new
     cost.** Sampling the signature checks would cut the verifier's share,
     in either canister (see "Signature checks").
 
@@ -480,7 +501,9 @@ interval. On wasm32, 1 cycle per instruction; today, on wasm64, 2.
 objects are scattered over a heap of many GB, so nearly every object
 touched is a new page. Its GC traces that heap.
 
-**These new figures are estimates.** Gate A measures them.
+**These new figures are estimates.** Gate A measured 1.8M for the first
+message and 1.1M for the callback, plus 0.4M of GC: see "Gate A:
+measured".
 
 ### Per block
 
@@ -584,6 +607,215 @@ uploader processes at `SEND_INTERVAL_MS=10000`, for ≥ 4 hours.
     Mac benches undercount 5–18×.
 - **Gate B (mainnet, needs the user's OK and ~20T):** all of them.
 
+## Gate A: measured (2026-12-13)
+
+Gate A ran on Linux PocketIC 16.1.0 (`chain-pic`, 13-node pricing), with no
+mainnet spend. The code and the harness are in `experiments/gate-a/`; its
+README says how to run them.
+
+### What ran
+
+**The code:**
+- `UtxoPages.mo`: the table as designed above. It has lookup, spend,
+  create, restore and delete, plus overflow pages, lazy compaction and
+  the long-script arena. Growth is not built: the replay never needs it.
+- `Gate.mo`: a wasm32 actor (moc 1.16.2, `--legacy-persistence
+  --incremental-gc`).
+  - Blocks arrive stripped, as `push_block(header, txs)`. Each is checked
+    against the tip and its merkle root and applied whole in one message,
+    with an undo record.
+  - It runs block_explorer's Mempool.mo (PR #121's hash indexes) over the
+    table, with `push_mempool`, `mempool_precheck` and `mempool_txids`.
+  - The verifier is a stub that says yes, with the verifier's Candid.
+
+**The replay:**
+- **Data:** 10 mainnet blocks, 980,028–980,037 (55,282 txs), and the live
+  mempool at 980,037 (1,164 txs). All of it comes from the DAppNode's
+  bitcoind over read-only RPC, with every prevout.
+- **The table:** B = 140,000 buckets, the full size.
+  - In a filled run, every page the replay touches is filled with made-up
+    groups at the full set's mean, 780 a page, with the set's mix of
+    script types and output counts. For blocks 980,035–980,037 that is
+    27,980 pages, 1.83 GB.
+  - Then the replay's real coins are added.
+- **Per block:** first its transactions go in as mempool transactions, at
+  the tip before it, 40 a call as the uploader sends them. Then the block
+  is applied and takes them out.
+  - 11,525 of the blocks' transactions are left out of these pushes: they
+    pay dust (runes and 2-byte witness programs) or descend from one that
+    does. bitcoind's mempool never held them, so the uploader would never
+    push them; miners took them directly. The blocks still apply them.
+- **Then** the live mempool, an undo of the last block, its redo, and an
+  upgrade.
+
+**Checks, all passed:**
+- 300 coins read back exactly after the fill.
+- After each block, a sample of its outputs reads back exactly, and its
+  spent prevouts are gone.
+- After undo and redo, the set has the same groups and outputs.
+- A randomized test of UtxoPages against a reference map (`TableTest.mo`):
+  6 runs of 3,000–20,000 operations on 1–64 buckets, so pages overflow and
+  compact, and long scripts go to the arena.
+
+### A finding: the mempool's settle, once a block
+
+**The first run missed criterion 3 by far:** 7.8G a block on average, up
+to 15.1G.
+- Blocks 980,028–980,031, 980,033 and 980,034 are full of runes mints in
+  chains: 1,750 to 8,730 transactions a block spend a parent in the same
+  block.
+- Their apply spent 2.1–10.8G in Mempool.mo alone, 0.6–1.5M per
+  transaction removed.
+- Blocks without such chains spent 0.45–1.06G.
+
+**The cause:** Mempool.mo's `spent` calls `settle` after every input the
+block spends that has a spender in the mempool.
+- `settle` refreshes each dirty transaction's whole remaining subtree. It
+  walks each member's ancestors and re-ranks each one in the sorted
+  `ranking` map (`place`).
+- A chain the block confirms link by link is re-ranked once per link:
+  quadratic in the chain's length, and each re-rank is a `mo:core` Map
+  removal and insertion.
+
+**The fix:** a block's inputs only take transactions out. Between them,
+nothing reads the views that `settle` refreshes (the check below confirms
+it), so `settle` can run once, at the block's `#finish`.
+- Gate A has this as `deferSettle` in Mempool.mo, set by `set_defer`.
+- With it, the mempool's share of a block drops from 0.45–10.8G to
+  0.26–1.56G.
+- **The two give the same mempool.** In a run that keeps the next block's
+  transactions in the mempool (600–7,600 left after each block, many of
+  them descendants of what the block confirms), the ranking is identical
+  after every block: keys, txids, fees and sizes, digested. So are every
+  admission and every removal.
+- **block_explorer runs the same code** for every block it applies, inside
+  its 16.9G-a-block apply, at 2 cycles an instruction. The fix applies
+  there unchanged.
+
+The figures below are with the fix.
+
+### Results against the criteria
+
+**What the figures are:** the 10-block replay with the fix, without the
+synthetic fill, plus the fill's own cost.
+- **The fill's cost** was measured on blocks 980,035–980,037 with and
+  without it (27,980 pages, 1.83 GB): +0.17G a block in the table,
+  +0.03M a transaction.
+- **Why not filled:** the 10-block fill (~73K pages, ~4.8 GB) runs the
+  Docker VM (6 GB) out of memory.
+- **Page charges are in:** a lookup costs ~98K instructions, the page's
+  80K first-read charge and ~18K of work. A spend costs ~178K with its
+  page's 160K written.
+
+| criterion | measured | bound | |
+|---|---:|---:|---|
+| 1. canister execution per admitted tx | **3.2M** (first 1.8M, callback 1.1M, GC 0.4M) | ≤ 4.5M | pass; today 13.6M (4.2×) |
+| 3. block feed and apply, mean of 10 | **5.0G** (feed 1.44G + apply 3.5G); 3.1–5.9G a block | ≤ 5G | at the bound, with the fix; 7.9G without |
+| 3. storage | ~9.4 GB (the table's 140K pages, 9.2 GB, as designed) | ≤ 12 GB | pass (not filled in full) |
+| 3. UTXO set and mempool per day | **~3.4T** | ≤ 4.2T | pass; today 8.4T (2.5×) |
+| 5. heap at the 100 MB cap | **~0.8 GB** (extrapolated) | ≤ 1 GB | pass, tight |
+| 5. an upgrade | 3.5G instructions | ≤ 30B | pass, with the mempool transient (as today) |
+
+**Per admitted transaction** (39,282 admitted of 44,911 pushed, 1,153
+calls):
+- execution 3.2M instructions: the first message 1.8M, the callback
+  1.1M, garbage collection 0.4M;
+- all-in at the canister, without the verifier: **4.8M cycles**
+  (estimate: 4.4–5.0M);
+- with the verifier's 5.11M: ~9.9M, against today's 20.2M
+  (criterion 2's ≤ 11M is Gate B's to measure);
+- the live mempool alone (1,164 transactions, 519 B each): 3.2M
+  execution, 4.9M all-in;
+- 5,402 pushes failed for a missing input and 227 for the minimum relay
+  fee, nearly all in the runes blocks.
+  - The first are likely children of the second: packages bitcoind takes
+    but a one-by-one push can't.
+  - block_explorer refuses them the same way.
+
+**Per block**, with the fix, before the fill's +0.17G. Parse, table and
+mempool are G instructions; the last column is G cycles taken, the feed
+included:
+
+| block | txs | inputs | outputs | stripped MB | parse | table | mempool | cycles |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 980,028 | 4,828 | 7,167 | 6,645 | 0.64 | 0.49 | 1.62 | 1.08 | 4.51 |
+| 980,029 | 3,506 | 6,320 | 7,294 | 0.62 | 0.41 | 1.59 | 0.86 | 4.14 |
+| 980,030 | 4,903 | 7,536 | 7,594 | 0.73 | 0.52 | 1.79 | 1.18 | 5.04 |
+| 980,031 | 5,576 | 8,222 | 8,351 | 0.77 | 0.57 | 2.01 | 1.25 | 5.42 |
+| 980,032 | 1,989 | 4,591 | 5,692 | 0.43 | 0.26 | 1.26 | 0.51 | 2.92 |
+| 980,033 | 7,650 | 8,239 | 7,880 | 0.80 | 0.70 | 1.83 | 1.56 | 5.75 |
+| 980,034 | 9,507 | 10,196 | 10,410 | 0.87 | 0.84 | 2.19 | 0.87 | 5.69 |
+| 980,035 | 5,303 | 9,566 | 8,349 | 0.80 | 0.57 | 2.18 | 0.60 | 4.95 |
+| 980,036 | 3,452 | 8,130 | 9,775 | 0.78 | 0.46 | 2.12 | 0.91 | 5.09 |
+| 980,037 | 8,568 | 9,526 | 9,500 | 0.78 | 0.75 | 2.01 | 0.26 | 4.63 |
+| **mean** | 5,528 | 7,949 | 8,149 | 0.72 | 0.56 | 1.86 | 0.91 | **4.81** |
+
+- **parse:** parsing, txids and the merkle root. Estimated at ~0.15G; it
+  is 0.26–0.84G, mostly `BitcoinTx.parse` building every input and
+  output.
+- **table:** spends, creations and the undo record, ~115K per input or
+  output. This is as estimated: most of it is the 160K of each page
+  written.
+- **mempool:** taking the block's transactions out. Estimated at ~0.1G;
+  it is 0.26–1.56G with the fix.
+  - Most of it is the removals themselves (`#spend`).
+  - Recording each transaction (step 2f) costs 0.03–0.10G, and the one
+    settle 0.04–0.28G.
+- **Undo** of a block costs 2.2G and its redo 3.4G. A depth-1 reorg is
+  ~7G with the new block's feed (estimate: ~9G).
+
+**Per day,** like for like (~140 blocks and 242.8K admitted
+transactions a day, as in "Per day" above), T cycles:
+
+| source | today | estimate | Gate A |
+|---|---:|---:|---:|
+| block feed | 0.86 | 0.23 | 0.20 |
+| block apply | 2.37 | 0.40 | 0.50 (0.91 without the fix) |
+| mempool (first message and callback) | 3.66 | 1.11 | 1.17 |
+| verifier | 1.24 | 1.24 | 1.24 |
+| storage | ~0.29 | 0.26 | 0.26 |
+| **total** | **~8.4** | **~3.2** | **~3.4 (2.5×, −60%)** |
+| without the verifier | ~7.2 | ~2.0 | ~2.1 (3.4×) |
+
+- **block_explorer's apply** would drop too with the same settle fix, so
+  part of today's 2.37T for block apply isn't the design's to claim.
+
+**The heap**, measured with a build that collects after every message
+(`--force-gc`):
+- All 10 blocks' transactions and the live mempool went in as one
+  mempool: 25,597 transactions, 11.8 MB.
+- The live heap grows ~3.7 KB a transaction, ~8 B per byte of raw
+  transaction: 100 MB at 11.5 MB of mempool.
+- At the 100 MB cap that is **~0.8 GB**. Gate A keeps the raw
+  transactions on the heap. The arena Region the design puts them in
+  would take ~0.1 GB of that off.
+- The heap's high-water mark in wasm memory never shrinks. During the
+  synthetic fill it reached 2 GB, from pages built on the heap. A real
+  fill writes prepared pages and stays small.
+
+### Verdict
+
+**Gate A passes criteria 1, 3 and 5.**
+- **Per transaction** the new canister costs 3.2M to execute, 4.2× less
+  than today.
+- **The UTXO set and mempool** cost ~3.4T a day against 8.4T: 2.5×
+  less, or 3.4× less without the verifier both pay alike.
+- **Per block** it is at the 5G bound, and only with the settle fix.
+  Without the fix, chain-heavy blocks cost up to 15G.
+- **The heap** is under 1 GB at the cap, but with little margin. The
+  upgrade passes only because the mempool is transient, as it is today.
+
+**Recommendation: go to Gate B, on the user's word (~20T), after two
+changes:**
+1. **Settle once a block** in Mempool.mo, as Gate A's `deferSettle` does.
+   block_explorer runs the same code and gains from it too, so it is a
+   change of its own there.
+2. **Raw transactions into the arena Region,** as designed, for heap
+   margin.
+
+**Optional:** a lighter block parse (scanning, not building every input
+and output) would bring a block well under 5G.
+
 ## Feed, bootstrap and upgrades
 
 ### Initial fill from `dumptxoutset`
@@ -657,7 +889,13 @@ running uploaders, which stay unchanged. It follows bitcoind:
     indexes (≤ ~150 MB at the cap), the fork store, config and counters.
 - **Upgrade cost:** legacy persistence serializes them in `pre_upgrade`
   and deserializes them after the upgrade. At ~150 MB that is est. ≤ 10B
-  instructions, far under the 300B install limit. Measure it in Gate A.
+  instructions, far under the 300B install limit.
+  - **Gate A measured 3.5G with the mempool transient,** as
+    block_explorer's is today: an upgrade empties it, and the uploader
+    fills it again.
+  - **Kept across upgrades at the cap,** its ~0.8 GB of heap (Gate A)
+    would be over the 30B bound at the rate above.
+  - So the mempool stays transient, or it moves to Regions first.
 - **Why the heap stays small:** a heap of several GB would make upgrades
   slow and expensive. Serializing and rebuilding it could hit the limit
   and leave the canister unable to upgrade.
@@ -689,7 +927,8 @@ new canister. Calling `74vyd-…` from a second canister instead would:
 
 1. **Done (this PR):** the page cost, the moc versions, and the Region,
    hash and map benches.
-2. **Gate A, on Linux PocketIC (`chain-pic`), no spend:**
+2. **Done: Gate A, on Linux PocketIC (`chain-pic`), no spend.** Results
+   in "Gate A: measured". The plan was:
    - **Code:**
      - a `UtxoPages.mo` module: the table, fill, lookup, spend, create,
        undo and grow;
