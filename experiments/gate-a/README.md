@@ -10,7 +10,7 @@ step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
 |---|---|
 | `src/UtxoPages.mo` | the UTXO set: a salted SipHash-1-3-128 table of 64 KiB slotted pages in a Region, groups of up to 64 outputs of a transaction, compressed amounts and scripts, an arena for long scripts, overflow pages, lazy compaction; lookup, spend, create, restore, delete, and the bench's synthetic page fill |
 | `src/Gate.mo` | the actor (moc 1.16.x, `--legacy-persistence --incremental-gc`): `push_block` (a stripped block, checked against the tip and the merkle root, applied whole: spends, creations, an undo record, the mempool's events), `undo_block`, `push_mempool` / `mempool_precheck` / `mempool_txids` as block_explorer has them, the bench's setup methods, `stats`, `bench_table` (a coin's hash, lookup and spend) and `mempool_digest` (the ranking, for comparing runs) |
-| `src/mempool/` | block_explorer's Mempool.mo and its modules, from the hash-index branch (PR #121), with small edits marked "Gate A"; `Chain.mo`, `RawBlocks.mo`, `BlockEngine.mo` and `Esplora.mo` are shims with the names Mempool.mo uses |
+| `src/mempool/` | block_explorer's Mempool.mo and its modules, from the hash-index branch (PR #121) with main's projected blocks since (PR #127), with small edits marked "Gate A"; `Chain.mo`, `RawBlocks.mo`, `BlockEngine.mo` and `Esplora.mo` are shims with the names Mempool.mo uses |
 | `src/Prof.mo`, `src/PR.mo` | the profiler: instructions by structure ("bucket"), and Region pages touched and written per message; `PR.mo` routes Region accesses through it |
 | `src/VerifierStub.mo` | a verifier that says yes, with the verifier's Candid |
 | `src/TableTest.mo` | UtxoPages against a reference map, random operations on a few buckets (overflow, compaction, the arena); `table_test.py` runs 6 seeds, 3,000–20,000 operations on 1–64 buckets |
@@ -186,7 +186,8 @@ Caveats:
   a copy of the mempool uploader that sends to Gate.
 - **`get`:** block_explorer's typed query for the mempool's parts, in its
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
-  block_explorer for the rest.
+  block_explorer for the rest. The projected blocks are PR #127's (linear
+  time on chains), as block_explorer's on main.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
   the feeder's key only), whose bitcoind validated the block. The undo

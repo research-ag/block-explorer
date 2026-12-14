@@ -18,7 +18,9 @@ the new tip and an empty mempool.
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
 
 installs that wasm first and upgrades to out/gate.opt.wasm once filled:
-the upgrade must keep the set's counters and every made-up coin.
+the upgrade must keep the set's counters and every made-up coin, and the
+same mempool must project the same blocks on both wasms (the old one gets
+it before the upgrade, which empties the mempool).
 
 Needs `npm run build` in scripts/body-uploader first.
 """
@@ -281,7 +283,15 @@ def main():
         print("after the fill: groups %d, outputs %d, pages %d, overflow %d, collisions %d"
               % (s["groups"], s["outputs"], s["pages"], s["overflow_pages"], s["collisions"]), flush=True)
 
+        set_tip = lambda: g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
+        _, txs0 = parse_block(bytes.fromhex(B["blocks"][0]["raw"]))
+        old_blocks = None
         if old:
+            # The old wasm's projected blocks of the mempool below, for the
+            # new one to match.
+            set_tip()
+            push_mempool(g, txs0[1:], 100, "mempool (old wasm)", lambda line: print(line, flush=True))
+            old_blocks = ask_get(g)["blocks"]
             # The upgrade keeps the set: its counters and every made-up coin.
             install(p, c, open(GATE, "rb").read(), init, mode="upgrade")
             s2 = g.stats()
@@ -293,8 +303,7 @@ def main():
 
         # The first block's transactions as the mempool, then the typed
         # query's mempool parts.
-        g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
-        _, txs0 = parse_block(bytes.fromhex(B["blocks"][0]["raw"]))
+        set_tip()
         m = push_mempool(g, txs0[1:], 100, "mempool", lambda line: print(line, flush=True))
         q = ask_get(g)
         page, blocks = q["page"], q["blocks"]
@@ -308,6 +317,10 @@ def main():
                 or page[H("total")] != admitted or len(page[H("rows")]) != min(25, admitted) or not blocks
                 or not blocks[H("blocks")]):
             raise SystemExit("get's mempool parts don't match the %d admitted" % admitted)
+        if old:
+            if blocks != old_blocks:
+                raise SystemExit("the same mempool projects other blocks after the upgrade")
+            print("projected blocks: the same as the old wasm's", flush=True)
 
         # The blocks, on the filled set: the first takes its transactions
         # out of the mempool.
