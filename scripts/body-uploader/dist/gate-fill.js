@@ -16,7 +16,8 @@
  *     Sends the calls to `fill_groups`, CONCURRENCY (6) at a time. The
  *     canister skips a bucket it filled before, so a call sent twice is
  *     harmless. OUT_DIR/done-HOST-CANISTER-DIGEST.log lists the calls sent
- *     to that canister of this payload, and a restart sends the others.
+ *     to that canister of this payload and call index (DIGEST covers both),
+ *     and a restart sends the others.
  *
  *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js check OUT_DIR
  *     Compares the sample's coins and the totals with the canister.
@@ -515,12 +516,16 @@ function convert(dump, saltFile, bucketsArg, out) {
 // ---------------------------------------------------------------------------
 async function upload(dir) {
     const gate = await gateActor(log);
-    const idx = JSON.parse(fs.readFileSync(path.join(dir, "fill.idx.json"), "utf8"));
+    const idxRaw = fs.readFileSync(path.join(dir, "fill.idx.json"));
+    const idx = JSON.parse(idxRaw.toString("utf8"));
     const summary = JSON.parse(fs.readFileSync(path.join(dir, "summary.json"), "utf8"));
-    // The calls sent, for this host, canister and payload only: another
-    // canister, or another conversion, starts again.
+    // The calls sent, for this host, canister, payload and call index only:
+    // another canister, or another conversion, starts again. The index is
+    // part of the key because the same payload cut at another FILL_CALL_BYTES
+    // numbers its calls differently.
     const host = (process.env.IC_URL ?? "https://icp0.io").replace(/^https?:\/\//, "").replace(/[^A-Za-z0-9.-]/g, "_");
-    const doneFile = path.join(dir, `done-${host}-${process.env.CANISTER_ID}-${summary.sha256.slice(0, 16)}.log`);
+    const digest = createHash("sha256").update(summary.sha256).update(idxRaw).digest("hex").slice(0, 16);
+    const doneFile = path.join(dir, `done-${host}-${process.env.CANISTER_ID}-${digest}.log`);
     const done = new Set();
     if (fs.existsSync(doneFile))
         for (const l of fs.readFileSync(doneFile, "utf8").split("\n"))

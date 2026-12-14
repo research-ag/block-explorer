@@ -14,7 +14,7 @@ must find its coin.
 
 Needs `npm run build` in scripts/body-uploader first.
 """
-import hashlib, json, os, random, struct, subprocess, sys
+import hashlib, json, os, random, re, struct, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
@@ -137,7 +137,11 @@ def write_dump(path, base, coins, v2=False):
 
 def node(args, env):
     print("$ node", " ".join(args), flush=True)
-    subprocess.run(["node", *args], env=env, check=True)
+    r = subprocess.run(["node", *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(r.stdout, end="", flush=True)
+    if r.returncode:
+        raise SystemExit("node exited with %d" % r.returncode)
+    return r.stdout
 
 
 def main():
@@ -208,11 +212,19 @@ def main():
         out_dir = os.path.join(work, "fill")
         node([os.path.join(TOOLS, "gate-fill.js"), "convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir], env)
         node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)
-        # Sent again: every bucket skipped.
-        for f in os.listdir(out_dir):
-            if f.startswith("done-"):
-                os.remove(os.path.join(out_dir, f))
-        node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)
+        # A restart sends nothing: the checkpoint has every call.
+        if not re.search(r" 0 to send", node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)):
+            raise SystemExit("the restart did not resume from the checkpoint")
+        # The same payload cut into other calls: the same digest, but the
+        # checkpoint's call numbers no longer apply, so every call is sent
+        # again, and the canister skips every bucket.
+        sha = json.load(open(os.path.join(out_dir, "summary.json")))["sha256"]
+        node([os.path.join(TOOLS, "gate-fill.js"), "convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir],
+             dict(env, FILL_CALL_BYTES="120000"))
+        if json.load(open(os.path.join(out_dir, "summary.json")))["sha256"] != sha:
+            raise SystemExit("the payload changed with the call size")
+        if not re.search(r" 0 sent before", node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)):
+            raise SystemExit("another call index reused the checkpoint")
         node([os.path.join(TOOLS, "gate-fill.js"), "check", out_dir], env)
         p.post("/stop_progress")
 
