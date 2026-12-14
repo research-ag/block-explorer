@@ -535,7 +535,7 @@ module {
     // A block's spends leave their marks for `settle` at the block's end
     // and at the end of each step (`applied`). True: `settle` after every
     // spend, as before; the tests and benches set it, to compare.
-    var settleEach : Bool;
+    var settleEachInput : Bool;
     // Evicted by the global cap, with their descendants (`roomFor`), and
     // those of the admission in progress (`admit`'s verdicts).
     var trimmed : Nat;
@@ -643,7 +643,7 @@ module {
     rankVsize = Array.repeat<Nat>(0, BANDS.size()).toVarArray();
     dirty = Map.empty();
     regroup = Map.empty();
-    var settleEach = false;
+    var settleEachInput = false;
     var trimmed = 0;
     trimmedNow = Map.empty();
     byScript = HashIndex.empty(SEED);
@@ -2821,7 +2821,7 @@ module {
       case null {};
     };
     // The block's end or the step's settles (`applied`).
-    if (self.settleEach) settle(self);
+    if (self.settleEachInput) settle(self);
   };
 
   // The outputs of the transaction at F `f`, which the raw upload applies:

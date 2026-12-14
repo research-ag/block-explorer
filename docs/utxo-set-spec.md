@@ -984,9 +984,9 @@ part; where a passage below says "today", it means before it.
   - **A step** does the first of these that applies, in the order
     `continue_raw()` uses today: undo steps of a marked block, pending
     frees, then the stored transactions not yet applied, in block order.
-    It stops at a budget by the instruction counter (`budget()`, 1.8B:
-    `APPLY_LIMIT` stays, as the step's budget; see "Measured"), or when
-    that work is done.
+    It stops at a budget by the instruction counter (`budget()`,
+    `APPLY_LIMIT`: 1.8B, then 20B since 2026-12-14; see "Measured" and
+    "The step's budget, 20B"), or when that work is done.
   - **Work is pending** while any of these is left:
     - a block to undo: the newest applied block, or the block being
       applied, is no longer canonical, or failed a check (the mark);
@@ -5703,6 +5703,26 @@ rounds tell the step's own heap delta, D = 75 MiB × (rounds ÷ steps − 1).
 - **The step:** 1.8B, `APPLY_LIMIT` kept as the step's budget. It takes
   the fewest rounds and the fewest instructions, needs no DTS, and
   delays no outside call.
+- **The step's budget, 20B (decided 2026-12-14):** DTS is fine, and a
+  block may take more. A mainnet block, 12–17B with the mempool's sync,
+  is applied in one step, a message over several rounds; the worst block
+  consensus allows, about 111K outputs of 9 bytes (34B at mainnet's 305K
+  an output, about 45B once a first read of a page is charged), takes
+  two or three, each within the message's 40B.
+  - **What it saves:** each message pays again for the pages its
+    operations share, 60M to 80M a step: about 0.5B of some nine 1.8B
+    steps a block.
+  - **What it doesn't:** rounds. A DTS slice is about 2B a round, as a
+    1.8B step was. A 20B step writes about 500 MiB (25 MiB per 1B),
+    within the message's 2 GiB, but over the heap-delta rate limit's 75
+    MiB a round: how the limit debits a message that runs over several
+    rounds isn't measured.
+  - **What it costs:** while a step runs, the canister's other updates
+    (`push_raw`, `push_mempool`, the headers, the verifier's replies)
+    wait, about ten rounds a block. Queries don't.
+  - **The mempool's settle** (once a block and once a step) runs after
+    the budget's last check, at most about 1.6B (Gate A's heaviest
+    block): within the room the 40B leaves.
 
 ## Appendix B: access paths and page counts
 

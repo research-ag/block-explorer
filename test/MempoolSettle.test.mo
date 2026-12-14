@@ -1,8 +1,8 @@
 // @testmode wasi
 // The mempool's ranking settled once a block and once a step of the chain
 // that applies (Mempool.applied's #finish and #rest), against the ranking
-// settled after every spend, as before (`settleEach`): two mempools on
-// one world, which the raw upload's spends reach both, compared after
+// settled after every spend, as before (`settleEachInput`): two mempools
+// on one world, which the raw upload's spends reach both, compared after
 // every step (in main.mo, a message of its own, after which the queries
 // read the views): each transaction's view (package fee and vsize, `own`,
 // `counted`, key), the ranking, the counted totals, the bands, the status,
@@ -68,7 +68,7 @@ type Twin = { s : H.Setup; ref : Mempool.State; var marked : Nat };
 func twin(n : Nat) : Twin {
   let s = setup(n);
   let ref = Mempool.new();
-  ref.settleEach := true;
+  ref.settleEachInput := true;
   let t : Twin = { s; ref; var marked = 0 };
   s.w.onApply := func(a : BlockEngine.Apply) {
     s.pool.applied(s.w.chain, s.w.raw, a, s.clock.ns);

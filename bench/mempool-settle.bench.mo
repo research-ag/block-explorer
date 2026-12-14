@@ -7,14 +7,15 @@
 // packages: what is quadratic is a chain's length, so CHAINS chains cost
 // CHAINS times one.
 // Columns:
-//   - settled after every spend, as before (`settleEach`);
+//   - settled after every spend, as before (`settleEachInput`);
 //   - settled once a block and once a step (Mempool.applied's #finish and
 //     #rest);
 //   - no mempool: the engine alone, so that a cell less this one is
 //     Mempool.mo's share.
-// Rows: the links confirmed, and the block applied in one step, in 10 (as
-// main.mo's steps of BlockEngine.APPLY_LIMIT split a mainnet block of
-// 16.9G) or in 100, each of as many inputs and outputs. Each cell is the
+// Rows: the links confirmed, and the block applied in one step (as
+// main.mo's steps of BlockEngine.APPLY_LIMIT, 20B, apply a mainnet block),
+// in 10 (as its 1.8B steps did) or in 100, each of as many inputs and
+// outputs. Each cell is the
 // block's raw upload (B.uploadRaw: stored in one push, then the steps).
 // Both mempools of a row must end with the same ranking.
 //
@@ -112,8 +113,8 @@ module {
       let (w, _) = world();
       let m = Mempool.new();
       let confirmed = chains.map<[W.Paid], [W.Paid]>(func c = c.sliceToArray(0, n)).flatten();
-      let ?settleEach = each else return { w; m; blk = w.blockOf(confirmed, W.p2wpkh(5), true); hooked = false };
-      m.settleEach := settleEach;
+      let ?settleEachInput = each else return { w; m; blk = w.blockOf(confirmed, W.p2wpkh(5), true); hooked = false };
+      m.settleEachInput := settleEachInput;
       let base = switch (Mempool.base(w.chain, w.raw, ?w.eng())) {
         case (#ok b) b;
         case (#err e) Runtime.trap("base: " # e);
