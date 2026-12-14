@@ -3296,6 +3296,14 @@ module {
 
   public func get(self : State, txid : Blob) : ?Entry = self.txs.get(txid);
 
+  // Transaction `txid` as the raw upload's `#mempool` entry takes it
+  // (RawBlocks.Held): its bytes, its wtxid, its weight and its counts of
+  // inputs and outputs.
+  public func held(self : State, txid : Blob) : ?RawBlocks.Held = switch (self.txs.get(txid)) {
+    case (?e) ?{ wtxid = e.wtxid; raw = e.raw; weight = e.weight; inputs = e.prevouts.size(); outputs = e.outputs.size() };
+    case null null;
+  };
+
   // The mempool's spender of output `vout` of `txid`, and its input; not
   // a journaled transaction that only reserves it. Of several versions,
   // the first in the ranking (`rankOrder`): one a block holds, then the

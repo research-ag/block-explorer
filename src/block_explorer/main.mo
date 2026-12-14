@@ -1125,8 +1125,9 @@ actor BlockExplorer {
   };
 
   // The next raw chunk of the block `expected_next` names in `raw`, from
-  // transaction `pos`: whole transactions, or the pieces of one over 1 MiB
-  // (see RawBlocks.Entry). A chunk is at most RawBlocks.INSPECT_LIMIT by
+  // transaction `pos`: whole transactions, or the pieces of one over 1 MiB,
+  // or placeholders for those the mempool holds (see RawBlocks.Entry; which
+  // ones: `raw_held`). A chunk is at most RawBlocks.INSPECT_LIMIT by
   // RawBlocks.chunkCost. The call only stores (with the UTXO set, up to
   // RawBlocks.RAW_AHEAD blocks above the newest applied one); at its end
   // it starts the chain that applies, if none runs.
@@ -1136,7 +1137,7 @@ actor BlockExplorer {
     entries : [RawBlocks.Entry],
   ) : async Result.Result<RawBlocks.RawOk, Text> {
     let part = cost.start(true);
-    let r = raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, live());
+    let r = raw.pushRawHeld(chain, sha, block_hash_internal, pos, entries, true, live(), heldTx);
     switch engine { case (?_) pushRawInsns.update(Prim.performanceCounter(0).toNat()); case null {} };
     ignore await* startChain();
     var bytes = block_hash_internal.size();
@@ -1144,6 +1145,7 @@ actor BlockExplorer {
       case (#whole b or #head b) b.size();
       case (#tail t) t.bytes.size() + t.midstate.size();
       case (#middle m) m.bytes.size() + m.midstate.size();
+      case (#mempool) 0;
     };
     cost.stop(part, #raw, bytes);
     r;
@@ -1185,6 +1187,22 @@ actor BlockExplorer {
   };
 
   public query func expected_next() : async RawBlocks.Expected = raw.expectedSet(chain, live());
+
+  // The positions of block `block_hash_internal` whose transaction may come
+  // to `push_raw` as a `#mempool` placeholder: `held`, a bitmap, bit i
+  // (byte i / 8, from the low bit) for position i, set while the mempool
+  // holds the position's txid with the block's wtxid (RawBlocks.heldBitmap),
+  // and the instructions that took, page charges included: a lookup per
+  // position, as push_raw's inspect makes one per placeholder. Null until
+  // the block's txids, coinbase and wtxids are in, and once it is stored.
+  public query func raw_held(block_hash_internal : Blob) : async ?RawBlocks.HeldBitmap {
+    let c0 = Prim.performanceCounter(0);
+    let ?held = raw.heldBitmap(chain, block_hash_internal, heldTx) else return null;
+    ?{ held; instructions = (Prim.performanceCounter(0) - c0).toNat() };
+  };
+
+  // The mempool's transaction `txid` as a `#mempool` raw entry takes it.
+  func heldTx(txid : Blob) : ?RawBlocks.Held = mempool.held(txid);
 
   // The newest stored block, the block in progress and its cursor, and
   // whether the uploads are halted or the raw upload stands before an
@@ -1346,9 +1364,10 @@ actor BlockExplorer {
   //                                    the update's own checks, the chunk
   //                                    verified against W; its writes are
   //                                    discarded.
-  //   push_raw                       — RawBlocks.pushRawSet without `full`:
-  //                                    one hash per transaction (or piece)
-  //                                    and the cost limit, no parse.
+  //   push_raw                       — RawBlocks.pushRawHeld without `full`:
+  //                                    one hash per transaction (or piece),
+  //                                    a mempool lookup per `#mempool`
+  //                                    entry, and the cost limit, no parse.
   //   resume                         — only when it would start the chain
   //                                    that applies: none runs and work is
   //                                    pending.
@@ -1400,6 +1419,7 @@ actor BlockExplorer {
       #push_headers : () -> (headers : [Blob]);
       #push_raw : () -> (block_hash_internal : Blob, pos : Nat, entries : [RawBlocks.Entry]);
       #push_wtxids : () -> (block_hash_internal : Blob, start : RawBlocks.WtxidStart, wtxids : [Blob], proof : [Blob]);
+      #raw_held : () -> (block_hash_internal : Blob);
       #resume : () -> ();
       #push_mempool : () -> (txs : [Blob]);
       #mempool_precheck : () -> (txs : [Blob]);
@@ -1459,7 +1479,7 @@ actor BlockExplorer {
       };
       case (#push_raw fetch) {
         let (hash, pos, entries) = fetch();
-        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, live()));
+        isOk(raw.pushRawHeld(chain, sha, hash, pos, entries, false, live(), heldTx));
       };
       case (#resume _) chainStarted == null and (workPending() or mempool.reentryPending());
       case (#load_chunk _) true;

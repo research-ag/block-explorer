@@ -575,7 +575,7 @@ async function measureDelay(actor) {
     while (Date.now() < end && !shuttingDown) {
         const t0 = Date.now();
         try {
-            const r = await actor.get({ txs: [], mempool: [null], chain: [], script: [], sync: [], uploaders: [], blocks: [], block: [], mempool_summary: [], mempool_page: [] });
+            const r = await actor.get({ txs: [], mempool: [null], chain: [], script: [], sync: [], uploaders: [], blocks: [], block: [], mempool_summary: [], mempool_page: [], mempool_blocks: [], double_spends: [] });
             queries++;
             const at = Date.now();
             for (const m of r.mempool)

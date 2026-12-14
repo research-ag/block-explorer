@@ -40,6 +40,23 @@ type Walk =
    sum: nat;
    walked: nat;
  };
+type VersionState = 
+ variant {
+   confirmed: record {height: nat;};
+   lost;
+   outranked;
+   pending;
+ };
+type Version = 
+ record {
+   fee: nat;
+   first_seen: int;
+   relation: Relation;
+   state: VersionState;
+   txid: blob;
+   value: nat;
+   vsize: nat;
+ };
 type Verdict = 
  record {
    outcome: variant {
@@ -65,6 +82,7 @@ type UploaderEntry =
 type Unconfirmed = 
  record {
    first_seen: int;
+   view: opt TxView;
    vsize: nat;
  };
 type TxidTip = 
@@ -78,11 +96,27 @@ type TxidStatus =
    txid_height: opt nat;
    txid_tip_time: opt nat32;
  };
-type TxView = 
+type TxView__1 = 
  record {
    canonical_index: opt nat;
    occurrences: vec TxOccurrence;
    txid_be_hex: text;
+ };
+type TxView = 
+ record {
+   counted: bool;
+   in_front: opt nat;
+   package_fee: nat;
+   package_vsize: nat;
+   projected: opt nat;
+ };
+type TxRecord = 
+ record {
+   double_spend: bool;
+   other_witness: bool;
+   pending: Pending;
+   rbf: bool;
+   replaced: nat;
  };
 type TxPage = 
  record {
@@ -143,11 +177,16 @@ type Tx =
            err: Error;
            ok: TxBody;
          };
+   conflicts: opt Conflicts;
    fee: opt nat;
    forks: vec TxBlock;
    index: opt nat;
    mempool: opt Unconfirmed;
    prevouts_missing: opt Error;
+   "record": opt variant {
+                   err: Error;
+                   ok: TxRecord;
+                 };
    spent_missing: opt Error;
    txid: blob;
  };
@@ -164,6 +203,7 @@ type SyncInfo =
    cycles: nat;
    expected: Expected;
    rates_from: opt nat;
+   records_from: opt nat;
    spent_index_from: opt nat;
    status: Status;
  };
@@ -190,7 +230,7 @@ type StreamingCallbackResponse =
    body: blob;
    token: opt Token;
  };
-type Status__2 = 
+type Status__1 = 
  record {
    blocks_dropped: nat;
    blocks_undone: nat;
@@ -199,19 +239,6 @@ type Status__2 =
    undoing: opt blob;
    window: nat;
    window_bytes: nat;
- };
-type Status__1 = 
- record {
-   admitted: nat;
-   bytes: nat;
-   calls: nat;
-   cap: nat;
-   count: nat;
-   dropped: nat;
-   fees: nat;
-   rejected: nat;
-   removed: nat;
-   vsize: nat;
  };
 type Status = 
  record {
@@ -227,7 +254,7 @@ type Status =
        tx_count: nat;
      };
    invalid_block: opt blob;
-   mempool: opt Status__1;
+   mempool: opt MempoolStatus;
    newest: opt record {
                  hash: blob;
                  height: nat;
@@ -296,7 +323,7 @@ type SetStatus =
                   count: nat;
                   next: nat;
                 };
-   log: Status__2;
+   log: Status__1;
    outputs_applied: nat;
    pin: Pin;
    set: Stats;
@@ -307,8 +334,18 @@ type ScriptUtxos =
    count: nat;
    height: nat;
    in_progress: opt nat;
+   mempool: opt ScriptMempool;
    next: opt Outpoint;
    utxos: vec Utxo;
+ };
+type ScriptMempool = 
+ record {
+   funded_count: nat;
+   funded_sum: nat;
+   spent_count: nat;
+   spent_sum: nat;
+   tx_count: nat;
+   txids: vec blob;
  };
 type Row = 
  record {
@@ -427,6 +464,11 @@ type ReorgEvent =
    old_tip_height: nat;
    time: int;
  };
+type Relation = 
+ variant {
+   double_spend;
+   fee_bump;
+ };
 type Recent = 
  record {
    fee: nat;
@@ -474,7 +516,12 @@ type QueryResponse =
               };
    blocks: opt vec BlockSummary;
    chain: opt ChainInfo;
+   double_spends: opt variant {
+                        err: Error;
+                        ok: vec DoubleSpend;
+                      };
    mempool: opt Mempool;
+   mempool_blocks: opt MempoolBlocks;
    mempool_page: opt Page;
    mempool_summary: opt Summary;
    script: opt variant {
@@ -508,7 +555,9 @@ type QueryRequest =
                  from: opt nat;
                };
    chain: opt null;
+   double_spends: opt record {after: opt blob;};
    mempool: opt null;
+   mempool_blocks: opt null;
    mempool_page:
     opt record {
           descending: bool;
@@ -548,12 +597,28 @@ type PushBodyOk =
    height: nat;
    tx_count: nat;
  };
+type ProjectedBlock = 
+ record {
+   count: nat;
+   dropped: opt nat;
+   fees: nat;
+   full: bool;
+   max_rate: nat;
+   min_rate: nat;
+   vsize: nat;
+ };
 type Pin = 
  record {
    count: nat;
    hash: blob;
    height: nat;
    root: blob;
+ };
+type Pending = 
+ variant {
+   longer;
+   not_seen;
+   seconds: nat;
  };
 type Page = 
  record {
@@ -579,10 +644,53 @@ type Minute =
    start: int;
    vsize: nat;
  };
+type MempoolStatus = 
+ record {
+   admitted: nat;
+   bytes: nat;
+   calls: nat;
+   cap: nat;
+   count: nat;
+   double_spends: nat;
+   double_spends_bytes: nat;
+   double_spends_dropped: nat;
+   dropped: nat;
+   evicted: nat;
+   expired: nat;
+   fees: nat;
+   gone: nat;
+   gone_bytes: nat;
+   reentered: nat;
+   reentry:
+    record {
+      held: bool;
+      last_error: opt record {
+                        message: text;
+                        time: int;
+                      };
+    };
+   rejected: nat;
+   removed: nat;
+   returning: nat;
+   returning_untried: nat;
+   trimmed: nat;
+   vsize: nat;
+ };
+type MempoolBlocks = 
+ record {
+   blocks: vec ProjectedBlock;
+   estimates: vec Estimate;
+ };
 type Mempool = 
  record {
    count: nat;
    recent: vec Recent;
+ };
+type Loss = 
+ record {
+   by: blob;
+   height: opt nat;
+   via: opt blob;
  };
 type LoadOk = 
  record {
@@ -612,6 +720,7 @@ type Input =
 type Info = 
  record {
    children: vec blob;
+   conflicts: opt Conflicts;
    fee: nat;
    first_seen: int;
    parents: vec blob;
@@ -625,6 +734,7 @@ type Info =
       pending;
     };
    txid: blob;
+   view: opt TxView;
    vsize: nat;
    weight: nat;
    wtxid: blob;
@@ -638,6 +748,11 @@ type HttpResponse =
                 };
    status_code: nat16;
    streaming_strategy: opt StreamingStrategy;
+ };
+type HeldBitmap = 
+ record {
+   held: blob;
+   instructions: nat;
  };
 type Fork = 
  record {
@@ -657,6 +772,11 @@ type Expected =
    raw: RawNext;
    wtxids: WtxidsNext;
  };
+type Estimate = 
+ record {
+   rate: nat;
+   target: nat;
+ };
 type Error = 
  variant {
    internal: text;
@@ -668,6 +788,7 @@ type Error =
 type Entry = 
  variant {
    head: blob;
+   mempool;
    middle: record {
              bytes: blob;
              midstate: blob;
@@ -686,10 +807,40 @@ type DumpEntry =
    txid: blob;
    vout: nat;
  };
+type DoubleSpend = 
+ record {
+   block_height: opt nat;
+   by: blob;
+   fee: nat;
+   first_seen: int;
+   status: variant {
+             confirmed;
+             double_spent;
+             pending;
+           };
+   txid: blob;
+   value: nat;
+   vsize: nat;
+ };
 type Cursor = 
  record {
    input: nat;
    position: nat;
+ };
+type Conflicts = 
+ record {
+   core_would_refuse: bool;
+   replaced_by: opt blob;
+   replaces: vec blob;
+   status: ConflictStatus;
+   versions: vec Version;
+ };
+type ConflictStatus = 
+ variant {
+   confirmed: record {height: nat;};
+   double_spent: Loss;
+   pending;
+   replaced: Loss;
  };
 type CoinbaseBackfillStatus = 
  record {
@@ -870,7 +1021,7 @@ service : {
       next: nat;
     }) query;
   expected_next: () -> (Expected) query;
-  find_tx: (txid_be_hex: text) -> (opt TxView) query;
+  find_tx: (txid_be_hex: text) -> (opt TxView__1) query;
   get: (req: QueryRequest) -> (QueryResponse) query;
   get_body: (height: nat) -> (opt BodyInfo) query;
   get_by_hash: (hash_be_hex: text) -> (opt BlockInfo) query;
@@ -885,6 +1036,11 @@ service : {
   load_chunk: (index: nat, chunk: blob, proof: vec blob) -> (Result_11);
   lookup_txid: (txid: blob) -> (TxLocation) query;
   mempool_entry: (txid: blob) -> (opt Info) query;
+  mempool_inspect: (txs: vec blob) ->
+   (record {
+      instructions: nat;
+      passes: bool;
+    }) query;
   mempool_precheck: (txs: vec blob) -> (Result_2) query;
   mempool_txids: (start: opt blob, max: nat) ->
    (record {
@@ -912,6 +1068,7 @@ service : {
    (Result_1);
   push_wtxids: (block_hash_internal: blob, start: WtxidStart, wtxids:
    vec blob, proof: vec blob) -> (Result);
+  raw_held: (block_hash_internal: blob) -> (opt HeldBitmap) query;
   rehash: (start: nat, n: nat) -> (opt blob) query;
   reorg_log: (offset: nat, limit: nat) -> (vec ReorgEvent) query;
   resume: () -> (bool);

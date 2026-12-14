@@ -145,6 +145,24 @@ func drainBy(t : Twin, perCall : Nat, what : Text, between : Nat -> ()) : (Nat, 
 
 func nothing(_ : Nat) {};
 
+// Block `blk` stored with a `#mempool` placeholder for each transaction
+// `t.s.pool` holds (RawBlocks.heldBitmap), the rest whole, then applied
+// by `drainBy`. The bitmap.
+func applyHeldBy(t : Twin, blk : B.Blk, perCall : Nat) : Blob {
+  let w = t.s.w;
+  B.uploadWtxids(SHA, w.raw, w.chain, w.eng(), blk);
+  let held = func(txid : Blob) : ?RawBlocks.Held = t.s.pool.held(txid);
+  let bits = switch (w.raw.heldBitmap(w.chain, blk.hash, held)) { case (?b) b; case null Runtime.trap("no bitmap") };
+  let entries = Array.tabulate<RawBlocks.Entry>(blk.txs.size(), func i = if (isSet(bits, i)) #mempool else #whole(blk.txs[i].full));
+  ignore B.get(B.pushBothHeld(SHA, w.raw, w.chain, w.eng(), blk.hash, 0, entries, held));
+  let (_, failed) = drainBy(t, perCall, "block " # blk.height.toText() # " from the mempool by " # perCall.toText(), nothing);
+  if (failed.size() > 0) Runtime.trap(debug_show failed);
+  w.notHalted();
+  bits;
+};
+
+func isSet(bits : Blob, i : Nat) : Bool = (bits[i / 8] >> (i % 8).toNat8()) & 1 == 1;
+
 // Block `blk` stored whole, then applied by `drainBy`. The steps.
 func applyBy(t : Twin, blk : B.Blk, perCall : Nat, between : Nat -> ()) : Nat {
   let w = t.s.w;
@@ -248,6 +266,37 @@ suite(
           // The packages are their own now: D2 wins.
           assert viewOf(t, fam.d).fee == 1_000 and viewOf(t, fam.d2).fee == 2_000;
           assert d2Wins(t, fam);
+        };
+      },
+    );
+    test(
+      "placeholders from the mempool: the same block stored, the same record, the same mempool",
+      func() {
+        for (perCall in [3, 1_000_000].values()) {
+          // The same world twice: the block stored whole, and with the
+          // mempool's transactions as placeholders.
+          let runs = [false, true].map<Bool, (Twin, B.Blk, Blob)>(
+            func(fromMempool) {
+              let t = twin(4);
+              let fam = family(t, 20);
+              // Never admitted: it comes whole.
+              let other = spend([inOf(t.s.coins[2])], 1_500);
+              let blk = t.s.w.blockOf(paids(fam.links.sliceToArray(0, 14)).concat([other.paid]), W.p2wpkh(52), true);
+              let bits : Blob = if (fromMempool) applyHeldBy(t, blk, perCall) else { ignore applyBy(t, blk, perCall, nothing); "" };
+              (t, blk, bits);
+            }
+          );
+          let (whole, blk, _) = runs[0];
+          let (fromPool, blk2, bits) = runs[1];
+          assert blk.hash == blk2.hash;
+          // The 14 links, not the coinbase or the one never admitted.
+          for (i in blk.txs.keys()) assert isSet(bits, i) == (i >= 1 and i <= 14);
+          let (a, b) = (whole.s.w.raw, fromPool.s.w.raw);
+          assert b.blockBytes(blk.hash) != null and a.blockBytes(blk.hash) == b.blockBytes(blk.hash);
+          assert a.recordAt(blk.height) != null and debug_show (a.recordAt(blk.height)) == debug_show (b.recordAt(blk.height));
+          assert debug_show (whole.s.pool.status()) == debug_show (fromPool.s.pool.status());
+          assert fromPool.s.pool.status().removed == 14;
+          for (i in Nat.range(1, 15)) assert not has(fromPool.s, blk.txids[i]);
         };
       },
     );

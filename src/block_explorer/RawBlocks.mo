@@ -24,7 +24,9 @@
 // The raw upload: the block's transactions in order, each
 // checked by equality against the hashes already stored for its position.
 // A transaction longer than PIECE bytes comes in fixed pieces, back to
-// front (see Entry).
+// front (see Entry). One the mempool holds comes as a placeholder,
+// `#mempool`: its bytes are the mempool's, once the mempool's wtxid for
+// the position's txid is the block's (`Held`, `heldBitmap`).
 //
 // Checks are split as the spec's "Verification in `inspect`" says. The
 // primary check is the one hash `inspect` makes per transaction: the wtxid,
@@ -145,6 +147,12 @@ module {
   let COST_BASE : Nat = 420_000;
   let COST_PER_BYTE : Nat = 134;
   let COST_PER_ENTRY : Nat = 21_000;
+  // A `#mempool` entry instead: the mempool's lookup (a hash index) and a
+  // wtxid compared, no bytes. Measured at 34-39K on Linux PocketIC in
+  // mempools of 20,000 and 60,000 (Appendix A of the spec, "Calibration,
+  // transactions from the mempool"), whose entries lie close together;
+  // mainnet's heap is sparser, so one 64 KiB page charge (80K) more.
+  public let COST_PER_HELD : Nat = 120_000;
 
   // The deepest wtxid tree, as Chain's txid verifier: 2^20 leaves.
   let MAX_DEPTH : Nat = 20;
@@ -167,12 +175,28 @@ module {
   //     it must arrive at the midstate already trusted;
   //   - the head, as a chunk's first entry, hashed from the initial value.
   // A midstate is the 8 state words, big-endian: 32 bytes.
+  //
+  // A transaction the mempool holds may come as `#mempool` instead of
+  // #whole: no bytes, the mempool's are stored. Its primary check is that
+  // the mempool holds the position's txid with the block's wtxid (in a
+  // block without a commitment, a wtxid equal to the txid: no witness); the
+  // mempool computed both from those bytes when it admitted them. Never the
+  // coinbase, never in pieces.
   public type Entry = {
     #whole : Blob;
     #tail : { bytes : Blob; midstate : Blob; length : Nat };
     #middle : { bytes : Blob; midstate : Blob };
     #head : Blob;
+    #mempool;
   };
+
+  // A transaction the mempool holds, by txid, as a `#mempool` entry takes
+  // it: its wtxid and bytes, its weight, and its counts of inputs and
+  // outputs (the record's totals, without a parse).
+  public type Held = { wtxid : Blob; raw : Blob; weight : Nat; inputs : Nat; outputs : Nat };
+
+  // No mempool: every `#mempool` entry is rejected.
+  public func noneHeld(_ : Blob) : ?Held = null;
 
   // A block's wtxids, from the wtxid upload. Dropped once the raw upload
   // has stored the block, or once the block isn't canonical.
@@ -347,12 +371,16 @@ module {
     case (#head b) b.size();
     case (#middle m) m.bytes.size() + 32;
     case (#tail t) t.bytes.size() + 32;
+    case (#mempool) 0;
   };
 
   // The estimated cost of a raw chunk in inspect (see INSPECT_LIMIT).
   public func chunkCost(entries : [Entry]) : Nat {
     var c = COST_BASE;
-    for (e in entries.values()) c += COST_PER_BYTE * entryBytes(e) + COST_PER_ENTRY;
+    for (e in entries.values()) c += switch e {
+      case (#mempool) COST_PER_HELD;
+      case _ COST_PER_BYTE * entryBytes(e) + COST_PER_ENTRY;
+    };
     c;
   };
 
@@ -397,6 +425,44 @@ module {
       case (?w) if (wtxidsComplete(w) and pos < w.txCount) ?w.wtxids.at(pos) else null;
       case null null;
     };
+  };
+
+  // The raw_held query's answer: `heldBitmap`, and the instructions it took.
+  public type HeldBitmap = { held : Blob; instructions : Nat };
+
+  // Which of block `hash`'s transactions may come as `#mempool` now: a
+  // bitmap, bit i (byte i / 8, from the low bit) for position i, set when
+  // `held` has the position's txid with the block's wtxid. Null while the
+  // block's txids, its coinbase or (with a commitment) its wtxids aren't
+  // complete, and once its wtxids are dropped (it is stored). For the raw
+  // uploader, before it makes the block's chunks; the mempool can change
+  // before they come, so a chunk can still be rejected.
+  public func heldBitmap(self : State, chain : Chain.State, hash : Blob, held : Blob -> ?Held) : ?Blob {
+    let b = switch (chain.byHashInternal(hash)) { case (?b) b; case null return null };
+    let txCount = switch (chain.txCountAt(b.height)) { case (?n) n; case null return null };
+    let wtxids : ?List.List<Blob> = switch (commitmentAt(chain, b.height)) {
+      case (#missing) return null;
+      case (#none) null;
+      case (#some _) switch (self.wtxids.get(Blob.compare, hash)) {
+        case (?w) if (wtxidsComplete(w)) ?w.wtxids else return null;
+        case null return null;
+      };
+    };
+    let firstTx = HeaderValue.firstTxIndexOf(b.value);
+    let bits = VarArray.repeat<Nat8>(0, (txCount + 7) / 8);
+    var i = 1;
+    while (i < txCount) {
+      let txid = txidAt(chain, firstTx + i);
+      switch (held(txid)) {
+        case (?h) {
+          let want = switch wtxids { case (?w) w.at(i); case null txid };
+          if (h.wtxid == want and h.raw.size() <= PIECE) bits[i / 8] |= (1 : Nat8) << (i % 8).toNat8();
+        };
+        case null {};
+      };
+      i += 1;
+    };
+    ?bits.toBlob();
   };
 
   func nextPiece(big : ?Big) : ?Nat = switch big {
@@ -1015,7 +1081,7 @@ module {
     pos : Nat,
     entries : [Entry],
     full : Bool,
-  ) : Result.Result<RawOk, Text> = pushRawSet(self, chain, d, hash, pos, entries, full, null);
+  ) : Result.Result<RawOk, Text> = pushRawHeld(self, chain, d, hash, pos, entries, full, null, noneHeld);
 
   // As `pushRaw`, with the UTXO set of `engine`: the chunk is stored, and
   // applied later by `step` (see the module's comment).
@@ -1028,6 +1094,20 @@ module {
     entries : [Entry],
     full : Bool,
     engine : ?BlockEngine.Engine,
+  ) : Result.Result<RawOk, Text> = pushRawHeld(self, chain, d, hash, pos, entries, full, engine, noneHeld);
+
+  // As `pushRawSet`, with `held`, the mempool's transactions by txid, for
+  // `#mempool` entries.
+  public func pushRawHeld(
+    self : State,
+    chain : Chain.State,
+    d : Sha256.Digest,
+    hash : Blob,
+    pos : Nat,
+    entries : [Entry],
+    full : Bool,
+    engine : ?BlockEngine.Engine,
+    held : Blob -> ?Held,
   ) : Result.Result<RawOk, Text> {
     syncSet(self, chain, engine);
     if (entries.size() == 0) return #err("empty chunk");
@@ -1151,6 +1231,31 @@ module {
           };
           writes.add((head, raw));
           head += raw.size().toNat64();
+          ends.add((i + 1, head));
+          i += 1;
+        };
+        case (#mempool, null) {
+          if (i == 0) return #err("the coinbase comes whole");
+          let txid = txidAt(chain, p.firstTx + i);
+          let h = switch (held(txid)) {
+            case (?h) h;
+            case null return #err("the mempool doesn't hold transaction " # i.toText());
+          };
+          // The mempool hashed these bytes when it admitted them: its wtxid
+          // is theirs, and its key their txid. So a whole transaction's
+          // second checks hold: the txid, no witness without a commitment
+          // (the wtxid is the txid), and not a coinbase (Policy.checkTx
+          // refuses one).
+          if (h.wtxid != (if (p.committed) wtxidList.at(i) else txid)) return #err("the mempool holds transaction " # i.toText() # " with another witness");
+          if (h.raw.size() > PIECE) return #err("a transaction over " # PIECE.toText() # " bytes comes in pieces");
+          if (full) {
+            size += h.raw.size();
+            stripped += (h.weight - h.raw.size() : Nat) / 3;
+            inputs += h.inputs;
+            outputs += h.outputs;
+          };
+          writes.add((head, h.raw));
+          head += h.raw.size().toNat64();
           ends.add((i + 1, head));
           i += 1;
         };

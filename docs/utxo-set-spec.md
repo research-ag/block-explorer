@@ -594,14 +594,18 @@ canonical blocks made:
 
 ## Block uploads and the mempool (decided)
 
-**The chain path never takes transactions from the mempool.** Every
+**The chain path takes nothing on the mempool's word.** Every
 transaction of every block above the start height (see "Stage 1 in
-steps" under "Implementation stages") is uploaded in full, with its
-witness, by a dedicated body uploader. The UTXO set, the block
+steps" under "Implementation stages") is uploaded by a dedicated body
+uploader, in full with its witness, or as a placeholder for one the
+canister's mempool holds (since 2026-12-14: see "Transactions from the
+mempool" below). Either way its bytes hash to the block's wtxid at its
+position, which the header commits to. The UTXO set, the block
 statistics and the raw-transaction buffer of the last 100 blocks are
-built only from these uploads. The mempool is a separate,
-optional view: it can be dropped, rebuilt or never built without affecting
-chain state, and the uploader stays stateless.
+built only from these bytes. The mempool is a separate, optional view: it
+can be dropped, rebuilt or never built without affecting chain state (a
+placeholder for a transaction it doesn't hold is refused, and the
+uploader sends the transaction whole), and the uploader stays stateless.
 
 **Every update repeats the checks of its `inspect`.** `inspect_message`
 runs only for ingress messages, on one replica. A call from another
@@ -1257,7 +1261,7 @@ transaction at position j:
    followed by whole transactions j + 1, … if there is room. It can end
    with the next big transaction's tail.
 
-An entry is a variant with four forms:
+An entry is a variant with five forms:
 
 | Form | Allowed where |
 |---|---|
@@ -1265,6 +1269,7 @@ An entry is a variant with four forms:
 | Tail, with its midstate and the total length | only as a chunk's last entry |
 | Middle piece, with its midstate | alone in its call |
 | Head | only as a chunk's first entry |
+| Placeholder (`#mempool`), no bytes | anywhere a whole transaction is, but the coinbase (see below) |
 
 So a chunk can be [head of j, whole j + 1 … k − 1, tail of k]. A
 transaction of up to 2 MiB needs only a tail and a head, and takes no
@@ -1275,6 +1280,58 @@ call of its own.
 - **`inspect`'s limit** of about 190M (see "Verification in `inspect`")
   leaves about 0.2 MB for the other entries next to a head or a tail of
   1 MiB.
+
+**Transactions from the mempool** (decided 2026-12-14). A block's
+transaction that the mempool holds was uploaded once already, by the
+mempool uploader. Ingress costs 2,000 cycles a byte, most of the raw
+upload's cost of about 1.2M cycles a transaction (Appendix A,
+"Calibration, transactions from the mempool"), so such a transaction
+comes as a placeholder, `#mempool`, and the canister takes the mempool's
+bytes.
+- **The check:** the mempool holds the position's txid (from the txid
+  upload), and its wtxid for it is the block's: the position's wtxid from
+  the wtxid upload, or, in a block without a witness commitment, the txid
+  itself (a transaction without a witness). The mempool computed that
+  wtxid from those bytes when it admitted them, so they are the block's
+  bytes, as surely as a whole transaction checked against the same
+  wtxid. Anything else is refused, in `inspect` and in the update: a
+  placeholder for a transaction the mempool lacks, or holds with another
+  witness (a malleated version, the same txid).
+- **Never the coinbase,** which the mempool never holds, and never a
+  transaction over P bytes, which comes in pieces as before: its tail
+  is checked against the wtxid, not against the mempool.
+- **No parse:** a placeholder's totals for the per-block record come from
+  the mempool's entry: its size, its stripped size as (weight − size) / 3
+  and its counts of inputs and outputs. The bytes are copied into the raw
+  buffer as a whole transaction's are; applying reads them from there.
+- **In the chunk limit,** a placeholder counts `COST_PER_HELD`, 120K,
+  instead of its bytes and `COST_PER_ENTRY`: the mempool's lookup, 34–39K
+  where its entries lie close together, and one 64 KiB page charge more
+  for mainnet's sparser heap (Appendix A, "Calibration, transactions from
+  the mempool"). A whole transaction under about 740 bytes is estimated
+  lower; the chunks hold fewer transactions, which costs a few messages a
+  block against about 1.2M cycles saved a placeholder.
+- **Which ones:** the free query `raw_held(hash)` returns a bitmap, bit i
+  (byte i / 8, from the low bit) for position i, set where the mempool
+  holds the transaction with the block's wtxid and it is at most P bytes,
+  and the instructions the query took, page charges included: a lookup a
+  position, so mainnet's real cost of a placeholder can be read for free.
+  Null until the block's txids, coinbase and wtxids are in, and once the
+  block is stored.
+- **The uploader asks before each chunk.** The mempool can drop a
+  transaction between the query and the call (eviction, expiry, a
+  replacement, a query on a replica that lags). The chunk is then
+  refused and goes again after a fresh query; after two refused chunks
+  with placeholders in one block, the rest of the block goes whole. A
+  canister without the query gets whole chunks.
+- **What a block's own transactions can't lose:** the mempool keeps a
+  block's transactions until the block is applied, and storing runs ahead
+  of applying. A transaction of block N + 1 can't conflict with one of
+  block N, so applying N drops none of them.
+- **Candid:** `Entry` gains the case `mempool`, which older uploaders never
+  send (an input variant's new case is backward compatible), and the
+  query `raw_held`. Entries aren't stored, so the stable types don't
+  change.
 
 - **The uploader stays stateless:** a query returns what's expected next
   (see "What's expected next" below), so a restarted uploader picks up
@@ -5723,6 +5780,36 @@ rounds tell the step's own heap delta, D = 75 MiB × (rounds ÷ steps − 1).
   - **The mempool's settle** (once a block and once a step) runs after
     the budget's last check, at most about 1.6B (Gate A's heaviest
     block): within the room the 40B leaves.
+
+### Calibration, transactions from the mempool (2026-12-14)
+
+A scratch canister on Linux PocketIC (page charges as on mainnet; the
+side-session notes' `raw-held/`): zscale's world (the mempool's hash
+index, PR #121), the mempool grown to 20,000 and then 60,000 transactions
+of 181 bytes (1 input, 2 outputs, a 64-byte witness), and a committed
+block of 3,000 of them, every 6th in the order they were admitted, its
+wtxids in. Instructions per entry, the coinbase's chunk subtracted
+(medians of three):
+
+| `push_raw`'s inspect | 500 entries | 1,500 | 3,000 |
+|---|---:|---:|---:|
+| placeholders, mempool of 20,000 | 36.3K | 34.5K | 34.0K |
+| placeholders, mempool of 60,000 | 39.0K | 35.4K | 34.3K |
+| whole, mempool of 20,000 | 42.8K | 42.8K | 42.8K |
+
+- **Whole entries match the model:** 134 × 181 + 21K = 45.3K.
+- **The update** (`full`, storing): 1,000 placeholders 40.9M, 1,000 whole
+  146.9M (parsing, both digests, the stripped form's hash), so a
+  placeholder saves about 106K of the update's instructions, more for
+  larger transactions, besides its ingress.
+- **`raw_held` over the block:** 97–98M for 3,001 positions, 32K a
+  position, all 3,000 held.
+- **Why `COST_PER_HELD` is 120K, not 40K:** the scratch mempool's entries
+  were admitted in batches with little else on the heap, so a lookup
+  rarely touches a 64 KiB page another hasn't. On mainnet the mempool
+  shares a heap of about 400 MB with everything else; a placeholder is
+  priced at one page charge (80K) more. `raw_held`'s instructions on
+  mainnet show whether that holds.
 
 ## Appendix B: access paths and page counts
 

@@ -12,6 +12,11 @@
  * chunk's proof against W (chunk-proof's `closes`), a raw chunk's cost
  * against the inspect limit, a tail against its wtxid.
  *
+ * A transaction the canister's mempool holds can go as a placeholder,
+ * `{ mempool: null }`, instead of its bytes: the canister takes the
+ * mempool's, whose wtxid it checks against the block's. Which ones: the
+ * `raw_held` query's bitmap (`heldOf`), passed to `rawChunk`.
+ *
  * Hashes are in Bitcoin's internal byte order throughout.
  */
 import { createHash } from "node:crypto";
@@ -23,6 +28,7 @@ export const INSPECT_LIMIT = 190_000_000;
 const COST_BASE = 420_000;
 const COST_PER_BYTE = 134;
 const COST_PER_ENTRY = 21_000;
+export const COST_PER_HELD = 120_000; // a `mempool` placeholder: a lookup, no bytes
 // The uploader's own bound on a raw chunk's estimated cost, below the
 // canister's INSPECT_LIMIT. Inspect's real cost can run past the estimate
 // by more than the 10M between INSPECT_LIMIT and the IC's 200M limit for
@@ -200,15 +206,29 @@ function entryBytes(e) {
         return e.head.length;
     if ("middle" in e)
         return e.middle.bytes.length + 32;
-    return e.tail.bytes.length + 32;
+    if ("tail" in e)
+        return e.tail.bytes.length + 32;
+    return 0; // mempool
+}
+function entryCost(e) {
+    return "mempool" in e ? COST_PER_HELD : COST_PER_BYTE * entryBytes(e) + COST_PER_ENTRY;
 }
 /** The canister's estimate of a raw chunk's cost in inspect. */
 export function chunkCost(entries) {
     let c = COST_BASE;
     for (const e of entries)
-        c += COST_PER_BYTE * entryBytes(e) + COST_PER_ENTRY;
+        c += entryCost(e);
     return c;
 }
+/**
+ * The positions of the `raw_held` bitmap: bit i (byte i / 8, from the low
+ * bit) for transaction i of the block. Never the coinbase.
+ */
+export function heldOf(bitmap) {
+    return (i) => i > 0 && i < bitmap.length * 8 && ((bitmap[i >> 3] >> (i & 7)) & 1) === 1;
+}
+/** No placeholders: every transaction goes whole. */
+export const NONE_HELD = (_) => false;
 function pieceCount(length) {
     return Math.ceil(length / PIECE);
 }
@@ -227,11 +247,12 @@ function tailOf(tx) {
  * The raw chunk from transaction `pos` (and `piece`, for a split one), as
  * long as the cost limit allows: whole transactions, a tail last; a middle
  * piece alone; a head first, then whole transactions and maybe a tail.
+ * A transaction `held` names (not over a piece) goes as a placeholder.
  * With the UTXO set too: push_raw only stores, and the canister's chain
  * of self-calls applies, so nothing but inspect's hashing bounds a chunk
  * ("Storing apart from applying" in docs/utxo-set-spec.md).
  */
-export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET) {
+export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET, held = NONE_HELD) {
     const txs = block.txs;
     if (pos >= txs.length)
         throw new Error(`raw pos ${pos} of ${txs.length}`);
@@ -240,7 +261,7 @@ export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET) {
     let i = pos;
     let next;
     const add = (e) => {
-        const c = COST_PER_BYTE * entryBytes(e) + COST_PER_ENTRY;
+        const c = entryCost(e);
         if (cost + c > limit)
             return false;
         entries.push(e);
@@ -266,7 +287,7 @@ export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET) {
     while (i < txs.length) {
         const tx = txs[i];
         if (tx.raw.length <= PIECE) {
-            if (!add({ whole: tx.raw }))
+            if (!add(i > 0 && held(i) ? { mempool: null } : { whole: tx.raw }))
                 break;
             i += 1;
             next = { pos: i, piece: null };
@@ -289,11 +310,11 @@ export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET) {
     }
 }
 /** The whole raw upload of a block, chunk by chunk (for tests and dry runs). */
-export function rawChunks(block, limit = CHUNK_COST_TARGET) {
+export function rawChunks(block, limit = CHUNK_COST_TARGET, held = NONE_HELD) {
     const out = [];
     let at = { pos: 0, piece: null };
     while (at.pos < block.txs.length) {
-        const c = rawChunk(block, at.pos, at.piece, limit);
+        const c = rawChunk(block, at.pos, at.piece, limit, held);
         out.push(c);
         at = c.next;
     }

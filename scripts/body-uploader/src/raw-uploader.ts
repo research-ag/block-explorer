@@ -44,6 +44,16 @@
  * running_since) is an error, logged with the chain's last error, until
  * someone calls `resume` by hand.
  *
+ * A transaction the canister's mempool holds goes as a placeholder, not
+ * its bytes: before each raw chunk the `raw_held` query (free) names the
+ * positions the mempool holds with the block's wtxid, and rawChunk puts
+ * `{ mempool: null }` there. The mempool can drop one between the query
+ * and the call (eviction, expiry, a replica that lags), and the chunk is
+ * refused: it goes again with a fresh query, and after HELD_FAILURES
+ * refusals of placeholder chunks in one block the rest of the block goes
+ * whole. A canister without the query (an older one) gets whole chunks.
+ * MEMPOOL_PLACEHOLDERS=0 turns placeholders off.
+ *
  * Bitcoin Core's RPC is plain HTTP with the password in every request, so
  * the node must be local: a BTC_RPC_HOST other than a loopback address
  * (localhost, 127.x.x.x, ::1) is refused at startup (exit 2) unless
@@ -62,6 +72,7 @@
  *   WTXID_CHUNK_SIZE=10000                # wtxids per chunk, 1..10000
  *   POLL_INTERVAL=30                      # seconds to wait when idle or on error
  *   UPLOADS=wtxids,raw                    # which loops to run
+ *   MEMPOOL_PLACEHOLDERS=1                # 0: every raw transaction whole
  *   STOP_AT=                              # a height: the raw upload stores no
  *                                         # block above it (to compare the
  *                                         # set with a node's dump there, or
@@ -86,7 +97,9 @@ import { idlFactory } from "../block_explorer.did.js";
 import type { _SERVICE, WtxidStart } from "../block_explorer.did.js";
 
 import { btcRpcFromEnv } from "./btc-rpc.js";
-import { type Block, CHUNK_COST_TARGET, MAX_WTXID_CHUNK, displayHex, parseBlock, rawChunk, wtxidChunk } from "./raw-upload.js";
+import {
+  type Block, CHUNK_COST_TARGET, MAX_WTXID_CHUNK, NONE_HELD, displayHex, heldOf, parseBlock, rawChunk, wtxidChunk,
+} from "./raw-upload.js";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -102,6 +115,7 @@ const WTXID_CHUNK_SIZE = Number(process.env.WTXID_CHUNK_SIZE ?? MAX_WTXID_CHUNK)
 const POLL_INTERVAL_S  = Number(process.env.POLL_INTERVAL ?? 30);
 const UPLOADS          = (process.env.UPLOADS ?? "wtxids,raw").split(",").map((s) => s.trim()).filter((s) => s !== "");
 const STOP_AT          = process.env.STOP_AT ? Number(process.env.STOP_AT) : null;
+const PLACEHOLDERS     = (process.env.MEMPOOL_PLACEHOLDERS ?? "1") !== "0";
 const DRY_RUN          = process.argv.includes("--dry-run");
 const ONCE             = process.argv.includes("--once");
 const UNTIL_IDLE       = process.argv.includes("--until-idle");
@@ -162,6 +176,54 @@ function loadBlock(hash: Uint8Array): Promise<Block> {
   cache.set(key, p);
   while (cache.size > CACHE_BLOCKS) cache.delete(cache.keys().next().value!);
   return p;
+}
+
+// ---------------------------------------------------------------------------
+// Placeholders: the positions of a block the canister's mempool holds, by
+// the raw_held query, asked before each chunk. A block whose placeholder
+// chunks were refused HELD_FAILURES times goes whole from then on.
+// ---------------------------------------------------------------------------
+
+const HELD_FAILURES = 2;
+const heldFailures = new Map<string, number>();
+let noHeldQuery = false; // the canister has no raw_held: logged once
+
+// The positions held, and what the query says of them for the log: how
+// many, and its instructions per position (a placeholder's lookup in
+// push_raw's inspect, as COST_PER_HELD prices it).
+interface Held { held: (i: number) => boolean; note: string }
+const NOTHING_HELD: Held = { held: NONE_HELD, note: "" };
+
+async function heldFor(actor: _SERVICE, hash: Uint8Array, n: number): Promise<Held> {
+  if (!PLACEHOLDERS || noHeldQuery || (heldFailures.get(displayHex(hash)) ?? 0) >= HELD_FAILURES) return NOTHING_HELD;
+  try {
+    const r = await actor.raw_held(hash);
+    if (r.length === 0) return NOTHING_HELD;
+    const bits = Uint8Array.from(r[0].held);
+    const held = heldOf(bits);
+    let count = 0;
+    for (let i = 1; i < n; i += 1) if (held(i)) count += 1;
+    const per = Number(r[0].instructions) / Math.max(1, n);
+    return { held, note: ` (the mempool holds ${count} of ${n}, raw_held ${(per / 1e3).toFixed(0)}K a position)` };
+  } catch (e) {
+    if (/has no query method|has no update method|method not found/i.test(errText(e))) {
+      noHeldQuery = true;
+      log("raw: the canister has no raw_held query: every transaction goes whole");
+    } else {
+      logErr(`raw: raw_held: ${errText(e)}`);
+    }
+    return NOTHING_HELD;
+  }
+}
+
+// A chunk with placeholders refused: one more against its block.
+function heldRefused(hash: Uint8Array) {
+  const key = displayHex(hash);
+  const n = (heldFailures.get(key) ?? 0) + 1;
+  heldFailures.delete(key);
+  heldFailures.set(key, n);
+  while (heldFailures.size > CACHE_BLOCKS) heldFailures.delete(heldFailures.keys().next().value!);
+  if (n >= HELD_FAILURES) log(`raw: block ${key}: ${n} chunks with placeholders refused, the rest goes whole`);
 }
 
 // ---------------------------------------------------------------------------
@@ -415,9 +477,13 @@ async function stepRaw(actor: _SERVICE): Promise<Outcome> {
   // Every transaction stored: the canister names the next block, and a
   // query that names a position past the end lags.
   if (pos >= n && piece === null) return "retry";
-  const chunk = rawChunk(block, pos, piece, CHUNK_COST_TARGET);
+  const held = await heldFor(actor, hash, n);
+  const chunk = rawChunk(block, pos, piece, CHUNK_COST_TARGET, held.held);
   const kinds = chunk.entries.map((e) => Object.keys(e)[0]);
-  const shape = kinds.every((k) => k === "whole") ? `${kinds.length} whole` : kinds.join(",");
+  const placeholders = kinds.filter((k) => k === "mempool").length;
+  const shape = kinds.every((k) => k === "whole" || k === "mempool")
+    ? `${kinds.length - placeholders} whole${placeholders > 0 ? `, ${placeholders} from the mempool${held.note}` : ""}`
+    : kinds.join(",");
   const what = `block ${displayHex(hash)} txs from ${pos}${piece === null ? "" : ` piece ${piece}`} of ${n}: ` +
     `${shape}, ${chunk.bytes} bytes, cost ${(chunk.cost / 1e6).toFixed(1)}M`;
   if (DRY_RUN) {
@@ -425,9 +491,16 @@ async function stepRaw(actor: _SERVICE): Promise<Outcome> {
     return "work";
   }
   const t0 = Date.now();
-  const r = await actor.push_raw(hash, BigInt(pos), chunk.entries);
+  let r: Awaited<ReturnType<_SERVICE["push_raw"]>>;
+  try {
+    r = await actor.push_raw(hash, BigInt(pos), chunk.entries);
+  } catch (e) {
+    if (placeholders > 0) heldRefused(hash);
+    throw e;
+  }
   const ms = Date.now() - t0;
   if ("err" in r) {
+    if (placeholders > 0) heldRefused(hash);
     rawAnswered = null;
     logErr(`raw: ${what} (${ms} ms): ${r.err}`);
     return "error";

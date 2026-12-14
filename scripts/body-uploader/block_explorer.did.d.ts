@@ -135,14 +135,38 @@ export interface CoinbaseBackfillStatus {
   'region_bytes' : bigint,
   'complete' : boolean,
 }
+export type ConflictStatus = { 'replaced' : Loss } |
+  { 'pending' : null } |
+  { 'double_spent' : Loss } |
+  { 'confirmed' : { 'height' : bigint } };
+export interface Conflicts {
+  'status' : ConflictStatus,
+  'replaces' : Array<Uint8Array | number[]>,
+  'core_would_refuse' : boolean,
+  'replaced_by' : [] | [Uint8Array | number[]],
+  'versions' : Array<Version>,
+}
 export interface Cursor { 'input' : bigint, 'position' : bigint }
+export interface DoubleSpend {
+  'by' : Uint8Array | number[],
+  'fee' : bigint,
+  'status' : { 'pending' : null } |
+    { 'double_spent' : null } |
+    { 'confirmed' : null },
+  'value' : bigint,
+  'vsize' : bigint,
+  'txid' : Uint8Array | number[],
+  'first_seen' : bigint,
+  'block_height' : [] | [bigint],
+}
 export interface DumpEntry {
   'script' : Uint8Array | number[],
   'txid' : Uint8Array | number[],
   'vout' : bigint,
   'amount' : bigint,
 }
-export type Entry = { 'head' : Uint8Array | number[] } |
+export type Entry = { 'mempool' : null } |
+  { 'head' : Uint8Array | number[] } |
   {
     'middle' : {
       'bytes' : Uint8Array | number[],
@@ -162,6 +186,7 @@ export type Error = { 'internal' : string } |
   { 'not_found' : string } |
   { 'too_large' : string } |
   { 'unavailable' : string };
+export interface Estimate { 'rate' : bigint, 'target' : bigint }
 export interface Expected { 'raw' : RawNext, 'wtxids' : WtxidsNext }
 export interface Fees { 'total' : bigint, 'rates' : Array<bigint> }
 export interface Fork {
@@ -170,6 +195,10 @@ export interface Fork {
   'tip_hash_be_hex' : string,
   'length' : bigint,
   'branch_height' : bigint,
+}
+export interface HeldBitmap {
+  'held' : Uint8Array | number[],
+  'instructions' : bigint,
 }
 export interface HttpResponse {
   'body' : Uint8Array | number[],
@@ -185,7 +214,9 @@ export interface Info {
   'vsize' : bigint,
   'size' : bigint,
   'txid' : Uint8Array | number[],
+  'view' : [] | [TxView],
   'children' : Array<Uint8Array | number[]>,
+  'conflicts' : [] | [Conflicts],
   'first_seen' : bigint,
   'wtxid' : Uint8Array | number[],
   'parents' : Array<Uint8Array | number[]>,
@@ -210,7 +241,43 @@ export interface LoadOk {
   'count' : bigint,
   'complete' : boolean,
 }
+export interface Loss {
+  'by' : Uint8Array | number[],
+  'via' : [] | [Uint8Array | number[]],
+  'height' : [] | [bigint],
+}
 export interface Mempool { 'count' : bigint, 'recent' : Array<Recent> }
+export interface MempoolBlocks {
+  'blocks' : Array<ProjectedBlock>,
+  'estimates' : Array<Estimate>,
+}
+export interface MempoolStatus {
+  'cap' : bigint,
+  'dropped' : bigint,
+  'returning' : bigint,
+  'expired' : bigint,
+  'trimmed' : bigint,
+  'vsize' : bigint,
+  'calls' : bigint,
+  'admitted' : bigint,
+  'fees' : bigint,
+  'gone' : bigint,
+  'count' : bigint,
+  'evicted' : bigint,
+  'reentry' : {
+    'last_error' : [] | [{ 'time' : bigint, 'message' : string }],
+    'held' : boolean,
+  },
+  'returning_untried' : bigint,
+  'gone_bytes' : bigint,
+  'rejected' : bigint,
+  'double_spends_dropped' : bigint,
+  'bytes' : bigint,
+  'double_spends_bytes' : bigint,
+  'reentered' : bigint,
+  'removed' : bigint,
+  'double_spends' : bigint,
+}
 export interface Minute { 'vsize' : bigint, 'count' : bigint, 'start' : bigint }
 export interface Outpoint { 'txid' : Uint8Array | number[], 'vout' : number }
 export interface Output {
@@ -224,11 +291,23 @@ export interface Page {
   'rows' : Array<Row>,
   'offset' : bigint,
 }
+export type Pending = { 'seconds' : bigint } |
+  { 'longer' : null } |
+  { 'not_seen' : null };
 export interface Pin {
   'height' : bigint,
   'hash' : Uint8Array | number[],
   'count' : bigint,
   'root' : Uint8Array | number[],
+}
+export interface ProjectedBlock {
+  'dropped' : [] | [bigint],
+  'max_rate' : bigint,
+  'vsize' : bigint,
+  'fees' : bigint,
+  'full' : boolean,
+  'count' : bigint,
+  'min_rate' : bigint,
 }
 export interface PushBodyOk {
   'height' : bigint,
@@ -275,6 +354,8 @@ export interface QueryRequest {
   'block' : [] | [
     { 'id' : BlockId, 'txs' : [] | [{ 'max' : bigint, 'start' : bigint }] }
   ],
+  'mempool_blocks' : [] | [null],
+  'double_spends' : [] | [{ 'after' : [] | [Uint8Array | number[]] }],
 }
 export interface QueryResponse {
   'mempool_page' : [] | [Page],
@@ -292,7 +373,9 @@ export interface QueryResponse {
   'blocks' : [] | [Array<BlockSummary>],
   'mempool_summary' : [] | [Summary],
   'block' : [] | [{ 'ok' : BlockDetail } | { 'err' : Error }],
+  'mempool_blocks' : [] | [MempoolBlocks],
   'state_time' : bigint,
+  'double_spends' : [] | [{ 'ok' : Array<DoubleSpend> } | { 'err' : Error }],
 }
 export type RawNext = {
     'raw' : {
@@ -328,6 +411,8 @@ export interface Recent {
   'txid' : Uint8Array | number[],
   'first_seen' : bigint,
 }
+export type Relation = { 'double_spend' : null } |
+  { 'fee_bump' : null };
 export interface ReorgEvent {
   'time' : bigint,
   'old_tip_height' : bigint,
@@ -391,9 +476,18 @@ export interface Row {
   'first_seen' : bigint,
   'block' : [] | [bigint],
 }
+export interface ScriptMempool {
+  'funded_sum' : bigint,
+  'txids' : Array<Uint8Array | number[]>,
+  'funded_count' : bigint,
+  'spent_sum' : bigint,
+  'tx_count' : bigint,
+  'spent_count' : bigint,
+}
 export interface ScriptUtxos {
   'height' : bigint,
   'balance' : bigint,
+  'mempool' : [] | [ScriptMempool],
   'in_progress' : [] | [bigint],
   'next' : [] | [Outpoint],
   'count' : bigint,
@@ -401,7 +495,7 @@ export interface ScriptUtxos {
 }
 export interface SetStatus {
   'lag' : bigint,
-  'log' : Status__2,
+  'log' : Status__1,
   'pin' : Pin,
   'set' : Stats,
   'loading' : [] | [{ 'next' : bigint, 'count' : bigint }],
@@ -453,7 +547,7 @@ export interface Status {
   'stored' : [] | [{ 'height' : bigint, 'hash' : Uint8Array | number[] }],
   'start_height' : bigint,
   'buffered_blocks' : bigint,
-  'mempool' : [] | [Status__1],
+  'mempool' : [] | [MempoolStatus],
   'records' : bigint,
   'in_progress' : [] | [
     {
@@ -470,18 +564,6 @@ export interface Status {
   'ring_position' : bigint,
 }
 export interface Status__1 {
-  'cap' : bigint,
-  'dropped' : bigint,
-  'vsize' : bigint,
-  'calls' : bigint,
-  'admitted' : bigint,
-  'fees' : bigint,
-  'count' : bigint,
-  'rejected' : bigint,
-  'bytes' : bigint,
-  'removed' : bigint,
-}
-export interface Status__2 {
   'floor' : bigint,
   'window_bytes' : bigint,
   'window' : bigint,
@@ -511,6 +593,7 @@ export interface SyncInfo {
   'expected' : Expected,
   'spent_index_from' : [] | [bigint],
   'cycles' : bigint,
+  'records_from' : [] | [bigint],
   'rates_from' : [] | [bigint],
 }
 export interface Token {
@@ -528,9 +611,11 @@ export interface Tx {
   'body' : { 'ok' : TxBody } |
     { 'err' : Error },
   'txid' : Uint8Array | number[],
+  'conflicts' : [] | [Conflicts],
   'spent_missing' : [] | [Error],
   'block' : [] | [TxBlock],
   'index' : [] | [bigint],
+  'record' : [] | [{ 'ok' : TxRecord } | { 'err' : Error }],
 }
 export interface TxBlock {
   'height' : bigint,
@@ -574,7 +659,21 @@ export interface TxPage {
   'next' : [] | [bigint],
   'start' : bigint,
 }
+export interface TxRecord {
+  'rbf' : boolean,
+  'replaced' : bigint,
+  'pending' : Pending,
+  'double_spend' : boolean,
+  'other_witness' : boolean,
+}
 export interface TxView {
+  'package_fee' : bigint,
+  'counted' : boolean,
+  'package_vsize' : bigint,
+  'in_front' : [] | [bigint],
+  'projected' : [] | [bigint],
+}
+export interface TxView__1 {
   'txid_be_hex' : string,
   'occurrences' : Array<TxOccurrence>,
   'canonical_index' : [] | [bigint],
@@ -585,7 +684,11 @@ export interface TxidStatus {
   'txid_height' : [] | [bigint],
 }
 export interface TxidTip { 'height' : bigint, 'offset' : bigint }
-export interface Unconfirmed { 'vsize' : bigint, 'first_seen' : bigint }
+export interface Unconfirmed {
+  'vsize' : bigint,
+  'view' : [] | [TxView],
+  'first_seen' : bigint,
+}
 export interface UploaderEntry { 'count' : bigint, 'uploader' : Principal }
 export interface Utxo {
   'height' : bigint,
@@ -600,6 +703,19 @@ export interface Verdict {
     { 'rejected' : string } |
     { 'known' : null },
 }
+export interface Version {
+  'fee' : bigint,
+  'value' : bigint,
+  'relation' : Relation,
+  'vsize' : bigint,
+  'txid' : Uint8Array | number[],
+  'state' : VersionState,
+  'first_seen' : bigint,
+}
+export type VersionState = { 'outranked' : null } |
+  { 'pending' : null } |
+  { 'lost' : null } |
+  { 'confirmed' : { 'height' : bigint } };
 export interface Walk {
   'sum' : bigint,
   'last' : [] | [[bigint, bigint]],
@@ -647,7 +763,7 @@ export interface _SERVICE {
     { 'next' : bigint, 'entries' : Array<DumpEntry>, 'leaves' : bigint }
   >,
   'expected_next' : ActorMethod<[], Expected>,
-  'find_tx' : ActorMethod<[string], [] | [TxView]>,
+  'find_tx' : ActorMethod<[string], [] | [TxView__1]>,
   'get' : ActorMethod<[QueryRequest], QueryResponse>,
   'get_body' : ActorMethod<[bigint], [] | [BodyInfo]>,
   'get_by_hash' : ActorMethod<[string], [] | [BlockInfo]>,
@@ -667,6 +783,10 @@ export interface _SERVICE {
   >,
   'lookup_txid' : ActorMethod<[Uint8Array | number[]], TxLocation>,
   'mempool_entry' : ActorMethod<[Uint8Array | number[]], [] | [Info]>,
+  'mempool_inspect' : ActorMethod<
+    [Array<Uint8Array | number[]>],
+    { 'instructions' : bigint, 'passes' : boolean }
+  >,
   'mempool_precheck' : ActorMethod<[Array<Uint8Array | number[]>], Result_2>,
   'mempool_txids' : ActorMethod<
     [[] | [Uint8Array | number[]], bigint],
@@ -729,6 +849,7 @@ export interface _SERVICE {
     ],
     Result
   >,
+  'raw_held' : ActorMethod<[Uint8Array | number[]], [] | [HeldBitmap]>,
   'rehash' : ActorMethod<[bigint, bigint], [] | [Uint8Array | number[]]>,
   'reorg_log' : ActorMethod<[bigint, bigint], Array<ReorgEvent>>,
   'resume' : ActorMethod<[], boolean>,
