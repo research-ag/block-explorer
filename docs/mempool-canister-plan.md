@@ -949,6 +949,8 @@ page of 50:
   cycles), run on each of the 13 replicas. The scan costs 110M on one
   replica at 25.6K transactions, so they break even at ~5,400 sorted
   pages a day: one viewer for 1.5 hours. At the cap, ~11 minutes.
+- **Decided (user, 2026-12-14): keep all three maps.** Many queries are
+  expected, and they would cost more than the updates save.
 
 ### Verdict
 
@@ -971,10 +973,10 @@ page of 50:
 **Optional:**
 - **A lighter block parse,** scanning rather than building every input and
   output, would bring a block well under 5G.
-- **Fewer chunks a transaction:** one order map instead of three would
-  save ~0.09M of its 0.62M page charges, but each sorted page of the
-  mempool would then cost ~30–300× more ("Unboxed hash-index tags").
-  The hash indexes' tags are done.
+- **Fewer chunks a transaction:** the hash indexes' tags are done. One
+  order map instead of three would save ~0.09M of its 0.62M page charges,
+  but each sorted page of the mempool would then cost ~30–300× more
+  ("Unboxed hash-index tags"), so all three stay (user, 2026-12-14).
 - **Raw transactions in an arena Region** would free ~0.1 GB of the
   ~0.8 GB heap at the cap.
   - Gate A keeps each mempool transaction's bytes on the heap
