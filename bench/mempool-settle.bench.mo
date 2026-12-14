@@ -14,9 +14,9 @@
 //     Mempool.mo's share.
 // Rows: the links confirmed, and the block applied in one step (as
 // main.mo's steps of BlockEngine.APPLY_LIMIT, 20B, apply a mainnet block),
-// in 10 (as its 1.8B steps did) or in 100, each of as many inputs and
-// outputs. Each cell is the
-// block's raw upload (B.uploadRaw: stored in one push, then the steps).
+// in 10 (as its 1.8B steps did) or in about 100 (the budget rounded up:
+// 96), each of as many inputs and outputs. Each cell is the block's raw
+// upload (B.uploadRaw: stored in one push, then the steps).
 // Both mempools of a row must end with the same ranking.
 //
 // The transactions are Taproot key-path spends with a 64-byte witness
@@ -106,14 +106,32 @@ module {
 
     // A cell's world, its mempool with the chains (each a batch), and the
     // block of their first `n` links, whose header and txids the chain
-    // has. With `each` null, no mempool: the engine alone.
-    type Cell = { w : W.World; m : Mempool.State; blk : B.Blk; hooked : Bool };
+    // has, with its `units`. With `each` null, no mempool: the engine
+    // alone.
+    type Cell = { w : W.World; m : Mempool.State; blk : B.Blk; units : Nat; hooked : Bool };
+
+    // What a block takes of a step's budget: BlockEngine.applyTx asks
+    // `budget()` before each input and each output, the coinbase's outputs
+    // included (its payout and the witness commitment), not its input.
+    func unitsOf(b : B.Blk) : Nat {
+      var u = 0;
+      for (i in Nat.range(0, b.txs.size())) {
+        let ?io = BlockEngine.parseIO(b.txs[i].full) else Runtime.trap("transaction " # i.toText() # " doesn't parse");
+        u += io.outputs.size() + (if (i == 0) 0 else io.inputs.size());
+      };
+      u;
+    };
+
+    func ceilDiv(a : Nat, b : Nat) : Nat = (a + b - 1 : Nat) / b;
 
     func cell(n : Nat, each : ?Bool) : Cell {
       let (w, _) = world();
       let m = Mempool.new();
       let confirmed = chains.map<[W.Paid], [W.Paid]>(func c = c.sliceToArray(0, n)).flatten();
-      let ?settleEachInput = each else return { w; m; blk = w.blockOf(confirmed, W.p2wpkh(5), true); hooked = false };
+      let ?settleEachInput = each else {
+        let blk = w.blockOf(confirmed, W.p2wpkh(5), true);
+        return { w; m; blk; units = unitsOf(blk); hooked = false };
+      };
       m.settleEachInput := settleEachInput;
       let base = switch (Mempool.base(w.chain, w.raw, ?w.eng())) {
         case (#ok b) b;
@@ -131,7 +149,7 @@ module {
       // After the admissions: its txids in the chain, the block holds them.
       let blk = w.blockOf(confirmed, W.p2wpkh(5), true);
       w.onApply := func(a : BlockEngine.Apply) = m.applied(w.chain, w.raw, a, 0);
-      { w; m; blk; hooked = true };
+      { w; m; blk; units = unitsOf(blk); hooked = true };
     };
 
     let cells = ROWS.map<(Nat, Nat), [Cell]>(func((n, _)) = [cell(n, ?true), cell(n, ?false), cell(n, null)]);
@@ -144,13 +162,14 @@ module {
         let ?c = COLS.findIndex(func(name : Text) : Bool = name == col) else Runtime.trap("col " # col);
         let (n, k) = ROWS[r];
         let x = cells[r][c];
-        // The block's inputs and outputs, the coinbase's one included, in
-        // `k` steps.
-        let units = 1 + 2 * CHAINS * n : Nat;
+        // The block's inputs and outputs in `k` steps: one push, then the
+        // steps, as many as the budget makes.
+        let perCall = ceilDiv(x.units, k);
         let start = Prim.performanceCounter(0);
-        let calls = x.w.upload(x.blk, 1_000_000, (units + k - 1) / k);
+        let calls = x.w.upload(x.blk, 1_000_000, perCall);
         let total = Prim.performanceCounter(0) - start;
         x.w.notHalted();
+        if (calls != 1 + ceilDiv(x.units, perCall)) Runtime.trap(row # ": " # calls.toText() # " calls");
         Debug.print(row # ", " # col # ": " # calls.toText() # " calls, " # total.toText());
         if (not x.hooked) return;
         let st = x.m.status();
