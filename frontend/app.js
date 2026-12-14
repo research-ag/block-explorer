@@ -1510,7 +1510,7 @@ function setText(id, text) {
 function tileValue(id, text, sub, title) {
   const node = $(id);
   if (changed(node, `${text}\u0000${sub ?? ""}\u0000${title ?? ""}`))
-    node.replaceChildren(el("span", { title }, text), sub ? el("span", { class: "sub" }, sub) : null);
+    node.replaceChildren(...[el("span", { title }, text), sub ? el("span", { class: "sub" }, sub) : null].filter(Boolean));
 }
 
 // Bars from `specs` ({ cls, height, title }), the ones there updated in place
