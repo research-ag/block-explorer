@@ -16,8 +16,10 @@
 // main.mo's steps of BlockEngine.APPLY_LIMIT, 20B, apply a mainnet block),
 // in 10 (as its 1.8B steps did) or in about 100 (the budget rounded up:
 // 96), each of as many inputs and outputs. Each cell is the block's raw
-// upload (B.uploadRaw: stored in one push, then the steps).
-// Both mempools of a row must end with the same ranking.
+// upload (B.uploadRaw: stored in one push, then the steps), and checks
+// that read counters and sizes only. mops bench counts the whole cell, so
+// the cell compares no rankings: test/MempoolSettle.test.mo checks that
+// the two settles give the same ranking and views after every step.
 //
 // The transactions are Taproot key-path spends with a 64-byte witness
 // item that isn't a signature (as bench/mempool-large.bench.mo's): every
@@ -31,15 +33,10 @@
 // charged.
 
 import Array "mo:core/Array";
-import Debug "mo:core/Debug";
-import Iter "mo:core/Iter";
 import List "mo:core/List";
 import Map "mo:core/Map";
 import Nat "mo:core/Nat";
-import Nat64 "mo:core/Nat64";
 import Runtime "mo:core/Runtime";
-
-import Prim "mo:⛔";
 
 import Bench "mo:bench";
 import Sha256 "mo:sha2/Sha256";
@@ -153,8 +150,6 @@ module {
     };
 
     let cells = ROWS.map<(Nat, Nat), [Cell]>(func((n, _)) = [cell(n, ?true), cell(n, ?false), cell(n, null)]);
-    // Each row's ranking after its first mempool, for its second.
-    let rankings = Array.repeat<Text>("", ROWS.size()).toVarArray();
 
     bench.runner(
       func(row, col) {
@@ -165,18 +160,14 @@ module {
         // The block's inputs and outputs in `k` steps: one push, then the
         // steps, as many as the budget makes.
         let perCall = ceilDiv(x.units, k);
-        let start = Prim.performanceCounter(0);
         let calls = x.w.upload(x.blk, 1_000_000, perCall);
-        let total = Prim.performanceCounter(0) - start;
         x.w.notHalted();
         if (calls != 1 + ceilDiv(x.units, perCall)) Runtime.trap(row # ": " # calls.toText() # " calls");
-        Debug.print(row # ", " # col # ": " # calls.toText() # " calls, " # total.toText());
         if (not x.hooked) return;
+        // Counters and sizes only, so the two mempools pay the same.
         let st = x.m.status();
         if (st.count != CHAINS * (LINKS - n : Nat) or st.removed != CHAINS * n) Runtime.trap(debug_show (st.count, st.removed));
         if (x.m.dirty.size() + x.m.regroup.size() > 0) Runtime.trap("not settled");
-        let ranking = debug_show (x.m.ranking.entries().toArray());
-        if (rankings[r] == "") rankings[r] := ranking else if (rankings[r] != ranking) Runtime.trap(row # ": the rankings differ");
       }
     );
     bench;
