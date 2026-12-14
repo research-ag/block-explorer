@@ -43,6 +43,7 @@ import Checks "mempool/Checks";
 import Mempool "mempool/Mempool";
 import RawBlocks "mempool/RawBlocks";
 import BlockEngine "mempool/BlockEngine";
+import Esplora "mempool/Esplora";
 
 persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Principal }) {
   // ------------------------------------------------------------------
@@ -802,4 +803,82 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public query func page_use(p : Nat) : async (Nat, Nat) = async UtxoPages.pageUse(table, Prim.natToNat64(p));
 
   public query func coin(txid : Blob, vout : Nat32) : async ?UtxoPages.Coin = async UtxoPages.get(table, txid, vout);
+
+  // ------------------------------------------------------------------
+  // block_explorer's typed query, for the parts Gate holds: the mempool's
+  // (its count and last admitted, the summary, a page, the projected
+  // blocks and fee estimates, the double-spends), answered as
+  // block_explorer's `get` answers them, in its Candid types. The
+  // frontend asks Gate for these parts when its backend choice is Gate,
+  // and block_explorer for the rest. A request's other fields (chain,
+  // blocks, txs, script, ...) are ignored: the reply leaves them out,
+  // which a client of block_explorer's type reads as null.
+  // ------------------------------------------------------------------
+
+  public type QueryError = {
+    #not_found : Text;
+    #unavailable : Text;
+    #too_large : Text;
+    #invalid : Text;
+    #internal : Text;
+  };
+
+  public type QueryRequest = {
+    mempool : ?();
+    mempool_summary : ?();
+    mempool_page : ?{ sort : Mempool.Sort; descending : Bool; offset : Nat; limit : Nat };
+    mempool_blocks : ?();
+    double_spends : ?{ after : ?Blob };
+  };
+
+  public type QueryResponse = {
+    state_time : Nat64;
+    tip : { height : Nat; hash : Blob; time : Nat32 };
+    mempool : ?{ count : Nat; recent : [Esplora.PoolRecent] };
+    mempool_summary : ?Mempool.Summary;
+    mempool_page : ?Mempool.Page;
+    mempool_blocks : ?{ blocks : [Esplora.ProjectedBlock]; estimates : [Esplora.Estimate] };
+    double_spends : ?{ #ok : [Esplora.DoubleSpend]; #err : QueryError };
+  };
+
+  // block_explorer's budget for the typed query (Query.INSTRUCTIONS): the
+  // projection's reads stop there, and its part is then null.
+  let QUERY_INSTRUCTIONS : Nat64 = 4_000_000_000;
+
+  public query func get(req : QueryRequest) : async QueryResponse {
+    let now = Time.now();
+    let pool = Mempool.pool(mempool, chain, raw, now, func() = Prim.performanceCounter(0) >= QUERY_INSTRUCTIONS);
+    let mempoolPart = do ? {
+      req.mempool!;
+      { count = Mempool.status(mempool).count; recent = pool.recent() };
+    };
+    let summary = do ? { req.mempool_summary!; Mempool.summary(mempool, now) };
+    let page = do ? {
+      let q = req.mempool_page!;
+      Mempool.page(mempool, chain, q.sort, q.descending, q.offset, q.limit);
+    };
+    let doubleSpends : ?{ #ok : [Esplora.DoubleSpend]; #err : QueryError } = do ? {
+      switch (pool.doubleSpends(req.double_spends!.after)) {
+        case (?ds) #ok ds;
+        case null #err(#not_found("Not a double-spend the explorer keeps"));
+      };
+    };
+    // Last, as block_explorer: the projection, from what the rest left.
+    let blocks = do ? {
+      req.mempool_blocks!;
+      let bs = pool.blocks();
+      let es = pool.estimates();
+      if (pool.stopped()) null!;
+      { blocks = bs; estimates = es };
+    };
+    {
+      state_time = Prim.time();
+      tip = { height = tipHeight; hash = tipHash; time = if (times.size() == 0) 0 else times[times.size() - 1] };
+      mempool = mempoolPart;
+      mempool_summary = summary;
+      mempool_page = page;
+      mempool_blocks = blocks;
+      double_spends = doubleSpends;
+    };
+  };
 };

@@ -20,7 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
 sys.path.insert(0, HERE)
 import pic  # noqa: E402
-from replay import GATE, STUB, Gate, install, parse_block, unhex_id  # noqa: E402
+from replay import GATE, STUB, Gate, install, parse_block, push_mempool, unhex_id  # noqa: E402
 
 TOOLS = os.path.join(HERE, "..", "..", "..", "scripts", "body-uploader", "dist")
 SECP_P = 2**256 - 2**32 - 977
@@ -144,6 +144,36 @@ def node(args, env):
     return r.stdout
 
 
+H = pic.field_hash
+
+SORT = ("variant", [("first_seen", "null"), ("fee_rate", "null"), ("vsize", "null")])
+GET_REQUEST = [("record", [
+    ("mempool", ("opt", "null")),
+    ("mempool_summary", ("opt", "null")),
+    ("mempool_page", ("opt", ("record", [("sort", SORT), ("descending", "bool"), ("offset", "nat"), ("limit", "nat")]))),
+    ("mempool_blocks", ("opt", "null")),
+    ("double_spends", ("opt", ("record", [("after", ("opt", "blob"))]))),
+    # A part block_explorer answers and Gate doesn't: sent as the frontend
+    # sends it, and left out of the reply.
+    ("chain", ("opt", "null")),
+])]
+
+
+def ask_get(g):
+    """Gate's typed query, every mempool part: its reply's parts, None
+    where one is null."""
+    (r,) = g.query("get", GET_REQUEST, [{
+        "mempool": [None], "mempool_summary": [None],
+        "mempool_page": [{"sort": ("fee_rate", None), "descending": True, "offset": 0, "limit": 25}],
+        "mempool_blocks": [None], "double_spends": [{"after": None}], "chain": [None],
+    }])
+    part = lambda k: None if r.get(H(k)) is None else r[H(k)][0]
+    if H("chain") in r:
+        raise SystemExit("get answered a part it doesn't hold")
+    return {"tip": r[H("tip")][H("height")], "mempool": part("mempool"), "summary": part("mempool_summary"),
+            "page": part("mempool_page"), "blocks": part("mempool_blocks"), "double_spends": part("double_spends")}
+
+
 def main():
     url, blocks_file, work = sys.argv[1:4]
     work = os.path.abspath(work)
@@ -176,7 +206,10 @@ def main():
         c = p.create_canister()
         init = pic.encode([("record", [("salt", "blob"), ("buckets", "nat"), ("verifier", "principal")])],
                           [{"salt": salt, "buckets": buckets, "verifier": stub}])
-        install(p, c, open(GATE, "rb").read(), init)
+        # OLD_GATE: install that wasm first (the one live on mainnet), and
+        # upgrade to GATE once filled.
+        old = os.environ.get("OLD_GATE")
+        install(p, c, open(old or GATE, "rb").read(), init)
         g = Gate(p, c)
 
         # The fill's identity: a fresh key, a feeder.
@@ -240,12 +273,45 @@ def main():
         print("after the fill: groups %d, outputs %d, pages %d, overflow %d, collisions %d"
               % (s["groups"], s["outputs"], s["pages"], s["overflow_pages"], s["collisions"]), flush=True)
 
-        # The blocks, on the filled set.
+        if old:
+            # The upgrade keeps the set: its counters and every made-up coin.
+            install(p, c, open(GATE, "rb").read(), init, mode="upgrade")
+            s2 = g.stats()
+            again = sum(g.coin(t, v) == (val, sc, h, cb) for t, v, val, sc, h, cb in edges)
+            if (s2["groups"], s2["outputs"]) != (s["groups"], s["outputs"]) or again != len(edges):
+                raise SystemExit("the upgrade lost part of the set: %r, %d of %d made-up coins" % (s2, again, len(edges)))
+            print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back"
+                  % (s2["groups"], s2["outputs"], again, len(edges)), flush=True)
+
+        # The first block's transactions as the mempool, then the typed
+        # query's mempool parts.
         g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
+        _, txs0 = parse_block(bytes.fromhex(B["blocks"][0]["raw"]))
+        m = push_mempool(g, txs0[1:], 100, "mempool", lambda line: print(line, flush=True))
+        q = ask_get(g)
+        page, blocks = q["page"], q["blocks"]
+        print("get: tip %d; mempool %d, %d recent; summary %d txs, %d vsize; page %d of %d; %s projected blocks, %s estimates; double-spends %s"
+              % (q["tip"], q["mempool"][H("count")], len(q["mempool"][H("recent")]), q["summary"][H("count")],
+                 q["summary"][H("vsize")], len(page[H("rows")]), page[H("total")],
+                 len(blocks[H("blocks")]) if blocks else "no", len(blocks[H("estimates")]) if blocks else "no",
+                 q["double_spends"]), flush=True)
+        admitted = m["counts"]["admitted"]
+        if (q["tip"] != first - 1 or q["mempool"][H("count")] != admitted or q["summary"][H("count")] != admitted
+                or page[H("total")] != admitted or len(page[H("rows")]) != min(25, admitted) or not blocks
+                or not blocks[H("blocks")]):
+            raise SystemExit("get's mempool parts don't match the %d admitted" % admitted)
+
+        # The blocks, on the filled set: the first takes its transactions
+        # out of the mempool.
         for blk in B["blocks"]:
             hdr, txs = parse_block(bytes.fromhex(blk["raw"]))
             (r,), _ = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "block")
-            print("block %d: %d inputs, %d outputs" % (blk["height"], r[pic.field_hash("inputs")], r[pic.field_hash("outputs")]), flush=True)
+            print("block %d: %d inputs, %d outputs, %d out of the mempool"
+                  % (blk["height"], r[H("inputs")], r[H("outputs")], r[H("mempool_removed")]), flush=True)
+        q = ask_get(g)
+        print("get after the blocks: tip %d, mempool %d" % (q["tip"], q["mempool"][H("count")]), flush=True)
+        if q["tip"] != first - 1 + len(B["blocks"]) or q["mempool"][H("count")] != 0:
+            raise SystemExit("get after the blocks: tip %d, mempool %d" % (q["tip"], q["mempool"][H("count")]))
         if bad:
             raise SystemExit(1)
         print("ok")

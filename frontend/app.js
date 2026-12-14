@@ -42,9 +42,11 @@ function deriveHost() {
 // ---------------------------------------------------------------------------
 // Candid IDL for the BlockExplorer canister: the typed query, and the two
 // other queries the page calls (a txid by its index, an uploader's blocks).
+// `gate`: Gate's (experiments/gate-a, the wasm32 mempool canister), whose
+// typed query answers the mempool's parts only, in the same types.
 // ---------------------------------------------------------------------------
 
-const idlFactory = ({ IDL }) => {
+const idlFactoryFor = (gate) => ({ IDL }) => {
   const Blob = IDL.Vec(IDL.Nat8);
   // W (internal byte order) and the witness reserved value, from the
   // block's raw-upload record. `none` when the block has no record (not
@@ -409,6 +411,25 @@ const idlFactory = ({ IDL }) => {
     double_spends: IDL.Opt(IDL.Variant({ ok: IDL.Vec(DoubleSpend), err: Error })),
   });
 
+  if (gate) {
+    const GateRequest = IDL.Record({
+      mempool: IDL.Opt(IDL.Null),
+      mempool_summary: IDL.Opt(IDL.Null),
+      mempool_page: IDL.Opt(IDL.Record({ sort: MempoolSort, descending: IDL.Bool, offset: IDL.Nat, limit: IDL.Nat })),
+      mempool_blocks: IDL.Opt(IDL.Null),
+      double_spends: IDL.Opt(IDL.Record({ after: IDL.Opt(Blob) })),
+    });
+    const GateResponse = IDL.Record({
+      state_time: IDL.Nat64,
+      tip: IDL.Record({ height: IDL.Nat, hash: Blob, time: IDL.Nat32 }),
+      mempool: IDL.Opt(Mempool),
+      mempool_summary: IDL.Opt(MempoolSummary),
+      mempool_page: IDL.Opt(MempoolPage),
+      mempool_blocks: IDL.Opt(MempoolBlocks),
+      double_spends: IDL.Opt(IDL.Variant({ ok: IDL.Vec(DoubleSpend), err: Error })),
+    });
+    return IDL.Service({ get: IDL.Func([GateRequest], [GateResponse], ["query"]) });
+  }
   return IDL.Service({
     get: IDL.Func([QueryRequest], [QueryResponse], ["query"]),
     txid_at_index: IDL.Func([IDL.Nat], [IDL.Opt(IDL.Text)], ["query"]),
@@ -442,7 +463,35 @@ const agent = await HttpAgent.create({
   rootKey: env.IC_ROOT_KEY,
 });
 
-const actor = Actor.createActor(idlFactory, { agent, canisterId });
+const actor = Actor.createActor(idlFactoryFor(false), { agent, canisterId });
+
+// ---------------------------------------------------------------------------
+// The mempool's backend (the ⚙ button): block_explorer answers every part
+// of a view, or Gate answers the mempool's parts (home's mempool card, the
+// Mempool page, the double-spends) and block_explorer the rest. Gate keeps
+// the UTXO set, recent headers and the mempool only, so blocks,
+// transactions and addresses stay with block_explorer either way. The
+// choice is kept in this browser.
+// ---------------------------------------------------------------------------
+
+const GATE_CANISTER_ID = env["PUBLIC_CANISTER_ID:gate"] ?? "zq5ia-6qaaa-aaaag-azl3a-cai";
+const gateActor = Actor.createActor(idlFactoryFor(true), { agent, canisterId: GATE_CANISTER_ID });
+const GATE_PARTS = ["mempool", "mempool_summary", "mempool_page", "mempool_blocks", "double_spends"];
+const BACKEND_KEY = "mempoolBackend";
+let backendChosen = null; // this page's choice, where storage refused it
+function backend() {
+  if (backendChosen) return backendChosen;
+  try {
+    return localStorage.getItem(BACKEND_KEY) === "gate" ? "gate" : "block_explorer";
+  } catch {
+    return "block_explorer";
+  }
+}
+// What the badge shows: Gate's tip at its last answer, or its failure.
+let gateSeen = null;
+// "the canister" or "Gate", for the mempool's texts.
+const mempoolCanister = () => (backend() === "gate" ? "Gate" : "the canister");
+const mempoolOwner = () => (backend() === "gate" ? "Gate's" : "the canister's");
 
 // ---------------------------------------------------------------------------
 // The typed query. `parts` names what a view needs:
@@ -492,7 +541,28 @@ async function ask(parts) {
   return r;
 }
 function askGet(parts) {
-  return actor.get({
+  const req = requestOf(parts);
+  if (backend() !== "gate" || !GATE_PARTS.some((k) => parts[k])) return actor.get(req);
+  return askSplit(req);
+}
+
+// Gate's mempool parts in block_explorer's reply, which keeps its own
+// state_time and tip (the order of replies is block_explorer's). Where
+// Gate doesn't answer, its parts are null: the views say the canister
+// didn't answer them.
+async function askSplit(req) {
+  const none = Object.fromEntries(GATE_PARTS.map((k) => [k, []]));
+  const [r, g] = await Promise.all([
+    actor.get({ ...req, ...none }),
+    gateActor.get(Object.fromEntries(GATE_PARTS.map((k) => [k, req[k]]))).catch((e) => ({ failed: e })),
+  ]);
+  gateSeen = g.failed ? { error: String(g.failed.message || g.failed) } : { height: g.tip.height };
+  renderBackend();
+  return { ...r, ...(g.failed ? none : Object.fromEntries(GATE_PARTS.map((k) => [k, g[k]]))) };
+}
+
+function requestOf(parts) {
+  return {
     chain: parts.chain ? [null] : [],
     sync: parts.sync ? [null] : [],
     uploaders: natOpt(parts.uploaders),
@@ -523,7 +593,7 @@ function askGet(parts) {
       : [],
     mempool_blocks: parts.mempool_blocks ? [null] : [],
     double_spends: parts.double_spends ? [{ after: parts.double_spends.after ? [parts.double_spends.after] : [] }] : [],
-  });
+  };
 }
 
 // Candid's shapes: an opt is [] or [x]; a variant an object of one key.
@@ -1344,12 +1414,12 @@ function renderMempool(m, order) {
   if (isOlder(order, mempoolOrder)) return;
   mempoolOrder = order;
   if (!m) {
-    $("mempool-count").textContent = "the canister didn't answer it";
+    $("mempool-count").textContent = `${mempoolCanister()} didn't answer it`;
     $("mempool-body").replaceChildren();
     $("mempool-empty").style.display = "none";
     return;
   }
-  $("mempool-count").textContent = `${plural(m.count, "transaction")} in the canister's mempool`;
+  $("mempool-count").textContent = `${plural(m.count, "transaction")} in ${mempoolOwner()} mempool`;
   $("mempool-body").replaceChildren(
     ...m.recent.map((t) => {
       const seen = nsToSecs(t.first_seen);
@@ -1477,7 +1547,7 @@ function renderMempoolSummary(m, r, order) {
     }
     $("mp-hist-note").textContent = "";
     $("mp-hist-empty").style.display = "none";
-    $("mp-note").textContent = "the canister didn't answer it";
+    $("mp-note").textContent = `${mempoolCanister()} didn't answer it`;
     mpHistRates = [];
     renderHistLines();
     return;
@@ -1614,7 +1684,7 @@ function renderNextBlock(m, order) {
     for (const id of tiles) tileValue(id, "—");
     $("nb-estimates").replaceChildren();
     delete $("nb-estimates").dataset.sig;
-    setText("nb-note", "the canister didn't answer it");
+    setText("nb-note", `${mempoolCanister()} didn't answer it`);
     mpBlockEnds = [];
     renderHistLines();
     return;
@@ -1884,7 +1954,7 @@ function renderMempoolList(p, key, order, animate = true) {
     mpStopTrickle();
     mpPlace([]);
     $("mp-empty").style.display = "none";
-    $("mp-range").textContent = "the canister didn't answer it";
+    $("mp-range").textContent = `${mempoolCanister()} didn't answer it`;
     for (const id of ["mp-first", "mp-prev", "mp-next"]) $(id).disabled = true;
     return;
   }
@@ -1988,7 +2058,8 @@ async function loadDoubleSpends(page = 0, after = null) {
   setUrl("#double-spends");
   setStatus($("search-status"), "");
   const sync = opt(r.sync);
-  const log = sync ? opt(sync.status.mempool) : null;
+  // The counts are block_explorer's log's: with Gate's list, none.
+  const log = sync && backend() !== "gate" ? opt(sync.status.mempool) : null;
   setCell("ds-count", log ? fmtNat(log.double_spends) : "—");
   setCell(
     "ds-bytes",
@@ -2008,7 +2079,7 @@ async function loadDoubleSpends(page = 0, after = null) {
     setStatus($("ds-status"), text, "error");
     return false;
   };
-  if (!part) return fail("The canister doesn't answer this part yet (an older module).");
+  if (!part) return fail(backend() === "gate" ? "Gate didn't answer it." : "The canister doesn't answer this part yet (an older module).");
   const [k, v] = variant(part);
   // A cursor the log no longer keeps (the ceiling dropped it): only
   // Newest is left.
@@ -3556,6 +3627,42 @@ $("btn-refresh").addEventListener("click", async () => {
     btn.disabled = false;
   }
 });
+
+// The backend's panel and badge.
+function renderBackend() {
+  const gate = backend() === "gate";
+  const badge = $("backend-badge");
+  badge.style.display = gate ? "" : "none";
+  badge.classList.toggle("error", Boolean(gate && gateSeen && gateSeen.error));
+  badge.textContent = !gateSeen ? "mempool: Gate" : gateSeen.error ? "mempool: Gate didn't answer" : `mempool: Gate at ${fmtNat(gateSeen.height)}`;
+  badge.title =
+    gateSeen && gateSeen.error
+      ? gateSeen.error
+      : `The mempool's parts come from Gate (${GATE_CANISTER_ID}), the rest from block_explorer (${canisterId}); Gate's tip at its last answer.`;
+  for (const input of document.querySelectorAll('input[name="backend"]')) input.checked = input.value === backend();
+}
+$("backend-be-id").textContent = canisterId;
+$("backend-gate-id").textContent = GATE_CANISTER_ID;
+$("btn-backend").addEventListener("click", () => {
+  const card = $("backend-card");
+  card.style.display = card.style.display === "none" ? "" : "none";
+});
+$("btn-backend-close").addEventListener("click", () => ($("backend-card").style.display = "none"));
+for (const input of document.querySelectorAll('input[name="backend"]')) {
+  input.addEventListener("change", () => {
+    backendChosen = input.value;
+    try {
+      localStorage.setItem(BACKEND_KEY, input.value);
+      backendChosen = null;
+    } catch {
+      // No storage (a private window's setting): the choice lasts this page.
+    }
+    gateSeen = null;
+    renderBackend();
+    loadFromUrl().catch(queryFailed);
+  });
+}
+renderBackend();
 
 poll();
 await loadFromUrl().catch(queryFailed);

@@ -25,9 +25,30 @@
       <span id="tip-age" class="muted"></span>
       <span class="muted">difficulty <span id="tip-difficulty">…</span></span>
       <span class="spacer"></span>
+      <span id="backend-badge" class="status" style="display: none"></span>
       <span id="refresh-status" class="status"></span>
+      <button id="btn-backend" class="secondary small" title="Which canister answers the mempool's parts">⚙ Backend</button>
       <button id="btn-refresh" class="secondary small" title="Load the view shown again">↻ Refresh</button>
     </div>
+
+    <section class="card" id="backend-card" style="display: none">
+      <div class="card-head">
+        <h2>Mempool backend</h2>
+        <span class="spacer"></span>
+        <button id="btn-backend-close" class="secondary small">Close</button>
+      </div>
+      <label class="choice">
+        <input type="radio" name="backend" value="block_explorer" />
+        <strong>block_explorer</strong> <span id="backend-be-id" class="muted hash"></span>: every part of every view.
+      </label>
+      <label class="choice">
+        <input type="radio" name="backend" value="gate" />
+        <strong>Gate</strong> <span id="backend-gate-id" class="muted hash"></span>, the wasm32 mempool canister (an experiment): home's
+        mempool card, the Mempool page and the double-spends list. Blocks, transactions and addresses stay with block_explorer: Gate
+        keeps only the UTXO set, recent headers and the mempool.
+      </label>
+      <p class="muted">The choice is kept in this browser.</p>
+    </section>
 
     <section class="card" id="strip-card">
       <div class="card-head">
