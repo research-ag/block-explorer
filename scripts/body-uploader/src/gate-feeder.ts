@@ -103,11 +103,22 @@ async function run(): Promise<void> {
   const gate = await gateActor(log);
   const poll = Number(process.env.POLL_MS ?? 5_000);
   let waitingAt = -1;
+  // The height the canister's own reply (push_block, undo_block) last gave.
+  // A query may reach a replica a round behind, and acting on its stale tip
+  // would resend the block just applied, or undo a second block: until the
+  // query shows this height (30 s at most), it waits.
+  let known: number | null = null;
+  let knownAt = 0;
   for (;;) {
     try {
       const [h, hashBytes] = await gate.tip();
       if (hashBytes.length === 0) throw new Error("the canister has no tip: seed it first");
       const height = Number(h);
+      if (known !== null && height !== known && Date.now() - knownAt < 30_000) {
+        await sleep(1_000);
+        continue;
+      }
+      known = null;
       const hash = displayHex(hashBytes);
       const hdr = await rpc.call<Header>("getblockheader", [hash]);
       if (hdr.confirmations < 0) {
@@ -115,6 +126,8 @@ async function run(): Promise<void> {
         try {
           const n = await gate.undo_block();
           log(`  undone, the tip is at ${n}`);
+          known = Number(n);
+          knownAt = Date.now();
         } catch (e) {
           if (String(e).includes("nothing to undo")) {
             log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Dump and fill again.`);
@@ -138,9 +151,12 @@ async function run(): Promise<void> {
       const bytes = txs.reduce((s, t) => s + t.length, 0);
       const t0 = Date.now();
       const r = await gate.push_block(block.header, txs);
+      known = Number(r.height);
+      knownAt = Date.now();
       log(`block ${r.height} ${nextHash}: ${r.txs} txs, ${r.inputs} inputs, ${r.outputs} outputs, ${r.mempool_removed} out of the mempool, ${bytes.toLocaleString()} bytes, ${((Date.now() - t0) / 1000).toFixed(1)} s`);
     } catch (e) {
       log(`error: ${String(e).slice(0, 500)}`);
+      known = null;
       await sleep(30_000);
     }
   }
