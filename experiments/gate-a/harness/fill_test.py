@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Gate B's fill, end to end on a PocketIC server.
+
+  python3 fill_test.py URL BLOCKS.json WORK_DIR [BUCKETS]
+
+Writes a Core 26 `dumptxoutset` file of the coins BLOCKS.json's blocks
+spend (made before its first block) plus made-up edge cases (a 130-output
+transaction, long scripts, uncompressed P2PK, scripts that only look
+standard), converts it with scripts/body-uploader's gate-fill, sends it to
+a fresh Gate through PocketIC's HTTP gateway, checks a sample and the
+totals, then applies the blocks on the filled set: each of their inputs
+must find its coin.
+
+Needs `npm run build` in scripts/body-uploader first.
+"""
+import hashlib, json, os, random, struct, subprocess, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
+sys.path.insert(0, HERE)
+import pic  # noqa: E402
+from replay import GATE, STUB, Gate, install, parse_block, unhex_id  # noqa: E402
+
+TOOLS = os.path.join(HERE, "..", "..", "..", "scripts", "body-uploader", "dist")
+SECP_P = 2**256 - 2**32 - 977
+GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+
+
+def varint(n):
+    out = bytearray()
+    while True:
+        out.append((n & 0x7F) | (0x80 if out else 0))
+        if n <= 0x7F:
+            break
+        n = (n >> 7) - 1
+    return bytes(reversed(out))
+
+
+def compress_amount(n):
+    if n == 0:
+        return 0
+    e = 0
+    while n % 10 == 0 and e < 9:
+        n //= 10
+        e += 1
+    if e < 9:
+        d = n % 10
+        n //= 10
+        return 1 + (n * 9 + d - 1) * 10 + e
+    return 1 + (n - 1) * 10 + 9
+
+
+def on_curve(x, y):
+    return (y * y - x * x * x - 7) % SECP_P == 0
+
+
+def compress_script(s):
+    """Core's ScriptCompression: (nSize, bytes)."""
+    if len(s) == 25 and s[:3] == b"\x76\xa9\x14" and s[23:] == b"\x88\xac":
+        return 0, s[3:23]
+    if len(s) == 23 and s[:2] == b"\xa9\x14" and s[22] == 0x87:
+        return 1, s[2:22]
+    if len(s) == 35 and s[0] == 33 and s[34] == 0xAC and s[1] in (2, 3):
+        return s[1], s[2:34]
+    if len(s) == 67 and s[0] == 65 and s[66] == 0xAC and s[1] == 4:
+        x, y = int.from_bytes(s[2:34], "big"), int.from_bytes(s[34:66], "big")
+        if on_curve(x, y):
+            return 4 | (y & 1), s[2:34]
+    return len(s) + 6, s
+
+
+def edge_coins(rng):
+    """(txid, vout, value, script, height, coinbase) made up."""
+    out = []
+    t = rng.randbytes(32)
+    for v in range(130):  # three chunks
+        out.append((t, v, rng.randrange(1, 10**10), b"\x00\x14" + rng.randbytes(20), 900_000, False))
+    g = b"\x41\x04" + GX.to_bytes(32, "big") + GY.to_bytes(32, "big") + b"\xac"
+    gneg = b"\x41\x04" + GX.to_bytes(32, "big") + (SECP_P - GY).to_bytes(32, "big") + b"\xac"
+    fake = b"\x41\x04" + (5).to_bytes(32, "big") + (7).to_bytes(32, "big") + b"\xac"
+    t2 = rng.randbytes(32)
+    scripts = [
+        g, gneg, fake,  # uncompressed P2PK (even y, odd y), one off the curve
+        b"\x51",  # OP_TRUE
+        b"",  # empty
+        rng.randbytes(129), rng.randbytes(200), rng.randbytes(5000),  # long: the arena
+        rng.randbytes(128),  # the longest inline
+        b"\x21\x02" + rng.randbytes(32) + b"\xac",  # compressed P2PK
+        b"\x00\x20" + rng.randbytes(32), b"\x51\x20" + rng.randbytes(32),
+        b"\x00\x14" + rng.randbytes(19),  # not quite P2WPKH
+        b"\x76\xa9\x14" + rng.randbytes(20) + b"\x88\xad",  # not quite P2PKH
+    ]
+    for v, s in enumerate(scripts):  # one output each of t2, and one of its own tx
+        values = [0, 1, 546, 2_100_000_000_000_000, 123_456_789]
+        out.append((t2, v * 7, values[v % 5], s, 800_000, False))
+        out.append((rng.randbytes(32), v, values[(v + 2) % 5], s, 1 + v, v % 3 == 0))
+    out.append((rng.randbytes(32), 0xFFFF, 5_000_000_000, b"\x76\xa9\x14" + rng.randbytes(20) + b"\x88\xac", 170, True))
+    return out
+
+
+def write_dump(path, base, coins):
+    with open(path, "wb") as f:
+        f.write(base + struct.pack("<Q", len(coins)))
+        for t, v, val, s, h, cb in sorted(coins, key=lambda c: (c[0], varint(c[1]))):
+            n, data = compress_script(s)
+            f.write(t + struct.pack("<I", v) + varint(h * 2 + (1 if cb else 0)) + varint(compress_amount(val)) + varint(n) + data)
+
+
+def node(args, env):
+    print("$ node", " ".join(args), flush=True)
+    subprocess.run(["node", *args], env=env, check=True)
+
+
+def main():
+    url, blocks_file, work = sys.argv[1:4]
+    buckets = int(sys.argv[4]) if len(sys.argv) > 4 else 64
+    os.makedirs(work, exist_ok=True)
+    rng = random.Random(7)
+    B = json.load(open(blocks_file))
+    first = B["blocks"][0]["height"]
+    coins = {}
+    for blk in B["blocks"]:
+        for t, v, val, script, h, cb in blk["prevouts"]:
+            if h < first:
+                coins[(unhex_id(t), v)] = (val, bytes.fromhex(script), h, cb)
+    edges = edge_coins(rng)
+    for t, v, val, s, h, cb in edges:
+        coins[(t, v)] = (val, s, h, cb)
+    items = [(t, v, val, s, h, cb) for (t, v), (val, s, h, cb) in coins.items()]
+    dump = os.path.join(work, "test.dump")
+    write_dump(dump, unhex_id(B["tip_hash"]), items)
+    salt = rng.randbytes(16)
+    with open(os.path.join(work, "salt.hex"), "w") as f:
+        f.write(salt.hex())
+    print("%d coins (%d made up) in %s" % (len(items), len(edges), dump), flush=True)
+
+    p = pic.PocketIC(url=url)
+    try:
+        stub = p.create_canister()
+        install(p, stub, open(STUB, "rb").read(), pic.encode([], []))
+        c = p.create_canister()
+        init = pic.encode([("record", [("salt", "blob"), ("buckets", "nat"), ("verifier", "principal")])],
+                          [{"salt": salt, "buckets": buckets, "verifier": stub}])
+        install(p, c, open(GATE, "rb").read(), init)
+        g = Gate(p, c)
+
+        # The fill's identity: a fresh key, a feeder.
+        ident = os.path.join(work, "identity.json")
+        env = dict(os.environ)
+        subprocess.run(["node", "--input-type=module", "-e",
+                        "import {Ed25519KeyIdentity} from '@icp-sdk/core/identity'; import fs from 'node:fs';"
+                        "const i = Ed25519KeyIdentity.generate(); fs.writeFileSync(process.argv[1], JSON.stringify(i.toJSON()));"
+                        "console.log(i.getPrincipal().toText())", ident],
+                       cwd=TOOLS, check=True, capture_output=True)
+        out = subprocess.run(["node", "--input-type=module", "-e",
+                              "import {Ed25519KeyIdentity} from '@icp-sdk/core/identity'; import fs from 'node:fs';"
+                              "console.log(Ed25519KeyIdentity.fromJSON(fs.readFileSync(process.argv[1], 'utf8')).getPrincipal().toUint8Array().join(','))",
+                              ident], cwd=TOOLS, check=True, capture_output=True, text=True).stdout.strip()
+        feeder = bytes(int(x) for x in out.split(","))
+        g.call("set_feeders", [("vec", "principal")], [[feeder]], "setup")
+        # Anyone else is refused.
+        stranger = hashlib.sha256(b"stranger").digest()[:28] + b"\x02"
+        try:
+            p.wait(p.submit(c, "fill_groups", pic.encode(["blob"], [b""]), effective=c, sender=stranger))
+            raise SystemExit("a stranger may fill")
+        except pic.Rejected:
+            print("a stranger's fill is refused", flush=True)
+
+        # The agent's way in: the HTTP gateway, rounds on their own.
+        inst = int(p.instance.rsplit("/", 1)[1])
+        p.post("/auto_progress", {"artificial_delay_ms": None})
+        gw = p._http("POST", "/http_gateway", {"ip_addr": None, "port": None, "forward_to": {"PocketIcInstance": inst},
+                                                "domains": None, "https_config": None})
+        port = gw["Created"]["port"]
+        env.update(CANISTER_ID=pic.principal_text(c), IDENTITY_JSON=ident, IC_URL="http://127.0.0.1:%d" % port,
+                   FILL_CALL_BYTES="200000", CONCURRENCY="3")
+        out_dir = os.path.join(work, "fill")
+        node([os.path.join(TOOLS, "gate-fill.js"), "convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir], env)
+        node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)
+        # Sent again: every bucket skipped.
+        os.remove(os.path.join(out_dir, "done.log"))
+        node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)
+        node([os.path.join(TOOLS, "gate-fill.js"), "check", out_dir], env)
+        p.post("/stop_progress")
+
+        # Every made-up coin reads back.
+        bad = 0
+        for t, v, val, s, h, cb in edges:
+            got = g.coin(t, v)
+            if got != (val, s, h, cb):
+                bad += 1
+                print("made-up coin %s:%d differs: %r" % (t[::-1].hex(), v, got))
+        print("made-up coins: %d of %d read back" % (len(edges) - bad, len(edges)), flush=True)
+        s = g.stats()
+        print("after the fill: groups %d, outputs %d, pages %d, overflow %d, collisions %d"
+              % (s["groups"], s["outputs"], s["pages"], s["overflow_pages"], s["collisions"]), flush=True)
+
+        # The blocks, on the filled set.
+        g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
+        for blk in B["blocks"]:
+            hdr, txs = parse_block(bytes.fromhex(blk["raw"]))
+            (r,), _ = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "block")
+            print("block %d: %d inputs, %d outputs" % (blk["height"], r[pic.field_hash("inputs")], r[pic.field_hash("outputs")]), flush=True)
+        if bad:
+            raise SystemExit(1)
+        print("ok")
+    finally:
+        p.close()
+
+
+if __name__ == "__main__":
+    main()

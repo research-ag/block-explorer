@@ -82,6 +82,33 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   transient let verifier = actor (Principal.toText(init.verifier)) : actor {
     verify_paid : [Checks.Check] -> async [Bool];
   };
+  // What a `verify_paid` call carries (the verifier's DEPOSIT): it keeps
+  // the price of the call's instructions, and the rest comes back.
+  let VERIFIER_DEPOSIT = 5_000_000_000;
+
+  // ------------------------------------------------------------------
+  // Who may change the state (Gate B): the controllers, and the
+  // principals they name (the block feeder and the fill). Anyone may push
+  // mempool transactions, as to block_explorer.
+  // ------------------------------------------------------------------
+
+  var feeders : [Principal] = [];
+
+  func admin(caller : Principal) {
+    if (Prim.isController(caller)) return;
+    for (p in feeders.values()) if (p == caller) return;
+    Runtime.trap("only a controller or a feeder may call this");
+  };
+
+  public shared ({ caller }) func set_feeders(ps : [Principal]) : async () {
+    if (not Prim.isController(caller)) Runtime.trap("only a controller may name the feeders");
+    feeders := ps;
+  };
+
+  public query func get_feeders() : async [Principal] { feeders };
+
+  // The tip: its height and hash ("" before `set_tip`).
+  public query func tip() : async (Nat, Blob) { (tipHeight, tipHash) };
 
   // ------------------------------------------------------------------
   // Measures.
@@ -262,7 +289,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public type BlockResult = { height : Nat; txs : Nat; inputs : Nat; outputs : Nat; mempool_removed : Nat };
 
   // A block on the tip: its header and its transactions without witnesses.
-  public func push_block(header : Blob, txs : [Blob]) : async BlockResult {
+  public shared ({ caller }) func push_block(header : Blob, txs : [Blob]) : async BlockResult {
+    admin(caller);
     seeGc();
     Prof.begin(prof);
     Prof.zero(prof, Prof.G_MEMPOOL);
@@ -385,7 +413,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // The newest block undone: its groups deleted, its spends restored, and
   // the mempool told as block_explorer's engine tells it (#undo, then
   // #undone). The instructions.
-  public func undo_block() : async Nat {
+  public shared ({ caller }) func undo_block() : async Nat {
+    admin(caller);
     seeGc();
     Prof.begin(prof);
     if (undoIndex.size() == 0) Runtime.trap("nothing to undo");
@@ -475,7 +504,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     Prof.leave(prof);
     let calls = List.empty<async [Bool]>();
     for (g in groups.values()) {
-      calls.add(verifier.verify_paid(g));
+      calls.add((with cycles = VERIFIER_DEPOSIT) verifier.verify_paid(g));
       m.verifierCalls += 1;
       m.checks += g.size();
     };
@@ -530,7 +559,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   // The buckets of outpoints `keys` (txid, vout), each filled with `per`
   // made-up groups unless filled before. The pages filled.
-  public func fill_synthetic(keys : [(Blob, Nat32)], per : Nat, seed : Nat64) : async Nat {
+  public shared ({ caller }) func fill_synthetic(keys : [(Blob, Nat32)], per : Nat, seed : Nat64) : async Nat {
+    admin(caller);
     var n = 0;
     for ((txid, vout) in keys.values()) {
       let (lo, _) = UtxoPages.hash(table, txid, vout >> 6);
@@ -548,15 +578,62 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     n;
   };
 
+  // The fill (Gate B): groups the offline tool encoded from
+  // `dumptxoutset`, by bucket: per bucket `bucket u32 | groups u32 |
+  // bytes u32` (LE), then its groups (UtxoPages.fillGroup). A bucket
+  // filled before (a call sent again, or in parallel) is skipped. The
+  // buckets filled so far.
+  var fillBuckets : Nat = 0;
+
+  public shared ({ caller }) func fill_groups(data : Blob) : async Nat {
+    admin(caller);
+    func u32(i : Nat) : Nat = Prim.nat8ToNat(data[i]) + 256 * (Prim.nat8ToNat(data[i + 1]) + 256 * (Prim.nat8ToNat(data[i + 2]) + 256 * Prim.nat8ToNat(data[i + 3])));
+    let size = data.size();
+    var i = 0;
+    while (i + 12 <= size) {
+      let b = u32(i);
+      let n = u32(i + 4);
+      let bytes = u32(i + 8);
+      i += 12;
+      if (b >= init.buckets) Runtime.trap("no bucket " # b.toText());
+      let bit = Prim.natToNat8(1) << Prim.natToNat8(b % 8);
+      if (filled[b / 8] & bit == 0) {
+        let gs = VarArray.repeat<UtxoPages.Src>(("", 0, 0), n);
+        var at = i;
+        var k = 0;
+        while (k < n) {
+          let (src, next) = UtxoPages.fillGroup(table, data, at);
+          gs[k] := src;
+          at := next;
+          k += 1;
+        };
+        if (at != i + bytes) Runtime.trap("bucket " # b.toText() # ": its groups take " # Nat.toText(at - i : Nat) # " bytes, not " # bytes.toText());
+        UtxoPages.fillPage(table, Prim.natToNat64(b), VarArray.toArray(gs));
+        filled[b / 8] |= bit;
+        fillBuckets += 1;
+      };
+      i += bytes;
+    };
+    if (i != size) Runtime.trap("the data ends inside a bucket");
+    fillBuckets;
+  };
+
+  // Whether the fill wrote bucket `b`, and the buckets it wrote.
+  public query func fill_state(b : Nat) : async (Bool, Nat) {
+    (b < init.buckets and filled[b / 8] & (Prim.natToNat8(1) << Prim.natToNat8(b % 8)) != 0, fillBuckets);
+  };
+
   // Real outputs: (txid, vout, value, script, height, coinbase).
-  public func add_coins(coins : [(Blob, Nat32, Nat64, Blob, Nat32, Bool)]) : async () {
+  public shared ({ caller }) func add_coins(coins : [(Blob, Nat32, Nat64, Blob, Nat32, Bool)]) : async () {
+    admin(caller);
     for ((txid, vout, value, script, height, coinbase) in coins.values()) {
       UtxoPages.add(table, txid, vout, { value; script; height = Prim.nat32ToNat(height); coinbase });
     };
   };
 
   // The tip the replay starts from, with the last 11 blocks' times.
-  public func set_tip(height : Nat, hash : Blob, lastTimes : [Nat32]) : async () {
+  public shared ({ caller }) func set_tip(height : Nat, hash : Blob, lastTimes : [Nat32]) : async () {
+    admin(caller);
     tipHeight := height;
     tipHash := hash;
     times := lastTimes;
@@ -567,15 +644,17 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   // Heights' hashes and median times past, for BIP68.
-  public func set_headers(hs : [(Nat, Blob, Nat32)]) : async () {
+  public shared ({ caller }) func set_headers(hs : [(Nat, Blob, Nat32)]) : async () {
+    admin(caller);
     for ((h, hash, mtp) in hs.values()) storeHeader(h, hash, mtp, mtp, 0);
   };
 
   // The set's counters back to 0 after the setup (the mempool's version).
   // The profiler on or off (on by default): off, its calls cost a branch.
-  public func set_profile(b : Bool) : async () { prof.enabled := b };
+  public shared ({ caller }) func set_profile(b : Bool) : async () { admin(caller); prof.enabled := b };
 
-  public func reset_counts() : async () {
+  public shared ({ caller }) func reset_counts() : async () {
+    admin(caller);
     Prof.clearSums(prof);
     table.spends := 0;
     table.creates := 0;
@@ -584,7 +663,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   // The table's operations on `keys` (coins in the set), each part's
   // instructions: hashing, lookups, spends each restored.
-  public func bench_table(keys : [(Blob, Nat32)]) : async (Nat, Nat, Nat) {
+  public shared ({ caller }) func bench_table(keys : [(Blob, Nat32)]) : async (Nat, Nat, Nat) {
+    admin(caller);
     let c0 = instructions();
     for ((t, v) in keys.values()) ignore UtxoPages.hash(table, t, v >> 6);
     let c1 = instructions();
@@ -598,7 +678,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   // Gate A's variant: settle the mempool once a block (Mempool.spent).
-  public func set_settle_each_input(b : Bool) : async () { mempool.settleEachInput := b };
+  public shared ({ caller }) func set_settle_each_input(b : Bool) : async () { admin(caller); mempool.settleEachInput := b };
 
   // A digest of the mempool's ranking (keys and txids, in order), to
   // compare two runs.
@@ -629,7 +709,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // reads the collection of the message before it, as every update does,
   // for the source that last ran: a collection's reading is replaced by
   // the next message's own.
-  public func noop(_ : [Blob]) : async () { seeGc() };
+  public shared ({ caller }) func noop(_ : [Blob]) : async () { admin(caller); seeGc() };
 
   // The profiler's sums since `reset_counts` (Prof.mo): by bucket, the
   // instructions, and the Region pages first touched and first written.

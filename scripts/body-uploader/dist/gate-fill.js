@@ -1,0 +1,555 @@
+/**
+ * gate-fill: Gate B's UTXO set, from a Bitcoin Core 26 `dumptxoutset` to
+ * the canister's buckets.
+ *
+ *   node dist/gate-fill.js convert DUMP SALT_FILE BUCKETS OUT_DIR
+ *     Reads the dump, groups its coins by (txid, vout >> 6), encodes each
+ *     group as UtxoPages.mo stores it, and sorts the groups by bucket.
+ *     Writes OUT_DIR/fill.bin (the calls' payloads, one after the other),
+ *     fill.idx.json (each call's offset, length and buckets),
+ *     sample.json (2,000 coins to check the canister by) and
+ *     summary.json. SALT_FILE holds the canister's 16-byte salt in hex;
+ *     the salt is never logged.
+ *
+ *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js upload OUT_DIR
+ *     Sends the calls to `fill_groups`, CONCURRENCY (6) at a time. The
+ *     canister skips a bucket it filled before, so a call sent twice is
+ *     harmless; OUT_DIR/done.log lists the calls sent, and a restart sends
+ *     the others.
+ *
+ *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js check OUT_DIR
+ *     Compares the sample's coins and the totals with the canister.
+ *
+ * The group format (UtxoPages.mo): fp u64 | len u16 | height×2+coinbase
+ * u24 | n u8, then per output vout&63 u8 | Core's compressed amount in
+ * LEB128 | script type u8 | payload. Types 0 P2PKH, 1 P2SH, 2 P2WPKH (20
+ * bytes), 3 P2WSH, 4 P2TR (32), 5 compressed P2PK (33), 6 other up to 128
+ * bytes (LEB128 length, bytes). A script over 128 bytes goes to the
+ * canister's arena, so here it is sent as type 7 with its length and
+ * bytes inline, and its group's `len` is 0: the canister re-encodes it.
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createHash } from "node:crypto";
+import { H, bucketOf, gateActor, keyOf, sipHash } from "./gate-b.js";
+const log = (m) => console.log(`[${new Date().toISOString()}] ${m}`);
+// The most a call carries: under the 2 MiB ingress limit with room for
+// the envelope.
+const CALL_BYTES = Number(process.env.FILL_CALL_BYTES ?? 1_950_000);
+const MAX_INLINE = 128;
+const SAMPLE = 2_000;
+// ---------------------------------------------------------------------------
+// The dump.
+// ---------------------------------------------------------------------------
+const SECP_P = (1n << 256n) - (1n << 32n) - 977n;
+function modpow(b, e, m) {
+    let r = 1n;
+    b %= m;
+    while (e > 0n) {
+        if (e & 1n)
+            r = (r * b) % m;
+        b = (b * b) % m;
+        e >>= 1n;
+    }
+    return r;
+}
+// An uncompressed P2PK script from its compressed form (nSize 4 or 5).
+function uncompressedP2pk(nsize, x) {
+    const xi = BigInt("0x" + Buffer.from(x).toString("hex"));
+    let y = modpow((modpow(xi, 3n, SECP_P) + 7n) % SECP_P, (SECP_P + 1n) / 4n, SECP_P);
+    if (Number(y & 1n) !== nsize - 4)
+        y = SECP_P - y;
+    const out = new Uint8Array(67);
+    out[0] = 0x41;
+    out[1] = 0x04;
+    out.set(x, 2);
+    out.set(Buffer.from(y.toString(16).padStart(64, "0"), "hex"), 34);
+    out[66] = 0xac;
+    return out;
+}
+// A script's type and payload, as UtxoPages.classify sees it, from the
+// dump's nSize and bytes.
+function classify(nsize, data) {
+    if (nsize === 0)
+        return [0, data];
+    if (nsize === 1)
+        return [1, data];
+    if (nsize === 2 || nsize === 3) {
+        const p = new Uint8Array(33);
+        p[0] = nsize;
+        p.set(data, 1);
+        return [5, p];
+    }
+    let s;
+    if (nsize === 4 || nsize === 5)
+        s = uncompressedP2pk(nsize, data);
+    else if (data.length > 10_000)
+        s = Uint8Array.of(0x6a); // Core reads it as OP_RETURN
+    else
+        s = data;
+    const n = s.length;
+    if (n === 25 && s[0] === 0x76 && s[1] === 0xa9 && s[2] === 0x14 && s[23] === 0x88 && s[24] === 0xac)
+        return [0, s.subarray(3, 23)];
+    if (n === 23 && s[0] === 0xa9 && s[1] === 0x14 && s[22] === 0x87)
+        return [1, s.subarray(2, 22)];
+    if (n === 22 && s[0] === 0x00 && s[1] === 0x14)
+        return [2, s.subarray(2, 22)];
+    if (n === 34 && s[0] === 0x00 && s[1] === 0x20)
+        return [3, s.subarray(2, 34)];
+    if (n === 34 && s[0] === 0x51 && s[1] === 0x20)
+        return [4, s.subarray(2, 34)];
+    if (n === 35 && s[0] === 0x21 && (s[1] === 0x02 || s[1] === 0x03) && s[34] === 0xac)
+        return [5, s.subarray(1, 34)];
+    return [n <= MAX_INLINE ? 6 : 7, s];
+}
+// The full script of a coin, as the canister returns it.
+function fullScript(c) {
+    const p = c.script;
+    switch (c.type) {
+        case 0: return Uint8Array.from([0x76, 0xa9, 0x14, ...p, 0x88, 0xac]);
+        case 1: return Uint8Array.from([0xa9, 0x14, ...p, 0x87]);
+        case 2: return Uint8Array.from([0x00, 0x14, ...p]);
+        case 3: return Uint8Array.from([0x00, 0x20, ...p]);
+        case 4: return Uint8Array.from([0x51, 0x20, ...p]);
+        case 5: return Uint8Array.from([0x21, ...p, 0xac]);
+        default: return p;
+    }
+}
+function decompressAmount(x) {
+    if (x === 0)
+        return 0;
+    x -= 1;
+    let e = x % 10;
+    x = Math.floor(x / 10);
+    let n;
+    if (e < 9) {
+        const d = (x % 9) + 1;
+        x = Math.floor(x / 9);
+        n = x * 10 + d;
+    }
+    else
+        n = x + 1;
+    while (e > 0) {
+        n *= 10;
+        e--;
+    }
+    return n;
+}
+// Reads the dump in windows: `at` the next byte, `need(n)` makes n bytes
+// readable from `at`.
+class Reader {
+    fd;
+    buf = Buffer.allocUnsafe(64 << 20);
+    start = 0; // the file offset of buf[0]
+    end = 0; // bytes in buf
+    at = 0; // in buf
+    size;
+    constructor(file) {
+        this.fd = fs.openSync(file, "r");
+        this.size = fs.fstatSync(this.fd).size;
+    }
+    need(n) {
+        if (this.at + n <= this.end)
+            return;
+        const keep = this.end - this.at;
+        this.buf.copy(this.buf, 0, this.at, this.end);
+        this.start += this.at;
+        this.at = 0;
+        this.end = keep;
+        while (this.end < this.buf.length && this.start + this.end < this.size) {
+            const r = fs.readSync(this.fd, this.buf, this.end, this.buf.length - this.end, this.start + this.end);
+            if (r === 0)
+                break;
+            this.end += r;
+        }
+        if (this.at + n > this.end)
+            throw new Error(`the dump ends at ${this.start + this.end}, inside a coin`);
+    }
+    varint() {
+        let n = 0;
+        for (;;) {
+            this.need(1);
+            const b = this.buf[this.at++];
+            n = n * 128 + (b & 0x7f);
+            if (b & 0x80)
+                n += 1;
+            else
+                break;
+            if (n > Number.MAX_SAFE_INTEGER / 256)
+                throw new Error("a VARINT past 2^53");
+        }
+        return n;
+    }
+    get offset() {
+        return this.start + this.at;
+    }
+}
+// ---------------------------------------------------------------------------
+// The groups.
+// ---------------------------------------------------------------------------
+// Encoded groups, in 1 GiB slabs.
+class Arena {
+    slabs = [];
+    used = 0; // in the last slab
+    static SLAB = 1 << 30;
+    alloc(n) {
+        if (this.slabs.length === 0 || this.used + n > Arena.SLAB) {
+            this.slabs.push(Buffer.allocUnsafe(Arena.SLAB));
+            this.used = 0;
+        }
+        const at = this.used;
+        this.used += n;
+        return [this.slabs.length - 1, at];
+    }
+}
+function lebSize(x) {
+    let n = 1;
+    while (x >= 128) {
+        x = Math.floor(x / 128);
+        n++;
+    }
+    return n;
+}
+function putLeb(b, at, x) {
+    while (x >= 128) {
+        b[at++] = (x % 128) | 0x80;
+        x = Math.floor(x / 128);
+    }
+    b[at++] = x;
+    return at;
+}
+function recordSize(c) {
+    const s = c.script.length;
+    return 1 + lebSize(c.amount) + 1 + (c.type >= 6 ? lebSize(s) + s : s);
+}
+function convert(dump, saltFile, bucketsArg, out) {
+    const salt = Buffer.from(fs.readFileSync(saltFile, "utf8").trim(), "hex");
+    const key = keyOf(salt);
+    const buckets = Number(bucketsArg);
+    if (!Number.isInteger(buckets) || buckets <= 0 || buckets >= 2 ** 32)
+        throw new Error("BUCKETS is a positive u32");
+    fs.mkdirSync(out, { recursive: true });
+    const r = new Reader(dump);
+    r.need(40);
+    if (r.buf[0] === 0x75 && r.buf[1] === 0x74 && r.buf[2] === 0x78 && r.buf[3] === 0x6f && r.buf[4] === 0xff)
+        throw new Error("a dump of Core 28 or later: this reads Core 26's format");
+    const base = Buffer.from(r.buf.subarray(0, 32));
+    const count = Number(r.buf.readBigUInt64LE(32));
+    r.at = 40;
+    log(`dump: base ${Buffer.from(base).reverse().toString("hex")}, ${count.toLocaleString()} coins, ${r.size.toLocaleString()} bytes`);
+    const arena = new Arena();
+    // Per group: its bucket, slab, offset and length.
+    const gBucket = new Uint32Array(count);
+    const gSlab = new Uint8Array(count);
+    const gOff = new Uint32Array(count);
+    const gLen = new Uint32Array(count);
+    let groups = 0;
+    let outputs = 0;
+    let longScripts = 0;
+    const types = new Array(8).fill(0);
+    const perBucket = new Uint32Array(buckets);
+    const sample = [];
+    let seen = 0;
+    let rnd = 0x9e3779b9;
+    const random = () => {
+        rnd ^= rnd << 13;
+        rnd >>>= 0;
+        rnd ^= rnd >>> 17;
+        rnd ^= rnd << 5;
+        rnd >>>= 0;
+        return rnd / 4294967296;
+    };
+    const sha = createHash("sha256");
+    const emit = (txid, chunk, coins) => {
+        const code = coins[0].code;
+        let size = 14;
+        let long = false;
+        for (const c of coins) {
+            if (c.code !== code)
+                throw new Error(`txid ${Buffer.from(txid).reverse().toString("hex")}: coins at two heights`);
+            size += recordSize(c);
+            if (c.type === 7)
+                long = true;
+        }
+        if (coins.length > 64)
+            throw new Error("a group of more than 64 outputs");
+        sipHash(key, txid, 0, chunk);
+        const b = bucketOf(H[0], H[1], buckets);
+        const [slab, at] = arena.alloc(size);
+        const buf = arena.slabs[slab];
+        buf.writeUInt32LE(H[3], at);
+        buf.writeUInt32LE(H[2], at + 4);
+        buf.writeUInt16LE(long || size > 0xffff ? 0 : size, at + 8);
+        buf[at + 10] = code & 0xff;
+        buf[at + 11] = (code >>> 8) & 0xff;
+        buf[at + 12] = (code >>> 16) & 0xff;
+        if (code >= 1 << 24)
+            throw new Error("a height past 2^23");
+        buf[at + 13] = coins.length;
+        let p = at + 14;
+        for (const c of coins) {
+            buf[p++] = c.vout & 63;
+            p = putLeb(buf, p, c.amount);
+            buf[p++] = c.type;
+            if (c.type >= 6)
+                p = putLeb(buf, p, c.script.length);
+            buf.set(c.script, p);
+            p += c.script.length;
+        }
+        if (p !== at + size)
+            throw new Error("a group's size");
+        gBucket[groups] = b;
+        gSlab[groups] = slab;
+        gOff[groups] = at;
+        gLen[groups] = size;
+        perBucket[b]++;
+        groups++;
+        outputs += coins.length;
+    };
+    const t0 = Date.now();
+    let txid = new Uint8Array(32);
+    let run = [];
+    const flush = () => {
+        if (run.length === 0)
+            return;
+        const byChunk = new Map();
+        for (const c of run) {
+            const k = Math.floor(c.vout / 64);
+            const l = byChunk.get(k);
+            if (l)
+                l.push(c);
+            else
+                byChunk.set(k, [c]);
+        }
+        for (const [chunk, cs] of byChunk)
+            emit(txid, chunk, cs);
+        run = [];
+    };
+    for (let i = 0; i < count; i++) {
+        if (i % 10_000_000 === 0 && i)
+            log(`  ${i.toLocaleString()} of ${count.toLocaleString()} coins, ${groups.toLocaleString()} groups, ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+        r.need(36);
+        const same = run.length > 0 && Buffer.compare(r.buf.subarray(r.at, r.at + 32), txid) === 0;
+        if (!same) {
+            flush();
+            txid = Uint8Array.from(r.buf.subarray(r.at, r.at + 32));
+        }
+        const vout = r.buf.readUInt32LE(r.at + 32);
+        r.at += 36;
+        const code = r.varint();
+        const amount = r.varint();
+        const nsize = r.varint();
+        const slen = nsize < 2 ? 20 : nsize < 6 ? 32 : nsize - 6;
+        r.need(slen);
+        const data = Uint8Array.from(r.buf.subarray(r.at, r.at + slen));
+        r.at += slen;
+        const [type, script] = classify(nsize, data);
+        types[type]++;
+        if (type === 7)
+            longScripts++;
+        const c = { vout, code, amount, type, script };
+        run.push(c);
+        seen++;
+        const pick = sample.length < SAMPLE ? sample.length : Math.floor(random() * seen);
+        if (pick < SAMPLE) {
+            sample[pick] = {
+                txid: Buffer.from(txid).toString("hex"),
+                vout,
+                value: decompressAmount(amount),
+                height: Math.floor(code / 2),
+                coinbase: code % 2 === 1,
+                script: Buffer.from(fullScript(c)).toString("hex"),
+            };
+        }
+    }
+    flush();
+    if (r.offset !== r.size)
+        throw new Error(`the dump ends at ${r.size}, its coins at ${r.offset}`);
+    log(`read ${count.toLocaleString()} coins into ${groups.toLocaleString()} groups in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+    // Groups by bucket (a counting sort).
+    const first = new Float64Array(buckets + 1);
+    for (let b = 0; b < buckets; b++)
+        first[b + 1] = first[b] + perBucket[b];
+    const fill = Float64Array.from(first);
+    const order = new Uint32Array(groups);
+    for (let g = 0; g < groups; g++)
+        order[fill[gBucket[g]]++] = g;
+    // The calls: whole buckets, each call under CALL_BYTES.
+    const fd = fs.openSync(path.join(out, "fill.bin"), "w");
+    const idx = [];
+    const call = Buffer.allocUnsafe(CALL_BYTES);
+    let used = 0;
+    let callFirst = 0;
+    let fileAt = 0;
+    let maxBucket = 0;
+    let bytes = 0;
+    // What the pages will hold: per bucket 16 + 4 per group + its groups.
+    let pageBytes = 0;
+    let fullBuckets = 0;
+    const sendCall = (lastBucket) => {
+        if (used === 0)
+            return;
+        fs.writeSync(fd, call, 0, used);
+        sha.update(call.subarray(0, used));
+        idx.push([fileAt, used, callFirst, lastBucket]);
+        fileAt += used;
+        used = 0;
+    };
+    for (let b = 0; b < buckets; b++) {
+        const n = perBucket[b];
+        if (n === 0)
+            continue;
+        let size = 12;
+        const fps = new Map();
+        for (let k = first[b]; k < first[b + 1]; k++) {
+            const g = order[k];
+            size += gLen[g];
+            const s = arena.slabs[gSlab[g]];
+            const fpHi = s.readUInt32LE(gOff[g] + 4);
+            const fpLo = s.readUInt32LE(gOff[g]);
+            const had = fps.get(fpHi);
+            if (had === fpLo)
+                throw new Error(`a fingerprint collision in bucket ${b}: convert again with another salt`);
+            fps.set(fpHi, fpLo);
+        }
+        if (size > CALL_BYTES)
+            throw new Error(`bucket ${b} takes ${size} bytes, more than a call`);
+        maxBucket = Math.max(maxBucket, size);
+        bytes += size;
+        const page = 16 + 4 * n + (size - 12);
+        pageBytes += page;
+        if (page > 65536)
+            fullBuckets++;
+        if (used + size > CALL_BYTES)
+            sendCall(b - 1);
+        if (used === 0)
+            callFirst = b;
+        call.writeUInt32LE(b, used);
+        call.writeUInt32LE(n, used + 4);
+        call.writeUInt32LE(size - 12, used + 8);
+        used += 12;
+        for (let k = first[b]; k < first[b + 1]; k++) {
+            const g = order[k];
+            arena.slabs[gSlab[g]].copy(call, used, gOff[g], gOff[g] + gLen[g]);
+            used += gLen[g];
+        }
+    }
+    sendCall(buckets - 1);
+    fs.closeSync(fd);
+    let empty = 0;
+    for (let b = 0; b < buckets; b++)
+        if (perBucket[b] === 0)
+            empty++;
+    const summary = {
+        base: Buffer.from(base).reverse().toString("hex"),
+        coins: count,
+        groups,
+        outputs,
+        buckets,
+        empty_buckets: empty,
+        bytes,
+        max_bucket_bytes: maxBucket,
+        page_fill: Number((pageBytes / (buckets * 65536)).toFixed(4)),
+        overflowing_buckets: fullBuckets,
+        calls: idx.length,
+        long_scripts: longScripts,
+        types,
+        sha256: sha.digest("hex"),
+    };
+    fs.writeFileSync(path.join(out, "fill.idx.json"), JSON.stringify(idx));
+    fs.writeFileSync(path.join(out, "sample.json"), JSON.stringify(sample));
+    fs.writeFileSync(path.join(out, "summary.json"), JSON.stringify(summary, null, 2));
+    log(`wrote ${idx.length} calls, ${bytes.toLocaleString()} bytes: ${JSON.stringify(summary)}`);
+}
+// ---------------------------------------------------------------------------
+// The upload and the check.
+// ---------------------------------------------------------------------------
+async function upload(dir) {
+    const gate = await gateActor(log);
+    const idx = JSON.parse(fs.readFileSync(path.join(dir, "fill.idx.json"), "utf8"));
+    const doneFile = path.join(dir, "done.log");
+    const done = new Set();
+    if (fs.existsSync(doneFile))
+        for (const l of fs.readFileSync(doneFile, "utf8").split("\n"))
+            if (l.trim())
+                done.add(Number(l));
+    const todo = idx.map((_, i) => i).filter((i) => !done.has(i));
+    log(`${idx.length} calls, ${done.size} sent before, ${todo.length} to send`);
+    const fd = fs.openSync(path.join(dir, "fill.bin"), "r");
+    const conc = Number(process.env.CONCURRENCY ?? 6);
+    let next = 0;
+    let sent = 0;
+    let failed = 0;
+    const t0 = Date.now();
+    const worker = async () => {
+        while (next < todo.length) {
+            const i = todo[next++];
+            const [at, len, b0, b1] = idx[i];
+            const data = Buffer.allocUnsafe(len);
+            fs.readSync(fd, data, 0, len, at);
+            let ok = false;
+            for (let attempt = 1; attempt <= 5 && !ok; attempt++) {
+                try {
+                    const n = await gate.fill_groups(data);
+                    fs.appendFileSync(doneFile, `${i}\n`);
+                    ok = true;
+                    sent++;
+                    if (sent % 25 === 0 || sent === todo.length) {
+                        const s = (Date.now() - t0) / 1000;
+                        log(`  ${sent} of ${todo.length} calls (buckets ${b0}–${b1}), ${n} buckets filled, ${(s / sent * (todo.length - sent) / 60).toFixed(0)} min left`);
+                    }
+                }
+                catch (e) {
+                    log(`  call ${i} (buckets ${b0}–${b1}), attempt ${attempt}: ${String(e).slice(0, 300)}`);
+                    await new Promise((r) => setTimeout(r, 5_000 * attempt));
+                }
+            }
+            if (!ok)
+                failed++;
+        }
+    };
+    await Promise.all(Array.from({ length: conc }, worker));
+    log(`sent ${sent}, failed ${failed}; run again to send the failed ones`);
+    if (failed)
+        process.exit(1);
+}
+async function check(dir) {
+    const gate = await gateActor(log);
+    const summary = JSON.parse(fs.readFileSync(path.join(dir, "summary.json"), "utf8"));
+    const sample = JSON.parse(fs.readFileSync(path.join(dir, "sample.json"), "utf8"));
+    const stats = await gate.stats();
+    log(`canister: groups ${stats.groups}, outputs ${stats.outputs}, pages ${stats.pages}, overflow ${stats.overflow_pages}, collisions ${stats.collisions}, memory ${stats.memory}`);
+    log(`dump: groups ${summary.groups}, outputs ${summary.outputs}`);
+    let bad = 0;
+    for (let i = 0; i < sample.length; i += 50) {
+        const part = sample.slice(i, i + 50);
+        const got = await Promise.all(part.map((s) => gate.coin(Buffer.from(s.txid, "hex"), s.vout)));
+        part.forEach((s, k) => {
+            const g = got[k];
+            const c = g.length ? g[0] : null;
+            const same = c && Number(c.value) === s.value && Number(c.height) === s.height && c.coinbase === s.coinbase &&
+                Buffer.from(c.script).toString("hex") === s.script;
+            if (!same) {
+                bad++;
+                if (bad <= 10)
+                    log(`  differs: ${Buffer.from(s.txid, "hex").reverse().toString("hex")}:${s.vout} ${JSON.stringify(s)} vs ${c ? JSON.stringify({ value: String(c.value), height: String(c.height), coinbase: c.coinbase, script: Buffer.from(c.script).toString("hex") }) : "missing"}`);
+            }
+        });
+    }
+    log(`sample: ${sample.length - bad} of ${sample.length} coins match`);
+    const totals = BigInt(summary.groups) === stats.groups && BigInt(summary.outputs) === stats.outputs;
+    log(`totals ${totals ? "match" : "differ"}`);
+    if (bad || !totals)
+        process.exit(1);
+}
+const [cmd, ...args] = process.argv.slice(2);
+if (cmd === "convert" && args.length === 4)
+    convert(args[0], args[1], args[2], args[3]);
+else if (cmd === "upload" && args.length === 1)
+    await upload(args[0]);
+else if (cmd === "check" && args.length === 1)
+    await check(args[0]);
+else {
+    console.error("usage: gate-fill convert DUMP SALT_FILE BUCKETS OUT_DIR | upload OUT_DIR | check OUT_DIR");
+    process.exit(2);
+}

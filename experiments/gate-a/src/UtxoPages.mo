@@ -810,6 +810,101 @@ module {
     placed;
   };
 
+  // ------------------------------------------------------------------
+  // The fill (Gate B): groups the offline tool encoded (gate-fill), in
+  // bucket order.
+  // ------------------------------------------------------------------
+
+  // A group of the fill, as bytes [off, off + len) of a blob.
+  public type Src = (Blob, Nat, Nat);
+
+  // The fill's group at `i` of `d`, in stored form, and where the next
+  // one starts. A group whose length field is 0 carries scripts over
+  // MAX_INLINE bytes inline (type 7: LEB128 length, bytes): it is
+  // encoded here, its long scripts going to the arena.
+  public func fillGroup(t : Table, d : Blob, i : Nat) : (Src, Nat) {
+    let len = Prim.nat8ToNat(d[i + 8]) + 256 * Prim.nat8ToNat(d[i + 9]);
+    if (len != 0) return ((d, i, len), i + len);
+    let fp = word(d, i);
+    let (height, coinbase) = heightOf(Prim.arrayToBlob(Prim.Array_tabulate<Nat8>(14, func k = d[i + k])));
+    let n = Prim.nat8ToNat(d[i + 13]);
+    let outs = VarArray.repeat<Out>((0, 0, ""), n);
+    var at = i + GROUP_HDR;
+    var k = 0;
+    while (k < n) {
+      let vlo = d[at];
+      let (x, a2) = readLeb(d, at + 1);
+      let (script, end) = if (d[a2] == 7) {
+        let (l, s) = readLeb(d, a2 + 1);
+        let e = s + n64toNat(l);
+        (Prim.arrayToBlob(Prim.Array_tabulate<Nat8>(e - s, func j = d[s + j])), e);
+      } else (scriptAt(t, d, a2), scriptEnd(d, a2));
+      outs[k] := (vlo, decompressAmount(x), script);
+      at := end;
+      k += 1;
+    };
+    let g = encode(t, fp, height, coinbase, VarArray.toArray(outs));
+    ((g, 0, g.size()), at);
+  };
+
+  // Bucket `p`'s groups `gs`: a fresh page written whole with those that
+  // fit, its directory in tag order; the rest placed after it (overflow
+  // pages). A page already in use takes them all one by one.
+  public func fillPage(t : Table, p : Nat64, gs : [Src]) {
+    for ((d, off, len) in gs.values()) t.outputs += Prim.nat8ToNat(d[off + 13]);
+    t.groups += gs.size();
+    let base = p * PAGE;
+    if (groupsOf(t, base) != 0) {
+      for ((d, off, len) in gs.values()) place(t, p, word(d, off), Prim.arrayToBlob(Prim.Array_tabulate<Nat8>(len, func j = d[off + j])));
+      return;
+    };
+    let page = VarArray.repeat<Nat8>(0, n64toNat(PAGE));
+    let tags = VarArray.repeat<(Nat16, Nat)>((0, 0), gs.size());
+    var start = n64toNat(PAGE);
+    var placed = 0;
+    let rest = VarArray.repeat<Bool>(false, gs.size());
+    var k = 0;
+    while (k < gs.size()) {
+      let (d, off, len) = gs[k];
+      if (start >= len + n64toNat(HDR) + 4 * (placed + 1)) {
+        start -= len;
+        var j = 0;
+        while (j < len) { page[start + j] := d[off + j]; j += 1 };
+        let tag = Prim.nat8ToNat16(d[off + 6]) | (Prim.nat8ToNat16(d[off + 7]) << 8);
+        tags[placed] := (tag, start);
+        placed += 1;
+      } else rest[k] := true;
+      k += 1;
+    };
+    if (placed > 0) {
+      let sorted = Array.sort<(Nat16, Nat)>(Array.tabulate<(Nat16, Nat)>(placed, func i = tags[i]), func(a, b) = Nat16.compare(a.0, b.0));
+      var i = 0;
+      while (i < placed) {
+        let (tag, o) = sorted[i];
+        let at = n64toNat(HDR) + 4 * i;
+        page[at] := Prim.natToNat8(Prim.nat16ToNat(tag) % 256);
+        page[at + 1] := Prim.natToNat8(Prim.nat16ToNat(tag) / 256);
+        page[at + 2] := Prim.natToNat8(o % 256);
+        page[at + 3] := Prim.natToNat8(o / 256);
+        i += 1;
+      };
+      page[0] := Prim.natToNat8(placed % 256);
+      page[1] := Prim.natToNat8(placed / 256);
+      page[4] := Prim.natToNat8(start % 256);
+      page[5] := Prim.natToNat8((start / 256) % 256);
+      page[6] := Prim.natToNat8(start / 65536);
+      PR.storeBlob(t.prof, Prof.TABLE_R, t.region, base, Prim.arrayMutToBlob(page));
+    };
+    k := 0;
+    while (k < gs.size()) {
+      if (rest[k]) {
+        let (d, off, len) = gs[k];
+        place(t, p, word(d, off), Prim.arrayToBlob(Prim.Array_tabulate<Nat8>(len, func j = d[off + j])));
+      };
+      k += 1;
+    };
+  };
+
   // How full page `p` is: its groups and the bytes they take.
   public func pageUse(t : Table, p : Nat64) : (Nat, Nat) {
     let base = p * PAGE;
