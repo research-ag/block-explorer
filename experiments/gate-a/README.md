@@ -1,8 +1,8 @@
 # Gate A: the wasm32 mempool canister on Linux PocketIC
 
 The prototype and replay of `docs/mempool-canister-plan.md`, "Plan of work",
-step 2. No mainnet canister is involved: everything runs on a PocketIC
-server.
+step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
+"Gate B on mainnet".
 
 ## What's here
 
@@ -19,6 +19,7 @@ server.
 | `harness/report.py` | the replay's figures against the go criteria |
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
 | `harness/table_test.py` | runs TableTest.mo |
+| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, and re-cut) and check, an upgrade from `OLD_GATE` that keeps the set, `get`'s mempool parts, then real blocks on the filled set |
 
 The edits to Mempool.mo:
 - its `Base` reads coins through a function (the table), not UtxoSet;
@@ -167,6 +168,30 @@ Caveats:
   after each push and each block, and the report adds what the noops
   collected to the all-in cycles (no message's cycles have it), and
   counts a block's own collection once.
+
+## Gate B on mainnet
+
+- **Canisters** (subnet lspz2, controller `mrr`): Gate
+  `zq5ia-6qaaa-aaaag-azl3a-cai`, 140,000 buckets; its own verifier
+  `zx4ou-tiaaa-aaaag-azl3q-cai` (`verifier/`, as block_explorer's).
+- **The set:** bitcoind's `dumptxoutset latest` at 980,146 (Core 32.1,
+  version 2), converted by `scripts/body-uploader`'s `gate-fill` and sent
+  in 3,327 `fill_groups` calls (6.41 GB, ~15T); `gate-fill check` matched
+  the totals and a sample of 2,000 coins.
+- **Headers:** hash and median time from 920,146, one longest BIP68 time
+  lock back (`gate-feeder seed`), then each block's.
+- **On the node** (`~/gate-b/`, apart from block_explorer's uploaders):
+  `gate-b.sh` (`scripts/body-uploader/gate-b.sh`: `convert`, `fill-start`,
+  `check`, `seed`, `start` the block feeder) and `mempool/gate-mempool.sh`,
+  a copy of the mempool uploader that sends to Gate.
+- **`get`:** block_explorer's typed query for the mempool's parts, in its
+  types. The frontend's ⚙ Backend choice asks Gate for those parts and
+  block_explorer for the rest.
+- **Gaps:** `push_block` checks the parent and the merkle root, not proof
+  of work or the heaviest branch: it trusts its one feeder (controllers and
+  the feeder's key only), whose bitcoind validated the block. The undo
+  records aren't capped yet (~0.45 MB a block). An upgrade empties the
+  mempool, and the uploader's next pass fills it again.
 
 ## Caveats
 

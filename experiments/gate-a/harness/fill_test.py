@@ -9,8 +9,16 @@ spend (made before its first block) plus made-up edge cases (a 130-output
 transaction, long scripts, uncompressed P2PK, scripts that only look
 standard), converts it with scripts/body-uploader's gate-fill, sends it to
 a fresh Gate through PocketIC's HTTP gateway, checks a sample and the
-totals, then applies the blocks on the filled set: each of their inputs
-must find its coin.
+totals, a restart's checkpoint and a conversion at another call size. Then
+the first block's transactions go in as the mempool, and `get` (the
+typed query's mempool parts) must count them; then the blocks apply on the
+filled set (each of their inputs must find its coin), and `get` must show
+the new tip and an empty mempool.
+
+  OLD_GATE=path/to/live.wasm python3 fill_test.py ...
+
+installs that wasm first and upgrades to out/gate.opt.wasm once filled:
+the upgrade must keep the set's counters and every made-up coin.
 
 Needs `npm run build` in scripts/body-uploader first.
 """
