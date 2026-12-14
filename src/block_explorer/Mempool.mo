@@ -3736,8 +3736,12 @@ module {
       // Their descendants' packages lose them. Those of `t`'s lose all of
       // it, whose rate was the highest: theirs can only fall, so they
       // stay where they are and are put right once popped (a long chain's
-      // links, which would otherwise be keyed again at each take). The
-      // others', below the package's other members only, lose part of it,
+      // links, which would otherwise be keyed again at each take). Not
+      // quite, as a key is the rate rounded down: one keyed at `t`'s rate
+      // may have had a higher rate than `t`'s package (`t` went first, as
+      // admitted first), and its rate may rise past that key now; it then
+      // goes after others keyed alike that it would have gone before
+      // (the spec, "Projected blocks"). The others', below the package's other members only, lose part of it,
       // and theirs may rise: keyed again at what's left now (one waiting
       // for the next block is, when it's tried again). They're walked
       // down from those members, up to GROUP_WALK for each, the walk

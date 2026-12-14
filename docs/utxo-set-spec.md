@@ -4326,7 +4326,18 @@ the mainnet check ran:
     loses all of that one's, whose rate was the highest, so its rate can
     only fall; its key stays, and is put right when it's popped (a long
     chain's links were keyed again, each with its ancestors walked, at
-    each take above them: cubic in the chain's length);
+    each take above them: cubic in the chain's length). Up to the
+    rounding: a key is the rate to six places, rounded down, and of two
+    keyed alike the one admitted first goes first. So a descendant keyed
+    at the picked one's rate may have had a higher rate than its
+    package, and its rate may rise past that key once the package is
+    taken. It then goes after others keyed alike that it would have
+    gone before (2e's projection keyed it again at once), which can
+    move it to the next block: the rates differ in the sixth place,
+    within the key's rounding. Kept so (decided 2026-12-14, found by
+    CodeRabbit on #127): keying again what ties the picked one's rate
+    costs a walk of its descendants at each take, quadratic again on
+    chains whose links pay alike;
   - **parked:** a transaction popped while its one parent not taken
     keys at least its own rate (the parent's own rate, where that one is
     parked too) can't be next before that parent: it waits below it, and
@@ -4338,7 +4349,8 @@ the mainnet check ran:
   parent's with it). In lookup mode (more than two blocks behind), a
   descendant of a held transaction keeps its stored rate until popped,
   where one below a package the projection took was keyed again before:
-  the blocks there may differ a little from 2e's. A block closes after 1,000 misses in a row
+  the blocks there may differ a little from 2e's, as they may where
+  rates tie in their rounding (above). A block closes after 1,000 misses in a row
   within 4,000 WU of full (Core's rule), after 2,000 misses in all
   however full (`MAX_MISSES`, ours, so that a read is bounded: a
   package misses only where it's larger than the room left; admission
@@ -5522,7 +5534,7 @@ them within three blocks. Fees are either random (15 to 29 sat, 1 in
 20 links 260 to 1,299) or falling (40 sat at the chain's head, one
 less a link: each link is taken alone, after its parent). The blocks
 and each transaction's block are the same as main's (ad8f4cd) in every
-row.
+row (the rounding's ties above aside, which none of these hit).
 
 | Mempool | Read | main | now |
 |---|---|---|---|
