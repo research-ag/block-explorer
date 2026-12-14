@@ -103,6 +103,8 @@ import Policy "Policy";
 import RawBlocks "RawBlocks";
 import TxRecords "TxRecords";
 
+import Prof "../Prof";
+
 module {
 
   // ------------------------------------------------------------------
@@ -486,6 +488,8 @@ module {
     // applies a block whole in one message; see `spent`. Set, it settles
     // after each input as block_explorer does (for comparison only).
     var settleEachInput : Bool;
+    // Gate A's profiler (Prof.mo).
+    prof : Prof.Prof;
     var lastTxid : Blob;
     var lastOutputs : ?[BitcoinTx.Output];
     // What the block in progress removed and lost, put back if it's undone
@@ -572,7 +576,10 @@ module {
   };
 
   // A mempool with a log and records of its own (tests, benches).
-  public func new() : State = keeping(newLog(), TxRecords.new());
+  public func new() : State = newIn(Prof.off());
+
+  // Gate A: with the actor's profiler (Prof.mo).
+  public func newIn(prof : Prof.Prof) : State = keeping(newLog(), TxRecords.newIn(prof));
 
   // The hash indexes' seed until `reseed`: the canister calls it with one
   // from `raw_rand` at every start, so that keys can't be chosen to pile
@@ -595,11 +602,12 @@ module {
   // per-transaction records into `records`: main.mo's, which an upgrade
   // keeps.
   public func keeping(log : Log, records : TxRecords.State) : State = {
+    prof = records.prof;
     log;
     var logCap = LOG_CAP_BYTES;
-    txs = HashIndex.empty(SEED);
-    spentBy = HashIndex.empty(SEED);
-    spentOuts = HashIndex.empty(SEED);
+    txs = HashIndex.emptyIn(SEED, records.prof, Prof.HI_TXS);
+    spentBy = HashIndex.emptyIn(SEED, records.prof, Prof.HI_SPENTBY);
+    spentOuts = HashIndex.emptyIn(SEED, records.prof, Prof.HI_SPENTOUTS);
     recent = List.empty();
     var bytes = 0;
     var vsize = 0;
@@ -625,14 +633,14 @@ module {
     var lastOutputs = null;
     journal = List.empty();
     var journalBytes = 0;
-    gone = HashIndex.empty(SEED);
+    gone = HashIndex.emptyIn(SEED, records.prof, Prof.HI_OTHER);
     goneOrder = Map.empty();
-    lostTo = HashIndex.empty(SEED);
+    lostTo = HashIndex.emptyIn(SEED, records.prof, Prof.HI_OTHER);
     var goneBytes = 0;
     var goneN = 0;
-    replacedBy = HashIndex.empty(SEED);
+    replacedBy = HashIndex.emptyIn(SEED, records.prof, Prof.HI_OTHER);
     replacements = List.empty();
-    journaled = HashIndex.empty(SEED);
+    journaled = HashIndex.emptyIn(SEED, records.prof, Prof.HI_JOURNALED);
     byTime = Map.empty();
     byRate = Map.empty();
     bySize = Map.empty();
@@ -650,7 +658,7 @@ module {
     regroup = Map.empty();
     var trimmed = 0;
     trimmedNow = Map.empty();
-    byScript = HashIndex.empty(SEED);
+    byScript = HashIndex.emptyIn(SEED, records.prof, Prof.HI_BYSCRIPT);
     records;
     beaten = List.empty();
     var beatDouble = false;
@@ -1813,11 +1821,15 @@ module {
     raws.map<Blob, Item>(
       func raw {
         if (stop()) return { raw; txid = ""; outcome = #rejected OVER_UPDATE };
-        let tx = switch (BitcoinTx.parse(raw)) {
+        Prof.enter(self.prof, Prof.PARSE);
+        let parsed = BitcoinTx.parse(raw);
+        let txid0 : Blob = switch parsed { case (#ok t) BitcoinTx.txid(d, raw, t); case (#err _) "" };
+        Prof.leave(self.prof);
+        let tx = switch parsed {
           case (#ok t) t;
           case (#err e) return { raw; txid = ""; outcome = #rejected("TX decode failed: " # e) };
         };
-        let txid = BitcoinTx.txid(d, raw, tx);
+        let txid = txid0;
         let outcome = checkOne(self, b, batch, raw, tx, txid, full, stop);
         switch outcome {
           case (#ok ok) {
@@ -2385,8 +2397,11 @@ module {
     self.fees -= Nat.min(e.fee, self.fees);
     unindex(self, e);
     unplace(self, e);
+    Prof.enter(self.prof, Prof.MARKS);
     for (k in e.prevouts.values()) self.regroup.add(Blob.compare, k, ());
     for (c in childrenOf(self, e.txid).values()) self.dirty.add(Blob.compare, c, ());
+    Prof.leave(self.prof);
+    Prof.enter(self.prof, Prof.ADDRESS);
     for ((h, _) in e.scripts.values()) switch (self.byScript.get(h)) {
       case (?m) {
         m.remove(Nat.compare, e.seq);
@@ -2394,6 +2409,7 @@ module {
       };
       case null {};
     };
+    Prof.leave(self.prof);
   };
 
   // `e` into the store. Its place in the ranking, and its descendants' (a
@@ -2404,6 +2420,7 @@ module {
     self.bytes += e.raw.size();
     self.vsize += e.vsize;
     self.fees += e.fee;
+    Prof.enter(self.prof, Prof.ORDERS);
     let rate = rateOf(e.fee, e.vsize);
     self.byTime.add(compareTime, (e.time, e.seq), e.txid);
     self.byRate.add(comparePair, (rate, e.seq), e.txid);
@@ -2411,13 +2428,17 @@ module {
     let b = bandOf(rate);
     self.bandCount[b] += 1;
     self.bandVsize[b] += e.vsize;
+    Prof.leave(self.prof);
     unplace(self, e);
     e.view.own := true;
     e.view.fee := e.fee;
     e.view.vsize := e.vsize;
     e.view.counted := false;
+    Prof.enter(self.prof, Prof.MARKS);
     self.dirty.add(Blob.compare, e.txid, ());
     for (k in e.prevouts.values()) self.regroup.add(Blob.compare, k, ());
+    Prof.leave(self.prof);
+    Prof.enter(self.prof, Prof.ADDRESS);
     for ((h, _) in e.scripts.values()) {
       let m = switch (self.byScript.get(h)) {
         case (?m) m;
@@ -2429,6 +2450,7 @@ module {
       };
       m.add(Nat.compare, e.seq, e.txid);
     };
+    Prof.leave(self.prof);
   };
 
   // ------------------------------------------------------------------
@@ -2437,6 +2459,12 @@ module {
 
   // `e` out of the ranking.
   func unplace(self : State, e : Entry) {
+    Prof.enter(self.prof, Prof.RANKING);
+    unplace0(self, e);
+    Prof.leave(self.prof);
+  };
+
+  func unplace0(self : State, e : Entry) {
     switch (e.view.key) {
       case (?k) {
         self.ranking.remove(compareKey, k);
@@ -2449,6 +2477,12 @@ module {
 
   // `e`, in the store, at its key (`View`).
   func place(self : State, e : Entry) {
+    Prof.enter(self.prof, Prof.RANKING);
+    place0(self, e);
+    Prof.leave(self.prof);
+  };
+
+  func place0(self : State, e : Entry) {
     let k : Key = (if (e.view.counted) 1 else 0, rateKey(e.view.fee, e.view.vsize), e.seq);
     switch (e.view.key) { case (?old) if (old == k) return; case null {} };
     unplace(self, e);
@@ -2528,6 +2562,12 @@ module {
   // A package doesn't depend on any group's ranking, only on the store's
   // links, so one pass does.
   func settle(self : State) {
+    Prof.enter(self.prof, Prof.SETTLE);
+    settle0(self);
+    Prof.leave(self.prof);
+  };
+
+  func settle0(self : State) {
     if (self.dirty.size() == 0 and self.regroup.size() == 0) return;
     let refresh = Map.empty<Blob, Entry>();
     for (t in self.dirty.keys()) subtreeInto(self, refresh, t);
@@ -2612,6 +2652,12 @@ module {
 
   // `add`'s page indexes and band, `e` taken out of them.
   func unindex(self : State, e : Entry) {
+    Prof.enter(self.prof, Prof.ORDERS);
+    unindex0(self, e);
+    Prof.leave(self.prof);
+  };
+
+  func unindex0(self : State, e : Entry) {
     let rate = rateOf(e.fee, e.vsize);
     self.byTime.remove(compareTime, (e.time, e.seq));
     self.byRate.remove(comparePair, (rate, e.seq));

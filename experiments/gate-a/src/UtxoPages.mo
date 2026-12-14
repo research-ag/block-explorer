@@ -36,6 +36,9 @@ import VarArray "mo:core/VarArray";
 
 import Prim "mo:⛔";
 
+import PR "PR";
+import Prof "Prof";
+
 module {
   public let PAGE : Nat64 = 65536;
   let HDR : Nat64 = 16;
@@ -51,6 +54,8 @@ module {
   public type Out = (Nat8, Nat64, Blob);
 
   public type Table = {
+    // Gate A's profiler (Prof.mo).
+    prof : Prof.Prof;
     region : Region.Region;
     arena : Region.Region;
     var arenaEnd : Nat64;
@@ -147,7 +152,7 @@ module {
   // The table.
   // ------------------------------------------------------------------
 
-  public func new(salt : Blob, buckets : Nat) : Table {
+  public func new(salt : Blob, buckets : Nat, prof : Prof.Prof) : Table {
     if (salt.size() != 16) Runtime.trap("the salt is 16 bytes");
     let region = Region.new();
     let arena = Region.new();
@@ -155,6 +160,7 @@ module {
     let blocks = (b + REGION_BLOCK - 1) / REGION_BLOCK;
     if (Region.grow(region, blocks * REGION_BLOCK) == 0xffff_ffff_ffff_ffff) Runtime.trap("can't grow the table");
     {
+      prof;
       region;
       arena;
       var arenaEnd = 0;
@@ -177,14 +183,14 @@ module {
   // A page never written reads as zeros: no groups, and `start` 0, which
   // means an empty page (65536).
   func startOf(t : Table, base : Nat64) : Nat64 {
-    let s = Prim.nat32ToNat64(Region.loadNat32(t.region, base + H_START));
+    let s = Prim.nat32ToNat64(PR.loadNat32(t.prof, Prof.TABLE_R, t.region, base + H_START));
     if (s == 0) PAGE else s;
   };
 
-  func groupsOf(t : Table, base : Nat64) : Nat64 = n16to64(Region.loadNat16(t.region, base));
+  func groupsOf(t : Table, base : Nat64) : Nat64 = n16to64(PR.loadNat16(t.prof, Prof.TABLE_R, t.region, base));
 
-  func tagAt(t : Table, base : Nat64, i : Nat64) : Nat16 = Region.loadNat16(t.region, base + HDR + 4 * i);
-  func offAt(t : Table, base : Nat64, i : Nat64) : Nat64 = n16to64(Region.loadNat16(t.region, base + HDR + 4 * i + 2));
+  func tagAt(t : Table, base : Nat64, i : Nat64) : Nat16 = PR.loadNat16(t.prof, Prof.TABLE_R, t.region, base + HDR + 4 * i);
+  func offAt(t : Table, base : Nat64, i : Nat64) : Nat64 = n16to64(PR.loadNat16(t.prof, Prof.TABLE_R, t.region, base + HDR + 4 * i + 2));
 
   // The first directory index whose tag is at least `tag`.
   func lowerBound(t : Table, base : Nat64, n : Nat64, tag : Nat16) : Nat64 {
@@ -208,18 +214,18 @@ module {
       var i = lowerBound(t, base, n, tag);
       while (i < n and tagAt(t, base, i) == tag) {
         let off = offAt(t, base, i);
-        if (Region.loadNat64(t.region, base + off) == fp) return ?(p, i, off);
+        if (PR.loadNat64(t.prof, Prof.TABLE_R, t.region, base + off) == fp) return ?(p, i, off);
         i += 1;
       };
-      let next = Region.loadNat32(t.region, base + H_NEXT);
+      let next = PR.loadNat32(t.prof, Prof.TABLE_R, t.region, base + H_NEXT);
       if (next == 0) return null;
       p := Prim.nat32ToNat64(next) - 1;
     };
   };
 
   func loadGroup(t : Table, base : Nat64, off : Nat64) : Blob {
-    let len = n16to64(Region.loadNat16(t.region, base + off + 8));
-    Region.loadBlob(t.region, base + off, n64toNat(len));
+    let len = n16to64(PR.loadNat16(t.prof, Prof.TABLE_R, t.region, base + off + 8));
+    PR.loadBlob(t.prof, Prof.TABLE_R, t.region, base + off, n64toNat(len));
   };
 
   // ------------------------------------------------------------------
@@ -307,7 +313,7 @@ module {
       let need = at + natTo64(len);
       let size = Region.size(t.arena) * PAGE;
       if (need > size) ignore Region.grow(t.arena, (need - size + PAGE - 1) / PAGE);
-      Region.storeBlob(t.arena, at, script);
+      PR.storeBlob(t.prof, Prof.ARENA_R, t.arena, at, script);
       t.arenaEnd := need;
       putLe(b, at, 6);
       putLe(b, natTo64(len), 2);
@@ -358,7 +364,7 @@ module {
         var k = 0;
         while (k < 6) { at |= n8to64(g[f + k]) << natTo64(8 * k); k += 1 };
         let len = n8to64(g[f + 6]) | (n8to64(g[f + 7]) << 8);
-        Region.loadBlob(t.arena, at, n64toNat(len));
+        PR.loadBlob(t.prof, Prof.ARENA_R, t.arena, at, n64toNat(len));
       };
     };
   };
@@ -428,23 +434,23 @@ module {
     var start = startOf(t, base);
     let dirEnd = HDR + 4 * (n + 1);
     if (start < dirEnd + len) {
-      let dead = Prim.nat32ToNat64(Region.loadNat32(t.region, base + H_DEAD));
+      let dead = Prim.nat32ToNat64(PR.loadNat32(t.prof, Prof.TABLE_R, t.region, base + H_DEAD));
       if (dead == 0 or start + dead < dirEnd + len) return false;
       compact(t, p);
       start := startOf(t, base);
       n := groupsOf(t, base);
     };
     let at = start - len;
-    Region.storeBlob(t.region, base + at, bytes);
+    PR.storeBlob(t.prof, Prof.TABLE_R, t.region, base + at, bytes);
     let pos = lowerBound(t, base, n, tag);
     if (pos < n) {
-      let tail = Region.loadBlob(t.region, base + HDR + 4 * pos, n64toNat(4 * (n - pos)));
-      Region.storeBlob(t.region, base + HDR + 4 * (pos + 1), tail);
+      let tail = PR.loadBlob(t.prof, Prof.TABLE_R, t.region, base + HDR + 4 * pos, n64toNat(4 * (n - pos)));
+      PR.storeBlob(t.prof, Prof.TABLE_R, t.region, base + HDR + 4 * (pos + 1), tail);
     };
-    Region.storeNat16(t.region, base + HDR + 4 * pos, tag);
-    Region.storeNat16(t.region, base + HDR + 4 * pos + 2, n64to16(at));
-    Region.storeNat16(t.region, base, n64to16(n + 1));
-    Region.storeNat32(t.region, base + H_START, Prim.nat64ToNat32(at));
+    PR.storeNat16(t.prof, Prof.TABLE_R, t.region, base + HDR + 4 * pos, tag);
+    PR.storeNat16(t.prof, Prof.TABLE_R, t.region, base + HDR + 4 * pos + 2, n64to16(at));
+    PR.storeNat16(t.prof, Prof.TABLE_R, t.region, base, n64to16(n + 1));
+    PR.storeNat32(t.prof, Prof.TABLE_R, t.region, base + H_START, Prim.nat64ToNat32(at));
     true;
   };
 
@@ -456,14 +462,14 @@ module {
     loop {
       if (tryPlace(t, p, tag, bytes)) return;
       let base = p * PAGE;
-      let next = Region.loadNat32(t.region, base + H_NEXT);
+      let next = PR.loadNat32(t.prof, Prof.TABLE_R, t.region, base + H_NEXT);
       if (next != 0) p := Prim.nat32ToNat64(next) - 1 else {
         let q = t.pages;
         t.pages += 1;
         t.overflowPages += 1;
         let have = Region.size(t.region);
         if (t.pages > have) ignore Region.grow(t.region, REGION_BLOCK);
-        Region.storeNat32(t.region, base + H_NEXT, Prim.nat64ToNat32(q + 1));
+        PR.storeNat32(t.prof, Prof.TABLE_R, t.region, base + H_NEXT, Prim.nat64ToNat32(q + 1));
         p := q;
       };
     };
@@ -475,14 +481,14 @@ module {
     let base = p * PAGE;
     let n = groupsOf(t, base);
     if (i + 1 < n) {
-      let tail = Region.loadBlob(t.region, base + HDR + 4 * (i + 1), n64toNat(4 * (n - i - 1)));
-      Region.storeBlob(t.region, base + HDR + 4 * i, tail);
+      let tail = PR.loadBlob(t.prof, Prof.TABLE_R, t.region, base + HDR + 4 * (i + 1), n64toNat(4 * (n - i - 1)));
+      PR.storeBlob(t.prof, Prof.TABLE_R, t.region, base + HDR + 4 * i, tail);
     };
-    Region.storeNat16(t.region, base, n64to16(n - 1));
+    PR.storeNat16(t.prof, Prof.TABLE_R, t.region, base, n64to16(n - 1));
     let start = startOf(t, base);
-    if (off == start) Region.storeNat32(t.region, base + H_START, Prim.nat64ToNat32(start + len)) else {
-      let dead = Region.loadNat32(t.region, base + H_DEAD);
-      Region.storeNat32(t.region, base + H_DEAD, dead + Prim.nat64ToNat32(len));
+    if (off == start) PR.storeNat32(t.prof, Prof.TABLE_R, t.region, base + H_START, Prim.nat64ToNat32(start + len)) else {
+      let dead = PR.loadNat32(t.prof, Prof.TABLE_R, t.region, base + H_DEAD);
+      PR.storeNat32(t.prof, Prof.TABLE_R, t.region, base + H_DEAD, dead + Prim.nat64ToNat32(len));
     };
   };
 
@@ -490,9 +496,9 @@ module {
   // shorter `bytes`.
   func shrinkAt(t : Table, p : Nat64, off : Nat64, len : Nat64, bytes : Blob) {
     let base = p * PAGE;
-    Region.storeBlob(t.region, base + off, bytes);
-    let dead = Region.loadNat32(t.region, base + H_DEAD);
-    Region.storeNat32(t.region, base + H_DEAD, dead + Prim.nat64ToNat32(len - natTo64(bytes.size())));
+    PR.storeBlob(t.prof, Prof.TABLE_R, t.region, base + off, bytes);
+    let dead = PR.loadNat32(t.prof, Prof.TABLE_R, t.region, base + H_DEAD);
+    PR.storeNat32(t.prof, Prof.TABLE_R, t.region, base + H_DEAD, dead + Prim.nat64ToNat32(len - natTo64(bytes.size())));
   };
 
   // Page `p`'s groups moved together at its end, the dead bytes freed.
@@ -501,8 +507,8 @@ module {
     let base = p * PAGE;
     let n = groupsOf(t, base);
     let start = startOf(t, base);
-    let data = Region.loadBlob(t.region, base + start, n64toNat(PAGE - start));
-    let dir = Region.loadBlob(t.region, base + HDR, n64toNat(4 * n));
+    let data = PR.loadBlob(t.prof, Prof.TABLE_R, t.region, base + start, n64toNat(PAGE - start));
+    let dir = PR.loadBlob(t.prof, Prof.TABLE_R, t.region, base + HDR, n64toNat(4 * n));
     var total = 0;
     let lens = Prim.Array_tabulate<Nat>(n64toNat(n), func i {
       let off = Prim.nat8ToNat(dir[4 * i + 2]) + 256 * Prim.nat8ToNat(dir[4 * i + 3]);
@@ -529,10 +535,10 @@ module {
       at += lens[i];
       i += 1;
     };
-    Region.storeBlob(t.region, base + natTo64(newStart), Prim.arrayMutToBlob(out));
-    Region.storeBlob(t.region, base + HDR, Prim.arrayMutToBlob(newDir));
-    Region.storeNat32(t.region, base + H_START, Prim.natToNat32(newStart));
-    Region.storeNat32(t.region, base + H_DEAD, 0);
+    PR.storeBlob(t.prof, Prof.TABLE_R, t.region, base + natTo64(newStart), Prim.arrayMutToBlob(out));
+    PR.storeBlob(t.prof, Prof.TABLE_R, t.region, base + HDR, Prim.arrayMutToBlob(newDir));
+    PR.storeNat32(t.prof, Prof.TABLE_R, t.region, base + H_START, Prim.natToNat32(newStart));
+    PR.storeNat32(t.prof, Prof.TABLE_R, t.region, base + H_DEAD, 0);
   };
 
   // ------------------------------------------------------------------
@@ -542,7 +548,7 @@ module {
   func vloOf(vout : Nat32) : Nat8 = Prim.nat16ToNat8(Prim.nat32ToNat16(vout & 63));
 
   // Output `vout` of `txid`, if unspent.
-  public func get(t : Table, txid : Blob, vout : Nat32) : ?Coin {
+  func get0(t : Table, txid : Blob, vout : Nat32) : ?Coin {
     let chunk = vout >> 6;
     let vlo = vloOf(vout);
     if (t.collided.size() > 0) switch (t.collided.get(Blob.compare, keyOf(txid, chunk))) {
@@ -557,7 +563,7 @@ module {
   };
 
   // Whether any output of `txid`'s first group is unspent: its height.
-  public func hasTx(t : Table, txid : Blob) : ?Nat {
+  func hasTx0(t : Table, txid : Blob) : ?Nat {
     let (lo, fp) = hash(t, txid, 0);
     let ?(p, _, off) = find(t, bucketOf(t, lo), fp) else return null;
     let g = loadGroup(t, p * PAGE, off);
@@ -565,7 +571,7 @@ module {
   };
 
   // Output `vout` of `txid` spent: the coin, or null if there's none.
-  public func spend(t : Table, txid : Blob, vout : Nat32) : ?Coin {
+  func spend0(t : Table, txid : Blob, vout : Nat32) : ?Coin {
     let chunk = vout >> 6;
     let vlo = vloOf(vout);
     if (t.collided.size() > 0) {
@@ -598,7 +604,7 @@ module {
 
   // A new group: outputs `outs` (vout & 63, value, script) of `txid`'s
   // chunk `chunk`, made at `height`.
-  public func create(t : Table, txid : Blob, chunk : Nat32, height : Nat, coinbase : Bool, outs : [Out]) {
+  func create0(t : Table, txid : Blob, chunk : Nat32, height : Nat, coinbase : Bool, outs : [Out]) {
     if (outs.size() == 0) return;
     let (lo, fp) = hash(t, txid, chunk);
     let p0 = bucketOf(t, lo);
@@ -616,7 +622,7 @@ module {
   };
 
   // `txid`'s group `chunk` deleted (an undo of the block that made it).
-  public func removeGroup(t : Table, txid : Blob, chunk : Nat32) {
+  func removeGroup0(t : Table, txid : Blob, chunk : Nat32) {
     if (t.collided.size() > 0) {
       let key = keyOf(txid, chunk);
       switch (t.collided.get(Blob.compare, key)) {
@@ -638,13 +644,13 @@ module {
   };
 
   // Output `vout` of `txid` put back (an undo of the block that spent it).
-  public func restore(t : Table, txid : Blob, vout : Nat32, c : Coin) {
+  func restore0(t : Table, txid : Blob, vout : Nat32, c : Coin) {
     add(t, txid, vout, c);
     t.undone += 1;
   };
 
   // Output `vout` of `txid` added to its group, or as a new group.
-  public func add(t : Table, txid : Blob, vout : Nat32, c : Coin) {
+  func add0(t : Table, txid : Blob, vout : Nat32, c : Coin) {
     let chunk = vout >> 6;
     let vlo = vloOf(vout);
     let (lo, fp) = hash(t, txid, chunk);
@@ -760,7 +766,7 @@ module {
     page[4] := Prim.natToNat8(start % 256);
     page[5] := Prim.natToNat8((start / 256) % 256);
     page[6] := Prim.natToNat8(start / 65536);
-    Region.storeBlob(t.region, p * PAGE, Prim.arrayMutToBlob(page));
+    PR.storeBlob(t.prof, Prof.TABLE_R, t.region, p * PAGE, Prim.arrayMutToBlob(page));
     t.groups += placed;
     placed;
   };
@@ -770,9 +776,18 @@ module {
     let base = p * PAGE;
     let n = groupsOf(t, base);
     let start = startOf(t, base);
-    let dead = Prim.nat32ToNat64(Region.loadNat32(t.region, base + H_DEAD));
+    let dead = Prim.nat32ToNat64(PR.loadNat32(t.prof, Prof.TABLE_R, t.region, base + H_DEAD));
     (n64toNat(n), n64toNat(PAGE - start - dead + HDR + 4 * n));
   };
 
   public func isEmpty(t : Table, p : Nat64) : Bool = groupsOf(t, p * PAGE) == 0;
+
+  // The table's operations, each in the profiler's TABLE bucket.
+  public func get(t : Table, txid : Blob, vout : Nat32) : ?Coin { Prof.enter(t.prof, Prof.TABLE); let r = get0(t, txid, vout); Prof.leave(t.prof); r };
+  public func hasTx(t : Table, txid : Blob) : ?Nat { Prof.enter(t.prof, Prof.TABLE); let r = hasTx0(t, txid); Prof.leave(t.prof); r };
+  public func spend(t : Table, txid : Blob, vout : Nat32) : ?Coin { Prof.enter(t.prof, Prof.TABLE); let r = spend0(t, txid, vout); Prof.leave(t.prof); r };
+  public func create(t : Table, txid : Blob, chunk : Nat32, height : Nat, coinbase : Bool, outs : [Out]) { Prof.enter(t.prof, Prof.TABLE); create0(t, txid, chunk, height, coinbase, outs); Prof.leave(t.prof) };
+  public func removeGroup(t : Table, txid : Blob, chunk : Nat32) { Prof.enter(t.prof, Prof.TABLE); removeGroup0(t, txid, chunk); Prof.leave(t.prof) };
+  public func restore(t : Table, txid : Blob, vout : Nat32, c : Coin) { Prof.enter(t.prof, Prof.TABLE); restore0(t, txid, vout, c); Prof.leave(t.prof) };
+  public func add(t : Table, txid : Blob, vout : Nat32, c : Coin) { Prof.enter(t.prof, Prof.TABLE); add0(t, txid, vout, c); Prof.leave(t.prof) };
 };

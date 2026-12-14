@@ -47,8 +47,13 @@ import VarArray "mo:core/VarArray";
 
 import Prim "mo:⛔";
 
+import Prof "../Prof";
+
 module {
   public type HashIndex<V> = {
+    // Gate A's profiler (Prof.mo) and this index's bucket.
+    prof : Prof.Prof;
+    bucket : Nat;
     var tags : [var Nat32];
     var items : [var ?(Blob, V)];
     var size : Nat;
@@ -62,7 +67,11 @@ module {
   func seed60(seed : Nat64) : Nat64 = seed & 0x0FFF_FFFF_FFFF_FFFF;
 
   /// An empty index, hashing with `seed` (its low 60 bits).
-  public func empty<V>(seed : Nat64) : HashIndex<V> = {
+  public func empty<V>(seed : Nat64) : HashIndex<V> = emptyIn(seed, Prof.off(), Prof.OTHER);
+
+  public func emptyIn<V>(seed : Nat64, prof : Prof.Prof, bucket : Nat) : HashIndex<V> = {
+    prof;
+    bucket;
     var tags = VarArray.repeat<Nat32>(0, MIN_SLOTS);
     var items = VarArray.repeat<?(Blob, V)>(null, MIN_SLOTS);
     var size = 0;
@@ -116,6 +125,13 @@ module {
 
   // The slot of `key`, or null.
   func find<V>(self : HashIndex<V>, key : Blob) : ?Nat {
+    Prof.enter(self.prof, self.bucket);
+    let r = find0(self, key);
+    Prof.leave(self.prof);
+    r;
+  };
+
+  func find0<V>(self : HashIndex<V>, key : Blob) : ?Nat {
     let tags = self.tags;
     let n = tags.size();
     let tag = tagOf(self.seed, key);
@@ -140,6 +156,13 @@ module {
 
   /// Puts `value` under `key`: true if the key is new.
   public func insert<V>(self : HashIndex<V>, key : Blob, value : V) : Bool {
+    Prof.enter(self.prof, self.bucket);
+    let r = insert0(self, key, value);
+    Prof.leave(self.prof);
+    r;
+  };
+
+  func insert0<V>(self : HashIndex<V>, key : Blob, value : V) : Bool {
     if (2 * (self.size + 1) > self.tags.size()) resize(self, 2 * self.tags.size());
     let tags = self.tags;
     let n = tags.size();
@@ -168,6 +191,13 @@ module {
 
   /// Removes `key`; its value, if it was there.
   public func take<V>(self : HashIndex<V>, key : Blob) : ?V {
+    Prof.enter(self.prof, self.bucket);
+    let r = take0(self, key);
+    Prof.leave(self.prof);
+    r;
+  };
+
+  func take0<V>(self : HashIndex<V>, key : Blob) : ?V {
     let ?i = find(self, key) else return null;
     let ?(_, v) = self.items[i] else return null;
     removeAt(self, i);

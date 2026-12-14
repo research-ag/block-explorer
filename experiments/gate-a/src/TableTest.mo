@@ -11,6 +11,7 @@ import Runtime "mo:core/Runtime";
 
 import Prim "mo:⛔";
 
+import Prof "Prof";
 import UtxoPages "UtxoPages";
 
 persistent actor {
@@ -64,7 +65,7 @@ persistent actor {
     };
 
     let salt = bytes(16);
-    let t = UtxoPages.new(salt, buckets);
+    let t = UtxoPages.new(salt, buckets, Prof.off());
     let ref = Map.empty<Blob, Coin>();
     let live = List.empty<(Blob, Nat32)>();
     let txs = List.empty<(Blob, Nat)>(); // created: txid, outputs

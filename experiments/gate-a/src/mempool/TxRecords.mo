@@ -31,6 +31,9 @@ import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
 import Region "mo:core/Region";
+
+import PR "../PR";
+import Prof "../Prof";
 import Runtime "mo:core/Runtime";
 
 module {
@@ -103,12 +106,16 @@ module {
   // `first`: F₀ and the height of its block, null while the Region waits
   // for its first coinbase; `count`: the records.
   public type State = {
+    // Gate A's profiler (Prof.mo).
+    prof : Prof.Prof;
     region : Region.Region;
     var first : ?{ f : Nat; height : Nat };
     var count : Nat;
   };
 
-  public func new() : State = { region = Region.new(); var first = null; var count = 0 };
+  public func new() : State = newIn(Prof.off());
+
+  public func newIn(prof : Prof.Prof) : State = { prof; region = Region.new(); var first = null; var count = 0 };
 
   // ---------------------------------------------------------------------
   // The encoding.
@@ -169,9 +176,16 @@ module {
 
   // The record of the transaction at F `f`, if the Region has it.
   public func get(self : State, f : Nat) : ?Record {
+    Prof.enter(self.prof, Prof.RECORDS);
+    let r = get0(self, f);
+    Prof.leave(self.prof);
+    r;
+  };
+
+  func get0(self : State, f : Nat) : ?Record {
     let ?s = self.first else return null;
     if (f < s.f or f >= s.f + self.count) return null;
-    ?decode(self.region.loadNat32((f - s.f : Nat).toNat64() * 4));
+    ?decode(PR.loadNat32(self.prof, Prof.RECORDS_R, self.region, (f - s.f : Nat).toNat64() * 4));
   };
 
   // Write the record of the transaction at F `f`, at position `pos` of
@@ -180,6 +194,12 @@ module {
   // didn't truncate, defensively); a gap below `f` is filled with
   // records of transactions not seen.
   public func write(self : State, f : Nat, pos : Nat, height : Nat, r : Record) {
+    Prof.enter(self.prof, Prof.RECORDS);
+    write0(self, f, pos, height, r);
+    Prof.leave(self.prof);
+  };
+
+  func write0(self : State, f : Nat, pos : Nat, height : Nat, r : Record) {
     let s = switch (self.first) {
       case (?s) s;
       case null {
@@ -195,7 +215,7 @@ module {
       // A block below F₀, applied again without the undo's truncation.
       self.first := ?{ f; height };
       self.count := 0;
-      return write(self, f, pos, height, r);
+      return write0(self, f, pos, height, r);
     };
     let i = f - s.f : Nat;
     if (i < self.count) self.count := i;
@@ -211,7 +231,7 @@ module {
     if (want > have and self.region.grow(want - have) == 0xffff_ffff_ffff_ffff) {
       Runtime.trap("TxRecords: the Region can't grow");
     };
-    self.region.storeNat32(at, x);
+    PR.storeNat32(self.prof, Prof.RECORDS_R, self.region, at, x);
     if (i >= self.count) self.count := i + 1;
   };
 

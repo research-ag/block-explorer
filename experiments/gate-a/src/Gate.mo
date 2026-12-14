@@ -35,6 +35,8 @@ import BitcoinTx "mo:bitcoin-primitives/Tx";
 
 import Prim "mo:⛔";
 
+import PR "PR";
+import Prof "Prof";
 import UtxoPages "UtxoPages";
 import Chain "mempool/Chain";
 import Checks "mempool/Checks";
@@ -47,7 +49,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // State: the table, the headers, the undo log (Regions); the tip.
   // ------------------------------------------------------------------
 
-  let table = UtxoPages.new(init.salt, init.buckets);
+  // Gate A's profiler (Prof.mo): the table, the records and the mempool
+  // share it.
+  let prof = Prof.new();
+
+  let table = UtxoPages.new(init.salt, init.buckets, prof);
 
   // Per height: hash 32, median time past 4, time 4.
   let HEADER_BYTES : Nat64 = 40;
@@ -69,7 +75,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   transient let zero32 : Blob = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00";
   transient let sha = Sha256.new(#sha256);
   transient let raw = RawBlocks.new();
-  transient let mempool = Mempool.new();
+  transient let mempool = Mempool.newIn(prof);
   transient let verifier = actor (Principal.toText(init.verifier)) : actor {
     verify_paid : [Checks.Check] -> async [Bool];
   };
@@ -78,46 +84,38 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // Measures.
   // ------------------------------------------------------------------
 
+  // Instruction counts are the profiler's counters (Prof.mo, `G_*`): a
+  // count stored on the heap would box, and allocate more on Linux.
   type Source = { #first; #callback; #block; #other };
-  transient var lastGc : (Nat, Nat) = (0, 0);
   transient var lastSource : Source = #other;
-  transient let gc = { var first = 0; var callback = 0; var block = 0; var other = 0 };
   transient let m = {
     var pushCalls = 0;
     var pushTxs = 0;
     var admitted = 0;
     var known = 0;
     var rejected = 0;
-    var firstInstructions = 0;
-    var callbackInstructions = 0;
     var verifierCalls = 0;
     var checks = 0;
     var blockCalls = 0;
-    var blockInstructions = 0;
     var blockTxs = 0;
     var blockInputs = 0;
     var blockOutputs = 0;
-    var lastFirst = 0;
-    var lastCallback = 0;
-    var lastBlock = 0;
     var rejections : [Text] = [];
   };
 
   func instructions() : Nat = Prim.nat64ToNat(Prim.performanceCounter(0));
 
-  // The garbage collection at the end of the last message, the last
-  // part's (as block_explorer's Cost.mo reads it).
+  // The garbage collection at this message's start, for the last
+  // part's source (as block_explorer's Cost.mo reads it). Once a message:
+  // the collector's count is this message's.
   func seeGc() {
-    let now = (Prim.rts_collector_instructions(), Prim.rts_mutator_instructions());
-    if (now != lastGc) {
-      lastGc := now;
-      switch lastSource {
-        case (#first) gc.first += now.0;
-        case (#callback) gc.callback += now.0;
-        case (#block) gc.block += now.0;
-        case (#other) gc.other += now.0;
-      };
+    let slot = switch lastSource {
+      case (#first) Prof.G_GC_FIRST;
+      case (#callback) Prof.G_GC_CALLBACK;
+      case (#block) Prof.G_GC_BLOCK;
+      case (#other) Prof.G_GC_OTHER;
     };
+    Prof.addNat(prof, slot, Prim.rts_collector_instructions());
   };
 
   // ------------------------------------------------------------------
@@ -133,16 +131,16 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   func storeHeader(height : Nat, hash : Blob, mtp : Nat32, time : Nat32) {
     ensureHeaders(height);
     let at = Prim.natToNat64(height) * HEADER_BYTES;
-    Region.storeBlob(headers, at, hash);
-    Region.storeNat32(headers, at + 32, mtp);
-    Region.storeNat32(headers, at + 36, time);
+    PR.storeBlob(prof, Prof.HEADERS_R, headers, at, hash);
+    PR.storeNat32(prof, Prof.HEADERS_R, headers, at + 32, mtp);
+    PR.storeNat32(prof, Prof.HEADERS_R, headers, at + 36, time);
   };
 
   func hashAt(height : Nat) : ?Blob {
     if (height > tipHeight) return null;
     let at = Prim.natToNat64(height) * HEADER_BYTES;
     if (at + HEADER_BYTES > Region.size(headers) * UtxoPages.PAGE) return null;
-    let h = Region.loadBlob(headers, at, 32);
+    let h = PR.loadBlob(prof, Prof.HEADERS_R, headers, at, 32);
     if (h == zero32) null else ?h;
   };
 
@@ -150,7 +148,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     if (height > tipHeight) return null;
     let at = Prim.natToNat64(height) * HEADER_BYTES;
     if (at + HEADER_BYTES > Region.size(headers) * UtxoPages.PAGE) return null;
-    ?Region.loadNat32(headers, at + 32);
+    ?PR.loadNat32(prof, Prof.HEADERS_R, headers, at + 32);
   };
 
   // What Mempool.mo reads of the chain (mempool/Chain.mo).
@@ -214,21 +212,21 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     let need = undoEnd + Prim.natToNat64(b.size());
     let have = Region.size(undo) * UtxoPages.PAGE;
     if (need > have) ignore Region.grow(undo, (need - have + UtxoPages.PAGE - 1) / UtxoPages.PAGE + 16);
-    Region.storeBlob(undo, undoEnd, b);
+    PR.storeBlob(prof, Prof.UNDO_R, undo, undoEnd, b);
     undoEnd := need;
   };
   func putUndo32(x : Nat32) {
     let need = undoEnd + 4;
     let have = Region.size(undo) * UtxoPages.PAGE;
     if (need > have) ignore Region.grow(undo, 16);
-    Region.storeNat32(undo, undoEnd, x);
+    PR.storeNat32(prof, Prof.UNDO_R, undo, undoEnd, x);
     undoEnd := need;
   };
   func putUndo64(x : Nat64) {
     let need = undoEnd + 8;
     let have = Region.size(undo) * UtxoPages.PAGE;
     if (need > have) ignore Region.grow(undo, 16);
-    Region.storeNat64(undo, undoEnd, x);
+    PR.storeNat64(prof, Prof.UNDO_R, undo, undoEnd, x);
     undoEnd := need;
   };
 
@@ -236,27 +234,33 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   // `parse`: parsing, txids and the merkle root; `table`: spends,
   // creations and the undo record; `mempool`: Mempool.applied.
-  public type BlockResult = { height : Nat; txs : Nat; inputs : Nat; outputs : Nat; instructions : Nat; mempool_removed : Nat; parse : Nat; table : Nat; mempool : Nat; mempool_by_event : [Nat] };
+  // The instructions are `last_block`'s: a count in the reply would box.
+  public type BlockResult = { height : Nat; txs : Nat; inputs : Nat; outputs : Nat; mempool_removed : Nat };
 
   // A block on the tip: its header and its transactions without witnesses.
   public func push_block(header : Blob, txs : [Blob]) : async BlockResult {
     seeGc();
+    Prof.begin(prof);
+    Prof.zero(prof, Prof.G_MEMPOOL);
+    Prof.zero(prof, Prof.G_EVENT);
+    Prof.zero(prof, Prof.G_EVENT + 1);
+    Prof.zero(prof, Prof.G_EVENT + 2);
     if (header.size() != 80) Runtime.trap("a header is 80 bytes");
     if (tipHash != "" and slice(header, 4, 32) != tipHash) Runtime.trap("the block's parent isn't the tip");
+    Prof.enter(prof, Prof.PARSE);
     let hash = sha256d(header);
     let parsed = txs.map<Blob, BitcoinTx.Tx>(func r = switch (BitcoinTx.parse(r)) { case (#ok t) t; case (#err e) Runtime.trap("a transaction doesn't parse: " # e) });
     let txids = Array.tabulate<Blob>(txs.size(), func k = BitcoinTx.txid(sha, txs[k], parsed[k]));
     if (merkleRoot(txids) != slice(header, 36, 32)) Runtime.trap("the merkle root doesn't match");
-    let parseDone = instructions();
-    var inMempool = 0;
-    let byEvent = VarArray.repeat<Nat>(0, 3); // #spend, #tx, #finish
+    Prof.leave(prof);
+    Prof.stamp(prof, Prof.G_PARSE);
     func applied(a : BlockEngine.Apply) {
-      let c = Prim.performanceCounter(0);
+      Prof.stamp(prof, Prof.G_STAMP);
+      Prof.enter(prof, Prof.MEMPOOL);
       Mempool.applied(mempool, chain, raw, a, now);
-      let d = Prim.nat64ToNat(Prim.performanceCounter(0) - c);
-      inMempool += d;
+      Prof.leave(prof);
       let i = switch a { case (#spend _) 0; case (#tx _) 1; case _ 2 };
-      byEvent[i] += d;
+      Prof.addSince(prof, Prof.G_MEMPOOL, Prof.G_EVENT + i, Prof.G_STAMP);
     };
     let height = tipHeight + 1;
     let now = Time.now();
@@ -307,7 +311,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       applied(#tx { f = fCount + k; pos = k; hash; height; rbf });
     };
     applied(#finish);
-    let loopDone = instructions();
+    Prof.stamp(prof, Prof.G_LOOP);
     undoIndex := undoIndex.concat([(height, hash, undoStart, undoEnd - undoStart)]);
     // The new tip.
     let time = le32(header, 68);
@@ -320,25 +324,35 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     chain.applying := null;
     raw.applying := null;
     syncChain();
-    let used = instructions();
+    Prof.stamp(prof, Prof.G_LAST_BLOCK);
+    Prof.addSlot(prof, Prof.G_BLOCK, Prof.G_LAST_BLOCK);
     m.blockCalls += 1;
-    m.blockInstructions += used;
-    m.lastBlock := used;
     m.blockTxs += txs.size();
     m.blockInputs += inputs;
     m.blockOutputs += outputs;
     lastSource := #block;
+    Prof.endInto(prof, Prof.BLOCK);
     {
       height;
       txs = txs.size();
       inputs;
       outputs;
-      instructions = used;
       mempool_removed = mempoolBefore - Nat.min(mempoolBefore, mempool.txs.size);
-      parse = parseDone;
-      table = loopDone - parseDone - inMempool : Nat;
-      mempool = inMempool;
-      mempool_by_event = Array.fromVarArray(byEvent);
+    };
+  };
+
+  // The last push_block's instructions: in all; at the end of parsing;
+  // in the table (its loop, less the mempool's part); in the mempool, in
+  // all and by event (#spend, #tx, #finish).
+  public query func last_block() : async { instructions : Nat; parse : Nat; table : Nat; mempool : Nat; mempool_by_event : [Nat] } {
+    let parse = Prof.get(prof, Prof.G_PARSE);
+    let mem = Prof.get(prof, Prof.G_MEMPOOL);
+    {
+      instructions = Prof.get(prof, Prof.G_LAST_BLOCK);
+      parse;
+      table = Prof.get(prof, Prof.G_LOOP) - parse - mem : Nat;
+      mempool = mem;
+      mempool_by_event = [Prof.get(prof, Prof.G_EVENT), Prof.get(prof, Prof.G_EVENT + 1), Prof.get(prof, Prof.G_EVENT + 2)];
     };
   };
 
@@ -347,28 +361,29 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // #undone). The instructions.
   public func undo_block() : async Nat {
     seeGc();
+    Prof.begin(prof);
     if (undoIndex.size() == 0) Runtime.trap("nothing to undo");
     let (height, hash, start, _) = undoIndex[undoIndex.size() - 1];
     if (height != tipHeight) Runtime.trap("the undo log isn't at the tip");
     var at = start;
-    let n = Prim.nat32ToNat(Region.loadNat32(undo, at));
+    let n = Prim.nat32ToNat(PR.loadNat32(prof, Prof.UNDO_R, undo, at));
     at += 4;
     let txs = List.empty<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)])>();
     var k = 0;
     while (k < n) {
-      let txid = Region.loadBlob(undo, at, 32);
-      let nOut = Prim.nat32ToNat(Region.loadNat32(undo, at + 32));
-      let nIn = Prim.nat32ToNat(Region.loadNat32(undo, at + 36));
+      let txid = PR.loadBlob(prof, Prof.UNDO_R, undo, at, 32);
+      let nOut = Prim.nat32ToNat(PR.loadNat32(prof, Prof.UNDO_R, undo, at + 32));
+      let nIn = Prim.nat32ToNat(PR.loadNat32(prof, Prof.UNDO_R, undo, at + 36));
       at += 40;
       let ins = Array.tabulate<(Blob, Nat32, UtxoPages.Coin)>(
         nIn,
         func _ {
-          let prev = Region.loadBlob(undo, at, 32);
-          let vout = Region.loadNat32(undo, at + 32);
-          let value = Region.loadNat64(undo, at + 36);
-          let hc = Prim.nat32ToNat(Region.loadNat32(undo, at + 44));
-          let len = Prim.nat32ToNat(Region.loadNat32(undo, at + 48));
-          let script = Region.loadBlob(undo, at + 52, len);
+          let prev = PR.loadBlob(prof, Prof.UNDO_R, undo, at, 32);
+          let vout = PR.loadNat32(prof, Prof.UNDO_R, undo, at + 32);
+          let value = PR.loadNat64(prof, Prof.UNDO_R, undo, at + 36);
+          let hc = Prim.nat32ToNat(PR.loadNat32(prof, Prof.UNDO_R, undo, at + 44));
+          let len = Prim.nat32ToNat(PR.loadNat32(prof, Prof.UNDO_R, undo, at + 48));
+          let script = PR.loadBlob(prof, Prof.UNDO_R, undo, at + 52, len);
           at += 52 + Prim.natToNat64(len);
           (prev, vout, { value; script; height = hc / 2; coinbase = hc % 2 == 1 });
         },
@@ -378,7 +393,9 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     };
     let all = txs.toArray();
     chain.applying := ?{ hash; height; first = fCount - n; txids = all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0) };
+    Prof.enter(prof, Prof.MEMPOOL);
     Mempool.applied(mempool, chain, raw, #undo, Time.now());
+    Prof.leave(prof);
     var i = all.size();
     while (i > 0) {
       i -= 1;
@@ -392,7 +409,9 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
         UtxoPages.restore(table, prev, vout, c);
       };
     };
+    Prof.enter(prof, Prof.MEMPOOL);
     Mempool.applied(mempool, chain, raw, #undone { hash; height; txCount = n; inProgress = null }, Time.now());
+    Prof.leave(prof);
     chain.applying := null;
     undoIndex := Array.tabulate<(Nat, Blob, Nat64, Nat64)>(undoIndex.size() - 1, func j = undoIndex[j]);
     undoEnd := start;
@@ -403,6 +422,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     tipMtp := switch (mtpAt(tipHeight)) { case (?x) x; case null tipMtp };
     syncChain();
     lastSource := #block;
+    Prof.endInto(prof, Prof.UNDO);
     instructions();
   };
 
@@ -412,32 +432,44 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
     seeGc();
+    Prof.begin(prof);
     if (txs.size() > Mempool.MAX_BATCH) return #err("over " # Mempool.MAX_BATCH.toText() # " transactions");
     let b = switch (base()) { case (#ok b) b; case (#err e) return #err e };
+    Prof.enter(prof, Prof.MEMPOOL);
     let items = Mempool.filter(mempool, b, sha, txs, true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
+    Prof.leave(prof);
     switch (Mempool.sizeError(items, instructions())) { case (?e) return #err e; case null {} };
+    Prof.enter(prof, Prof.MEMPOOL);
     let col = Mempool.collect(items);
     let groups = Mempool.groups(col.checks);
+    Prof.leave(prof);
     let calls = List.empty<async [Bool]>();
     for (g in groups.values()) {
       calls.add(verifier.verify_paid(g));
       m.verifierCalls += 1;
       m.checks += g.size();
     };
-    let first = instructions();
+    Prof.stamp(prof, Prof.G_FIRST_STAMP);
     m.pushCalls += 1;
     m.pushTxs += txs.size();
-    m.firstInstructions += first;
-    m.lastFirst := first;
+    Prof.addSlot(prof, Prof.G_FIRST, Prof.G_FIRST_STAMP);
+    Prof.copySlot(prof, Prof.G_LAST_FIRST, Prof.G_FIRST_STAMP);
     lastSource := #first;
+    Prof.endInto(prof, Prof.FIRST);
     let verdicts = List.empty<Bool>();
     for (c in calls.values()) {
       let r = await c;
       for (v in r.values()) verdicts.add(v);
     };
-    seeGc();
+    // Without a verifier call, the admission runs in the first message.
+    if (calls.size() > 0) {
+      seeGc();
+      Prof.begin(prof);
+    } else Prof.resume(prof);
     let b2 = switch (base()) { case (#ok b) b; case (#err e) return #err e };
+    Prof.enter(prof, Prof.MEMPOOL);
     let out = Mempool.admit(mempool, b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64());
+    Prof.leave(prof);
     for (v in out.values()) switch (v.outcome) {
       case (#admitted) m.admitted += 1;
       case (#known) m.known += 1;
@@ -447,11 +479,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       };
       case (#ok _) {};
     };
-    // Without a verifier call, the admission ran in the first message.
-    let cb = if (calls.size() == 0) instructions() - first : Nat else instructions();
-    m.callbackInstructions += cb;
-    m.lastCallback := cb;
+    if (calls.size() == 0) Prof.setSince(prof, Prof.G_LAST_CALLBACK, Prof.G_FIRST_STAMP) else Prof.stamp(prof, Prof.G_LAST_CALLBACK);
+    Prof.addSlot(prof, Prof.G_CALLBACK, Prof.G_LAST_CALLBACK);
     lastSource := #callback;
+    Prof.endInto(prof, Prof.CALLBACK);
     #ok out;
   };
 
@@ -511,7 +542,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   // The set's counters back to 0 after the setup (the mempool's version).
+  // The profiler on or off (on by default): off, its calls cost a branch.
+  public func set_profile(b : Bool) : async () { prof.enabled := b };
+
   public func reset_counts() : async () {
+    Prof.clearSums(prof);
     table.spends := 0;
     table.creates := 0;
     table.undone := 0;
@@ -550,6 +585,13 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   // A message that does nothing with its argument: the fixed costs.
   public func noop(_ : [Blob]) : async () {};
+
+  // The profiler's sums since `reset_counts` (Prof.mo): by bucket, the
+  // instructions, and the Region pages first touched and first written.
+  public query func prof_sums() : async { first : P; callback : P; block : P; undo : P } {
+    { first = Prof.sums(prof, Prof.FIRST); callback = Prof.sums(prof, Prof.CALLBACK); block = Prof.sums(prof, Prof.BLOCK); undo = Prof.sums(prof, Prof.UNDO) };
+  };
+  type P = { acc : [Nat]; touched : [Nat]; dirtied : [Nat] };
 
   public type Stats = {
     push_calls : Nat;
@@ -596,22 +638,22 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       admitted = m.admitted;
       known = m.known;
       rejected = m.rejected;
-      first_instructions = m.firstInstructions;
-      callback_instructions = m.callbackInstructions;
-      gc_first = gc.first;
-      gc_callback = gc.callback;
-      gc_block = gc.block;
-      gc_other = gc.other;
+      first_instructions = Prof.get(prof, Prof.G_FIRST);
+      callback_instructions = Prof.get(prof, Prof.G_CALLBACK);
+      gc_first = Prof.get(prof, Prof.G_GC_FIRST);
+      gc_callback = Prof.get(prof, Prof.G_GC_CALLBACK);
+      gc_block = Prof.get(prof, Prof.G_GC_BLOCK);
+      gc_other = Prof.get(prof, Prof.G_GC_OTHER);
       verifier_calls = m.verifierCalls;
       checks = m.checks;
       block_calls = m.blockCalls;
-      block_instructions = m.blockInstructions;
+      block_instructions = Prof.get(prof, Prof.G_BLOCK);
       block_txs = m.blockTxs;
       block_inputs = m.blockInputs;
       block_outputs = m.blockOutputs;
-      last_first = m.lastFirst;
-      last_callback = m.lastCallback;
-      last_block = m.lastBlock;
+      last_first = Prof.get(prof, Prof.G_LAST_FIRST);
+      last_callback = Prof.get(prof, Prof.G_LAST_CALLBACK);
+      last_block = Prof.get(prof, Prof.G_LAST_BLOCK);
       heap = Prim.rts_heap_size();
       max_live = Prim.rts_max_live_size();
       memory = Prim.rts_memory_size();

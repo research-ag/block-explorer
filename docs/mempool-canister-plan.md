@@ -806,6 +806,98 @@ transactions a day, as in "Per day" above), T cycles:
   synthetic fill it reached 2 GB, from pages built on the heap. A real
   fill writes prepared pages and stays small.
 
+### Page charges by structure (2026-12-14)
+
+**How:** the same 10-block replay (no fill) on Linux PocketIC and on
+macOS PocketIC, with a profiler that counts instructions by structure
+(`Prof.mo`).
+- macOS charges exactly a quarter of Linux's page charges and counts
+  every other instruction alike, so a structure's page charges on Linux
+  are 4/3 × (Linux − macOS).
+- **Both runs execute the same:** the same batches, and no
+  instruction count boxed on the heap. The heap, the total allocation and
+  the digests are equal at every push and block.
+- "Chunks" below are page charges / 80K: a 64 KiB chunk read first in a
+  message is one, one written first is two.
+- **A shared heap page counts for the first structure** that touches it
+  in a message.
+
+**Whole messages**, with the profiler off:
+
+| | instructions | page charges | share | chunks |
+|---|---:|---:|---:|---:|
+| per admitted tx: first message and callback | 2.86M | 0.75M | 26% | 9.3 |
+| per block: push_block | 3.42G | 1.54G | 45% | 19,270 |
+| GC, per admitted tx | 0.35M | 0.11M | 32% | 1.4 |
+
+Over a day like the one in "Per day" (~140 blocks, 242.8K admitted), that
+is ~0.43T of page charges: 0.18T in the pushes, 0.22T in the blocks and
+0.03T in the GC.
+
+**Per admitted transaction**, by structure (K instructions; the
+profiler adds ~12% of compute):
+
+| structure | page charges | chunks | other instructions |
+|---|---:|---:|---:|
+| mempool logic: checks, entries, the batch's maps | 192K | 2.4 | 1,706K |
+| orders: `byTime`, `byRate`, `bySize` | 130K | 1.6 | 31K |
+| UTXO table pages: the input lookups, 1.1 pages read | 87K | 1.1 | 10K |
+| hash index `txs` | 78K | 1.0 | 197K |
+| hash index `spentBy` | 60K | 0.8 | 44K |
+| hash index `spentOuts` | 44K | 0.5 | 28K |
+| ranking | 37K | 0.5 | 23K |
+| address maps and `byScript` | 30K | 0.4 | 26K |
+| settle | 12K | 0.2 | 140K |
+| parse | 12K | 0.1 | 126K |
+| everything else | 14K | 0.2 | 59K |
+| **all structures** | **696K** | **8.7** | **2,390K** |
+
+The profiler's own page tables add 26K. The rest of a message (its
+Candid arguments, the reply) is ~50K.
+
+**Per block**, by structure (mean of 10, G instructions; the profiler
+adds ~40% of compute, and its own 39 chunks are left out):
+
+| structure | page charges | chunks | other instructions |
+|---|---:|---:|---:|
+| UTXO table pages: 8,480 a block, each read and written | 1.359 | 16,985 | 0.179 |
+| orders | 0.032 | 396 | 0.160 |
+| parse | 0.028 | 348 | 0.520 |
+| UTXO table, its heap work | 0.025 | 313 | 0.590 |
+| mempool logic | 0.023 | 290 | 0.327 |
+| hash indexes, all | 0.034 | 427 | 0.423 |
+| ranking, settle, marks | 0.024 | 304 | 0.232 |
+| everything else | 0.015 | 182 | 0.367 |
+| **all** | **1.540** | **19,245** | **2.798** |
+
+The undo of a block is the same: 1.51G of its 1.56G page charges are
+the table's pages (9,441 read, 9,436 written).
+
+**What it shows:**
+- **A block's page charges are the table's.** Each group a block spends
+  from or creates is one random bucket page, read and written: 160K.
+  That is 88% of the block's page charges and 40% of its instructions.
+  - All heap structures together are 0.18G.
+  - The pages a block touches (8,480) are fewer than the design
+    estimated (~11,000): inputs often spend from the same group.
+  - The table already keeps a group in one page. Fewer charges would
+    need fewer distinct pages a block, such as creations appended and
+    merged in bulk. That is a design change, not measured.
+- **A transaction's page charges are spread over the heap.** 7.6 of its
+  8.7 chunks are heap structures. The UTXO lookups are 1.1.
+- **A Region page costs what a heap page costs:** 80K read first, 160K
+  written first, per 64 KiB chunk and message. Moving a structure into a
+  Region pays only if what one message touches then fits into fewer
+  chunks. The table shows the floor: a random key is a chunk.
+- **Where layout could pay:**
+  - **The orders** (three mo:core Maps) are 80% page charges: 130K a
+    transaction, against 31K of work. One map, or none where no route
+    needs it, saves most of that.
+  - **The hash indexes** touch two arrays a probe, the tags and the
+    items, so two chunks. One array of (tag, item) slots would touch one:
+    up to ~0.1M a transaction.
+  - Together that is ~0.2M of 0.75M a transaction, ~7% of its execution.
+
 ### Verdict
 
 **Gate A passes criteria 1, 3 and 5.**
@@ -827,6 +919,9 @@ transactions a day, as in "Per day" above), T cycles:
 **Optional:**
 - **A lighter block parse,** scanning rather than building every input and
   output, would bring a block well under 5G.
+- **Fewer chunks a transaction:** one order map instead of three, and the
+  hash indexes' tags and items in one array, ~0.2M of its 0.75M page
+  charges ("Page charges by structure").
 - **Raw transactions in an arena Region** would free ~0.1 GB of the
   ~0.8 GB heap at the cap.
   - Gate A keeps each mempool transaction's bytes on the heap

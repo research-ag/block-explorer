@@ -203,6 +203,13 @@ class Gate:
         (r,) = self.query("stats", [], [])
         return {k: r.get(H(k)) for k in STATS}
 
+    def prof(self):
+        """The profiler's sums so far (Prof.mo), by source: per bucket the
+        instructions, and the Region pages first touched and written."""
+        (r,) = self.query("prof_sums", [], [])
+        return {src: {k: [int(x) for x in r[H(src)][H(k)]] for k in ("acc", "touched", "dirtied")}
+                for src in ("first", "callback", "block", "undo")}
+
     def coin(self, txid, vout):
         (r,) = self.query("coin", ["blob", "nat32"], [txid, vout])
         if r is None:
@@ -216,11 +223,25 @@ def chunks(xs, n):
         yield xs[i:i + n]
 
 
+# The batches each push was sent in, by label: written with --parts-out,
+# replayed with --parts-in, so that two runs send the same messages.
+PARTS_OUT, PARTS_IN = {}, None
+
+
 def push_mempool(g, txs, batch, label, log):
     counts = {"ok": 0, "admitted": 0, "known": 0, "rejected": 0}
     reasons = {}
     start = g.stats()
-    todo = list(chunks(txs, batch))[::-1]
+    if PARTS_IN is not None:
+        todo, at = [], 0
+        for n in PARTS_IN[label]:
+            todo.append(txs[at:at + n])
+            at += n
+        assert at == len(txs), "the parts don't cover %s" % label
+        todo = todo[::-1]
+    else:
+        todo = list(chunks(txs, batch))[::-1]
+    PARTS_OUT[label] = []
     splits = 0
     while todo:
         part = todo.pop()
@@ -229,12 +250,13 @@ def push_mempool(g, txs, batch, label, log):
         if res[0] != H("ok"):
             # Over the batch's instruction estimate: halves, as the uploader
             # splits (one transaction always goes).
-            if "batch limit" in res[1] and len(part) > 1:
+            if "batch limit" in res[1] and len(part) > 1 and PARTS_IN is None:
                 rec["split"] = True
                 splits += 1
                 todo += [part[len(part) // 2:], part[:len(part) // 2]]
                 continue
             raise SystemExit("push_mempool: %r" % (res,))
+        PARTS_OUT[label].append(len(part))
         n = {"ok": 0, "admitted": 0, "known": 0, "rejected": 0}
         for v in res[1]:
             o = OUTCOMES[v[H("outcome")][0]]
@@ -270,12 +292,19 @@ def main():
                     help="the heap's size against the mempool's (use a --force-gc build): every standard transaction "
                          "of the blocks and the live mempool pushed at the last block's height, no blocks applied")
     ap.add_argument("--wasm", default=GATE)
+    ap.add_argument("--no-profile", action="store_true", help="the profiler (Prof.mo) off")
+    ap.add_argument("--parts-out", help="write the batches each push was sent in (JSON)")
+    ap.add_argument("--parts-in", help="send each push in these batches (from --parts-out), never splitting: "
+                                       "two runs, on Linux and on macOS PocketIC, then send the same messages")
     ap.add_argument("--settle-each-input", action="store_true",
                     help="settle the mempool after each input a block spends, as block_explorer does (the default settles once, at the block's end)")
     ap.add_argument("--lookahead", action="store_true",
                     help="before each block, push the next block's transactions too, so that descendants of what "
                          "the block confirms stay in the mempool (to compare --settle-each-input's ranking with the default's)")
     a = ap.parse_args()
+    global PARTS_IN
+    if a.parts_in:
+        PARTS_IN = json.load(open(a.parts_in))
     t0 = time.time()
 
     def log(msg):
@@ -337,6 +366,8 @@ def main():
         g = Gate(p, c)
         if a.settle_each_input:
             g.call("set_settle_each_input", ["bool"], [True], "setup")
+        if a.no_profile:
+            g.call("set_profile", ["bool"], [False], "setup")
         g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
         mt = B.get("mtps", []) + M.get("mtps", [])
         if mt:
@@ -407,24 +438,27 @@ def main():
         log("%d block transactions dropped as nonstandard (dust) or their descendants" % nongo)
         out["blocks"] = []
         out["pushes"] = []
+        out["prof_start"] = g.prof()
         for i, ((blk, hdr, txs), push) in enumerate(zip(blocks, pending)):
             if a.lookahead and i + 1 < len(pending):
                 push = push + pending[i + 1]
             res = push_mempool(g, push, a.batch, "push %d" % blk["height"], log)
             s0 = settled(g)
-            out["pushes"].append(dict(res, height=blk["height"], label="push %d" % blk["height"], end=s0))
+            out["pushes"].append(dict(res, height=blk["height"], label="push %d" % blk["height"], end=s0, prof=g.prof()))
             log("before block %d: mempool %d txs, %d bytes, heap %.1f MB, memory %.1f MB"
                 % (blk["height"], s0["mempool_txs"], s0["mempool_bytes"], s0["heap"] / 1e6, s0["memory"] / 1e6))
             (r,), rec = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "block")
+            (lb,) = g.query("last_block", [], [])
             # The garbage collection after it shows in the next message.
             g.call("noop", [("vec", "blob")], [[]], "noop")
             s1 = g.stats()
-            rec.update(height=blk["height"], txs=len(txs), instructions=r[H("instructions")],
+            rec.update(height=blk["height"], txs=len(txs), instructions=lb[H("instructions")],
                        inputs=r[H("inputs")], outputs=r[H("outputs")], mempool_removed=r[H("mempool_removed")],
-                       parse=r[H("parse")], table=r[H("table")], mempool=r[H("mempool")],
-                       mempool_by_event=r[H("mempool_by_event")],
+                       parse=lb[H("parse")], table=lb[H("table")], mempool=lb[H("mempool")],
+                       mempool_by_event=lb[H("mempool_by_event")],
                        digest=[x.hex() if isinstance(x, bytes) else x for x in g.query("mempool_digest", [], [])],
-                       gc=s1["gc_block"] - s0["gc_block"], groups=s1["groups"], mempool_txs=s1["mempool_txs"])
+                       gc=s1["gc_block"] - s0["gc_block"], groups=s1["groups"], mempool_txs=s1["mempool_txs"],
+                       heap=s1["heap"], prof=g.prof())
             out["blocks"].append(rec)
             log("block %d: %d txs, %d inputs, %d outputs, %.2fG instr (parse %.2f, table %.2f, mempool %.2f) + GC %.2fG, %.2fG cycles, %d out of the mempool"
                 % (blk["height"], len(txs), rec["inputs"], rec["outputs"], rec["instructions"] / 1e9, rec["parse"] / 1e9,
@@ -454,7 +488,7 @@ def main():
         res = push_mempool(g, mtxs, a.batch, "mempool", log)
         out["final_digest"] = [x.hex() if isinstance(x, bytes) else x for x in g.query("mempool_digest", [], [])]
         s = settled(g)
-        out["pushes"].append(dict(res, height=last, label="mempool", end=s))
+        out["pushes"].append(dict(res, height=last, label="mempool", end=s, prof=g.prof()))
         out["after_mempool"] = s
         log("mempool in: %d txs, %d bytes, heap %d, memory %d, rejections %r"
             % (s["mempool_txs"], s["mempool_bytes"], s["heap"], s["memory"], s["rejections"][:5]))
@@ -471,16 +505,17 @@ def main():
                     bad += 1
             if g.coin(t.txid, 0) is not None:
                 bad += 1
-        out["undo"] = {"instructions": ui, "cycles": rec["cycles"], "check_bad": bad,
+        out["undo"] = {"instructions": ui, "cycles": rec["cycles"], "check_bad": bad, "prof": g.prof(),
                        "groups": (before["groups"], after["groups"]), "outputs": (before["outputs"], after["outputs"]),
                        "mempool_txs": after["mempool_txs"]}
         log("undo: %.2fG instr, %.2fG cycles, %d bad, groups %d -> %d, mempool %d"
             % (ui / 1e9, rec["cycles"] / 1e9, bad, before["groups"], after["groups"], after["mempool_txs"]))
-        (r,), rec = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "redo")
+        _, rec = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "redo")
+        (lb,) = g.query("last_block", [], [])
         again = g.stats()
-        out["redo"] = {"instructions": r[H("instructions")], "cycles": rec["cycles"],
+        out["redo"] = {"instructions": lb[H("instructions")], "cycles": rec["cycles"],
                        "same": (again["groups"], again["outputs"]) == (before["groups"], before["outputs"])}
-        log("redo: %.2fG instr, same set: %s" % (r[H("instructions")] / 1e9, out["redo"]["same"]))
+        log("redo: %.2fG instr, same set: %s" % (lb[H("instructions")] / 1e9, out["redo"]["same"]))
         before = p.cycles(c)
         install(p, c, open(a.wasm, "rb").read(), init, mode="upgrade")
         out["upgrade_cycles"] = before - p.cycles(c)
@@ -489,6 +524,9 @@ def main():
         log("upgrade: %.3fG cycles; groups %d, outputs %d" % (out["upgrade_cycles"] / 1e9, s["groups"], s["outputs"]))
     finally:
         out["calls"] = g.calls if "g" in locals() else []
+        out["parts"] = PARTS_OUT
+        if a.parts_out:
+            json.dump(PARTS_OUT, open(a.parts_out, "w"))
         json.dump(out, open(a.out, "w"), default=str)
         p.close()
 

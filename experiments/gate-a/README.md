@@ -11,11 +11,13 @@ server.
 | `src/UtxoPages.mo` | the UTXO set: a salted SipHash-1-3-128 table of 64 KiB slotted pages in a Region, groups of up to 64 outputs of a transaction, compressed amounts and scripts, an arena for long scripts, overflow pages, lazy compaction; lookup, spend, create, restore, delete, and the bench's synthetic page fill |
 | `src/Gate.mo` | the actor (moc 1.16.x, `--legacy-persistence --incremental-gc`): `push_block` (a stripped block, checked against the tip and the merkle root, applied whole: spends, creations, an undo record, the mempool's events), `undo_block`, `push_mempool` / `mempool_precheck` / `mempool_txids` as block_explorer has them, the bench's setup methods, `stats`, `bench_table` (a coin's hash, lookup and spend) and `mempool_digest` (the ranking, for comparing runs) |
 | `src/mempool/` | block_explorer's Mempool.mo and its modules, from the hash-index branch (PR #121), with small edits marked "Gate A"; `Chain.mo`, `RawBlocks.mo`, `BlockEngine.mo` and `Esplora.mo` are shims with the names Mempool.mo uses |
+| `src/Prof.mo`, `src/PR.mo` | the profiler: instructions by structure ("bucket"), and Region pages touched and written per message; `PR.mo` routes Region accesses through it |
 | `src/VerifierStub.mo` | a verifier that says yes, with the verifier's Candid |
 | `src/TableTest.mo` | UtxoPages against a reference map, random operations on a few buckets (overflow, compaction, the arena); `table_test.py` runs 6 seeds, 3,000–20,000 operations on 1–64 buckets |
 | `harness/capture.py` | reads the replay data from bitcoind's JSON-RPC (read-only), run over ssh on the node |
 | `harness/replay.py` | the replay on a PocketIC server, with its checks |
 | `harness/report.py` | the replay's figures against the go criteria |
+| `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
 | `harness/table_test.py` | runs TableTest.mo |
 
 The edits to Mempool.mo:
@@ -84,6 +86,57 @@ Replay options:
   heap read after each block's worth. The build collects after every
   message, so its heap readings are live sizes (its costs aren't
   representative).
+
+## Page charges by structure
+
+PocketIC on macOS charges exactly a quarter of Linux's page charges
+(20K a 64 KiB chunk read first in a message, 40K written, against 80K
+and 160K) and counts every other instruction alike. So the same replay on
+both, with the profiler's instructions by bucket, gives each bucket's
+Linux page charges: 4/3 × (Linux − macOS).
+
+That holds only if both runs execute the same, so:
+- **The same messages:** a push splits a batch over its instruction
+  estimate, and Linux counts more. A first Linux run writes the batches
+  it sent (`--parts-out`); both measured runs send those
+  (`--parts-in`), never splitting.
+- **The same heap:** on wasm32 a Nat or Nat64 of 2^30 or more is boxed
+  when stored, passed or returned. An instruction count, larger on
+  Linux, would allocate more there, collect at other times and lay the
+  heap out differently. Every count lives in the profiler's Region
+  (Prof.mo), Gate's own counters too, and push_block's reply carries
+  none (`last_block` has them).
+- `pages.py` checks it: the heap, the total allocation, the batches and
+  the digests are equal at every push and block.
+
+```bash
+python3 harness/replay.py http://127.0.0.1:18080 blocks.json mempool.json a.json --no-fill --parts-out parts.json
+```
+
+```bash
+python3 harness/replay.py http://127.0.0.1:18080 blocks.json mempool.json linux.json --no-fill --parts-in parts.json
+```
+
+```bash
+python3 harness/replay.py http://127.0.0.1:<macOS port> blocks.json mempool.json mac.json --no-fill --parts-in parts.json
+```
+
+```bash
+python3 harness/pages.py linux.json mac.json
+```
+
+The macOS server is the mops cache's PocketIC binary
+(`~/Library/Caches/mops/pocket-ic/16.1.0/pocket-ic --port-file …`).
+Caveats:
+- **First toucher pays.** Heap structures share pages, so a page
+  counts for the first bucket that touches it in a message.
+- **The profiler costs compute:** +12% a push, +40% a block (every
+  Region access goes through its page tables). Its own page charges are
+  its bucket. `--no-profile` turns it off: the runs without it give the
+  page charges per message, to check the buckets' sum against. (Off,
+  the two runs differed by 40 bytes of allocation in one push.)
+- **GC** comes from the runs without the profiler: with it, each Region
+  access allocates a tuple.
 
 ## Caveats
 
