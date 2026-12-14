@@ -103,6 +103,8 @@ import Policy "Policy";
 import RawBlocks "RawBlocks";
 import TxRecords "TxRecords";
 
+import Prim "mo:⛔";
+
 import Prof "../Prof";
 
 module {
@@ -1907,7 +1909,10 @@ module {
     if (items.size() == 0) return ?"an empty batch";
     if (items.size() > MAX_BATCH) return ?("over " # MAX_BATCH.toText() # " transactions");
     let (cost, fresh) = batchCost(items);
-    if (fresh > 1 and spent + cost > BATCH_LIMIT) return ?("an estimated " # (spent + cost).toText() # " instructions, over the batch limit of " # BATCH_LIMIT.toText());
+    // Gate A: summed as a Nat64 local, unboxed. As a Nat, a sum of 2^30 or
+    // more is a bignum on wasm32, so a Linux run (more instructions) would
+    // allocate what a macOS run doesn't.
+    if (fresh > 1 and Prim.natToNat64(spent) + Prim.natToNat64(cost) > Prim.natToNat64(BATCH_LIMIT)) return ?("an estimated " # (spent + cost).toText() # " instructions, over the batch limit of " # BATCH_LIMIT.toText());
     null;
   };
 

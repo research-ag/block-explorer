@@ -33,7 +33,14 @@ The edits to Mempool.mo:
   costs up to 10.8G on a block of chained runes mints.
   `settleEachInput` (off; `Gate.set_settle_each_input`) brings it back for
   comparison. The replay's `--lookahead` check finds the same ranking
-  after every block either way.
+  after every block either way;
+- `sizeError` sums the instructions spent and the batch's estimate as a
+  Nat64, which wasm32 keeps unboxed, not as a Nat (a bignum from 2^30).
+
+The edit to HashIndex.mo: a full slot's tag is marked with bit 30, not
+bit 31, over 30 bits of hash. wasm32 keeps a Nat32 unboxed only below
+2^31, so with bit 31 every tag was a box of its own, and every probe
+followed it to a heap page of its own. On wasm64 nothing changes.
 
 ## Running it
 
@@ -100,8 +107,8 @@ That holds only if both runs execute the same, so:
   estimate, and Linux counts more. A first Linux run writes the batches
   it sent (`--parts-out`); both measured runs send those
   (`--parts-in`), never splitting.
-- **The same heap:** on wasm32 a Nat or Nat64 of 2^30 or more is boxed
-  when stored, passed or returned. An instruction count, larger on
+- **The same heap:** on wasm32 a Nat of 2^30 or more, or a Nat64 of
+  2^31 or more, is boxed when stored, passed or returned. An instruction count, larger on
   Linux, would allocate more there, collect at other times and lay the
   heap out differently. Every count lives in the profiler's Region
   (Prof.mo), Gate's own counters too, and push_block's reply carries
@@ -133,10 +140,14 @@ Caveats:
 - **The profiler costs compute:** +12% a push, +40% a block (every
   Region access goes through its page tables). Its own page charges are
   its bucket. `--no-profile` turns it off: the runs without it give the
-  page charges per message, to check the buckets' sum against. (Off,
-  the two runs differed by 40 bytes of allocation in one push.)
+  page charges per message, to check the buckets' sum against.
 - **GC** comes from the runs without the profiler: with it, each Region
-  access allocates a tuple.
+  access allocates a tuple. With the profiler on, Gate doesn't read the
+  collector's count at all: `rts_collector_instructions()` is a Nat, a
+  bignum from 2^30, so a collection over 2^30 on Linux and under it on
+  macOS allocates 40 bytes on Linux alone. Off, it must be read, and
+  that can happen: the runs then differ by those 40 bytes from that
+  message on, which moves every later object 40 bytes along.
 
 ## Caveats
 

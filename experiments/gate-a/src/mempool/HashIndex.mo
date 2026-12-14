@@ -11,9 +11,12 @@
 ///
 /// **How it's laid out:** open addressing with linear probing, over two
 /// parallel arrays:
-/// - `tags`: for each slot, 0 when it's empty, or else the low 31 bits of the
-///   key's hash with bit 31 set. They are small scalars, stored unboxed, 8,192
-///   to a page, so a run of probes stays on one page.
+/// - `tags`: for each slot, 0 when it's empty, or else the low 30 bits of the
+///   key's hash with bit 30 set. They are small scalars, stored unboxed, 16,384
+///   to a page on wasm32 (8,192 on wasm64), so a run of probes stays on one
+///   page. Gate A: wasm32 keeps a Nat32 unboxed only below 2^31, so the
+///   wasm64 original's bit-31 tags were each a box of their own (and so was
+///   every hash and tag passed or returned).
 /// - `items`: for each slot, its key and value. Read only when a tag matches.
 ///
 /// **What an operation touches:** a miss reads one page of `tags`. A hit adds
@@ -61,7 +64,9 @@ module {
   };
 
   let MIN_SLOTS = 8;
-  let FULL : Nat32 = 0x8000_0000;
+  // Gate A: bit 30, not 31, so that a tag stays below 2^31, unboxed on
+  // wasm32.
+  let FULL : Nat32 = 0x4000_0000;
 
   // A seed's low 60 bits: a Nat64 below 2^60 is kept unboxed.
   func seed60(seed : Nat64) : Nat64 = seed & 0x0FFF_FFFF_FFFF_FFFF;
@@ -82,8 +87,8 @@ module {
 
   public func isEmpty<V>(self : HashIndex<V>) : Bool = self.size == 0;
 
-  /// The keyed hash of `key`: its length, its first 8 bytes and its last 4
-  /// (overlapping under 12; under 8, all of them). Each byte read is
+  /// The keyed hash of `key`, 30 bits: its length, its first 8 bytes and its
+  /// last 4 (overlapping under 12; under 8, all of them). Each byte read is
   /// written out, with the primitive conversions inline: a loop, a helper
   /// function or mo:core's `toNat64` each cost about as much again.
   public func hash(seed : Nat64, key : Blob) : Nat32 {
@@ -117,7 +122,8 @@ module {
     z := (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
     z := (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
     z ^= z >> 31;
-    Prim.nat64ToNat32((z ^ (z >> 32)) & 0xFFFF_FFFF);
+    // Gate A: 30 bits, below 2^31, so the result isn't boxed on wasm32.
+    Prim.nat64ToNat32((z ^ (z >> 32)) & 0x3FFF_FFFF);
   };
 
 

@@ -142,10 +142,13 @@ def main():
     table("Per admitted transaction (%d admitted), first message and callback" % admitted,
           rows(mL, mM, admitted), lambda x: "%.0fK" % (x / 1e3))
     gcL, gcM = gc_window(L), gc_window(M)
-    print("\nGC, %d blocks and their pushes and the live mempool's: %.2fG, of it page charges %.2fG (%.0f chunks); "
-          "per admitted tx %.0fK, of it page charges %.0fK"
-          % (len(L["blocks"]), gcL / 1e9, 4 * (gcL - gcM) / 3 / 1e9, 4 * (gcL - gcM) / 3 / CHUNK,
-             gcL / admitted / 1e3, 4 * (gcL - gcM) / 3 / admitted / 1e3))
+    if gcL == 0:
+        print("\nGC: not read with the profiler on (see the runs without it)")
+    else:
+        print("\nGC, %d blocks and their pushes and the live mempool's: %.2fG, of it page charges %.2fG (%.0f chunks); "
+              "per admitted tx %.0fK, of it page charges %.0fK"
+              % (len(L["blocks"]), gcL / 1e9, 4 * (gcL - gcM) / 3 / 1e9, 4 * (gcL - gcM) / 3 / CHUNK,
+                 gcL / admitted / 1e3, 4 * (gcL - gcM) / 3 / admitted / 1e3))
 
     bL, bM = block_sums(L), block_sums(M)
     n = len(bL)

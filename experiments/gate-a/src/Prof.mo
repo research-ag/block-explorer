@@ -14,9 +14,10 @@
 //   bucket's Linux page charges are 4/3 of its Linux − macOS difference.
 //
 // That needs both runs to allocate the same: the same heap, the same
-// garbage collections, the same pages. On wasm32 a Nat or Nat64 of 2^30 or
-// more is boxed when it's stored, passed or returned, so an instruction
-// count, larger on Linux, would allocate more there. Every instruction
+// garbage collections, the same pages. On wasm32 a Nat of 2^30 or more,
+// or a Nat64 of 2^31 or more, is boxed when it's stored, passed or
+// returned, so an instruction count, larger on Linux, would allocate more
+// there. Every instruction
 // count lives in the profiler's own Region instead, as a Nat64 the Region
 // prims load and store unboxed, and never crosses a function call. Gate's
 // own counters (`G_*`) live there too.

@@ -816,7 +816,9 @@ macOS PocketIC, with a profiler that counts instructions by structure
   are 4/3 × (Linux − macOS).
 - **Both runs execute the same:** the same batches, and no
   instruction count boxed on the heap. The heap, the total allocation and
-  the digests are equal at every push and block.
+  the digests are equal at every push and block. (With the profiler off,
+  the collector's count must be read, and can add 40 bytes on Linux
+  alone: see the Gate A README.)
 - "Chunks" below are page charges / 80K: a 64 KiB chunk read first in a
   message is one, one written first is two.
 - **A shared heap page counts for the first structure** that touches it
@@ -893,16 +895,49 @@ the table's pages (9,441 read, 9,436 written).
   - **The orders** (three mo:core Maps) are 80% page charges: 130K a
     transaction, against 31K of work. One map, or none where no route
     needs it, saves most of that.
-  - **The hash indexes** touch two arrays a probe, the tags and the
-    items, so two chunks. One array of (tag, item) slots would touch one:
-    up to ~0.1M a transaction.
-  - Together that is ~0.2M of 0.75M a transaction, ~7% of its execution.
+  - **The hash indexes** were 196K, far more than their design's page of
+    tags a miss: their tags were boxed on wasm32. Fixed, below.
+
+### Unboxed hash-index tags (2026-12-14)
+
+**The cause:** the hash indexes (PR #121) mark a full slot's tag with
+bit 31.
+- wasm32 keeps a Nat32 unboxed only below 2^31. So every tag was a
+  12-byte box of its own.
+- A probe read the tags array, found a pointer and followed it to a heap
+  page of its own. The design's one page of tags a probe became a page
+  per tag.
+- block_explorer, on wasm64, never boxes a Nat32: it isn't affected.
+
+**The fix:** bit 30 marks a full slot, over 30 bits of hash: two lines
+in HashIndex.mo.
+
+**Measured** as above, the same replay on Linux and macOS:
+
+| per admitted transaction | before | after |
+|---|---:|---:|
+| hash indexes: page charges | 196K (2.5 chunks) | 64K (0.8 chunks) |
+| hash indexes: instructions | 483K | 331K |
+| whole messages: instructions | 2.86M | 2.71M (−5%) |
+| whole messages: page charges | 0.75M (9.3 chunks) | 0.62M (7.7 chunks, −17%) |
+
+- **Each index fell:** `txs` 78K → 26K, `spentBy` 60K → 15K,
+  `spentOuts` 44K → 15K, `byScript` 14K → 8K. The structures after them
+  pay a little more (orders +6K, ranking +3K): they now touch first some
+  pages the boxes used to.
+- **A block** falls 1%, 3.42G → 3.39G: its page charges are the table's.
+- **The GC** does 2% less (3% less allocated), and the live heap loses
+  a box per index entry (the replay's peak, 40.3 → 39.6 MB).
+- **Over a day:** ~0.04T cycles, ~1% of Gate A's ~3.4T.
+
+**Left:** the order maps, 136K of page charges a transaction, are now
+the biggest heap lever.
 
 ### Verdict
 
 **Gate A passes criteria 1, 3 and 5.**
 - **Per transaction** the new canister costs 3.2M to execute, 4.2× less
-  than today.
+  than today. The unboxed tags, measured since, take 5% off that.
 - **The UTXO set and mempool** cost ~3.4T a day against 8.4T: 2.5×
   less, or 3.4× less without the verifier both pay alike.
 - **Per block** it is at the 5G bound, and only with the settle fix.
@@ -919,9 +954,9 @@ the table's pages (9,441 read, 9,436 written).
 **Optional:**
 - **A lighter block parse,** scanning rather than building every input and
   output, would bring a block well under 5G.
-- **Fewer chunks a transaction:** one order map instead of three, and the
-  hash indexes' tags and items in one array, ~0.2M of its 0.75M page
-  charges ("Page charges by structure").
+- **Fewer chunks a transaction:** one order map instead of three, ~0.09M
+  of its 0.62M page charges ("Page charges by structure"). The hash
+  indexes' tags are done ("Unboxed hash-index tags").
 - **Raw transactions in an arena Region** would free ~0.1 GB of the
   ~0.8 GB heap at the cap.
   - Gate A keeps each mempool transaction's bytes on the heap

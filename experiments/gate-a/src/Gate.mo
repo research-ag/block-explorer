@@ -108,7 +108,13 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // The garbage collection at this message's start, for the last
   // part's source (as block_explorer's Cost.mo reads it). Once a message:
   // the collector's count is this message's.
+  //
+  // Not read with the profiler on: the count is a Nat, a bignum on wasm32
+  // from 2^30, so a collection over 2^30 on Linux and under it on macOS
+  // would allocate on Linux alone. GC comes from the runs without the
+  // profiler, where that can still happen (40 bytes, now and then).
   func seeGc() {
+    if (prof.enabled) return;
     let slot = switch lastSource {
       case (#first) Prof.G_GC_FIRST;
       case (#callback) Prof.G_GC_CALLBACK;
