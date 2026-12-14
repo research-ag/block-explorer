@@ -1,6 +1,7 @@
 /**
- * gate-fill: Gate B's UTXO set, from a Bitcoin Core 26 `dumptxoutset` to
- * the canister's buckets.
+ * gate-fill: Gate B's UTXO set, from a Bitcoin Core `dumptxoutset` (Core
+ * 26's format, or version 2 of Core 28 and later) to the canister's
+ * buckets.
  *
  *   node dist/gate-fill.js convert DUMP SALT_FILE BUCKETS OUT_DIR
  *     Reads the dump, groups its coins by (txid, vout >> 6), encodes each
@@ -178,6 +179,16 @@ class Reader {
     }
     return n;
   }
+  compactSize(): number {
+    this.need(1);
+    const b = this.buf[this.at++];
+    if (b < 0xfd) return b;
+    const n = b === 0xfd ? 2 : b === 0xfe ? 4 : 8;
+    this.need(n);
+    const x = n === 2 ? this.buf.readUInt16LE(this.at) : n === 4 ? this.buf.readUInt32LE(this.at) : Number(this.buf.readBigUInt64LE(this.at));
+    this.at += n;
+    return x;
+  }
   get offset(): number {
     return this.start + this.at;
   }
@@ -234,12 +245,22 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
   fs.mkdirSync(out, { recursive: true });
 
   const r = new Reader(dump);
-  r.need(40);
-  if (r.buf[0] === 0x75 && r.buf[1] === 0x74 && r.buf[2] === 0x78 && r.buf[3] === 0x6f && r.buf[4] === 0xff)
-    throw new Error("a dump of Core 28 or later: this reads Core 26's format");
-  const base = Buffer.from(r.buf.subarray(0, 32));
-  const count = Number(r.buf.readBigUInt64LE(32));
-  r.at = 40;
+  // Core 26: base hash, coin count, then each coin with its outpoint.
+  // Core 28 and later: "utxo\xff", version 2, the network's magic, base
+  // hash, coin count (51 bytes), then per txid its coins' count and each
+  // coin with its vout (CompactSizes).
+  r.need(51);
+  const v2 = r.buf[0] === 0x75 && r.buf[1] === 0x74 && r.buf[2] === 0x78 && r.buf[3] === 0x6f && r.buf[4] === 0xff;
+  if (v2) {
+    const version = r.buf.readUInt16LE(5);
+    if (version !== 2) throw new Error(`a snapshot of version ${version}: this reads version 2`);
+    const magic = r.buf.subarray(7, 11).toString("hex");
+    if (magic !== "f9beb4d9") throw new Error(`a snapshot of network ${magic}, not mainnet's f9beb4d9`);
+  }
+  const head = v2 ? 11 : 0;
+  const base = Buffer.from(r.buf.subarray(head, head + 32));
+  const count = Number(r.buf.readBigUInt64LE(head + 32));
+  r.at = head + 40;
   log(`dump: base ${Buffer.from(base).reverse().toString("hex")}, ${count.toLocaleString()} coins, ${r.size.toLocaleString()} bytes`);
 
   const arena = new Arena();
@@ -320,16 +341,31 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
     for (const [chunk, cs] of byChunk) emit(txid, chunk, cs);
     run = [];
   };
+  let left = 0; // the current txid's coins still to read (v2)
   for (let i = 0; i < count; i++) {
     if (i % 10_000_000 === 0 && i) log(`  ${i.toLocaleString()} of ${count.toLocaleString()} coins, ${groups.toLocaleString()} groups, ${((Date.now() - t0) / 1000).toFixed(0)} s`);
-    r.need(36);
-    const same = run.length > 0 && Buffer.compare(r.buf.subarray(r.at, r.at + 32), txid) === 0;
-    if (!same) {
-      flush();
-      txid = Uint8Array.from(r.buf.subarray(r.at, r.at + 32));
+    let vout: number;
+    if (v2) {
+      if (left === 0) {
+        flush();
+        r.need(32);
+        txid = Uint8Array.from(r.buf.subarray(r.at, r.at + 32));
+        r.at += 32;
+        left = r.compactSize();
+        if (left === 0) throw new Error(`txid ${Buffer.from(txid).reverse().toString("hex")} with no coins`);
+      }
+      left--;
+      vout = r.compactSize();
+    } else {
+      r.need(36);
+      const same = run.length > 0 && Buffer.compare(r.buf.subarray(r.at, r.at + 32), txid) === 0;
+      if (!same) {
+        flush();
+        txid = Uint8Array.from(r.buf.subarray(r.at, r.at + 32));
+      }
+      vout = r.buf.readUInt32LE(r.at + 32);
+      r.at += 36;
     }
-    const vout = r.buf.readUInt32LE(r.at + 32);
-    r.at += 36;
     const code = r.varint();
     const amount = r.varint();
     const nsize = r.varint();
@@ -356,6 +392,7 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
     }
   }
   flush();
+  if (left !== 0) throw new Error(`the dump's coin count ends inside a txid, ${left} coins short`);
   if (r.offset !== r.size) throw new Error(`the dump ends at ${r.size}, its coins at ${r.offset}`);
   log(`read ${count.toLocaleString()} coins into ${groups.toLocaleString()} groups in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
 

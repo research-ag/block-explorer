@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Gate B's fill, end to end on a PocketIC server.
 
-  python3 fill_test.py URL BLOCKS.json WORK_DIR [BUCKETS]
+  python3 fill_test.py URL BLOCKS.json WORK_DIR [BUCKETS [v2]]
 
-Writes a Core 26 `dumptxoutset` file of the coins BLOCKS.json's blocks
+Writes a `dumptxoutset` file (Core 26's format, or with `v2` the version 2
+of Core 28 and later) of the coins BLOCKS.json's blocks
 spend (made before its first block) plus made-up edge cases (a 130-output
 transaction, long scripts, uncompressed P2PK, scripts that only look
 standard), converts it with scripts/body-uploader's gate-fill, sends it to
@@ -99,12 +100,39 @@ def edge_coins(rng):
     return out
 
 
-def write_dump(path, base, coins):
+def compact_size(n):
+    if n < 0xFD:
+        return bytes([n])
+    if n <= 0xFFFF:
+        return b"\xfd" + struct.pack("<H", n)
+    if n <= 0xFFFFFFFF:
+        return b"\xfe" + struct.pack("<I", n)
+    return b"\xff" + struct.pack("<Q", n)
+
+
+def write_dump(path, base, coins, v2=False):
+    def coin(val, s, h, cb):
+        n, data = compress_script(s)
+        return varint(h * 2 + (1 if cb else 0)) + varint(compress_amount(val)) + varint(n) + data
+
+    coins = sorted(coins, key=lambda c: (c[0], varint(c[1])))
     with open(path, "wb") as f:
-        f.write(base + struct.pack("<Q", len(coins)))
-        for t, v, val, s, h, cb in sorted(coins, key=lambda c: (c[0], varint(c[1]))):
-            n, data = compress_script(s)
-            f.write(t + struct.pack("<I", v) + varint(h * 2 + (1 if cb else 0)) + varint(compress_amount(val)) + varint(n) + data)
+        if not v2:
+            f.write(base + struct.pack("<Q", len(coins)))
+            for t, v, val, s, h, cb in coins:
+                f.write(t + struct.pack("<I", v) + coin(val, s, h, cb))
+            return
+        # Core 28 and later: the header, then per txid its coins.
+        f.write(b"utxo\xff" + struct.pack("<H", 2) + bytes.fromhex("f9beb4d9") + base + struct.pack("<Q", len(coins)))
+        i = 0
+        while i < len(coins):
+            j = i
+            while j < len(coins) and coins[j][0] == coins[i][0]:
+                j += 1
+            f.write(coins[i][0] + compact_size(j - i))
+            for t, v, val, s, h, cb in coins[i:j]:
+                f.write(compact_size(v) + coin(val, s, h, cb))
+            i = j
 
 
 def node(args, env):
@@ -116,6 +144,7 @@ def main():
     url, blocks_file, work = sys.argv[1:4]
     work = os.path.abspath(work)
     buckets = int(sys.argv[4]) if len(sys.argv) > 4 else 64
+    v2 = len(sys.argv) > 5 and sys.argv[5] == "v2"
     os.makedirs(work, exist_ok=True)
     rng = random.Random(7)
     B = json.load(open(blocks_file))
@@ -130,7 +159,7 @@ def main():
         coins[(t, v)] = (val, s, h, cb)
     items = [(t, v, val, s, h, cb) for (t, v), (val, s, h, cb) in coins.items()]
     dump = os.path.join(work, "test.dump")
-    write_dump(dump, unhex_id(B["tip_hash"]), items)
+    write_dump(dump, unhex_id(B["tip_hash"]), items, v2)
     salt = rng.randbytes(16)
     with open(os.path.join(work, "salt.hex"), "w") as f:
         f.write(salt.hex())
