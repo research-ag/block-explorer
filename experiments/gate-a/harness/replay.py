@@ -270,10 +270,11 @@ def main():
                     help="the heap's size against the mempool's (use a --force-gc build): every standard transaction "
                          "of the blocks and the live mempool pushed at the last block's height, no blocks applied")
     ap.add_argument("--wasm", default=GATE)
-    ap.add_argument("--defer", action="store_true", help="settle the mempool once a block (Gate A's variant)")
+    ap.add_argument("--settle-each-input", action="store_true",
+                    help="settle the mempool after each input a block spends, as block_explorer does (the default settles once, at the block's end)")
     ap.add_argument("--lookahead", action="store_true",
                     help="before each block, push the next block's transactions too, so that descendants of what "
-                         "the block confirms stay in the mempool (to compare --defer's ranking with the default's)")
+                         "the block confirms stay in the mempool (to compare --settle-each-input's ranking with the default's)")
     a = ap.parse_args()
     t0 = time.time()
 
@@ -334,8 +335,8 @@ def main():
         install(p, c, open(a.wasm, "rb").read(), init)
         out["install_cycles"] = before - p.cycles(c)
         g = Gate(p, c)
-        if a.defer:
-            g.call("set_defer", ["bool"], [True], "setup")
+        if a.settle_each_input:
+            g.call("set_settle_each_input", ["bool"], [True], "setup")
         g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
         mt = B.get("mtps", []) + M.get("mtps", [])
         if mt:

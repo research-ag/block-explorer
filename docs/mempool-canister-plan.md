@@ -60,8 +60,8 @@ chain and the mempool.
   runes mints, that cost up to 10.8G a block. Settling once a block gives
   the same mempool for 3–7× less on those blocks.
 - **Recommendation: go to Gate B** (mainnet, ~20T, on the user's word),
-  after two changes: the settle fix, and raw transactions in the arena
-  Region for heap margin. See "Verdict".
+  after raw transactions move off the heap into an arena Region, for heap
+  margin. Gate A already settles once a block. See "Verdict".
 - **What the ratios hold:**
   - **The mempool lines are like for like:** the same code and the same
     stream. They drop from 4.90T to ~2.41T a day, or 3.1× without the
@@ -680,7 +680,8 @@ block spends that has a spender in the mempool.
 **The fix:** a block's inputs only take transactions out. Between them,
 nothing reads the views that `settle` refreshes (the check below confirms
 it), so `settle` can run once, at the block's `#finish`.
-- Gate A has this as `deferSettle` in Mempool.mo, set by `set_defer`.
+- Gate A now settles this way. `set_settle_each_input` (the replay's
+  `--settle-each-input`) brings back the per-input settle, for comparison.
 - With it, the mempool's share of a block drops from 0.45–10.8G to
   0.26–1.56G.
 - **The two give the same mempool.** In a run that keeps the next block's
@@ -805,13 +806,16 @@ transactions a day, as in "Per day" above), T cycles:
 - **The heap** is under 1 GB at the cap, but with little margin. The
   upgrade passes only because the mempool is transient, as it is today.
 
-**Recommendation: go to Gate B, on the user's word (~20T), after two
-changes:**
-1. **Settle once a block** in Mempool.mo, as Gate A's `deferSettle` does.
-   block_explorer runs the same code and gains from it too, so it is a
-   change of its own there.
-2. **Raw transactions into the arena Region,** as designed, for heap
-   margin.
+**Recommendation: go to Gate B, on the user's word (~20T).**
+1. **Settling once a block** is Gate A's default now.
+   - block_explorer runs the same code and gains from it too. That is a
+     change of its own there.
+   - It settles once per message, since its raw apply can pause in the
+     middle of a block.
+2. **Raw transactions go into an arena Region first,** as designed, for
+   heap margin.
+   - Gate A keeps each mempool transaction's bytes on the heap (`Entry.raw`).
+   - The table's arena Region holds only scripts over 128 bytes.
 
 **Optional:** a lighter block parse (scanning, not building every input
 and output) would bring a block well under 5G.

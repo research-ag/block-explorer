@@ -533,7 +533,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   // Gate A's variant: settle the mempool once a block (Mempool.spent).
-  public func set_defer(b : Bool) : async () { mempool.deferSettle := b };
+  public func set_settle_each_input(b : Bool) : async () { mempool.settleEachInput := b };
 
   // A digest of the mempool's ranking (keys and txids, in order), to
   // compare two runs.

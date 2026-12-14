@@ -482,9 +482,10 @@ module {
     // its F, for the block in progress only, and its outputs once read
     // (to tell a lost version's relation to it).
     var lastF : ?Nat;
-    // Gate A: settle once at a block's end (#finish), not after each
-    // input it spends; see `spent`.
-    var deferSettle : Bool;
+    // Gate A: a block settles once, at its end (#finish), as Gate A
+    // applies a block whole in one message; see `spent`. Set, it settles
+    // after each input as block_explorer does (for comparison only).
+    var settleEachInput : Bool;
     var lastTxid : Blob;
     var lastOutputs : ?[BitcoinTx.Output];
     // What the block in progress removed and lost, put back if it's undone
@@ -619,7 +620,7 @@ module {
     var expired = 0;
     var calls = 0;
     var lastF = null;
-    var deferSettle = false;
+    var settleEachInput = false;
     var lastTxid = "";
     var lastOutputs = null;
     journal = List.empty();
@@ -2678,7 +2679,8 @@ module {
         case null displaced(self, chain, u.hash, u.height, u.txCount, now);
       };
       case (#finish) {
-        if (self.deferSettle) settle(self);
+        // Gate A: what the block's inputs took out, settled once.
+        settle(self);
         for ((e, fate) in self.journal.values()) {
           if (not self.txs.containsKey(e.txid)) release(self, e);
           switch fate {
@@ -2805,11 +2807,12 @@ module {
       // Taken out by an earlier spender's subtree.
       case null {};
     };
-    // Gate A: with `deferSettle`, the views of what's left are brought up
-    // to date once, at #finish. Settling after each input re-ranks the
-    // remaining subtree each time: quadratic in a chain the block confirms
-    // link by link.
-    if (not self.deferSettle) settle(self);
+    // Gate A: the views of what's left are brought up to date once, at
+    // #finish: nothing reads them between a block's inputs, which one
+    // message applies. Settling after each input (`settleEachInput`, as
+    // block_explorer does) re-ranks the remaining subtree each time:
+    // quadratic in a chain the block confirms link by link.
+    if (self.settleEachInput) settle(self);
   };
 
   // The outputs of the transaction at F `f`, which the raw upload applies:

@@ -24,11 +24,14 @@ The edits to Mempool.mo:
   admission: the txid index is the set, and while the set stays the same
   no block can have taken a transaction;
 - `pool` lost its block-engine parameter;
-- `deferSettle` (off by default, `Gate.set_defer`): `spent` doesn't settle
-  after each input a block spends; `#finish` settles once. Settling per
-  input re-ranks a confirmed chain's remaining subtree once per link,
-  which costs up to 10.8G on a block of chained runes mints. The replay's
-  `--lookahead` check finds the same ranking after every block either way.
+- a block settles once, at `#finish`, not after each input it spends:
+  `push_block` applies a block whole in one message, so nothing reads the
+  ranking in between. Settling per input, as block_explorer does,
+  re-ranks a confirmed chain's remaining subtree once per link, which
+  costs up to 10.8G on a block of chained runes mints.
+  `settleEachInput` (off; `Gate.set_settle_each_input`) brings it back for
+  comparison. The replay's `--lookahead` check finds the same ranking
+  after every block either way.
 
 ## Running it
 
@@ -59,7 +62,7 @@ Take the mempool right after the blocks, at their last height (the replay
 checks). Then:
 
 ```bash
-python3 harness/replay.py http://127.0.0.1:18080 blocks.json mempool.json out.json --defer
+python3 harness/replay.py http://127.0.0.1:18080 blocks.json mempool.json out.json
 ```
 
 ```bash
@@ -67,13 +70,15 @@ python3 harness/report.py out.json
 ```
 
 Replay options:
-- `--defer`: settle once a block, the fix (the plan's figures use it);
+- `--settle-each-input`: settle after each input a block spends, as
+  block_explorer does (the 7.9G-a-block baseline). The default settles
+  once a block;
 - `--no-fill`: skip the synthetic fill. It adds ~0.17G a block and
   ~0.03M a transaction. A 10-block fill (~73K pages) runs a 6 GB Docker
   VM out of memory; 3 blocks (~28K pages) fit;
 - `--lookahead`: push the next block's transactions too, so descendants
   of what a block confirms stay in the mempool. Compare the blocks'
-  `digest` across two runs, with and without `--defer`;
+  `digest` across two runs, with and without `--settle-each-input`;
 - `--heap --wasm out/gate-forcegc.opt.wasm`: every standard transaction
   of the blocks, and the live mempool, pushed as one mempool, with the
   heap read after each block's worth. The build collects after every
