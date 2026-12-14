@@ -54,8 +54,11 @@ chain and the mempool.
   | the same without the verifier | 7.2T | ~2.1T (3.4×) |
   | heap at the mempool cap | | ~0.8 GB (extrapolated from 11.8 MB of mempool) |
 
-- **Gate A passes criteria 1, 3 and 5:** the block at its 5G bound, the
-  heap with little margin.
+- **Gate A passes criteria 1 and 3,** the block at its 5G bound, and
+  criterion 5's upgrade bound.
+  - Criterion 5's heap is extrapolated, not measured: ~0.8 GB at the cap,
+    under 1 GB with little margin. It stays unverified until a workload
+    at the cap measures it; Gate B's mainnet mempool can.
 - **It found a hot spot that block_explorer has too.** Mempool.mo settles
   the mempool after every input a block spends. On blocks of chained
   runes mints, that cost up to 10.8G a block. Settling once a block gives
@@ -728,7 +731,7 @@ synthetic fill, plus the fill's own cost.
 | 3. block feed and apply, mean of 10 | **5.0G** (feed 1.44G + apply 3.5G); 3.1–5.9G a block | ≤ 5G | at the bound, with the fix; 7.9G without |
 | 3. storage | ~9.4 GB (the table's 140K pages, 9.2 GB, as designed) | ≤ 12 GB | pass (not filled in full) |
 | 3. UTXO set and mempool per day | **~3.4T** | ≤ 4.2T | pass; today 8.4T (2.5×) |
-| 5. heap at the 100 MB cap | **~0.8 GB** (extrapolated) | ≤ 1 GB | pass, tight |
+| 5. heap at the 100 MB cap | **~0.8 GB** (extrapolated) | ≤ 1 GB | unverified: extrapolated from 11.8 MB, tight |
 | 5. an upgrade | 3.5G instructions | ≤ 30B | pass, with the mempool transient (as today) |
 
 **Per admitted transaction** (39,282 admitted of 44,911 pushed, 1,153
@@ -989,15 +992,17 @@ profiler on and off):
 
 ### Verdict
 
-**Gate A passes criteria 1, 3 and 5.**
+**Gate A passes criteria 1 and 3, and criterion 5's upgrade bound.**
 - **Per transaction** the new canister costs 3.2M to execute, 4.2× less
   than today. The unboxed tags, measured since, take 5% off that.
 - **The UTXO set and mempool** cost ~3.4T a day against 8.4T: 2.5×
   less, or 3.4× less without the verifier both pay alike.
 - **Per block** it is at the 5G bound, and only with the settle fix.
   Without the fix, chain-heavy blocks cost up to 15G.
-- **The heap** is under 1 GB at the cap, but with little margin. The
-  upgrade passes only because the mempool is transient, as it is today.
+- **The heap** extrapolates to ~0.8 GB at the cap: under 1 GB, with
+  little margin, and unverified until a workload at the cap measures it.
+- **The upgrade** passes only because the mempool is transient, as it is
+  today.
 
 **Recommendation: go to Gate B, on the user's word (~20T).**
 1. **Settling once a block** is Gate A's default now.
