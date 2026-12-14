@@ -25,19 +25,31 @@ export const gateIdl = ({ IDL }) => {
         block_calls: IDL.Nat,
     });
     const Blob = IDL.Vec(IDL.Nat8);
+    const Undone = IDL.Variant({
+        undone: IDL.Record({ height: IDL.Nat, hash: Blob, evicted: IDL.Nat, instructions: IDL.Nat }),
+        moved: IDL.Record({ height: IDL.Nat, hash: Blob }),
+        exhausted: IDL.Null,
+    });
     return IDL.Service({
         fill_groups: IDL.Func([Blob], [IDL.Nat], []),
         fill_state: IDL.Func([IDL.Nat], [IDL.Bool, IDL.Nat], ["query"]),
+        fill_bitmap: IDL.Func([], [Blob], ["query"]),
         tip: IDL.Func([], [IDL.Nat, Blob], ["query"]),
         push_block: IDL.Func([Blob, IDL.Vec(Blob)], [BlockResult], []),
-        undo_block: IDL.Func([], [IDL.Nat], []),
+        undo_block: IDL.Func([Blob], [Undone], []),
+        set_serving: IDL.Func([IDL.Bool], [], []),
         set_tip: IDL.Func([IDL.Nat, Blob, IDL.Vec(IDL.Nat32)], [], []),
         set_headers: IDL.Func([IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
         coin: IDL.Func([Blob, IDL.Nat32], [IDL.Opt(Coin)], ["query"]),
         stats: IDL.Func([], [Stats], ["query"]),
     });
 };
+// The mainnet API hosts: the pinned root key holds for them only.
 const MAINNET_HOSTS = ["icp0.io", "ic0.app"];
+const isMainnet = (url) => {
+    const host = new URL(url).hostname;
+    return MAINNET_HOSTS.some((h) => host === h || host.endsWith("." + h));
+};
 export function required(name) {
     const v = process.env[name];
     if (!v) {
@@ -55,7 +67,7 @@ export async function gateActor(log) {
     const identity = Ed25519KeyIdentity.fromJSON(fs.readFileSync(file, "utf8"));
     log(`Gate ${canisterId} at ${host}, as ${identity.getPrincipal().toText()}`);
     const agent = await HttpAgent.create({ host, identity });
-    if (!MAINNET_HOSTS.some((h) => host.includes(h)))
+    if (!isMainnet(host))
         await agent.fetchRootKey();
     return Actor.createActor(gateIdl, { agent, canisterId });
 }

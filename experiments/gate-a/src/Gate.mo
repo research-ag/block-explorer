@@ -56,8 +56,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   let table = UtxoPages.new(init.salt, init.buckets, prof);
 
-  // Per height: hash 32, median time past 4, time 4.
-  let HEADER_BYTES : Nat64 = 44; // hash, mtp, time, first seen (s)
+  // Per height: hash 32, median time past 4, time 4, first seen 4 (s).
+  // A constant, so `transient`: a plain `let` in a persistent actor is
+  // stable, and an upgrade would keep its old value. Every Gate installed
+  // has this layout (it took 44 bytes before Gate B's first install).
+  transient let HEADER_BYTES : Nat64 = 44;
   let headers = Region.new();
   var tipHeight : Nat = 0;
   var tipHash : Blob = "";
@@ -85,7 +88,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
   // What a `verify_paid` call carries (the verifier's DEPOSIT): it keeps
   // the price of the call's instructions, and the rest comes back.
-  let VERIFIER_DEPOSIT = 5_000_000_000;
+  transient let VERIFIER_DEPOSIT = 5_000_000_000;
 
   // ------------------------------------------------------------------
   // Who may change the state (Gate B): the controllers, and the
@@ -107,6 +110,20 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   public query func get_feeders() : async [Principal] { feeders };
+
+  // Whether Gate serves (`get`, the mempool's uploads): the feeder turns
+  // it off when Gate can't follow the chain any more (the snapshot's own
+  // block left it), as Gate's set and mempool are then another branch's;
+  // a new fill and seed bring it back.
+  var serving = true;
+
+  func inService() {
+    if (not serving) Runtime.trap("Gate is out of service: its tip left the active chain, and nothing can undo it");
+  };
+
+  public shared ({ caller }) func set_serving(b : Bool) : async () { admin(caller); serving := b };
+
+  public query func is_serving() : async Bool { serving };
 
   // The tip: its height and hash ("" before `set_tip`).
   public query func tip() : async (Nat, Blob) { (tipHeight, tipHash) };
@@ -411,14 +428,29 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     };
   };
 
-  // The newest block undone: its groups deleted, its spends restored, and
-  // the mempool told as block_explorer's engine tells it (#undo, then
-  // #undone). The instructions.
-  public shared ({ caller }) func undo_block() : async Nat {
+  // What `undo_block` did.
+  public type Undone = {
+    // The tip was `expected`, and is undone: the new tip, the mempool's
+    // transactions it evicted (`Mempool.orphaned`), the instructions.
+    #undone : { height : Nat; hash : Blob; evicted : Nat; instructions : Nat };
+    // The tip isn't `expected` (it changed since the caller read it, or
+    // the caller's last undo did go through): nothing undone.
+    #moved : { height : Nat; hash : Blob };
+    // The tip is `expected`, and has no undo record: the seed's, which
+    // nothing can undo.
+    #exhausted;
+  };
+
+  // The newest block undone, if it's still `expected`: its groups
+  // deleted, its spends restored, and the mempool told as block_explorer's
+  // engine tells it (#undo, then #undone); then the mempool's spenders of
+  // the outputs the block made, which lost an input, evicted.
+  public shared ({ caller }) func undo_block(expected : Blob) : async Undone {
     admin(caller);
+    if (expected != tipHash) return #moved { height = tipHeight; hash = tipHash };
+    if (undoIndex.size() == 0) return #exhausted;
     seeGc();
     Prof.begin(prof);
-    if (undoIndex.size() == 0) Runtime.trap("nothing to undo");
     let (height, hash, start, _) = undoIndex[undoIndex.size() - 1];
     if (height != tipHeight) Runtime.trap("the undo log isn't at the tip");
     var at = start;
@@ -468,6 +500,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     };
     Prof.enter(prof, Prof.MEMPOOL);
     Mempool.applied(mempool, chain, raw, #undone { hash; height; txCount = n; inProgress = null }, Time.now());
+    let evicted = Mempool.orphaned(mempool, all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0));
     Prof.leave(prof);
     chain.applying := null;
     undoIndex := Array.tabulate<(Nat, Blob, Nat64, Nat64)>(undoIndex.size() - 1, func j = undoIndex[j]);
@@ -483,7 +516,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     syncChain();
     lastSource := #block;
     Prof.endInto(prof, Prof.UNDO);
-    instructions();
+    #undone { height = tipHeight; hash = tipHash; evicted; instructions = instructions() };
   };
 
   // ------------------------------------------------------------------
@@ -491,6 +524,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // ------------------------------------------------------------------
 
   public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
+    if (not serving) return #err("Gate is out of service: its tip left the active chain");
     seeGc();
     Prof.begin(prof);
     if (txs.size() > Mempool.MAX_BATCH) { Prof.abort(prof); return #err("over " # Mempool.MAX_BATCH.toText() # " transactions") };
@@ -546,6 +580,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   public query func mempool_precheck(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
+    if (not serving) return #err("Gate is out of service: its tip left the active chain");
     let b = switch (base()) { case (#ok b) b; case (#err e) return #err e };
     #ok(Mempool.verdicts(Mempool.filter(mempool, b, sha, txs, true, func() = false)));
   };
@@ -623,6 +658,12 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public query func fill_state(b : Nat) : async (Bool, Nat) {
     (b < init.buckets and filled[b / 8] & (Prim.natToNat8(1) << Prim.natToNat8(b % 8)) != 0, fillBuckets);
   };
+
+  // Which buckets the fill wrote: bit b % 8 of byte b / 8 (140,000
+  // buckets, 17.5 KB). The upload skips a call whose buckets are all
+  // written, so the canister, not a local checkpoint, says what's left
+  // (a reinstalled canister has none).
+  public query func fill_bitmap() : async Blob = async Blob.fromVarArray(filled);
 
   // Real outputs: (txid, vout, value, script, height, coinbase).
   public shared ({ caller }) func add_coins(coins : [(Blob, Nat32, Nat64, Blob, Nat32, Bool)]) : async () {
@@ -843,9 +884,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   // block_explorer's budget for the typed query (Query.INSTRUCTIONS): the
   // projection's reads stop there, and its part is then null.
-  let QUERY_INSTRUCTIONS : Nat64 = 4_000_000_000;
+  transient let QUERY_INSTRUCTIONS : Nat64 = 4_000_000_000;
 
   public query func get(req : QueryRequest) : async QueryResponse {
+    inService();
     let now = Time.now();
     let pool = Mempool.pool(mempool, chain, raw, now, func() = Prim.performanceCounter(0) >= QUERY_INSTRUCTIONS);
     let mempoolPart = do ? {
@@ -857,11 +899,14 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       let q = req.mempool_page!;
       Mempool.page(mempool, chain, q.sort, q.descending, q.offset, q.limit);
     };
+    // Unavailable on Gate: a row's status (double-spent while a block holds
+    // its winner, at that block's height) reads which block holds a
+    // transaction, and Gate keeps no txid index (Chain.mo's
+    // `indexedTxLocation` is always null), so every row would read
+    // pending.
     let doubleSpends : ?{ #ok : [Esplora.DoubleSpend]; #err : QueryError } = do ? {
-      switch (pool.doubleSpends(req.double_spends!.after)) {
-        case (?ds) #ok ds;
-        case null #err(#not_found("Not a double-spend the explorer keeps"));
-      };
+      ignore req.double_spends!;
+      #err(#unavailable("Gate keeps no txid index, so it can't tell which block holds a double-spend's winner"));
     };
     // Last, as block_explorer: the projection, from what the rest left.
     let blocks = do ? {

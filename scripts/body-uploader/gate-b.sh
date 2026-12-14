@@ -10,11 +10,14 @@
 #        gate-b.sh seed                       the headers, then set_tip, at the dump's block (OUT/summary.json)
 set -euo pipefail
 
-APP_DIR="${APP_DIR:-$HOME/gate-b}"
+# Absolute before anything changes directory, so that every command (and
+# each job's pid match) names the same files.
+abspath() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
+APP_DIR="$(abspath "${APP_DIR:-$HOME/gate-b}")"
 NODE="${NODE:-$HOME/.nvm/versions/node/v24.16.0/bin/node}"
 FEEDER="$APP_DIR/dist/gate-feeder.js"
 FILL="$APP_DIR/dist/gate-fill.js"
-OUT="${OUT:-$APP_DIR/fill}"
+OUT="$(abspath "${OUT:-$APP_DIR/fill}")"
 
 # CANISTER_ID and BUCKETS, written when the canister was created.
 [ -f "$APP_DIR/canister.env" ] && . "$APP_DIR/canister.env"
@@ -44,11 +47,19 @@ live_pid() {
   printf '%s\n' "$pid"
 }
 
+# One start or stop of a job at a time: the liveness check, the launch and
+# the pidfile under the job's lock (fd 9, which the job doesn't inherit).
+lock() {
+  exec 9>"$APP_DIR/$1.lock"
+  flock -w 30 9 || { echo "$1: another start or stop holds $APP_DIR/$1.lock"; exit 1; }
+}
+
 start_bg() { # what pattern args...
   local what="$1" pattern="$2" pid; shift 2
+  lock "$what"
   if pid=$(live_pid "$what" "$pattern"); then echo "Already running (pid $pid)"; exit 0; fi
   cd "$APP_DIR"
-  nohup "$NODE" "$@" >>"$APP_DIR/$what.log" 2>&1 </dev/null &
+  nohup "$NODE" "$@" >>"$APP_DIR/$what.log" 2>&1 </dev/null 9>&- &
   pid=$!
   printf '%s\n' "$pid" > "$APP_DIR/$what.pid"
   disown || true
@@ -57,6 +68,7 @@ start_bg() { # what pattern args...
 
 stop_bg() { # what pattern
   local pid
+  lock "$1"
   if pid=$(live_pid "$1" "$2"); then kill "$pid"; rm -f "$APP_DIR/$1.pid"; echo "Stopped $1 (pid $pid)";
   else echo "$1 not running"; rm -f "$APP_DIR/$1.pid"; fi
 }

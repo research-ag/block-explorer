@@ -21,6 +21,9 @@ if [ "${1:-}" = "--check" ]; then
   exec "$MOC" --check "${flags[@]}" "${pkgs[@]}" "$2"
 fi
 mkdir -p "$here/out"
+# Optimized builds only from this build: without wasm-opt, none (the
+# harnesses take the plain .wasm then), never an earlier build's.
+rm -f "$here"/out/*.opt.wasm
 "$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/Gate.mo" -o "$here/out/gate.wasm"
 "$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/VerifierStub.mo" -o "$here/out/stub.wasm"
 "$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/TableTest.mo" -o "$here/out/tabletest.wasm"

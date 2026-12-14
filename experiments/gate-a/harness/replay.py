@@ -217,6 +217,15 @@ class Gate:
         (r,) = self.query("stats", [], [])
         return {k: r.get(H(k)) for k in STATS}
 
+    def undo(self, label=None):
+        """undo_block at the tip it reads first: the #undone record (new
+        tip height and hash, evicted, instructions) and the call's record."""
+        _, tip_hash = self.query("tip", [], [])
+        (r,), rec = self.call("undo_block", ["blob"], [tip_hash], label)
+        if r[0] != H("undone"):
+            raise SystemExit("undo_block at the tip: %r" % (r,))
+        return {k: r[1][H(k)] for k in ("height", "hash", "evicted", "instructions")}, rec
+
     def prof(self):
         """The profiler's sums so far (Prof.mo), by source: per bucket the
         instructions, and the Region pages first touched and written."""
@@ -531,7 +540,8 @@ def main():
         # 8. Undo the last block and apply it again; then upgrade.
         blk, hdr, txs = blocks[-1]
         before = g.stats()
-        (ui,), rec = g.call("undo_block", [], [], "undo")
+        u, rec = g.undo("undo")
+        ui = u["instructions"]
         after = g.stats()
         bad = 0
         for t in random.Random(3).sample(txs[1:], min(50, len(txs) - 1)):
@@ -557,7 +567,7 @@ def main():
         # is short without them), and the same set.
         if len(blocks) >= 2:
             for _ in range(2):
-                g.call("undo_block", [], [], "undo 2")
+                g.undo("undo 2")
             mtps = []
             for blk, hdr, txs in blocks[-2:]:
                 g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "redo 2")

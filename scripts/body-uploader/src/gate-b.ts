@@ -13,13 +13,21 @@ import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 
 export type BlockResult = { height: bigint; txs: bigint; inputs: bigint; outputs: bigint; mempool_removed: bigint };
 export type Coin = { value: bigint; script: Uint8Array; height: bigint; coinbase: boolean };
+// undo_block's reply: undone (the new tip), the tip wasn't the expected
+// one (it moved), or the tip is the seed's (nothing to undo).
+export type Undone =
+  | { undone: { height: bigint; hash: Uint8Array; evicted: bigint; instructions: bigint } }
+  | { moved: { height: bigint; hash: Uint8Array } }
+  | { exhausted: null };
 
 export interface GateService {
   fill_groups(data: Uint8Array): Promise<bigint>;
   fill_state(b: bigint): Promise<[boolean, bigint]>;
+  fill_bitmap(): Promise<Uint8Array>;
   tip(): Promise<[bigint, Uint8Array]>;
   push_block(header: Uint8Array, txs: Uint8Array[]): Promise<BlockResult>;
-  undo_block(): Promise<bigint>;
+  undo_block(expected: Uint8Array): Promise<Undone>;
+  set_serving(on: boolean): Promise<void>;
   set_tip(height: bigint, hash: Uint8Array, times: number[]): Promise<void>;
   set_headers(hs: [bigint, Uint8Array, number][]): Promise<void>;
   coin(txid: Uint8Array, vout: number): Promise<[] | [Coin]>;
@@ -44,12 +52,19 @@ export const gateIdl: IDL.InterfaceFactory = ({ IDL }) => {
     block_calls: IDL.Nat,
   });
   const Blob = IDL.Vec(IDL.Nat8);
+  const Undone = IDL.Variant({
+    undone: IDL.Record({ height: IDL.Nat, hash: Blob, evicted: IDL.Nat, instructions: IDL.Nat }),
+    moved: IDL.Record({ height: IDL.Nat, hash: Blob }),
+    exhausted: IDL.Null,
+  });
   return IDL.Service({
     fill_groups: IDL.Func([Blob], [IDL.Nat], []),
     fill_state: IDL.Func([IDL.Nat], [IDL.Bool, IDL.Nat], ["query"]),
+    fill_bitmap: IDL.Func([], [Blob], ["query"]),
     tip: IDL.Func([], [IDL.Nat, Blob], ["query"]),
     push_block: IDL.Func([Blob, IDL.Vec(Blob)], [BlockResult], []),
-    undo_block: IDL.Func([], [IDL.Nat], []),
+    undo_block: IDL.Func([Blob], [Undone], []),
+    set_serving: IDL.Func([IDL.Bool], [], []),
     set_tip: IDL.Func([IDL.Nat, Blob, IDL.Vec(IDL.Nat32)], [], []),
     set_headers: IDL.Func([IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
     coin: IDL.Func([Blob, IDL.Nat32], [IDL.Opt(Coin)], ["query"]),
@@ -57,7 +72,12 @@ export const gateIdl: IDL.InterfaceFactory = ({ IDL }) => {
   });
 };
 
+// The mainnet API hosts: the pinned root key holds for them only.
 const MAINNET_HOSTS = ["icp0.io", "ic0.app"];
+const isMainnet = (url: string) => {
+  const host = new URL(url).hostname;
+  return MAINNET_HOSTS.some((h) => host === h || host.endsWith("." + h));
+};
 
 export function required(name: string): string {
   const v = process.env[name];
@@ -77,7 +97,7 @@ export async function gateActor(log: (m: string) => void): Promise<ActorSubclass
   const identity = Ed25519KeyIdentity.fromJSON(fs.readFileSync(file, "utf8"));
   log(`Gate ${canisterId} at ${host}, as ${identity.getPrincipal().toText()}`);
   const agent = await HttpAgent.create({ host, identity });
-  if (!MAINNET_HOSTS.some((h) => host.includes(h))) await agent.fetchRootKey();
+  if (!isMainnet(host)) await agent.fetchRootKey();
   return Actor.createActor<GateService>(gateIdl, { agent, canisterId });
 }
 

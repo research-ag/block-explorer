@@ -167,6 +167,11 @@ await test("replies in order: the state's time first, then when they were sent",
   assert.ok(isOlder({ time: 6n, seq: 1 }, { time: 0n, seq: 2 }));
   assert.ok(!isOlder({ time: 0n, seq: 2 }, { time: 6n, seq: 1 }));
   assert.ok(isOlder(NO_ORDER, { time: 6n, seq: 1 }));
+  // Sent before a switch of the mempool's backend: older than any reply
+  // after it, whatever its state's time; NO_ORDER is generation 0.
+  assert.ok(isOlder({ time: 9n, seq: 9, gen: 0 }, { time: 6n, seq: 1, gen: 1 }));
+  assert.ok(!isOlder({ time: 6n, seq: 1, gen: 1 }, { time: 9n, seq: 9 }));
+  assert.ok(isOlder({ time: 6n, seq: 1, gen: 1 }, { time: 6n, seq: 2, gen: 1 }));
 });
 
 // A fake query: answers with the state times in `times`, one per call.
@@ -198,6 +203,21 @@ await test("a canister without state times: one call, also after replies with th
   const back = replies([0n]);
   assert.equal((await askFresh(back.send, (r) => r.t, () => 8n)).time, 0n);
   assert.equal(back.calls(), 1);
+});
+
+await test("a reply whose other canister's parts are stale is asked again too", async () => {
+  // Gate's time per call, block_explorer's fresh each time.
+  const gate = [5n, 7n];
+  let calls = 0;
+  const send = async () => ({ t: 9n, g: gate[Math.min(calls++, gate.length - 1)] });
+  const r = await askFresh(send, (r) => r.t, () => 8n, (r) => r.g >= 6n);
+  assert.deepEqual(r, { r: { t: 9n, g: 7n }, time: 9n });
+  assert.equal(calls, 2);
+  // Never fresh: STALE_RETRIES more, then the last.
+  calls = 0;
+  const stuck = await askFresh(async () => ({ t: 9n, g: (calls++, 5n) }), (r) => r.t, () => 8n, () => false);
+  assert.equal(stuck.time, 9n);
+  assert.equal(calls, 1 + STALE_RETRIES);
 });
 
 console.log(`${passed} tests passed`);

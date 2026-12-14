@@ -487,8 +487,13 @@ function backend() {
     return "block_explorer";
   }
 }
-// What the badge shows: Gate's tip at its last answer, or its failure.
+// What the badge shows: Gate's tip at its last answer (and how it stands
+// to block_explorer's), or its failure.
 let gateSeen = null;
+// The page's choice of mempool backend, counted: each switch is a new
+// generation, and a reply sent before it is older than any after
+// (`isOlder`), so a poll still out at the switch shows nothing.
+let backendGen = 0;
 // "the canister" or "Gate", for the mempool's texts.
 const mempoolCanister = () => (backend() === "gate" ? "Gate" : "the canister");
 const mempoolOwner = () => (backend() === "gate" ? "Gate's" : "the canister's");
@@ -525,19 +530,31 @@ function natOpt(x) {
 // stages.js), and each reply keeps its place (`orderOf`: its state's time,
 // then the order sent): the parts both render (the tip, the header chain,
 // the sync status, home's list) are rendered from the newest.
+// With Gate as the mempool's backend, its parts are ordered and kept fresh
+// by Gate's own state time (`gate_state_time`, `newestGate`,
+// `mempoolOrderOf`).
 let askSeq = 0;
 let newestState = 0n;
+let newestGate = 0n;
 const askOrder = new WeakMap();
+const gateOrder = new WeakMap();
 const orderOf = (r) => askOrder.get(r) ?? NO_ORDER;
+const mempoolOrderOf = (r) => gateOrder.get(r) ?? orderOf(r);
 async function ask(parts) {
   const seq = ++askSeq;
+  const gen = backendGen;
   const { r, time } = await askFresh(
     () => askGet(parts),
     (r) => opt(r.state_time) ?? 0n,
     () => newestState,
+    (r) => r.gate_state_time === undefined || r.gate_state_time >= newestGate,
   );
   if (time > newestState) newestState = time;
-  askOrder.set(r, { time, seq });
+  askOrder.set(r, { time, seq, gen });
+  if (r.gate_state_time !== undefined) {
+    if (r.gate_state_time > newestGate) newestGate = r.gate_state_time;
+    gateOrder.set(r, { time: r.gate_state_time, seq, gen });
+  }
   return r;
 }
 function askGet(parts) {
@@ -547,18 +564,30 @@ function askGet(parts) {
 }
 
 // Gate's mempool parts in block_explorer's reply, which keeps its own
-// state_time and tip (the order of replies is block_explorer's). Where
-// Gate doesn't answer, its parts are null: the views say the canister
-// didn't answer them.
+// state_time and tip; Gate's state time comes with them
+// (`gate_state_time`, which orders them: `mempoolOrderOf`). Where Gate
+// doesn't answer, its parts are null: the views say it didn't answer
+// them. The badge compares the two tips: Gate behind, or at the same
+// height with another hash (another branch).
 async function askSplit(req) {
+  const gen = backendGen;
   const none = Object.fromEntries(GATE_PARTS.map((k) => [k, []]));
   const [r, g] = await Promise.all([
     actor.get({ ...req, ...none }),
     gateActor.get(Object.fromEntries(GATE_PARTS.map((k) => [k, req[k]]))).catch((e) => ({ failed: e })),
   ]);
-  gateSeen = g.failed ? { error: String(g.failed.message || g.failed) } : { height: g.tip.height };
-  renderBackend();
-  return { ...r, ...(g.failed ? none : Object.fromEntries(GATE_PARTS.map((k) => [k, g[k]]))) };
+  if (gen === backendGen) {
+    gateSeen = g.failed
+      ? { error: String(g.failed.message || g.failed) }
+      : {
+          height: g.tip.height,
+          behind: r.tip.height > g.tip.height ? r.tip.height - g.tip.height : 0n,
+          otherBranch: r.tip.height === g.tip.height && hashToHex(r.tip.hash) !== hashToHex(g.tip.hash),
+        };
+    renderBackend();
+  }
+  if (g.failed) return { ...r, ...none };
+  return { ...r, ...Object.fromEntries(GATE_PARTS.map((k) => [k, g[k]])), gate_state_time: g.state_time };
 }
 
 function requestOf(parts) {
@@ -1304,7 +1333,7 @@ async function loadHome() {
   if (!r) return null;
   renderCommon(r);
   showRecent(opt(r.blocks) ?? [], orderOf(r));
-  renderMempool(opt(r.mempool), orderOf(r));
+  renderMempool(opt(r.mempool), mempoolOrderOf(r));
   const [k, d] = variant(opt(r.block));
   if (k === "ok") renderBlock(d, r.tip.height);
   show("home");
@@ -1471,10 +1500,10 @@ async function loadMempool() {
   const r = await askView(current, { ...VIEW, mempool_summary: true, mempool_blocks: true, mempool_page: mpPart() });
   if (!r) return null;
   renderCommon(r);
-  renderMempoolSummary(opt(r.mempool_summary), r, orderOf(r));
-  renderNextBlock(opt(r.mempool_blocks), orderOf(r));
+  renderMempoolSummary(opt(r.mempool_summary), r, mempoolOrderOf(r));
+  renderNextBlock(opt(r.mempool_blocks), mempoolOrderOf(r));
   // A load shows its rows as they are; the poll's new ones slide in.
-  renderMempoolList(opt(r.mempool_page), key, orderOf(r), false);
+  renderMempoolList(opt(r.mempool_page), key, mempoolOrderOf(r), false);
   show("mempool");
   setUrl("#mempool");
   setStatus($("search-status"), "");
@@ -1564,8 +1593,8 @@ function renderMempoolSummary(m, r, order) {
   if (oldest === null) tileValue("mp-oldest", "—");
   else tileValue("mp-oldest", fmtAgo(nsToSecs(oldest)), `${fmtTime(nsToSecs(oldest))} UTC`);
   // Incoming: the last INCOMING_WINDOW minutes, from their start to the
-  // state's time; a bar per minute.
-  const now = opt(r.state_time) ?? BigInt(Date.now()) * 1_000_000n;
+  // state's time (Gate's, for Gate's summary); a bar per minute.
+  const now = r.gate_state_time ?? opt(r.state_time) ?? BigInt(Date.now()) * 1_000_000n;
   const minute = (now / MINUTE_NS) * MINUTE_NS;
   const from = minute - (INCOMING_WINDOW - 1n) * MINUTE_NS;
   let count = 0n;
@@ -3526,11 +3555,11 @@ async function poll() {
       }
       // Only a reply that asked for it: one sent before home was shown
       // has no mempool part, which would clear the rows.
-      if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), orderOf(r));
+      if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), mempoolOrderOf(r));
       if (parts.mempool_summary && shownKind === "mempool") {
-        renderMempoolSummary(opt(r.mempool_summary), r, orderOf(r));
-        renderNextBlock(opt(r.mempool_blocks), orderOf(r));
-        if (listKey !== null && !mp.paused) renderMempoolList(opt(r.mempool_page), listKey, orderOf(r));
+        renderMempoolSummary(opt(r.mempool_summary), r, mempoolOrderOf(r));
+        renderNextBlock(opt(r.mempool_blocks), mempoolOrderOf(r));
+        if (listKey !== null && !mp.paused) renderMempoolList(opt(r.mempool_page), listKey, mempoolOrderOf(r));
       }
     }
   } catch (e) {
@@ -3633,12 +3662,18 @@ function renderBackend() {
   const gate = backend() === "gate";
   const badge = $("backend-badge");
   badge.style.display = gate ? "" : "none";
-  badge.classList.toggle("error", Boolean(gate && gateSeen && gateSeen.error));
-  badge.textContent = !gateSeen ? "mempool: Gate" : gateSeen.error ? "mempool: Gate didn't answer" : `mempool: Gate at ${fmtNat(gateSeen.height)}`;
+  badge.classList.toggle("error", Boolean(gate && gateSeen && (gateSeen.error || gateSeen.otherBranch)));
+  badge.textContent = !gateSeen
+    ? "mempool: Gate"
+    : gateSeen.error
+      ? "mempool: Gate didn't answer"
+      : `mempool: Gate at ${fmtNat(gateSeen.height)}${gateSeen.otherBranch ? ", another branch" : gateSeen.behind > 0n ? `, ${fmtNat(gateSeen.behind)} behind` : ""}`;
   badge.title =
     gateSeen && gateSeen.error
       ? gateSeen.error
-      : `The mempool's parts come from Gate (${GATE_CANISTER_ID}), the rest from block_explorer (${canisterId}); Gate's tip at its last answer.`;
+      : gateSeen && gateSeen.otherBranch
+        ? "Gate's tip has block_explorer's height and another hash: its mempool is another branch's until its feeder catches up."
+        : `The mempool's parts come from Gate (${GATE_CANISTER_ID}), the rest from block_explorer (${canisterId}); Gate's tip at its last answer.`;
   for (const input of document.querySelectorAll('input[name="backend"]')) input.checked = input.value === backend();
 }
 $("backend-be-id").textContent = canisterId;
@@ -3657,6 +3692,12 @@ for (const input of document.querySelectorAll('input[name="backend"]')) {
     } catch {
       // No storage (a private window's setting): the choice lasts this page.
     }
+    // A new generation: what's out (a poll, a load) is older than what
+    // comes now, and the mempool's views take only the new backend's.
+    backendGen++;
+    const floor = { ...NO_ORDER, gen: backendGen };
+    mempoolOrder = mpSummaryOrder = mpBlocksOrder = floor;
+    mpShown = { key: mpKey(), order: floor };
     gateSeen = null;
     renderBackend();
     loadFromUrl().catch(queryFailed);

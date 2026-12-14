@@ -8,12 +8,18 @@ of Core 28 and later) of the coins BLOCKS.json's blocks
 spend (made before its first block) plus made-up edge cases (a 130-output
 transaction, long scripts, uncompressed P2PK, scripts that only look
 standard), converts it with scripts/body-uploader's gate-fill, sends it to
-a fresh Gate through PocketIC's HTTP gateway, checks a sample and the
-totals, a restart's checkpoint and a conversion at another call size. Then
-the first block's transactions go in as the mempool, and `get` (the
-typed query's mempool parts) must count them; then the blocks apply on the
-filled set (each of their inputs must find its coin), and `get` must show
-the new tip and an empty mempool.
+a fresh Gate through PocketIC's HTTP gateway, and checks a sample and the
+totals. The canister then says what's left (`fill_bitmap`): a restart and
+a conversion at another call size send nothing, a reinstalled canister
+gets every call again, and a directory without a summary (an interrupted
+conversion) is refused. Then the first block's transactions go in as the
+mempool, and `get` (the typed query's mempool parts) must count them; then
+the blocks apply on the filled set (each of their inputs must find its
+coin), with the last block's transactions in the mempool while the one
+before it is undone and applied again: the undo must evict exactly the
+ones that spend the undone block's outputs, and their descendants, and
+they must come back after. `get` must then show the new tip and an empty
+mempool.
 
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
 
@@ -156,6 +162,17 @@ def node(args, env):
 
 H = pic.field_hash
 
+
+def mempool_set(g):
+    """Gate's mempool: its txids, every page."""
+    out, start = set(), None
+    while True:
+        (r,) = g.query("mempool_txids", [("opt", "blob"), "nat"], [start, 5000])
+        out.update(r[H("txids")])
+        start = r[H("next")]
+        if start is None:
+            return out
+
 SORT = ("variant", [("first_seen", "null"), ("fee_rate", "null"), ("vsize", "null")])
 GET_REQUEST = [("record", [
     ("mempool", ("opt", "null")),
@@ -253,40 +270,17 @@ def main():
         env.update(CANISTER_ID=pic.principal_text(c), IDENTITY_JSON=ident, IC_URL="http://127.0.0.1:%d" % port,
                    FILL_CALL_BYTES="200000", CONCURRENCY="3")
         out_dir = os.path.join(work, "fill")
-        node([os.path.join(TOOLS, "gate-fill.js"), "convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir], env)
-        node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)
-        # A restart sends nothing: the checkpoint has every call.
-        if not re.search(r" 0 to send", node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)):
-            raise SystemExit("the restart did not resume from the checkpoint")
-        # The same payload cut into other calls: the same digest, but the
-        # checkpoint's call numbers no longer apply, so every call is sent
-        # again, and the canister skips every bucket.
-        sha = json.load(open(os.path.join(out_dir, "summary.json")))["sha256"]
-        node([os.path.join(TOOLS, "gate-fill.js"), "convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir],
-             dict(env, FILL_CALL_BYTES="120000"))
-        if json.load(open(os.path.join(out_dir, "summary.json")))["sha256"] != sha:
-            raise SystemExit("the payload changed with the call size")
-        if not re.search(r" 0 sent before", node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)):
-            raise SystemExit("another call index reused the checkpoint")
-        node([os.path.join(TOOLS, "gate-fill.js"), "check", out_dir], env)
-        p.post("/stop_progress")
-
-        # Every made-up coin reads back.
-        bad = 0
-        for t, v, val, s, h, cb in edges:
-            got = g.coin(t, v)
-            if got != (val, s, h, cb):
-                bad += 1
-                print("made-up coin %s:%d differs: %r" % (t[::-1].hex(), v, got))
-        print("made-up coins: %d of %d read back" % (len(edges) - bad, len(edges)), flush=True)
-        s = g.stats()
-        print("after the fill: groups %d, outputs %d, pages %d, overflow %d, collisions %d"
-              % (s["groups"], s["outputs"], s["pages"], s["overflow_pages"], s["collisions"]), flush=True)
+        fill = lambda *args, **kw: node([os.path.join(TOOLS, "gate-fill.js")] + list(args), kw.get("env", env))
+        fill("convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir)
+        fill("upload", out_dir)
+        fill("check", out_dir)
 
         set_tip = lambda: g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
         _, txs0 = parse_block(bytes.fromhex(B["blocks"][0]["raw"]))
         old_blocks = None
         if old:
+            p.post("/stop_progress")
+            s = g.stats()
             # The old wasm's projected blocks of the mempool below, for the
             # new one to match.
             set_tip()
@@ -300,6 +294,47 @@ def main():
                 raise SystemExit("the upgrade lost part of the set: %r, %d of %d made-up coins" % (s2, again, len(edges)))
             print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back"
                   % (s2["groups"], s2["outputs"], again, len(edges)), flush=True)
+            p.post("/auto_progress", {"artificial_delay_ms": None})
+
+        # The canister says what's left (fill_bitmap): a restart sends
+        # nothing, nor does the same payload cut into other calls.
+        if not re.search(r" 0 to send", fill("upload", out_dir)):
+            raise SystemExit("the restart sent calls the canister has")
+        sha = json.load(open(os.path.join(out_dir, "summary.json")))["sha256"]
+        fill("convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir, env=dict(env, FILL_CALL_BYTES="120000"))
+        if json.load(open(os.path.join(out_dir, "summary.json")))["sha256"] != sha:
+            raise SystemExit("the payload changed with the call size")
+        if not re.search(r" 0 to send", fill("upload", out_dir)):
+            raise SystemExit("another cut of the calls sent buckets the canister has")
+        # A reinstall: the same canister, empty, and the same payload: every
+        # call goes again.
+        install(p, c, open(GATE, "rb").read(), init, mode="reinstall")
+        g.call("set_feeders", [("vec", "principal")], [[feeder]], "setup")
+        if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
+            raise SystemExit("the upload skipped calls the reinstalled canister lacks")
+        fill("check", out_dir)
+        # An interrupted conversion leaves no summary, and the upload refuses.
+        os.remove(os.path.join(out_dir, "summary.json"))
+        try:
+            fill("upload", out_dir)
+            raise SystemExit("the upload went without a summary")
+        except SystemExit as e:
+            if "node exited" not in str(e):
+                raise
+        print("without a summary, the upload refuses", flush=True)
+        p.post("/stop_progress")
+
+        # Every made-up coin reads back.
+        bad = 0
+        for t, v, val, s, h, cb in edges:
+            got = g.coin(t, v)
+            if got != (val, s, h, cb):
+                bad += 1
+                print("made-up coin %s:%d differs: %r" % (t[::-1].hex(), v, got))
+        print("made-up coins: %d of %d read back" % (len(edges) - bad, len(edges)), flush=True)
+        s = g.stats()
+        print("after the fill: groups %d, outputs %d, pages %d, overflow %d, collisions %d"
+              % (s["groups"], s["outputs"], s["pages"], s["overflow_pages"], s["collisions"]), flush=True)
 
         # The first block's transactions as the mempool, then the typed
         # query's mempool parts.
@@ -324,11 +359,43 @@ def main():
 
         # The blocks, on the filled set: the first takes its transactions
         # out of the mempool.
-        for blk in B["blocks"]:
-            hdr, txs = parse_block(bytes.fromhex(blk["raw"]))
-            (r,), _ = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "block")
-            print("block %d: %d inputs, %d outputs, %d out of the mempool"
-                  % (blk["height"], r[H("inputs")], r[H("outputs")], r[H("mempool_removed")]), flush=True)
+        parsed = [parse_block(bytes.fromhex(blk["raw"])) for blk in B["blocks"]]
+
+        def apply(i, label="block"):
+            hdr, txs = parsed[i]
+            (r,), _ = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], label)
+            print("%s %d: %d inputs, %d outputs, %d out of the mempool"
+                  % (label, B["blocks"][i]["height"], r[H("inputs")], r[H("outputs")], r[H("mempool_removed")]), flush=True)
+
+        for i in range(len(parsed) - 1):
+            apply(i)
+        if len(parsed) >= 3:
+            # The last block's transactions as the mempool; then the one
+            # before it undone. Those spending its outputs lost an input,
+            # and go with their descendants; the rest stay.
+            last = parsed[-1][1][1:]
+            push_mempool(g, last, 100, "mempool (last block)", lambda line: print(line, flush=True))
+            held = mempool_set(g)
+            undone = {t.txid for t in parsed[-2][1]}
+            gone = {t.txid for t in last if t.txid in held and any(prev in undone for prev, *_ in t.inputs)}
+            grew = True
+            while grew:
+                more = {t.txid for t in last if t.txid in held and t.txid not in gone and any(prev in gone for prev, *_ in t.inputs)}
+                grew = bool(more)
+                gone |= more
+            u, _ = g.undo("undo")
+            after = mempool_set(g)
+            print("undo of %d: tip %d, %d evicted (%d expected) of %d in the mempool, %d left"
+                  % (B["blocks"][-2]["height"], u["height"], u["evicted"], len(gone), len(held), len(after)), flush=True)
+            if not gone or u["evicted"] != len(gone) or after != held - gone or u["height"] != B["blocks"][-3]["height"]:
+                raise SystemExit("the undo didn't evict exactly the spenders of the undone block's outputs")
+            # Applied again, the block's outputs are back: so are they.
+            apply(len(parsed) - 2, "redo")
+            m = push_mempool(g, last, 100, "mempool (again)", lambda line: print(line, flush=True))
+            if mempool_set(g) != held:
+                raise SystemExit("the evicted transactions didn't come back: %d of %d" % (len(mempool_set(g)), len(held)))
+            print("after the redo: the %d evicted are back (%d admitted)" % (len(gone), m["counts"]["admitted"]), flush=True)
+        apply(len(parsed) - 1)
         q = ask_get(g)
         print("get after the blocks: tip %d, mempool %d" % (q["tip"], q["mempool"][H("count")]), flush=True)
         if q["tip"] != first - 1 + len(B["blocks"]) or q["mempool"][H("count")] != 0:

@@ -839,8 +839,11 @@ module {
   public func pageScan(self : State, chain : Chain.State, sort : Sort, descending : Bool, offset : Nat, limit : Nat) : Page {
     // First seen stays `byTime`'s.
     switch sort { case (#first_seen) return page(self, chain, sort, descending, offset, limit); case _ {} };
+    let total = self.txs.size();
+    // Nothing past the pool's end: the buffer is never larger than it.
+    if (offset >= total or limit == 0) return { total; offset; rows = [] };
     let n = Nat.min(limit, PAGE_LIMIT);
-    let k = offset + n;
+    let k = Nat.min(offset + n, total);
     let top = VarArray.repeat<?(Nat, Nat, Entry)>(null, k);
     var count = 0;
     func before(a : Nat, aSeq : Nat, b : Nat, bSeq : Nat) : Bool = if (descending) (a > b or (a == b and aSeq > bSeq)) else (a < b or (a == b and aSeq < bSeq));
@@ -3173,6 +3176,27 @@ module {
       case (?f) TxRecords.truncate(self.records, f);
       case null {};
     };
+  };
+
+  // Gate A: the transactions of a block undone whole (Gate's
+  // `undo_block`, after #undone). The outputs they made are gone, and
+  // they aren't in the store (they return through the uploader, as
+  // `Returning`), so the store's spenders of those outputs lost an input:
+  // each is evicted with its descendants (`evict`, counted as evicted),
+  // and the ranking settles. bitcoind keeps them, and the uploader sends
+  // them again, parents first, once the parents are back in its mempool.
+  // block_explorer's `displaced` leaves them (a gap of main's too). The
+  // number evicted.
+  public func orphaned(self : State, txids : [Blob]) : Nat {
+    let before = self.evicted;
+    for (t in txids.values()) if (not self.txs.containsKey(t)) {
+      let spenders = List.empty<Blob>();
+      for (l in spentOf(self, t)) for ((s, _) in l.values()) if (self.txs.containsKey(s)) spenders.add(s);
+      for (s in spenders.values()) if (self.txs.containsKey(s)) ignore evict(self, s, null, false);
+    };
+    let n = self.evicted - before : Nat;
+    if (n > 0) settle(self);
+    n;
   };
 
   // Transaction `txid`'s returning entry, unless past LOST_KEPT (the

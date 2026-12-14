@@ -308,7 +308,14 @@ Its behaviour stays:
   ranking by package fee rate.
 - **Eviction:** at CAP_BYTES (100 MB), by the ranking.
 - **Lost versions:** a version a block beat is kept 24 h (LOST_KEPT).
-  Double-spent ones are kept longer, across upgrades (step 2d.1).
+  Double-spent ones are kept longer, across upgrades (step 2d.1): in
+  their own log, a stable variable beside the transient mempool, as
+  block_explorer's `doubleSpends` (`Mempool.keeping(log, …)`). A refill
+  can't bring them back: the blocks that confirmed their winners are gone
+  from the mempool's view by then. Gate A and Gate B make the log inside
+  the transient mempool (`Mempool.newIn`), and Gate's `get` answers the
+  double-spends part `#unavailable` (it has no txid index for the
+  winner's block); the rewrite moves the log out before it serves them.
 - **Admission in two messages:**
   - **First message:** parse, txid, policy, the script interpreter
     collecting signature checks, and input lookups.
@@ -1102,8 +1109,14 @@ running uploaders, which stay unchanged. It follows bitcoind:
 
 - **What persists where:**
   - Everything big is in Regions, which survive upgrades untouched.
-  - Stable variables on the heap hold only the fork store, config and
-    counters. The mempool is transient (below).
+  - Stable variables on the heap hold only the fork store, config,
+    counters and the double-spend log. The mempool is transient (below).
+  - **The double-spend log** stays at most LOG_CAP_BYTES (100 MB) of
+    transactions, the oldest dropped first, and is serialized with the
+    rest. That is an eighth of the ~0.8 GB that would pass the 30B bound
+    (below), so it should fit; measure an upgrade with a full log before
+    relying on it. If it doesn't, or the cap grows, the log goes into a
+    Region, which an upgrade doesn't touch.
 - **Upgrade cost:** legacy persistence serializes the stable variables in
   `pre_upgrade` and deserializes them after the upgrade. At a few MB that
   is far under the 300B install limit.

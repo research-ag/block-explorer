@@ -10,14 +10,17 @@
  *     fill.idx.json (each call's offset, length and buckets),
  *     sample.json (2,000 coins to check the canister by) and
  *     summary.json. SALT_FILE holds the canister's 16-byte salt in hex;
- *     the salt is never logged.
+ *     the salt is never logged. summary.json goes first and comes back
+ *     last, the others under new names till they're whole: an
+ *     interrupted conversion leaves no summary, and nothing reads the
+ *     directory without one.
  *
  *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js upload OUT_DIR
- *     Sends the calls to `fill_groups`, CONCURRENCY (6) at a time. The
- *     canister skips a bucket it filled before, so a call sent twice is
- *     harmless. OUT_DIR/done-HOST-CANISTER-DIGEST.log lists the calls sent
- *     to that canister of this payload and call index (DIGEST covers both),
- *     and a restart sends the others.
+ *     Sends the calls to `fill_groups`, CONCURRENCY (6) at a time, but
+ *     those whose buckets the canister has (`fill_bitmap`): the canister
+ *     says what's left, so a restart, another cut of the calls or a
+ *     reinstalled canister each send what it lacks. The canister skips a
+ *     bucket it filled before, so a call sent twice is harmless.
  *
  *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js check OUT_DIR
  *     Compares the sample's coins and the totals with the canister.
@@ -244,6 +247,10 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
   const buckets = Number(bucketsArg);
   if (!Number.isInteger(buckets) || buckets <= 0 || buckets > MAX_BUCKETS) throw new Error(`BUCKETS is from 1 to ${MAX_BUCKETS}`);
   fs.mkdirSync(out, { recursive: true });
+  // No summary while the others are rewritten (see the header).
+  fs.rmSync(path.join(out, "summary.json"), { force: true });
+  const part = (name: string) => path.join(out, name + ".part");
+  const publish = (name: string) => fs.renameSync(part(name), path.join(out, name));
 
   const r = new Reader(dump);
   // Core 26: base hash, coin count, then each coin with its outpoint.
@@ -405,7 +412,7 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
   for (let g = 0; g < groups; g++) order[fill[gBucket[g]]++] = g;
 
   // The calls: whole buckets, each call under CALL_BYTES.
-  const fd = fs.openSync(path.join(out, "fill.bin"), "w");
+  const fd = fs.openSync(part("fill.bin"), "w");
   const idx: [number, number, number, number][] = [];
   const call = Buffer.allocUnsafe(CALL_BYTES);
   let used = 0;
@@ -433,7 +440,11 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
     const n = perBucket[b];
     if (n === 0) continue;
     let size = 12;
+    // Each group's whole fingerprint once in its bucket: the first low
+    // word of each high word, and the rest (rare) in `more`.
     const fps = new Map<number, number>();
+    const more = new Map<number, number[]>();
+    const collision = () => new Error(`a fingerprint collision in bucket ${b}: convert again with another salt`);
     for (let k = first[b]; k < first[b + 1]; k++) {
       const g = order[k];
       size += gLen[g];
@@ -441,8 +452,14 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
       const fpHi = s.readUInt32LE(gOff[g] + 4);
       const fpLo = s.readUInt32LE(gOff[g]);
       const had = fps.get(fpHi);
-      if (had === fpLo) throw new Error(`a fingerprint collision in bucket ${b}: convert again with another salt`);
-      fps.set(fpHi, fpLo);
+      if (had === undefined) fps.set(fpHi, fpLo);
+      else {
+        if (had === fpLo) throw collision();
+        const los = more.get(fpHi);
+        if (los === undefined) more.set(fpHi, [fpLo]);
+        else if (los.includes(fpLo)) throw collision();
+        else los.push(fpLo);
+      }
     }
     if (size > CALL_BYTES) throw new Error(`bucket ${b} takes ${size} bytes, more than a call`);
     maxBucket = Math.max(maxBucket, size);
@@ -483,9 +500,10 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
     types,
     sha256: sha.digest("hex"),
   };
-  fs.writeFileSync(path.join(out, "fill.idx.json"), JSON.stringify(idx));
-  fs.writeFileSync(path.join(out, "sample.json"), JSON.stringify(sample));
-  fs.writeFileSync(path.join(out, "summary.json"), JSON.stringify(summary, null, 2));
+  fs.writeFileSync(part("fill.idx.json"), JSON.stringify(idx));
+  fs.writeFileSync(part("sample.json"), JSON.stringify(sample));
+  fs.writeFileSync(part("summary.json"), JSON.stringify(summary, null, 2));
+  for (const name of ["fill.bin", "fill.idx.json", "sample.json", "summary.json"]) publish(name);
   log(`wrote ${idx.length} calls, ${bytes.toLocaleString()} bytes: ${JSON.stringify(summary)}`);
 }
 
@@ -493,24 +511,51 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
 // The upload and the check.
 // ---------------------------------------------------------------------------
 
+// A converted directory: its summary (only a whole conversion has one),
+// call index and payload, which must be as long as the index says.
+function converted(dir: string) {
+  const summaryFile = path.join(dir, "summary.json");
+  if (!fs.existsSync(summaryFile)) throw new Error(`${dir} has no summary.json: convert (again) first`);
+  const summary = JSON.parse(fs.readFileSync(summaryFile, "utf8")) as {
+    base: string; sha256: string; buckets: number; empty_buckets: number; groups: number; outputs: number;
+  };
+  const idx = JSON.parse(fs.readFileSync(path.join(dir, "fill.idx.json"), "utf8")) as [number, number, number, number][];
+  const size = idx.length ? idx[idx.length - 1][0] + idx[idx.length - 1][1] : 0;
+  const file = path.join(dir, "fill.bin");
+  if (fs.statSync(file).size !== size) throw new Error(`fill.bin holds ${fs.statSync(file).size} bytes, its index ${size}: convert again`);
+  return { summary, idx, file };
+}
+
+// The buckets call `i` fills: each bucket's header (bucket u32, groups
+// u32, bytes u32), then its bytes.
+function bucketsOf(fd: number, [at, len]: [number, number, number, number]): number[] {
+  const out: number[] = [];
+  const h = Buffer.allocUnsafe(12);
+  for (let p = 0; p < len; ) {
+    if (fs.readSync(fd, h, 0, 12, at + p) !== 12) throw new Error(`fill.bin ends inside a bucket header at ${at + p}`);
+    out.push(h.readUInt32LE(0));
+    p += 12 + h.readUInt32LE(8);
+  }
+  return out;
+}
+
 async function upload(dir: string): Promise<void> {
   const gate = await gateActor(log);
-  const idxRaw = fs.readFileSync(path.join(dir, "fill.idx.json"));
-  const idx = JSON.parse(idxRaw.toString("utf8")) as [number, number, number, number][];
-  const summary = JSON.parse(fs.readFileSync(path.join(dir, "summary.json"), "utf8")) as { sha256: string };
-  // The calls sent, for this host, canister, payload and call index only:
-  // another canister, or another conversion, starts again. The index is
-  // part of the key because the same payload cut at another FILL_CALL_BYTES
-  // numbers its calls differently.
-  const host = (process.env.IC_URL ?? "https://icp0.io").replace(/^https?:\/\//, "").replace(/[^A-Za-z0-9.-]/g, "_");
-  const digest = createHash("sha256").update(summary.sha256).update(idxRaw).digest("hex").slice(0, 16);
-  const doneFile = path.join(dir, `done-${host}-${process.env.CANISTER_ID}-${digest}.log`);
-  const done = new Set<number>();
-  if (fs.existsSync(doneFile))
-    for (const l of fs.readFileSync(doneFile, "utf8").split("\n")) if (l.trim()) done.add(Number(l));
-  const todo = idx.map((_, i) => i).filter((i) => !done.has(i));
-  log(`${idx.length} calls, ${done.size} sent before, ${todo.length} to send`);
-  const fd = fs.openSync(path.join(dir, "fill.bin"), "r");
+  const { idx, file } = converted(dir);
+  const fd = fs.openSync(file, "r");
+  // What the canister has: a call is left when any of its buckets isn't.
+  // A Gate from before `fill_bitmap` gets every call (it skips the
+  // buckets it has).
+  let bitmap: Uint8Array | null = null;
+  try {
+    bitmap = await gate.fill_bitmap();
+  } catch (e) {
+    if (!/fill_bitmap|no query method|not found/i.test(String(e))) throw e;
+    log(`the canister has no fill_bitmap: every call goes`);
+  }
+  const has = (b: number) => bitmap !== null && (bitmap[b >> 3] & (1 << (b & 7))) !== 0;
+  const todo = idx.map((_, i) => i).filter((i) => !bucketsOf(fd, idx[i]).every(has));
+  log(`${idx.length} calls, ${idx.length - todo.length} in the canister already, ${todo.length} to send`);
   const conc = Number(process.env.CONCURRENCY ?? 6);
   if (!Number.isInteger(conc) || conc < 1) throw new Error(`CONCURRENCY is a positive integer, not ${process.env.CONCURRENCY}`);
   let next = 0;
@@ -528,7 +573,6 @@ async function upload(dir: string): Promise<void> {
       for (let attempt = 1; attempt <= 5 && !ok; attempt++) {
         try {
           const n = await gate.fill_groups(data);
-          fs.appendFileSync(doneFile, `${i}\n`);
           ok = true;
           sent++;
           if (sent % 25 === 0 || sent === todo.length) {
@@ -550,7 +594,7 @@ async function upload(dir: string): Promise<void> {
 
 async function check(dir: string): Promise<void> {
   const gate = await gateActor(log);
-  const summary = JSON.parse(fs.readFileSync(path.join(dir, "summary.json"), "utf8"));
+  const { summary } = converted(dir);
   const sample = JSON.parse(fs.readFileSync(path.join(dir, "sample.json"), "utf8")) as {
     txid: string; vout: number; value: number; height: number; coinbase: boolean; script: string;
   }[];
