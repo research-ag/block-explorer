@@ -854,7 +854,9 @@ module {
     for ((d, off, len) in gs.values()) t.outputs += Prim.nat8ToNat(d[off + 13]);
     t.groups += gs.size();
     let base = p * PAGE;
-    if (groupsOf(t, base) != 0) {
+    // A page in use, or emptied with overflow pages still linked: each
+    // group placed in turn, so the chain stays.
+    if (groupsOf(t, base) != 0 or PR.loadNat32(t.prof, Prof.TABLE_R, t.region, base + H_NEXT) != 0) {
       for ((d, off, len) in gs.values()) place(t, p, word(d, off), Prim.arrayToBlob(Prim.Array_tabulate<Nat8>(len, func j = d[off + j])));
       return;
     };

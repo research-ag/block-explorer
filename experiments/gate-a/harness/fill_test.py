@@ -114,6 +114,7 @@ def node(args, env):
 
 def main():
     url, blocks_file, work = sys.argv[1:4]
+    work = os.path.abspath(work)
     buckets = int(sys.argv[4]) if len(sys.argv) > 4 else 64
     os.makedirs(work, exist_ok=True)
     rng = random.Random(7)
@@ -179,7 +180,9 @@ def main():
         node([os.path.join(TOOLS, "gate-fill.js"), "convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir], env)
         node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)
         # Sent again: every bucket skipped.
-        os.remove(os.path.join(out_dir, "done.log"))
+        for f in os.listdir(out_dir):
+            if f.startswith("done-"):
+                os.remove(os.path.join(out_dir, f))
         node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env)
         node([os.path.join(TOOLS, "gate-fill.js"), "check", out_dir], env)
         p.post("/stop_progress")

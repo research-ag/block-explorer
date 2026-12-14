@@ -1,22 +1,29 @@
 /**
  * gate-feeder: keeps Gate B on bitcoind's active chain.
  *
- *   node dist/gate-feeder.js seed HEIGHT [MTP_DEPTH]
- *     The tip the fill's dump was taken at: `set_tip` with the hash and
- *     the last 11 blocks' times, and `set_headers` with each of the
- *     MTP_DEPTH (60,000) heights below it (hash and median time past).
- *     BIP68 needs no older one: a time lock is at most 65,535 × 512 s
- *     (~388 days, ~56K blocks), and an older coin passes it.
+ *   node dist/gate-feeder.js seed SUMMARY.json
+ *     The tip the fill's dump was taken at (gate-fill's summary.json
+ *     names its block), once bitcoind confirms that block is still on
+ *     the active chain. First `set_headers`: the hash and median time
+ *     past of every height whose MTP is within a BIP68 time lock of the
+ *     tip's (65,535 × 512 s, ~388 days), and one more. A coin older than
+ *     that passes any time lock. Then `set_tip`, last, with the hash and
+ *     the last 11 blocks' times: a canister with a tip is seeded. A seed
+ *     that stopped before `set_tip` can be run again.
  *
  *   node dist/gate-feeder.js run
  *     Pushes each block after the canister's tip, its transactions
  *     stripped of witnesses; when the tip leaves the active chain (a
  *     reorg), undoes blocks until it is back on it. Polls every
- *     POLL_MS (5,000).
+ *     POLL_MS (5,000). If the snapshot's own block leaves the active
+ *     chain, nothing can undo it: it stops (exit 3) for a new dump and
+ *     fill.
  *
  * Env: CANISTER_ID, IDENTITY_JSON (a feeder or controller), IC_URL
  * (https://icp0.io), BTC_RPC_HOST/PORT/USER/PASSWORD.
  */
+import * as fs from "node:fs";
+
 import { btcRpcFromEnv } from "./btc-rpc.js";
 import { gateActor } from "./gate-b.js";
 import { displayHex, parseBlock, strippedBytes } from "./raw-upload.js";
@@ -39,21 +46,43 @@ async function headersAt(heights: number[]): Promise<Header[]> {
   return out;
 }
 
-async function seed(height: number, depth: number): Promise<void> {
+// The longest BIP68 time lock, in seconds.
+const MAX_TIME_LOCK = 65_535 * 512;
+
+async function seed(summaryFile: string): Promise<void> {
+  const base = (JSON.parse(fs.readFileSync(summaryFile, "utf8")) as { base: string }).base;
   const gate = await gateActor(log);
-  const [h0] = await gate.tip();
-  if (h0 !== 0n) throw new Error(`the canister's tip is at ${h0} already`);
-  const last = await headersAt(Array.from({ length: 11 }, (_, i) => height - 10 + i));
-  const tip = last[10];
-  await gate.set_tip(BigInt(height), internal(tip.hash), last.map((h) => h.time));
-  log(`set_tip ${height} ${tip.hash}, times ${last.map((h) => h.time).join(" ")}`);
-  const from = Math.max(0, height - depth);
+  const tipHdr = await rpc.call<Header>("getblockheader", [base]);
+  if (tipHdr.confirmations < 1) throw new Error(`the snapshot's block ${base} left the active chain: dump and fill again`);
+  const height = tipHdr.height;
+  const [h0, hash0] = await gate.tip();
+  if (h0 !== 0n || hash0.length > 0) {
+    if (Number(h0) === height && displayHex(hash0) === base) {
+      log(`seeded already at ${height} ${base}`);
+      return;
+    }
+    throw new Error(`the canister's tip is ${h0} ${displayHex(hash0)}, not the snapshot's ${height} ${base}`);
+  }
+  // The heights whose MTP the window needs: back to the first one at
+  // least MAX_TIME_LOCK before the tip's MTP.
+  const cutoff = tipHdr.mediantime - MAX_TIME_LOCK;
+  let from = Math.max(0, height - 60_000);
+  for (;;) {
+    const [h] = await headersAt([from]);
+    if (h.mediantime < cutoff || from === 0) break;
+    from = Math.max(0, from - 5_000);
+  }
+  log(`headers from ${from}: its MTP is before ${cutoff}, the tip's ${tipHdr.mediantime} less a time lock`);
   for (let a = from; a < height; a += 20_000) {
     const b = Math.min(height, a + 20_000);
     const hs = await headersAt(Array.from({ length: b - a }, (_, i) => a + i));
     await gate.set_headers(hs.map((h) => [BigInt(h.height), internal(h.hash), h.mediantime]));
     log(`set_headers ${a}–${b - 1}`);
   }
+  const last = await headersAt(Array.from({ length: 11 }, (_, i) => height - 10 + i));
+  if (last[10].hash !== base) throw new Error(`height ${height} is ${last[10].hash} now, not ${base}: dump and fill again`);
+  await gate.set_tip(BigInt(height), internal(base), last.map((h) => h.time));
+  log(`set_tip ${height} ${base}, times ${last.map((h) => h.time).join(" ")}`);
   const [h1, hash] = await gate.tip();
   log(`the canister's tip: ${h1} ${displayHex(hash)}`);
 }
@@ -71,8 +100,16 @@ async function run(): Promise<void> {
       const hdr = await rpc.call<Header>("getblockheader", [hash]);
       if (hdr.confirmations < 0) {
         log(`the tip ${height} ${hash} left the active chain: undo`);
-        const n = await gate.undo_block();
-        log(`  undone, the tip is at ${n}`);
+        try {
+          const n = await gate.undo_block();
+          log(`  undone, the tip is at ${n}`);
+        } catch (e) {
+          if (String(e).includes("nothing to undo")) {
+            log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Dump and fill again.`);
+            process.exit(3);
+          }
+          throw e;
+        }
         continue;
       }
       const best = await rpc.call<number>("getblockcount");
@@ -98,9 +135,9 @@ async function run(): Promise<void> {
 }
 
 const [cmd, ...args] = process.argv.slice(2);
-if (cmd === "seed" && (args.length === 1 || args.length === 2)) await seed(Number(args[0]), Number(args[1] ?? 60_000));
+if (cmd === "seed" && args.length === 1) await seed(args[0]);
 else if (cmd === "run" && args.length === 0) await run();
 else {
-  console.error("usage: gate-feeder seed HEIGHT [MTP_DEPTH] | run");
+  console.error("usage: gate-feeder seed SUMMARY.json | run");
   process.exit(2);
 }

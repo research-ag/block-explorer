@@ -156,7 +156,11 @@ export function sipHash(k, txid, off, chunk) {
     H[2] = (V[0] ^ V[2] ^ V[4] ^ V[6]) >>> 0;
     H[3] = (V[1] ^ V[3] ^ V[5] ^ V[7]) >>> 0;
 }
-// The bucket of hash `lo` among `b` (fastrange, as UtxoPages.bucketOf).
+// The most buckets bucketOf computes exactly in doubles: loHi × b and the
+// sum stay under 2^53. 2^20 buckets are a 64 GiB table.
+export const MAX_BUCKETS = 1 << 20;
+// The bucket of hash `lo` among `b` (fastrange, as UtxoPages.bucketOf),
+// for b ≤ MAX_BUCKETS.
 export function bucketOf(loHi, loLo, b) {
     const TWO32 = 4294967296;
     return Math.floor((loHi * b + Math.floor((loLo * b) / TWO32)) / TWO32);

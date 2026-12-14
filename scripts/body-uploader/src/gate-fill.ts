@@ -14,8 +14,8 @@
  *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js upload OUT_DIR
  *     Sends the calls to `fill_groups`, CONCURRENCY (6) at a time. The
  *     canister skips a bucket it filled before, so a call sent twice is
- *     harmless; OUT_DIR/done.log lists the calls sent, and a restart sends
- *     the others.
+ *     harmless. OUT_DIR/done-HOST-CANISTER-DIGEST.log lists the calls sent
+ *     to that canister of this payload, and a restart sends the others.
  *
  *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js check OUT_DIR
  *     Compares the sample's coins and the totals with the canister.
@@ -32,7 +32,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 
-import { H, bucketOf, gateActor, keyOf, sipHash } from "./gate-b.js";
+import { H, MAX_BUCKETS, bucketOf, gateActor, keyOf, sipHash } from "./gate-b.js";
 import type { Key } from "./gate-b.js";
 
 const log = (m: string) => console.log(`[${new Date().toISOString()}] ${m}`);
@@ -230,7 +230,7 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
   const salt = Buffer.from(fs.readFileSync(saltFile, "utf8").trim(), "hex");
   const key: Key = keyOf(salt);
   const buckets = Number(bucketsArg);
-  if (!Number.isInteger(buckets) || buckets <= 0 || buckets >= 2 ** 32) throw new Error("BUCKETS is a positive u32");
+  if (!Number.isInteger(buckets) || buckets <= 0 || buckets > MAX_BUCKETS) throw new Error(`BUCKETS is from 1 to ${MAX_BUCKETS}`);
   fs.mkdirSync(out, { recursive: true });
 
   const r = new Reader(dump);
@@ -380,7 +380,12 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
   let fullBuckets = 0;
   const sendCall = (lastBucket: number) => {
     if (used === 0) return;
-    fs.writeSync(fd, call, 0, used);
+    let w = 0;
+    while (w < used) {
+      const n = fs.writeSync(fd, call, w, used - w);
+      if (n <= 0) throw new Error(`fill.bin: a write of ${used - w} bytes wrote ${n}`);
+      w += n;
+    }
     sha.update(call.subarray(0, used));
     idx.push([fileAt, used, callFirst, lastBucket]);
     fileAt += used;
@@ -453,7 +458,11 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
 async function upload(dir: string): Promise<void> {
   const gate = await gateActor(log);
   const idx = JSON.parse(fs.readFileSync(path.join(dir, "fill.idx.json"), "utf8")) as [number, number, number, number][];
-  const doneFile = path.join(dir, "done.log");
+  const summary = JSON.parse(fs.readFileSync(path.join(dir, "summary.json"), "utf8")) as { sha256: string };
+  // The calls sent, for this host, canister and payload only: another
+  // canister, or another conversion, starts again.
+  const host = (process.env.IC_URL ?? "https://icp0.io").replace(/^https?:\/\//, "").replace(/[^A-Za-z0-9.-]/g, "_");
+  const doneFile = path.join(dir, `done-${host}-${process.env.CANISTER_ID}-${summary.sha256.slice(0, 16)}.log`);
   const done = new Set<number>();
   if (fs.existsSync(doneFile))
     for (const l of fs.readFileSync(doneFile, "utf8").split("\n")) if (l.trim()) done.add(Number(l));
@@ -461,6 +470,7 @@ async function upload(dir: string): Promise<void> {
   log(`${idx.length} calls, ${done.size} sent before, ${todo.length} to send`);
   const fd = fs.openSync(path.join(dir, "fill.bin"), "r");
   const conc = Number(process.env.CONCURRENCY ?? 6);
+  if (!Number.isInteger(conc) || conc < 1) throw new Error(`CONCURRENCY is a positive integer, not ${process.env.CONCURRENCY}`);
   let next = 0;
   let sent = 0;
   let failed = 0;
@@ -470,7 +480,8 @@ async function upload(dir: string): Promise<void> {
       const i = todo[next++];
       const [at, len, b0, b1] = idx[i];
       const data = Buffer.allocUnsafe(len);
-      fs.readSync(fd, data, 0, len, at);
+      const got = fs.readSync(fd, data, 0, len, at);
+      if (got !== len) throw new Error(`fill.bin ends inside call ${i}: ${got} of ${len} bytes at ${at}`);
       let ok = false;
       for (let attempt = 1; attempt <= 5 && !ok; attempt++) {
         try {

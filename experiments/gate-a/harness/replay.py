@@ -555,18 +555,19 @@ def main():
         # median time past as at first (the undos put back the times the
         # window dropped; with one block applied of the two, the window
         # is short without them), and the same set.
-        for _ in range(2):
-            g.call("undo_block", [], [], "undo 2")
-        mtps = []
-        for blk, hdr, txs in blocks[-2:]:
-            g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "redo 2")
-            mtps.append(g.stats()["tip_mtp"])
-        twice = g.stats()
-        first_mtps = [r["mtp"] for r in out["blocks"][-2:]]
-        out["undo2"] = {"same_set": (twice["groups"], twice["outputs"]) == (before["groups"], before["outputs"]),
-                        "same_mtp": mtps == first_mtps, "mtps": (first_mtps, mtps)}
-        log("two undone and applied again: same set %s, same median times %s %r"
-            % (out["undo2"]["same_set"], out["undo2"]["same_mtp"], out["undo2"]["mtps"]))
+        if len(blocks) >= 2:
+            for _ in range(2):
+                g.call("undo_block", [], [], "undo 2")
+            mtps = []
+            for blk, hdr, txs in blocks[-2:]:
+                g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "redo 2")
+                mtps.append(g.stats()["tip_mtp"])
+            twice = g.stats()
+            first_mtps = [r["mtp"] for r in out["blocks"][-2:]]
+            out["undo2"] = {"same_set": (twice["groups"], twice["outputs"]) == (before["groups"], before["outputs"]),
+                            "same_mtp": mtps == first_mtps, "mtps": (first_mtps, mtps)}
+            log("two undone and applied again: same set %s, same median times %s %r"
+                % (out["undo2"]["same_set"], out["undo2"]["same_mtp"], out["undo2"]["mtps"]))
         before = p.cycles(c)
         install(p, c, open(a.wasm, "rb").read(), init, mode="upgrade")
         out["upgrade_cycles"] = before - p.cycles(c)

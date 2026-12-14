@@ -7,7 +7,7 @@
 #        gate-b.sh convert DUMP               the dump to OUT (fill/) for the canister's salt and BUCKETS
 #        gate-b.sh fill-start|fill-stop|fill-status   the fill's upload, in the background
 #        gate-b.sh check                      the sample and the totals against the canister
-#        gate-b.sh seed HEIGHT                set_tip and the headers, at the dump's height
+#        gate-b.sh seed                       the headers, then set_tip, at the dump's block (OUT/summary.json)
 set -euo pipefail
 
 APP_DIR="${APP_DIR:-$HOME/gate-b}"
@@ -33,13 +33,14 @@ export CONCURRENCY="${CONCURRENCY:-3}"
 
 need_canister() { [ -n "$CANISTER_ID" ] || { echo "CANISTER_ID is not set (APP_DIR/canister.env)"; exit 1; }; }
 
-# The live pid of `what` (feeder or fill) if its pidfile names one running `pattern`.
+# The live pid of `what` (feeder or fill) if its pidfile names one whose
+# command line holds `pattern` (the script's full path and subcommand).
 live_pid() {
   local pidfile="$APP_DIR/$1.pid" pattern="$2" pid
   [ -f "$pidfile" ] || return 1
   pid=$(cat "$pidfile" 2>/dev/null) || return 1
   [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null || return 1
-  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "$pattern" || return 1
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "$pattern" || return 1
   printf '%s\n' "$pid"
 }
 
@@ -65,17 +66,19 @@ status_bg() {
   if pid=$(live_pid "$1" "$2"); then echo "$1 running (pid $pid)"; else echo "$1 not running"; fi
 }
 
+FEEDER_CMD="$FEEDER run"
+FILL_CMD="$FILL upload $OUT"
+
 case "${1:-status}" in
-  start) need_canister; start_bg feeder "gate-b/dist/gate-feeder.js run" "$FEEDER" run ;;
-  stop) stop_bg feeder "gate-b/dist/gate-feeder.js run" ;;
-  status) status_bg feeder "gate-b/dist/gate-feeder.js run"; status_bg fill "gate-b/dist/gate-fill.js upload" ;;
+  start) need_canister; start_bg feeder "$FEEDER_CMD" "$FEEDER" run ;;
+  stop) stop_bg feeder "$FEEDER_CMD" ;;
+  status) status_bg feeder "$FEEDER_CMD"; status_bg fill "$FILL_CMD" ;;
   convert) [ $# -eq 2 ] || { echo "Usage: $0 convert DUMP"; exit 2; }
     exec "$NODE" --max-old-space-size=8192 "$FILL" convert "$2" "$APP_DIR/salt.hex" "$BUCKETS" "$OUT" ;;
-  fill-start) need_canister; start_bg fill "gate-b/dist/gate-fill.js upload" "$FILL" upload "$OUT" ;;
-  fill-stop) stop_bg fill "gate-b/dist/gate-fill.js upload" ;;
-  fill-status) status_bg fill "gate-b/dist/gate-fill.js upload"; tail -3 "$APP_DIR/fill.log" 2>/dev/null || true ;;
+  fill-start) need_canister; start_bg fill "$FILL_CMD" "$FILL" upload "$OUT" ;;
+  fill-stop) stop_bg fill "$FILL_CMD" ;;
+  fill-status) status_bg fill "$FILL_CMD"; tail -3 "$APP_DIR/fill.log" 2>/dev/null || true ;;
   check) need_canister; exec "$NODE" "$FILL" check "$OUT" ;;
-  seed) need_canister; [ $# -eq 2 ] || { echo "Usage: $0 seed HEIGHT"; exit 2; }
-    exec "$NODE" "$FEEDER" seed "$2" ;;
-  *) echo "Usage: $0 start|stop|status|convert DUMP|fill-start|fill-stop|fill-status|check|seed HEIGHT"; exit 2 ;;
+  seed) need_canister; exec "$NODE" "$FEEDER" seed "$OUT/summary.json" ;;
+  *) echo "Usage: $0 start|stop|status|convert DUMP|fill-start|fill-stop|fill-status|check|seed"; exit 2 ;;
 esac
