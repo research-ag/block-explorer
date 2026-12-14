@@ -432,12 +432,19 @@ module {
 
   // Which of block `hash`'s transactions may come as `#mempool` now: a
   // bitmap, bit i (byte i / 8, from the low bit) for position i, set when
-  // `held` has the position's txid with the block's wtxid. Null while the
-  // block's txids, its coinbase or (with a commitment) its wtxids aren't
-  // complete, and once its wtxids are dropped (it is stored). For the raw
-  // uploader, before it makes the block's chunks; the mempool can change
-  // before they come, so a chunk can still be rejected.
-  public func heldBitmap(self : State, chain : Chain.State, hash : Blob, held : Blob -> ?Held) : ?Blob {
+  // `held` has the position's txid with the block's wtxid. Null unless the
+  // raw upload expects this block (`rawNext`, as `pushRawHeld` checks it:
+  // never a fork's, never one stored whole, whether applied yet or not),
+  // and while its txids, its coinbase or (with a commitment) its wtxids
+  // aren't complete. For the raw uploader, before it makes the block's
+  // chunks; the mempool can change before they come, so a chunk can still
+  // be rejected.
+  public func heldBitmap(self : State, chain : Chain.State, hash : Blob, engine : ?BlockEngine.Engine, held : Blob -> ?Held) : ?Blob {
+    syncSet(self, chain, engine);
+    switch (rawNext(self, chain, engine)) {
+      case (#raw x) if (x.hash != hash) return null;
+      case _ return null;
+    };
     let b = switch (chain.byHashInternal(hash)) { case (?b) b; case null return null };
     let txCount = switch (chain.txCountAt(b.height)) { case (?n) n; case null return null };
     let wtxids : ?List.List<Blob> = switch (commitmentAt(chain, b.height)) {

@@ -1316,12 +1316,14 @@ bytes.
   holds the transaction with the block's wtxid and it is at most P bytes,
   and the instructions the query took, page charges included: a lookup a
   position, so mainnet's real cost of a placeholder can be read for free.
-  Null until the block's txids, coinbase and wtxids are in, and once the
-  block is stored.
+  Null unless the raw upload expects the block, as `push_raw` checks it
+  (never a fork's, never one stored whole, applied or not), and until its
+  txids, coinbase and wtxids are in.
 - **The uploader asks before each chunk.** The mempool can drop a
   transaction between the query and the call (eviction, expiry, a
   replacement, a query on a replica that lags). The chunk is then
-  refused and goes again after a fresh query; after two refused chunks
+  refused, in `inspect` or by the update, and goes again after a fresh
+  query, as a retry, not an error; after two refused chunks
   with placeholders in one block, the rest of the block goes whole. A
   canister without the query gets whole chunks.
 - **What a block's own transactions can't lose:** the mempool keeps a

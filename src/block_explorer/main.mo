@@ -1193,11 +1193,12 @@ actor BlockExplorer {
   // (byte i / 8, from the low bit) for position i, set while the mempool
   // holds the position's txid with the block's wtxid (RawBlocks.heldBitmap),
   // and the instructions that took, page charges included: a lookup per
-  // position, as push_raw's inspect makes one per placeholder. Null until
-  // the block's txids, coinbase and wtxids are in, and once it is stored.
+  // position, as push_raw's inspect makes one per placeholder. Null unless
+  // the raw upload expects this block (`expected_next`'s `raw`) and its
+  // txids, coinbase and wtxids are in.
   public query func raw_held(block_hash_internal : Blob) : async ?RawBlocks.HeldBitmap {
     let c0 = Prim.performanceCounter(0);
-    let ?held = raw.heldBitmap(chain, block_hash_internal, heldTx) else return null;
+    let ?held = raw.heldBitmap(chain, block_hash_internal, live(), heldTx) else return null;
     ?{ held; instructions = (Prim.performanceCounter(0) - c0).toNat() };
   };
 

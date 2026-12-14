@@ -152,9 +152,11 @@ func applyHeldBy(t : Twin, blk : B.Blk, perCall : Nat) : Blob {
   let w = t.s.w;
   B.uploadWtxids(SHA, w.raw, w.chain, w.eng(), blk);
   let held = func(txid : Blob) : ?RawBlocks.Held = t.s.pool.held(txid);
-  let bits = switch (w.raw.heldBitmap(w.chain, blk.hash, held)) { case (?b) b; case null Runtime.trap("no bitmap") };
+  let bits = switch (w.raw.heldBitmap(w.chain, blk.hash, ?w.eng(), held)) { case (?b) b; case null Runtime.trap("no bitmap") };
   let entries = Array.tabulate<RawBlocks.Entry>(blk.txs.size(), func i = if (isSet(bits, i)) #mempool else #whole(blk.txs[i].full));
   ignore B.get(B.pushBothHeld(SHA, w.raw, w.chain, w.eng(), blk.hash, 0, entries, held));
+  // Stored whole, not yet applied: no bitmap.
+  assert w.raw.heldBitmap(w.chain, blk.hash, ?w.eng(), held) == null;
   let (_, failed) = drainBy(t, perCall, "block " # blk.height.toText() # " from the mempool by " # perCall.toText(), nothing);
   if (failed.size() > 0) Runtime.trap(debug_show failed);
   w.notHalted();

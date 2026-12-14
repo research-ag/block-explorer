@@ -49,7 +49,8 @@
  * positions the mempool holds with the block's wtxid, and rawChunk puts
  * `{ mempool: null }` there. The mempool can drop one between the query
  * and the call (eviction, expiry, a replica that lags), and the chunk is
- * refused: it goes again with a fresh query, and after HELD_FAILURES
+ * refused, in inspect or by the update: it goes again with a fresh query,
+ * as a retry (so --until-idle goes on too), and after HELD_FAILURES
  * refusals of placeholder chunks in one block the rest of the block goes
  * whole. A canister without the query (an older one) gets whole chunks.
  * MEMPOOL_PLACEHOLDERS=0 turns placeholders off.
@@ -500,8 +501,14 @@ async function stepRaw(actor: _SERVICE): Promise<Outcome> {
   }
   const ms = Date.now() - t0;
   if ("err" in r) {
-    if (placeholders > 0) heldRefused(hash);
     rawAnswered = null;
+    if (placeholders > 0) {
+      // The mempool dropped one since raw_held (or the replica lagged): a
+      // fresh query next time, and after HELD_FAILURES the block whole.
+      heldRefused(hash);
+      log(`raw: refused ${what} (${ms} ms): ${r.err}; again with a fresh raw_held`);
+      return "retry";
+    }
     logErr(`raw: ${what} (${ms} ms): ${r.err}`);
     return "error";
   }

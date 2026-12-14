@@ -999,11 +999,20 @@ suite(
         add(c, b1);
         let held = heldFrom(b1, [1, 2, 4, 5]);
         // Not before the block's wtxids are in.
-        assert raw.heldBitmap(c, b1.hash, held) == null;
+        assert raw.heldBitmap(c, b1.hash, null, held) == null;
         uploadWtxids(raw, c, b1, 3);
         // Positions 1, 2, 4 and 5: 0b0011_0110.
-        assert raw.heldBitmap(c, b1.hash, held) == ?"\36";
-        assert raw.heldBitmap(c, b1.hash, RawBlocks.noneHeld) == ?"\00";
+        assert raw.heldBitmap(c, b1.hash, null, held) == ?"\36";
+        assert raw.heldBitmap(c, b1.hash, null, RawBlocks.noneHeld) == ?"\00";
+        // Not for a block the raw upload doesn't expect: a fork's, or one
+        // above the next.
+        let fork = mkBlock(g, 9, [legacy(26)]);
+        add(c, fork);
+        let b2 = mkBlock(b1.hash, 2, [legacy(27)]);
+        add(c, b2);
+        uploadWtxids(raw, c, b2, 3);
+        assert raw.heldBitmap(c, fork.hash, null, heldFrom(fork, [1])) == null;
+        assert raw.heldBitmap(c, b2.hash, null, heldFrom(b2, [1])) == null;
 
         let a = get(pushHeld(raw, c, b1.hash, 0, [#whole(b1.txs[0]), #mempool, #mempool], held));
         assert a.pos == 3 and not a.complete;
@@ -1013,8 +1022,9 @@ suite(
         ignore checkRecord(raw, 1, b1, 0, 0);
         assert raw.blockBytes(b1.hash) == ?serialized(b1);
         for (i in b1.txs.keys()) assert raw.txBytes(b1.hash, i) == ?b1.txs[i];
-        // Stored: its wtxids are dropped, and with them the bitmap.
-        assert raw.heldBitmap(c, b1.hash, held) == null;
+        // Stored: no bitmap; the next block's now.
+        assert raw.heldBitmap(c, b1.hash, null, held) == null;
+        assert raw.heldBitmap(c, b2.hash, null, heldFrom(b2, [1])) == ?"\02";
       },
     );
 
@@ -1027,14 +1037,16 @@ suite(
         add(c, b1);
         let held = heldFrom(b1, [1, 3]);
         // No wtxid upload to wait for.
-        assert raw.heldBitmap(c, b1.hash, held) == ?"\0a";
+        assert raw.heldBitmap(c, b1.hash, null, held) == ?"\0a";
         // A mempool version with a witness can't be the block's.
         let withWitness = heldOf([(b1.txids[2], fill(32, 77), b1.txs[2])]);
-        assert raw.heldBitmap(c, b1.hash, withWitness) == ?"\00";
+        assert raw.heldBitmap(c, b1.hash, null, withWitness) == ?"\00";
         ignore get(pushHeld(raw, c, b1.hash, 0, [#whole(b1.txs[0]), #mempool], held));
         assert rejectHeld(raw, c, b1.hash, 2, [#mempool], withWitness) == "the mempool holds transaction 2 with another witness";
         ignore get(pushHeld(raw, c, b1.hash, 2, [#whole(b1.txs[2]), #mempool], held));
         ignore checkRecord(raw, 1, b1, 0, 0);
+        // Stored: no bitmap, though no wtxids were ever kept for it.
+        assert raw.heldBitmap(c, b1.hash, null, held) == null;
         assert raw.blockBytes(b1.hash) == ?serialized(b1);
       },
     );
@@ -1053,7 +1065,7 @@ suite(
         assert dSha(other.stripped) == b1.txids[1] and dSha(other.full) != b1.wtxids[1];
         let held = heldOf([(b1.txids[1], dSha(other.full), other.full), (b1.txids[3], b1.wtxids[3], b1.txs[3])]);
         // Only the over-a-piece one matches, and it can't be a placeholder.
-        assert raw.heldBitmap(c, b1.hash, held) == ?"\00";
+        assert raw.heldBitmap(c, b1.hash, null, held) == ?"\00";
 
         assert rejectHeld(raw, c, b1.hash, 0, [#mempool], held) == "the coinbase comes whole";
         ignore get(pushHeld(raw, c, b1.hash, 0, [#whole(b1.txs[0])], held));
