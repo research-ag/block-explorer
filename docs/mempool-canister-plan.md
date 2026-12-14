@@ -256,14 +256,18 @@ blocks) and BIP68 relative locks.
 
 - **What admission needs:** the tip's height and hash, and the tip's MTP
   for nLockTime and BIP113.
-- **BIP68 time locks** need the MTP of the block before each coin's block,
-  so MTP for any height.
+- **BIP68 time locks** need the MTP of the block before each coin's block.
+  A coin older than the longest time lock (65,535 × 512 s, ~388 days)
+  meets any time lock, so MTPs back to the first height whose MTP is that
+  far before the tip's are enough: ~56K heights. A height below that
+  window reads as MTP 0, which passes. The whole chain is not needed.
 - **Reorgs** need the recent hashes, plus proof of work to choose a branch.
   Reuse `packages/heaviest-chain` (ForkStore, Reorg) and check the PoW of
   every header.
-- **Layout:** a Region of 44 B per height (hash 32, time 4, bits 4, MTP 4):
-  ~43 MB at 980K heights. The heap keeps the fork store and the last 2,016
-  headers.
+- **Layout:** a Region of 44 B per height (hash 32, MTP 4, time 4, first
+  seen 4), indexed by height and written from the window's start: ~43 MB
+  allocated at 980K heights, ~2.6 MB of it written (Gate B: from 920,146).
+  The heap keeps the fork store and the last 2,016 headers.
 
 ### The last ~100 blocks: an undo log
 
@@ -468,7 +472,7 @@ end    group data, growing down:
 | where | what | size |
 |---|---|---:|
 | Region | UTXO buckets | ~9.0 GB |
-| Region | headers, 44 B a height | ~43 MB |
+| Region | headers, 44 B a height, written from the BIP68 window's start | ~43 MB |
 | Region | undo ring, 144 blocks | ~65 MB |
 | Region | mempool arena (optional): raw txs and prevouts, at the 100 MB cap | ≤ ~150 MB |
 | Region | long scripts | < 0.1 GB |
@@ -1051,8 +1055,11 @@ profiler on and off):
   ~16T instructions more.
 
 **Headers:**
-- Upload all of them: ~78 MB, ~0.16T. Check PoW: ~980K × ~25K ≈ 25B
-  instructions.
+- Upload the BIP68 window only: hash and MTP from the first height whose
+  MTP is one longest time lock before the tip's, ~60K heights, ~2.4 MB of
+  ingress (~5G cycles). Gate B's seed took 25 s. All ~980K headers (~78
+  MB, ~0.16T, ~25B instructions of PoW checks) would buy nothing
+  admission uses.
 - The snapshot's base block hash must equal the canister's header at that
   height.
 - The snapshot itself is trusted, as the operator is. Core's
