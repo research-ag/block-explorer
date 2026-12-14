@@ -1385,6 +1385,10 @@ module {
         case null break work;
       };
     };
+    // Whatever stopped the step (the budget, a block waiting for its
+    // bytes, a failed check, no work), the mempool settles what its
+    // spends left (Mempool.applied).
+    en.onApply(#rest);
     evict(self);
     failed;
   };

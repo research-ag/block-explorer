@@ -153,13 +153,17 @@ module {
   // undone, so its spends so far don't stand. `#undone`: an undo is done
   // with block `hash` at `height`, of `txCount` transactions: the block in
   // progress (`inProgress`, its F), or one applied whole (null), whose
-  // transactions re-enter the mempool (step 2f).
+  // transactions re-enter the mempool (step 2f). `#rest`: the step of the
+  // chain that applies ends (RawBlocks.step, not the engine), and its
+  // message with it: a block may be half applied, and the reads come
+  // before the next step.
   public type Apply = {
     #spend : (Nat, Blob, Nat);
     #tx : { f : Nat; pos : Nat; hash : Blob; height : Nat; rbf : Bool };
     #finish;
     #undo;
     #undone : { hash : Blob; height : Nat; txCount : Nat; inProgress : ?Nat };
+    #rest;
   };
 
   // An `onApply` that does nothing.

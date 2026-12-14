@@ -9,8 +9,8 @@
 //     is removed, its child stays; a block spending an outpoint of a
 //     mempool transaction drops it with its descendants..
 //
-// The mempool's tests are four files (Mempool, MempoolSync, MempoolConflicts,
-// MempoolView.test.mo) sharing support/MempoolHarness, so that no one
+// The mempool's tests are five files (Mempool, MempoolSync, MempoolConflicts,
+// MempoolView, MempoolSettle.test.mo) sharing support/MempoolHarness, so that no one
 // wasmtime process holds them all: see the harness for why.
 
 import { test; suite } "mo:test";

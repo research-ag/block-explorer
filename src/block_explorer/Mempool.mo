@@ -532,6 +532,10 @@ module {
     // changed (their conflict groups).
     dirty : Map.Map<Blob, ()>;
     regroup : Map.Map<Blob, ()>;
+    // A block's spends leave their marks for `settle` at the block's end
+    // and at the end of each step (`applied`). True: `settle` after every
+    // spend, as before; the tests and benches set it, to compare.
+    var settleEach : Bool;
     // Evicted by the global cap, with their descendants (`roomFor`), and
     // those of the admission in progress (`admit`'s verdicts).
     var trimmed : Nat;
@@ -639,6 +643,7 @@ module {
     rankVsize = Array.repeat<Nat>(0, BANDS.size()).toVarArray();
     dirty = Map.empty();
     regroup = Map.empty();
+    var settleEach = false;
     var trimmed = 0;
     trimmedNow = Map.empty();
     byScript = HashIndex.empty(SEED);
@@ -2660,9 +2665,20 @@ module {
   // Step 2f: each transaction applied gets its record (`recordTx`). The
   // records of the block in progress, undone, are dropped; a block applied
   // whole, undone, copies its records back (`displaced`).
+  //
+  // The ranking (`settle`): a spend only takes transactions out, and
+  // leaves its marks; nothing reads the views till the block's end
+  // (`#finish`) or the step's (`#rest`), where `settle` runs once for
+  // every spend since. A chain the block confirms link by link is so
+  // ranked again once, not once a link. The step's end is where its
+  // message ends, so the reads between two steps of a block see the
+  // views of what's left, as after every spend. `#tx` reads no view, nor
+  // does a spend (a transaction taken out leaves the ranking at the key
+  // it has there, `unplace`); an undo settles in `restore`.
   public func applied(self : State, chain : Chain.State, raw : RawBlocks.State, a : BlockEngine.Apply, now : Int) {
     switch a {
       case (#spend(f, txid, vout)) spent(self, chain, raw, f, txid, vout);
+      case (#rest) settle(self);
       case (#tx t) recordTx(self, chain, raw, t, now);
       case (#undone u) switch (u.inProgress) {
         case (?first) {
@@ -2677,6 +2693,7 @@ module {
         case null displaced(self, chain, u.hash, u.height, u.txCount, now);
       };
       case (#finish) {
+        settle(self);
         for ((e, fate) in self.journal.values()) {
           if (not self.txs.containsKey(e.txid)) release(self, e);
           switch fate {
@@ -2803,7 +2820,8 @@ module {
       // Taken out by an earlier spender's subtree.
       case null {};
     };
-    settle(self);
+    // The block's end or the step's settles (`applied`).
+    if (self.settleEach) settle(self);
   };
 
   // The outputs of the transaction at F `f`, which the raw upload applies:

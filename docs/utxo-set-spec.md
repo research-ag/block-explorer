@@ -4279,8 +4279,13 @@ the mainnet check ran:
   progress applied is confirmed). Kept as the store changes: a
   transaction in or out marks its descendants' packages and its
   outpoints' conflict groups, and `settle` brings them up to date after
-  each admission, a block's spends and an undo. A package doesn't depend
-  on any group's ranking, so one pass does.
+  each admission and an undo. A block's spends only take transactions
+  out, and nothing reads the views between them, so `settle` runs once a
+  block (`#finish`) and once a step of the chain that applies (`#rest`,
+  where its message ends): the reads between two steps of a block see the
+  views of what is left, and a chain the block confirms link by link is
+  ranked again once, not once a link. A package doesn't depend on any
+  group's ranking, so one pass does.
 - **The counting rule, by package:** a conflict group ranks its versions
   by package fee rate (2d: by their own). A version is `own` if its
   group's ranking counts it, `counted` if it and each of its ancestors

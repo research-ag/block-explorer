@@ -9,8 +9,8 @@
 //     too), a conflict group ranked by package, the address index,
 //     what a block holds left out, `/mempool` and `/fee-estimates`..
 //
-// The mempool's tests are four files (Mempool, MempoolSync, MempoolConflicts,
-// MempoolView.test.mo) sharing support/MempoolHarness, so that no one
+// The mempool's tests are five files (Mempool, MempoolSync, MempoolConflicts,
+// MempoolView, MempoolSettle.test.mo) sharing support/MempoolHarness, so that no one
 // wasmtime process holds them all: see the harness for why.
 
 import { test; suite } "mo:test";
