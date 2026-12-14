@@ -15,7 +15,7 @@ server.
 | `src/VerifierStub.mo` | a verifier that says yes, with the verifier's Candid |
 | `src/TableTest.mo` | UtxoPages against a reference map, random operations on a few buckets (overflow, compaction, the arena); `table_test.py` runs 6 seeds, 3,000–20,000 operations on 1–64 buckets |
 | `harness/capture.py` | reads the replay data from bitcoind's JSON-RPC (read-only), run over ssh on the node |
-| `harness/replay.py` | the replay on a PocketIC server, with its checks |
+| `harness/replay.py` | the replay on a PocketIC server, with its checks; `--heap --page-bench` times a sorted page of the mempool from the order maps and from one scan of the entries (`Gate.page_bench`, `Mempool.pageScan`) as the mempool grows |
 | `harness/report.py` | the replay's figures against the go criteria |
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
 | `harness/table_test.py` | runs TableTest.mo |

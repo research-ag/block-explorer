@@ -830,6 +830,56 @@ module {
     };
   };
 
+  // Gate A: `page` for #fee_rate and #vsize without the order maps, as a
+  // query would serve it if `byRate` and `bySize` were dropped: one scan of
+  // every entry, keeping the best `offset + limit` keys in order (a key and
+  // its `seq`, as the maps order them).
+  public func pageScan(self : State, chain : Chain.State, sort : Sort, descending : Bool, offset : Nat, limit : Nat) : Page {
+    let n = Nat.min(limit, PAGE_LIMIT);
+    let k = offset + n;
+    let top = VarArray.repeat<?(Nat, Nat, Entry)>(null, k);
+    var count = 0;
+    func before(a : Nat, aSeq : Nat, b : Nat, bSeq : Nat) : Bool = if (descending) (a > b or (a == b and aSeq > bSeq)) else (a < b or (a == b and aSeq < bSeq));
+    if (k > 0) for (e in self.txs.values()) {
+      let key = switch sort { case (#vsize) e.vsize; case _ rateOf(e.fee, e.vsize) };
+      let fits = count < k or (
+        switch (top[k - 1]) {
+          case (?(b, bSeq, _)) before(key, e.seq, b, bSeq);
+          case null true;
+        }
+      );
+      if (fits) {
+        var j : Nat = if (count < k) count else (k - 1 : Nat);
+        label shift while (j > 0) {
+          switch (top[j - 1]) {
+            case (?(b, bSeq, _)) if (before(key, e.seq, b, bSeq)) {
+              top[j] := top[j - 1];
+              j -= 1;
+            } else break shift;
+            case null break shift;
+          };
+        };
+        top[j] := ?(key, e.seq, e);
+        if (count < k) count += 1;
+      };
+    };
+    let out = List.empty<Row>();
+    var i = offset;
+    while (i < count) {
+      switch (top[i]) {
+        case (?(_, _, e)) {
+          var value = 0;
+          for (o in e.outputs.values()) value += o.value.toNat();
+          let block = do ? { chain.indexedTxLocation(e.txid)!.height };
+          out.add({ txid = e.txid; first_seen = e.time; fee = e.fee; vsize = e.vsize; value; block });
+        };
+        case null {};
+      };
+      i += 1;
+    };
+    { total = self.txs.size(); offset; rows = out.toArray() };
+  };
+
   // What the checks read: the chain, the set (ready to read), and the next
   // block's height and the median time past of the newest applied block.
   // Gate A: the set is the prototype's UTXO table, read through `coin`

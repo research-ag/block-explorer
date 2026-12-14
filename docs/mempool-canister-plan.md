@@ -931,7 +931,24 @@ in HashIndex.mo.
 - **Over a day:** ~0.04T cycles, ~1% of Gate A's ~3.4T.
 
 **Left:** the order maps, 136K of page charges a transaction, are now
-the biggest heap lever.
+the biggest heap lever. Dropping `byRate` and `bySize` would move their
+cost to the one query that reads them, the frontend's mempool list
+sorted by fee rate or vsize (`mempool_page`, polled every second while
+shown). Measured on Linux PocketIC (`replay.py --heap --page-bench`), a
+page of 50:
+
+| mempool | from the maps | from one scan of every entry |
+|---|---:|---:|
+| 4,827 txs | 1.4M (fee rate), 5.1M (vsize) | 25M |
+| 25,597 txs | 3.5M, 10.7M | 110M |
+| the cap, ~216K txs (linear) | ~3–11M | ~0.9G |
+
+- The scan is ~4.3K instructions an entry, most of it page charges:
+  every entry's chunk is read.
+- Dropping both maps saves the updates ~46G instructions a day (~0.05T
+  cycles), run on each of the 13 replicas. The scan costs 110M on one
+  replica at 25.6K transactions, so they break even at ~5,400 sorted
+  pages a day: one viewer for 1.5 hours. At the cap, ~11 minutes.
 
 ### Verdict
 
@@ -954,9 +971,10 @@ the biggest heap lever.
 **Optional:**
 - **A lighter block parse,** scanning rather than building every input and
   output, would bring a block well under 5G.
-- **Fewer chunks a transaction:** one order map instead of three, ~0.09M
-  of its 0.62M page charges ("Page charges by structure"). The hash
-  indexes' tags are done ("Unboxed hash-index tags").
+- **Fewer chunks a transaction:** one order map instead of three would
+  save ~0.09M of its 0.62M page charges, but each sorted page of the
+  mempool would then cost ~30–300× more ("Unboxed hash-index tags").
+  The hash indexes' tags are done.
 - **Raw transactions in an arena Region** would free ~0.1 GB of the
   ~0.8 GB heap at the cap.
   - Gate A keeps each mempool transaction's bytes on the heap

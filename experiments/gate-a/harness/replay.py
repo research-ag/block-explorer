@@ -291,6 +291,8 @@ def main():
     ap.add_argument("--heap", action="store_true",
                     help="the heap's size against the mempool's (use a --force-gc build): every standard transaction "
                          "of the blocks and the live mempool pushed at the last block's height, no blocks applied")
+    ap.add_argument("--page-bench", action="store_true",
+                    help="with --heap: after each push, a page of the mempool from the order maps and from one scan (Gate.page_bench)")
     ap.add_argument("--wasm", default=GATE)
     ap.add_argument("--no-profile", action="store_true", help="the profiler (Prof.mo) off")
     ap.add_argument("--parts-out", help="write the batches each push was sent in (JSON)")
@@ -427,6 +429,18 @@ def main():
                 s0 = settled(g, 6)
                 out["pushes"].append(dict(res, height=blk, label="push %s" % blk, end=s0))
                 out["heap_points"].append((s0["mempool_txs"], s0["mempool_bytes"], s0["heap"], s0["max_live"], s0["memory"]))
+                if a.page_bench:
+                    # A page of 50 from each variant: the order maps' and one
+                    # scan of every entry's (Gate.page_bench), and whether
+                    # their rows agree.
+                    for sort, desc, offset in ((1, True, 0), (2, True, 0), (1, False, 0), (1, True, 1000), (0, True, 0)):
+                        (rm, tm) = g.query("page_bench", ["bool", "nat", "bool", "nat", "nat"], [False, sort, desc, offset, 50])
+                        (rs, ts) = g.query("page_bench", ["bool", "nat", "bool", "nat", "nat"], [True, sort, desc, offset, 50]) if sort else (None, None)
+                        out.setdefault("page_bench", []).append(dict(txs=s0["mempool_txs"], sort=sort, desc=desc, offset=offset,
+                                                                     maps=rm, scan=rs, same=(ts == tm) if sort else None, rows=len(tm)))
+                        log("  page sort %d desc %s offset %d at %d txs: maps %.2fM, scan %s, rows %d, same %s"
+                            % (sort, desc, offset, s0["mempool_txs"], rm / 1e6, "%.2fM" % (rs / 1e6) if sort else "-", len(tm),
+                               (ts == tm) if sort else "-"))
                 log("after %s: mempool %d txs, %.2f MB; heap %.1f MB, max live %.1f MB, memory %.1f MB"
                     % (blk, s0["mempool_txs"], s0["mempool_bytes"] / 1e6, s0["heap"] / 1e6, (s0["max_live"] or 0) / 1e6, s0["memory"] / 1e6))
             return

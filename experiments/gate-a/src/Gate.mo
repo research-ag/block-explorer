@@ -589,6 +589,18 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     (n, d.sum());
   };
 
+  // A page of the mempool (sort 0 first seen, 1 fee rate, 2 vsize), from
+  // the order maps (`scan` false: Mempool.page) or from one scan of the
+  // entries (`scan` true: Mempool.pageScan): its instructions and txids.
+  // One query each, so neither finds pages the other touched.
+  public query func page_bench(scan : Bool, sort : Nat, descending : Bool, offset : Nat, limit : Nat) : async (Nat64, [Blob]) {
+    let s : Mempool.Sort = if (sort == 1) #fee_rate else if (sort == 2) #vsize else #first_seen;
+    let c0 = Prim.performanceCounter(0);
+    let p = if scan Mempool.pageScan(mempool, chain, s, descending, offset, limit) else Mempool.page(mempool, chain, s, descending, offset, limit);
+    let c1 = Prim.performanceCounter(0);
+    (c1 - c0, p.rows.map<Mempool.Row, Blob>(func r = r.txid));
+  };
+
   // A message that does nothing with its argument: the fixed costs.
   public func noop(_ : [Blob]) : async () {};
 
