@@ -135,7 +135,11 @@ persistent actor {
         var chunk = 0;
         while (chunk * 64 < n) { UtxoPages.removeGroup(t, txid, Prim.natToNat32(chunk)); chunk += 1 };
         var v = 0;
-        while (v < n) { ref.remove(Blob.compare, keyOf(txid, Prim.natToNat32(v))); v += 1 };
+        while (v < n) {
+          ref.remove(Blob.compare, keyOf(txid, Prim.natToNat32(v)));
+          check(txid, Prim.natToNat32(v));
+          v += 1;
+        };
         live.retain(func(k : (Blob, Nat32)) : Bool = k.0 != txid);
       } else {
         // Lookups: a live one and a missing one.

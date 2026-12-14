@@ -835,6 +835,8 @@ module {
   // every entry, keeping the best `offset + limit` keys in order (a key and
   // its `seq`, as the maps order them).
   public func pageScan(self : State, chain : Chain.State, sort : Sort, descending : Bool, offset : Nat, limit : Nat) : Page {
+    // First seen stays `byTime`'s.
+    switch sort { case (#first_seen) return page(self, chain, sort, descending, offset, limit); case _ {} };
     let n = Nat.min(limit, PAGE_LIMIT);
     let k = offset + n;
     let top = VarArray.repeat<?(Nat, Nat, Entry)>(null, k);
@@ -3024,13 +3026,14 @@ module {
   // Whether block `hash` holds transaction `pos` with another witness than
   // `e`'s: by the block's wtxid while the wtxid upload holds it, else by
   // its bytes in the raw buffer.
+  //
+  // Gate A: no byte comparison. Gate's raw buffer holds stripped bytes
+  // (RawBlocks.mo), which differ from a witnessed `e.raw` whatever the
+  // witness: an unknown witness isn't another one.
   func otherWitness(raw : RawBlocks.State, e : Entry, hash : Blob, pos : Nat) : Bool {
     switch (raw.wtxidAt(hash, pos)) {
       case (?w) w != e.wtxid;
-      case null switch (raw.txBytes(hash, pos)) {
-        case (?b) b != e.raw;
-        case null false;
-      };
+      case null false;
     };
   };
 

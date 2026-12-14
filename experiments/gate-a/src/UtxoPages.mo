@@ -154,6 +154,7 @@ module {
 
   public func new(salt : Blob, buckets : Nat, prof : Prof.Prof) : Table {
     if (salt.size() != 16) Runtime.trap("the salt is 16 bytes");
+    if (buckets == 0) Runtime.trap("at least one bucket");
     let region = Region.new();
     let arena = Region.new();
     let b = natTo64(buckets);
@@ -535,7 +536,8 @@ module {
       at += lens[i];
       i += 1;
     };
-    PR.storeBlob(t.prof, Prof.TABLE_R, t.region, base + natTo64(newStart), Prim.arrayMutToBlob(out));
+    // An emptied page has no data to write (and its start is the page's end).
+    if (total > 0) PR.storeBlob(t.prof, Prof.TABLE_R, t.region, base + natTo64(newStart), Prim.arrayMutToBlob(out));
     PR.storeBlob(t.prof, Prof.TABLE_R, t.region, base + HDR, Prim.arrayMutToBlob(newDir));
     PR.storeNat32(t.prof, Prof.TABLE_R, t.region, base + H_START, Prim.natToNat32(newStart));
     PR.storeNat32(t.prof, Prof.TABLE_R, t.region, base + H_DEAD, 0);
@@ -562,8 +564,17 @@ module {
     ?coinAt(t, g, s, a);
   };
 
-  // Whether any output of `txid`'s first group is unspent: its height.
+  // Whether any output of `txid`'s first group (outputs 0-63) is unspent:
+  // its height. A transaction whose outputs 0-63 are all spent reads as
+  // unknown even with a later one unspent: the table keeps no txid index.
+  // Mempool.mo asks it only for a missing input, so a resubmission of such
+  // a transaction is rejected for its missing inputs rather than as
+  // already in a block.
   func hasTx0(t : Table, txid : Blob) : ?Nat {
+    if (t.collided.size() > 0) switch (t.collided.get(Blob.compare, keyOf(txid, 0))) {
+      case (?g) return if (g[13] == 0) null else ?heightOf(g).0;
+      case null {};
+    };
     let (lo, fp) = hash(t, txid, 0);
     let ?(p, _, off) = find(t, bucketOf(t, lo), fp) else return null;
     let g = loadGroup(t, p * PAGE, off);
@@ -580,7 +591,11 @@ module {
         case (?g) {
           let ?(s, e, a) = findOut(g, vlo) else return null;
           let c = coinAt(t, g, s, a);
-          if (g[13] == 1) t.collided.remove(Blob.compare, key) else t.collided.add(Blob.compare, key, without(g, s, e));
+          // The last output spent leaves the group's header (no outputs):
+          // its key keeps resolving here, never to the page's group that
+          // shares its fingerprint.
+          t.collided.add(Blob.compare, key, without(g, s, e));
+          if (g[13] == 1) t.groups -= 1;
           t.outputs -= 1;
           t.spends += 1;
           return ?c;
@@ -628,7 +643,7 @@ module {
       switch (t.collided.get(Blob.compare, key)) {
         case (?g) {
           t.outputs -= Prim.nat8ToNat(g[13]);
-          t.groups -= 1;
+          if (g[13] > 0) t.groups -= 1;
           t.collided.remove(Blob.compare, key);
           return;
         };
@@ -649,31 +664,55 @@ module {
     t.undone += 1;
   };
 
+  // Group `g` with output `vlo` of coin `c` appended: its records copied
+  // as they are (a long script's arena reference too), only the new one
+  // encoded.
+  func appendOut(t : Table, g : Blob, vlo : Nat8, c : Coin) : Blob {
+    let one = encode(t, 0, 0, false, [(vlo, c.value, c.script)]);
+    let m = g.size();
+    let size = m + one.size() - GROUP_HDR : Nat;
+    let n = Prim.nat8ToNat(g[13]) + 1;
+    let lenLo = Prim.natToNat8(size % 256);
+    let lenHi = Prim.natToNat8(size / 256);
+    Prim.arrayToBlob(Prim.Array_tabulate<Nat8>(size, func i = if (i == 8) lenLo else if (i == 9) lenHi else if (i == 13) Prim.natToNat8(n) else if (i < m) g[i] else one[i - m + GROUP_HDR]));
+  };
+
   // Output `vout` of `txid` added to its group, or as a new group.
   func add0(t : Table, txid : Blob, vout : Nat32, c : Coin) {
     let chunk = vout >> 6;
     let vlo = vloOf(vout);
     let (lo, fp) = hash(t, txid, chunk);
+    // A group kept apart by its full key, or the header its last spend
+    // left: the output goes there, never to the page.
+    if (t.collided.size() > 0) {
+      let key = keyOf(txid, chunk);
+      switch (t.collided.get(Blob.compare, key)) {
+        case (?g) {
+          if (g[13] == 0) {
+            t.collided.add(Blob.compare, key, encode(t, fp, c.height, c.coinbase, [(vlo, c.value, c.script)]));
+            t.groups += 1;
+          } else t.collided.add(Blob.compare, key, appendOut(t, g, vlo, c));
+          t.outputs += 1;
+          return;
+        };
+        case null {};
+      };
+    };
     let p0 = bucketOf(t, lo);
     switch (find(t, p0, fp)) {
       case (?(p, i, off)) {
         let g = loadGroup(t, p * PAGE, off);
-        // The group again with the output added: placed anew.
-        let n = Prim.nat8ToNat(g[13]);
-        let list = VarArray.repeat<Out>((0, 0, ""), n + 1);
-        var k = 0;
-        var at = GROUP_HDR;
-        while (k < n) {
-          let (x, afterAmount) = readLeb(g, at + 1);
-          let end = scriptEnd(g, afterAmount);
-          list[k] := (g[at], decompressAmount(x), scriptAt(t, g, afterAmount));
-          at := end;
-          k += 1;
+        if (heightOf(g) != (c.height, c.coinbase)) {
+          // Another transaction's group with the same fingerprint: this
+          // one kept apart, by its full key.
+          t.collisions += 1;
+          t.collided.add(Blob.compare, keyOf(txid, chunk), encode(t, fp, c.height, c.coinbase, [(vlo, c.value, c.script)]));
+          t.groups += 1;
+        } else {
+          // The group again with the output added: placed anew.
+          removeAt(t, p, i, off, natTo64(g.size()));
+          place(t, p0, fp, appendOut(t, g, vlo, c));
         };
-        list[n] := (vlo, c.value, c.script);
-        let (height, coinbase) = heightOf(g);
-        removeAt(t, p, i, off, natTo64(g.size()));
-        place(t, p0, fp, encode(t, fp, height, coinbase, VarArray.toArray(list)));
         t.outputs += 1;
       };
       case null {

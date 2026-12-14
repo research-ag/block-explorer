@@ -22,13 +22,30 @@ blocks H N: blocks H to H+N-1 as `block` gives them, the tip before them
 """
 import base64, decimal, json, os, sys, urllib.request
 
-URL = f"http://{os.environ['BTC_RPC_HOST']}:{os.environ['BTC_RPC_PORT']}/"
+# The RPC's credentials go over plain HTTP: only to the loopback address,
+# unless BTC_RPC_ALLOW_PLAIN_HTTP=1 says the host is on this machine too
+# (a container's name, such as bitcoin.dappnode). For a node elsewhere,
+# run this on the node, as above, or through an SSH tunnel to its loopback.
+HOST = os.environ["BTC_RPC_HOST"]
+if HOST not in ("127.0.0.1", "localhost", "::1") and os.environ.get("BTC_RPC_ALLOW_PLAIN_HTTP") != "1":
+    raise SystemExit("BTC_RPC_HOST must be the loopback address (or set BTC_RPC_ALLOW_PLAIN_HTTP=1 for a host on this machine)")
+URL = f"http://{'[::1]' if HOST == '::1' else HOST}:{os.environ['BTC_RPC_PORT']}/"
 AUTH = base64.b64encode(f"{os.environ['BTC_RPC_USER']}:{os.environ['BTC_RPC_PASSWORD']}".encode()).decode()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an error: the Authorization header goes nowhere else."""
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+# No proxy from the environment (it would see the Authorization header).
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 
 
 def post(body):
     req = urllib.request.Request(URL, data=json.dumps(body).encode(), headers={"Authorization": "Basic " + AUTH, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=300) as r:
+    with OPENER.open(req, timeout=300) as r:
         return json.loads(r.read(), parse_float=decimal.Decimal)
 
 

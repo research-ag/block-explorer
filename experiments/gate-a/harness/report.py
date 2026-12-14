@@ -20,7 +20,9 @@ def mempool_part(d, pushes):
     r = {"calls": len(calls), "txs": sum(c["txs"] for c in calls), "admitted": sum(c["admitted"] for c in calls),
          "first": sum(c["first"] for c in calls), "callback": sum(c["callback"] for c in calls),
          "gc": sum((p["end"]["gc_first"] + p["end"]["gc_callback"]) - (p["start"]["gc_first"] + p["start"]["gc_callback"]) for p in pushes),
-         "cycles": sum(c["cycles"] for c in calls) + split_cycles, "bytes": sum(c["bytes"] for c in calls),
+         # The collections the settling noops ran: the pushes' garbage.
+         "cycles": sum(c["cycles"] for c in calls) + split_cycles + sum(p["end"].get("gc_noops", 0) for p in pushes),
+         "bytes": sum(c["bytes"] for c in calls),
          "rejected": {}}
     for p in pushes:
         for k, v in p["reasons"].items():
@@ -36,7 +38,8 @@ def show(name, r):
     ex = (r["first"] + r["callback"] + r["gc"]) / a
     print("  per admitted tx: first %.2fM + callback %.2fM + GC %.2fM = execution %.2fM instructions (criterion 1: <= 4.5M)"
           % (r["first"] / a / 1e6, r["callback"] / a / 1e6, r["gc"] / a / 1e6, ex / 1e6))
-    # The collection runs inside the message: its cycles are in the balance's drop.
+    # The collection runs inside the message: its cycles are in the balance's
+    # drop; the settling noops' collections are added.
     print("  per admitted tx at the canister, all-in but the verifier: %.2fM cycles" % (r["cycles"] / a / 1e6))
     if len(r["per_call"]) >= 10:
         q = statistics.quantiles(r["per_call"], n=10)
@@ -46,6 +49,8 @@ def show(name, r):
 
 
 def main(path):
+    if not json.load(open(path)).get("complete"):
+        print("NOTE: the run didn't finish: the figures below are partial")
     d = json.load(open(path))
     print("blocks %d..%d, %s buckets, %s groups a filled page, batches of %s"
           % (d["first"], d["last"], d["args"]["buckets"], d["args"]["per"], d["args"]["batch"]))
@@ -87,7 +92,9 @@ def main(path):
             print("the mempool's share by event (#spend, #tx, #finish): "
                   + ", ".join("%d: %s" % (r["height"], "/".join("%.2f" % (x / 1e9) for x in r["mempool_by_event"])) for r in d["blocks"]))
         n = len(d["blocks"])
-        cyc = sum(r["cycles"] + r["gc"] for r in d["blocks"]) / n
+        # The block's cycles have the collection at its own end; the
+        # later messages' collections of its garbage come on top.
+        cyc = sum(r["cycles"] + r["gc"] - r.get("gc_own", 0) for r in d["blocks"]) / n
         ins = sum(r["inputs"] for r in d["blocks"]) / n
         feed = sum(1_200_000 + 2_000 * r["bytes"] for r in d["blocks"]) / n
         print("mean a block: %.2fG cycles (feed %.2fG + apply %.2fG), %.0f inputs (criterion 3: <= 5G)"

@@ -126,20 +126,26 @@ def dust(value, script):
     return value < 3 * (size + spend)
 
 
-def standard(blocks):
+def standard(blocks, across=False):
     """The blocks' transactions bitcoind's mempool could have held: none
     with a dust output (miners took many such straight into these blocks),
-    nor a descendant of one."""
-    out, gone = [], set()
+    nor a descendant of one in its block. A parent in an earlier block is
+    applied before the child is pushed, so its outputs are coins by then;
+    with `across` (--heap, where no block is applied) a descendant in any
+    later block is left out too."""
+    out, gone, dropped = [], set(), 0
     for _, _, txs in blocks:
+        if not across:
+            gone = set()
         keep = []
         for t in txs[1:]:
             if any(v < 0 or dust(v, sc) for v, sc in t.outputs) or any(p in gone for p, _, _ in t.inputs):
                 gone.add(t.txid)
+                dropped += 1
             else:
                 keep.append(t)
         out.append(keep)
-    return out, len(gone)
+    return out, dropped
 
 
 # ---------------------------------------------------------------------------
@@ -154,19 +160,27 @@ STATS = ["push_calls", "push_txs", "admitted", "known", "rejected", "first_instr
          "gc_first", "gc_callback", "gc_block", "gc_other", "verifier_calls", "checks", "block_calls",
          "block_instructions", "block_txs", "block_inputs", "block_outputs", "last_first", "last_callback",
          "last_block", "heap", "max_live", "memory", "allocated", "groups", "outputs", "pages", "overflow_pages",
-         "compactions", "collisions", "mempool_txs", "mempool_bytes", "tip", "rejections"]
+         "compactions", "collisions", "mempool_txs", "mempool_bytes", "tip", "tip_mtp", "rejections"]
+
+
+GC_KEYS = ("gc_first", "gc_callback", "gc_block", "gc_other")
 
 
 def settled(g, n=12):
     """The stats after `n` empty messages, which let a collection in
-    progress finish: the lowest heap seen."""
-    best = None
+    progress finish: the lowest heap seen, with the collection's counters
+    after the last message (each noop reads the one before it, for the
+    source that ran last). `gc_noops`: what the noops collected, read
+    after the first (which reads the message before them, whose cycles
+    have it); no message's cycles have it."""
+    best = s = one = None
     for _ in range(n):
         g.call("noop", [("vec", "blob")], [[]], "settle")
         s = g.stats()
+        one = one or s
         if best is None or s["heap"] < best["heap"]:
             best = s
-    return best
+    return dict(best, gc_noops=sum(s[k] - one[k] for k in GC_KEYS), **{k: s[k] for k in GC_KEYS})
 
 
 def install(p, canister, wasm, arg, mode="install"):
@@ -322,6 +336,7 @@ def main():
     first = B["blocks"][0]["height"]
     last = B["blocks"][-1]["height"]
     assert M["tip"] == last, "the mempool wasn't taken at the last block"
+    assert M["tip_hash"] == B["blocks"][-1]["hash"], "the mempool was taken at another block of that height"
     mtxs = [Tx(bytes.fromhex(t["hex"])) for t in M["txs"]]
     log("blocks %d..%d: %s txs; mempool %d txs" % (first, last, [len(t) for _, _, t in blocks], len(mtxs)))
 
@@ -420,14 +435,15 @@ def main():
             # The coins stay those before the first block, the tip moves to
             # the last: the blocks' transactions are all final, and their
             # chains are mempool chains.
-            g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [last, unhex_id(B["blocks"][-1]["hash"]), B["times"]], "setup")
-            pending, nongo = standard(blocks)
+            g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [last, unhex_id(M["tip_hash"]), M["times"]], "setup")
+            pending, nongo = standard(blocks, across=True)
             out["nonstandard_dropped"] = nongo
             out["pushes"], out["heap_points"] = [], []
             for blk, push in list(zip([b[0]["height"] for b in blocks], pending)) + [("mempool", mtxs)]:
-                res = push_mempool(g, push, a.batch, "push %s" % blk, log)
+                label = "mempool" if blk == "mempool" else "push %s" % blk
+                res = push_mempool(g, push, a.batch, label, log)
                 s0 = settled(g, 6)
-                out["pushes"].append(dict(res, height=blk, label="push %s" % blk, end=s0))
+                out["pushes"].append(dict(res, height=blk, label=label, end=s0))
                 out["heap_points"].append((s0["mempool_txs"], s0["mempool_bytes"], s0["heap"], s0["max_live"], s0["memory"]))
                 if a.page_bench:
                     # A page of 50 from each variant: the order maps' and one
@@ -443,6 +459,7 @@ def main():
                                (ts == tm) if sort else "-"))
                 log("after %s: mempool %d txs, %.2f MB; heap %.1f MB, max live %.1f MB, memory %.1f MB"
                     % (blk, s0["mempool_txs"], s0["mempool_bytes"] / 1e6, s0["heap"] / 1e6, (s0["max_live"] or 0) / 1e6, s0["memory"] / 1e6))
+            out["complete"] = True
             return
 
         # 5 and 6. Per block: its standard transactions pushed as mempool
@@ -463,15 +480,19 @@ def main():
                 % (blk["height"], s0["mempool_txs"], s0["mempool_bytes"], s0["heap"] / 1e6, s0["memory"] / 1e6))
             (r,), rec = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "block")
             (lb,) = g.query("last_block", [], [])
-            # The garbage collection after it shows in the next message.
+            # The collection at its end shows in the next message (its
+            # cycles have it already); what the next messages collect of
+            # its garbage, in theirs.
             g.call("noop", [("vec", "blob")], [[]], "noop")
-            s1 = g.stats()
+            own = g.stats()["gc_block"] - s0["gc_block"]
+            s1 = settled(g, 11)
             rec.update(height=blk["height"], txs=len(txs), instructions=lb[H("instructions")],
                        inputs=r[H("inputs")], outputs=r[H("outputs")], mempool_removed=r[H("mempool_removed")],
                        parse=lb[H("parse")], table=lb[H("table")], mempool=lb[H("mempool")],
                        mempool_by_event=lb[H("mempool_by_event")],
                        digest=[x.hex() if isinstance(x, bytes) else x for x in g.query("mempool_digest", [], [])],
-                       gc=s1["gc_block"] - s0["gc_block"], groups=s1["groups"], mempool_txs=s1["mempool_txs"],
+                       gc=s1["gc_block"] - s0["gc_block"], gc_own=own, groups=s1["groups"], mempool_txs=s1["mempool_txs"],
+                       mtp=s1["tip_mtp"],
                        heap=s1["heap"], prof=g.prof())
             out["blocks"].append(rec)
             log("block %d: %d txs, %d inputs, %d outputs, %.2fG instr (parse %.2f, table %.2f, mempool %.2f) + GC %.2fG, %.2fG cycles, %d out of the mempool"
@@ -530,12 +551,36 @@ def main():
         out["redo"] = {"instructions": lb[H("instructions")], "cycles": rec["cycles"],
                        "same": (again["groups"], again["outputs"]) == (before["groups"], before["outputs"])}
         log("redo: %.2fG instr, same set: %s" % (lb[H("instructions")] / 1e9, out["redo"]["same"]))
+        # Two blocks undone, then applied again one by one: each block's
+        # median time past as at first (the undos put back the times the
+        # window dropped; with one block applied of the two, the window
+        # is short without them), and the same set.
+        for _ in range(2):
+            g.call("undo_block", [], [], "undo 2")
+        mtps = []
+        for blk, hdr, txs in blocks[-2:]:
+            g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "redo 2")
+            mtps.append(g.stats()["tip_mtp"])
+        twice = g.stats()
+        first_mtps = [r["mtp"] for r in out["blocks"][-2:]]
+        out["undo2"] = {"same_set": (twice["groups"], twice["outputs"]) == (before["groups"], before["outputs"]),
+                        "same_mtp": mtps == first_mtps, "mtps": (first_mtps, mtps)}
+        log("two undone and applied again: same set %s, same median times %s %r"
+            % (out["undo2"]["same_set"], out["undo2"]["same_mtp"], out["undo2"]["mtps"]))
         before = p.cycles(c)
         install(p, c, open(a.wasm, "rb").read(), init, mode="upgrade")
         out["upgrade_cycles"] = before - p.cycles(c)
         s = g.stats()
         out["after_upgrade"] = s
         log("upgrade: %.3fG cycles; groups %d, outputs %d" % (out["upgrade_cycles"] / 1e9, s["groups"], s["outputs"]))
+        # The mempool is transient: after the upgrade the live mempool's
+        # first batch goes in again (the chain's tip restored).
+        (res,), _ = g.call("push_mempool", [("vec", "blob")], [[t.raw for t in mtxs[:a.batch]]], "after upgrade")
+        ok = res[0] == H("ok")
+        n = sum(OUTCOMES[v[H("outcome")][0]] == "admitted" for v in res[1]) if ok else 0
+        out["after_upgrade_push"] = {"ok": ok, "admitted": n, "of": len(mtxs[:a.batch]), "err": None if ok else res[1]}
+        log("after the upgrade: %s, %d of %d admitted" % ("ok" if ok else "error %r" % (res[1],), n, len(mtxs[:a.batch])))
+        out["complete"] = True
     finally:
         out["calls"] = g.calls if "g" in locals() else []
         out["parts"] = PARTS_OUT

@@ -191,6 +191,10 @@ module {
     p.on := false;
   };
 
+  // A message that returned early (an error): the profiler off, its
+  // buckets not added anywhere.
+  public func abort(p : Prof) { p.on := false };
+
   public func clearSums(p : Prof) {
     let ?r = p.region else return;
     var i = 0;
@@ -274,7 +278,8 @@ module {
     let id = Prim.regionId(region);
     let first = Prim.nat64ToNat(off / 65536);
     let last = if (n == 0) first else Prim.nat64ToNat((off + Prim.natToNat64(n) - 1) / 65536);
-    var page = first;
+    // An empty access touches no page.
+    var page = if (n == 0) last + 1 else first;
     while (page <= last) {
       let (rd, wr) = tables(p, id, page);
       if (rd[page] != p.msg) {

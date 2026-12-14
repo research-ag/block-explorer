@@ -15,7 +15,7 @@ while read -r flag name path; do
   [ "$flag" = "--package" ] || continue
   case "$path" in /*) ;; *) path="$root/$path" ;; esac
   pkgs+=(--package "$name" "$path")
-done < <(cd "$root" && mops sources 2>/dev/null | tr '\n' ' ' | sed 's/--package/\n--package/g')
+done < <(cd "$root" && { mops sources 2>/dev/null | tr '\n' ' ' | sed 's/--package/\n--package/g'; echo; })
 flags=(--legacy-persistence --incremental-gc --max-stable-pages 4194304)
 if [ "${1:-}" = "--check" ]; then
   exec "$MOC" --check "${flags[@]}" "${pkgs[@]}" "$2"

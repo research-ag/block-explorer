@@ -15,7 +15,7 @@ server.
 | `src/VerifierStub.mo` | a verifier that says yes, with the verifier's Candid |
 | `src/TableTest.mo` | UtxoPages against a reference map, random operations on a few buckets (overflow, compaction, the arena); `table_test.py` runs 6 seeds, 3,000–20,000 operations on 1–64 buckets |
 | `harness/capture.py` | reads the replay data from bitcoind's JSON-RPC (read-only), run over ssh on the node |
-| `harness/replay.py` | the replay on a PocketIC server, with its checks; `--heap --page-bench` times a sorted page of the mempool from the order maps and from one scan of the entries (`Gate.page_bench`, `Mempool.pageScan`) as the mempool grows |
+| `harness/replay.py` | the replay on a PocketIC server, with its checks (coins after each block, an undo and redo of the last block, two blocks undone and applied again with each one's median time past, a push after the upgrade); `--heap --page-bench` times a sorted page of the mempool from the order maps and from one scan of the entries (`Gate.page_bench`, `Mempool.pageScan`) as the mempool grows |
 | `harness/report.py` | the replay's figures against the go criteria |
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
 | `harness/table_test.py` | runs TableTest.mo |
@@ -35,7 +35,17 @@ The edits to Mempool.mo:
   comparison. The replay's `--lookahead` check finds the same ranking
   after every block either way;
 - `sizeError` sums the instructions spent and the batch's estimate as a
-  Nat64, which wasm32 keeps unboxed, not as a Nat (a bignum from 2^30).
+  Nat64, which wasm32 keeps unboxed, not as a Nat (a bignum from 2^30);
+- `otherWitness` doesn't compare bytes when a block's wtxid is unknown:
+  Gate's raw buffer holds stripped transactions, which differ from a
+  witnessed mempool copy whatever its witness;
+- `pageScan` (for the order-map bench) sorts by fee rate or size; first
+  seen stays `page`'s.
+
+The shims: `Chain.canonicalAt` returns the block being applied at its
+height, as block_explorer's chain does once a block is stored, and a
+block's header value carries the time Gate first saw it (Gate's header
+Region keeps it, 44 B a height).
 
 The edit to HashIndex.mo: a full slot's tag is marked with bit 30, not
 bit 31, over 30 bits of hash. wasm32 keeps a Nat32 unboxed only below
@@ -54,10 +64,13 @@ docker start chain-pic                          # Linux PocketIC 16.1.0 on 127.0
 ```
 
 ```bash
-python3 harness/table_test.py http://127.0.0.1:18080
+python3 harness/table_test.py http://127.0.0.1:18080   # exits 1 if a seed fails
 ```
 
-The data stays out of the repository (tens of MB). From the node, read-only:
+The data stays out of the repository (tens of MB). From the node, read-only.
+capture.py sends the RPC credentials only to the loopback address, with no
+proxy and no redirects (`BTC_RPC_ALLOW_PLAIN_HTTP=1` allows another host on
+the same machine):
 
 ```bash
 ssh -J patoshi-rig dappnode@dappnode.lan "bash -c 'source <(grep ^export\ BTC_RPC_ ~/scripts/relay.sh); exec python3 - blocks H N'" < harness/capture.py > blocks.json
@@ -148,6 +161,12 @@ Caveats:
   macOS allocates 40 bytes on Linux alone. Off, it must be read, and
   that can happen: the runs then differ by those 40 bytes from that
   message on, which moves every later object 40 bytes along.
+- **Whose collection.** A message's collection runs at its end, so the
+  next message reads it (`seeGc`), for the source that ran last; the
+  `noop`s that let a collection finish read it too. The replay settles
+  after each push and each block, and the report adds what the noops
+  collected to the all-in cycles (no message's cycles have it), and
+  counts a block's own collection once.
 
 ## Caveats
 
@@ -165,4 +184,16 @@ Caveats:
 - **Dust.** Many of these blocks' transactions pay dust outputs that
   bitcoind's mempool refuses; miners took them directly. The replay
   pushes only the others as mempool transactions, but applies the whole
-  blocks.
+  blocks. A descendant of a dust transaction in the same block is left
+  out too (11,525 transactions in all); one in a later block isn't, as
+  its parent is a coin by then (with `--heap`, where no block is
+  applied, it is).
+- **Fingerprint collisions.** A group whose 64-bit salted fingerprint
+  another group in its bucket has goes to the `collided` map, by its full
+  key, and lookups ask that map first. Its last spend leaves its header
+  there, so its key never resolves to the other group. Left over: `add`
+  (an undo's restore) takes a page group with the same fingerprint for
+  its own unless its height or coinbase flag differs, and `hasTx` reads
+  only a transaction's first group (outputs 0–63). A collision at all has
+  a chance of ~2 × 10^-9 in the full set (140K buckets of ~780 groups),
+  so neither is handled further.

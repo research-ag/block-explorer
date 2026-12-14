@@ -27,8 +27,9 @@ chain and the mempool.
   - It holds ~162.7M outputs in ~9 GB.
   - An input lookup touches 1 page; spending or creating an output writes 1
     page.
-  - The heap was estimated under ~0.4 GB. Gate A measured ~0.8 GB at the
-    mempool cap, with the raw transactions still on the heap.
+  - The heap was estimated under ~0.4 GB. Gate A's measure, extrapolated
+    to the mempool cap, is ~0.8 GB, with the raw transactions still on
+    the heap.
 - **Estimates for the UTXO set and mempool**, like for like against
   today's measured costs. The chain side of block_explorer (txid trie,
   headers, records) is left out:
@@ -51,7 +52,7 @@ chain and the mempool.
   | per block (feed and apply) | 23.0G | **5.0G**, with a fix to Mempool.mo's settle (7.9G without) |
   | **UTXO set and mempool per day** | **8.4T** | **~3.4T (2.5×, −60%)** |
   | the same without the verifier | 7.2T | ~2.1T (3.4×) |
-  | heap at the mempool cap | | ~0.8 GB |
+  | heap at the mempool cap | | ~0.8 GB (extrapolated from 11.8 MB of mempool) |
 
 - **Gate A passes criteria 1, 3 and 5:** the block at its 5G bound, the
   heap with little margin.
@@ -263,9 +264,12 @@ blocks) and BIP68 relative locks.
 
 ### The last ~100 blocks: an undo log
 
-- **Per block:** the spent outputs' records (to restore them) and the new
-  transactions' txids (to delete their outputs).
-- **Size:** ~8,000 spends × ~40 B plus ~3,500 txids × 32 B ≈ 0.45 MB a
+- **Per block, in block order:** the spent outputs' records (to restore
+  them) and the new transactions' txids, each with its output count (to
+  delete its groups, one per 64 outputs).
+- **An undo walks it backwards.** A block can spend outputs it made, so
+  its creations are deleted and its spends restored in reverse order.
+- **Size:** ~8,000 spends × ~40 B plus ~3,500 txids × 34 B ≈ 0.45 MB a
   block. Writing it costs ~7 page writes, ~1.1M.
 - **The ring:** keep 144 blocks (a day), ~65 MB in a Region. A deeper reorg
   needs a new fill. The deepest reorg since 2013 was 24 blocks.
@@ -471,8 +475,9 @@ end    group data, growing down:
 
 - The heap stays under ~0.4 GB with the incremental GC's headroom, well
   under the 1 GB bound.
-  - **Gate A measured ~0.8 GB at the cap,** with the raw bytes on the
-    heap.
+  - **Gate A's measure gives ~0.8 GB at the cap,** with the raw bytes on
+    the heap. It is extrapolated from 11.8 MB of mempool (25.6K
+    transactions), not measured at the cap.
   - The entries and indexes take ~0.7 GB of that, not ~150 MB.
 - Storage is ~9.4 GB, ~0.26T/day, without snapshots. Each canister
   snapshot doubles it.
@@ -560,7 +565,11 @@ mempool.
     the raw upload keeps the last 100 raw blocks for the hex and raw
     routes. The new canister does none of that.
   - So part of the ~5× per block is scope, not design.
-- **The fill** costs ~13.6T once, ~2.6 days of the ~5.2T/day saved.
+- **The fill** costs ~13.6T once: ~2.6 days of the ~5.2T/day saved if
+  the new canister replaces block_explorer's UTXO set and mempool.
+  - Beside a running block_explorer (below), only its mempool feed stops:
+    4.90T/day there against the new canister's ~3.2–3.4T/day, a net
+    ~1.5–1.7T/day. The fill then takes ~8–9 days to pay back.
 - **After the stable-read fix (#12444) rolls out** (est.), today's side
   rises:
   - ~7.5 trie pages × ~2.5 inputs × 160K cycles (wasm64) ≈ +3M a
@@ -952,6 +961,32 @@ page of 50:
 - **Decided (user, 2026-12-14): keep all three maps.** Many queries are
   expected, and they would cost more than the updates save.
 
+### After CodeRabbit's review (2026-12-14)
+
+The review's fixes, re-run on the same replay (Linux and macOS, the
+profiler on and off):
+- **GC recount.** The `noop`s that let a collection finish didn't read
+  it, so the last callback's collection of each push was dropped. Counted
+  now: execution per admitted tx 3.06M → **3.07M** (after the tags),
+  all-in 4.45M → 4.46M.
+- **Blocks stay at 4.88G** (after the tags). A block's own collection
+  (0.04–0.07G) was already in its cycles, and is counted once. The
+  `noop`s after it collect nothing: the incremental GC works as a message
+  allocates, so the pushes after a block collect its garbage, and count
+  it.
+- **Nothing else moved:** the same mempool digests, admissions and
+  removals at every block, Linux and macOS alike; page charges by
+  structure within 0.1%.
+- **Restoring a spent output** (an undo) appends its record to the
+  group's bytes instead of decoding and encoding the group: the table
+  bench's spend and restore 183K → 162K.
+- **New checks pass:** two blocks undone and applied again give each
+  block's median time past as at first (without the fix, the first one's
+  is off: the undo lost the time the window had dropped), and a push
+  after the upgrade is admitted (the chain's tip restored).
+- **Upgrade:** 3.75G (the header Region's 44 B a height, first-seen
+  times included).
+
 ### Verdict
 
 **Gate A passes criteria 1, 3 and 5.**
@@ -1055,22 +1090,23 @@ running uploaders, which stay unchanged. It follows bitcoind:
 
 - **What persists where:**
   - Everything big is in Regions, which survive upgrades untouched.
-  - Stable variables on the heap hold only the mempool's entries and
-    indexes (≤ ~150 MB at the cap), the fork store, config and counters.
-- **Upgrade cost:** legacy persistence serializes them in `pre_upgrade`
-  and deserializes them after the upgrade. At ~150 MB that is est. ≤ 10B
-  instructions, far under the 300B install limit.
+  - Stable variables on the heap hold only the fork store, config and
+    counters. The mempool is transient (below).
+- **Upgrade cost:** legacy persistence serializes the stable variables in
+  `pre_upgrade` and deserializes them after the upgrade. At a few MB that
+  is far under the 300B install limit.
   - **Gate A measured 3.5G with the mempool transient,** as
     block_explorer's is today: an upgrade empties it, and the uploader
     fills it again.
-  - **Kept across upgrades at the cap,** its ~0.8 GB of heap (Gate A)
-    would be over the 30B bound at the rate above.
+  - **Kept across upgrades at the cap,** its ~0.8 GB of heap (Gate A,
+    extrapolated) would be over the 30B bound at the rate above.
   - So the mempool stays transient, or it moves to Regions first.
 - **Why the heap stays small:** a heap of several GB would make upgrades
   slow and expensive. Serializing and rebuilding it could hit the limit
   and leave the canister unable to upgrade.
-- **The mempool survives upgrades.** Otherwise the uploader would push the
-  whole mempool again after each one: ~100K txs × ~10M ≈ 1T.
+- **The cost of the transient mempool:** after each upgrade the uploader
+  pushes the whole mempool again, ~100K txs × ~10M ≈ 1T at the cap.
+  Keeping it across upgrades needs it in Regions first.
 - **The cost-by-source counters stay transient,** as in block_explorer.
 
 ## Signature checks

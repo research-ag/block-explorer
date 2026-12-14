@@ -56,12 +56,15 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   let table = UtxoPages.new(init.salt, init.buckets, prof);
 
   // Per height: hash 32, median time past 4, time 4.
-  let HEADER_BYTES : Nat64 = 40;
+  let HEADER_BYTES : Nat64 = 44; // hash, mtp, time, first seen (s)
   let headers = Region.new();
   var tipHeight : Nat = 0;
   var tipHash : Blob = "";
   var tipMtp : Nat32 = 0;
   var times : [Nat32] = []; // the last 11 blocks' times, oldest first
+  // Per applied block, the time it pushed out of `times` (0 for none), so
+  // that an undo puts it back.
+  var timesDropped : [Nat32] = [];
   var fCount : Nat = 0; // transactions applied, block_explorer's F
 
   // Undo records, appended: per block (height, hash, offset, bytes).
@@ -134,13 +137,25 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     if (need > have) ignore Region.grow(headers, (need - have + UtxoPages.PAGE - 1) / UtxoPages.PAGE + 16);
   };
 
-  func storeHeader(height : Nat, hash : Blob, mtp : Nat32, time : Nat32) {
+  func storeHeader(height : Nat, hash : Blob, mtp : Nat32, time : Nat32, seen : Nat32) {
     ensureHeaders(height);
     let at = Prim.natToNat64(height) * HEADER_BYTES;
     PR.storeBlob(prof, Prof.HEADERS_R, headers, at, hash);
     PR.storeNat32(prof, Prof.HEADERS_R, headers, at + 32, mtp);
     PR.storeNat32(prof, Prof.HEADERS_R, headers, at + 36, time);
+    PR.storeNat32(prof, Prof.HEADERS_R, headers, at + 40, seen);
   };
+
+  // When the canister first saw block `height` (s), 0 if unknown.
+  func seenAt(height : Nat) : ?Nat32 {
+    if (height > tipHeight) return null;
+    let at = Prim.natToNat64(height) * HEADER_BYTES;
+    if (at + HEADER_BYTES > Region.size(headers) * UtxoPages.PAGE) return null;
+    ?PR.loadNat32(prof, Prof.HEADERS_R, headers, at + 40);
+  };
+
+  // Now, in seconds.
+  func nowSeconds() : Nat32 = Prim.nat64ToNat32(Prim.intToNat64Wrap(Time.now()) / 1_000_000_000);
 
   func hashAt(height : Nat) : ?Blob {
     if (height > tipHeight) return null;
@@ -157,8 +172,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     ?PR.loadNat32(prof, Prof.HEADERS_R, headers, at + 32);
   };
 
+  // An upgrade makes `raw` and `chain` anew: the tip again.
+  system func postupgrade() { syncChain() };
+
   // What Mempool.mo reads of the chain (mempool/Chain.mo).
-  transient let chain = Chain.new(hashAt, mtpAt, func(txid : Blob) : ?Nat = UtxoPages.hasTx(table, txid));
+  transient let chain = Chain.new(hashAt, mtpAt, seenAt, func(txid : Blob) : ?Nat = UtxoPages.hasTx(table, txid));
 
   func median(ts : [Nat32]) : Nat32 {
     let s = ts.sort(Nat32.compare);
@@ -271,7 +289,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     let height = tipHeight + 1;
     let now = Time.now();
     let mempoolBefore = mempool.txs.size;
-    chain.applying := ?{ hash; height; first = fCount; txids };
+    let seen = nowSeconds();
+    chain.applying := ?{ hash; height; first = fCount; txids; seen };
     raw.applying := ?{ hash; raws = txs };
     let undoStart = undoEnd;
     putUndo32(Prim.natToNat32(txs.size()));
@@ -321,11 +340,12 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     undoIndex := undoIndex.concat([(height, hash, undoStart, undoEnd - undoStart)]);
     // The new tip.
     let time = le32(header, 68);
+    timesDropped := timesDropped.concat([if (times.size() < 11) (0 : Nat32) else times[0]]);
     times := if (times.size() < 11) times.concat([time]) else Array.tabulate<Nat32>(11, func i = if (i < 10) times[i + 1] else time);
     tipMtp := median(times);
     tipHeight := height;
     tipHash := hash;
-    storeHeader(height, hash, tipMtp, time);
+    storeHeader(height, hash, tipMtp, time, seen);
     fCount += txs.size();
     chain.applying := null;
     raw.applying := null;
@@ -398,7 +418,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       k += 1;
     };
     let all = txs.toArray();
-    chain.applying := ?{ hash; height; first = fCount - n; txids = all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0) };
+    let seen : Nat32 = switch (seenAt(height)) { case (?s) s; case null 0 };
+    chain.applying := ?{ hash; height; first = fCount - n; txids = all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0); seen };
     Prof.enter(prof, Prof.MEMPOOL);
     Mempool.applied(mempool, chain, raw, #undo, Time.now());
     Prof.leave(prof);
@@ -424,7 +445,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     fCount -= n;
     tipHeight -= 1;
     tipHash := switch (hashAt(tipHeight)) { case (?h) h; case null "" };
-    times := if (times.size() > 1) Array.tabulate<Nat32>(times.size() - 1, func j = times[j]) else times;
+    let shorter = if (times.size() > 1) Array.tabulate<Nat32>(times.size() - 1, func j = times[j]) else times;
+    let nd = timesDropped.size();
+    times := if (nd > 0 and timesDropped[nd - 1] != 0) [timesDropped[nd - 1]].concat(shorter) else shorter;
+    if (nd > 0) timesDropped := Array.tabulate<Nat32>(nd - 1, func j = timesDropped[j]);
     tipMtp := switch (mtpAt(tipHeight)) { case (?x) x; case null tipMtp };
     syncChain();
     lastSource := #block;
@@ -439,12 +463,12 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
     seeGc();
     Prof.begin(prof);
-    if (txs.size() > Mempool.MAX_BATCH) return #err("over " # Mempool.MAX_BATCH.toText() # " transactions");
-    let b = switch (base()) { case (#ok b) b; case (#err e) return #err e };
+    if (txs.size() > Mempool.MAX_BATCH) { Prof.abort(prof); return #err("over " # Mempool.MAX_BATCH.toText() # " transactions") };
+    let b = switch (base()) { case (#ok b) b; case (#err e) { Prof.abort(prof); return #err e } };
     Prof.enter(prof, Prof.MEMPOOL);
     let items = Mempool.filter(mempool, b, sha, txs, true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
     Prof.leave(prof);
-    switch (Mempool.sizeError(items, instructions())) { case (?e) return #err e; case null {} };
+    switch (Mempool.sizeError(items, instructions())) { case (?e) { Prof.abort(prof); return #err e }; case null {} };
     Prof.enter(prof, Prof.MEMPOOL);
     let col = Mempool.collect(items);
     let groups = Mempool.groups(col.checks);
@@ -465,14 +489,13 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     let verdicts = List.empty<Bool>();
     for (c in calls.values()) {
       let r = await c;
+      // The collection at the end of the message before.
+      seeGc();
       for (v in r.values()) verdicts.add(v);
     };
     // Without a verifier call, the admission runs in the first message.
-    if (calls.size() > 0) {
-      seeGc();
-      Prof.begin(prof);
-    } else Prof.resume(prof);
-    let b2 = switch (base()) { case (#ok b) b; case (#err e) return #err e };
+    if (calls.size() > 0) Prof.begin(prof) else Prof.resume(prof);
+    let b2 = switch (base()) { case (#ok b) b; case (#err e) { Prof.abort(prof); return #err e } };
     Prof.enter(prof, Prof.MEMPOOL);
     let out = Mempool.admit(mempool, b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64());
     Prof.leave(prof);
@@ -537,14 +560,15 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     tipHeight := height;
     tipHash := hash;
     times := lastTimes;
+    timesDropped := [];
     tipMtp := median(lastTimes);
-    storeHeader(height, hash, tipMtp, lastTimes[lastTimes.size() - 1]);
+    storeHeader(height, hash, tipMtp, lastTimes[lastTimes.size() - 1], 0);
     syncChain();
   };
 
   // Heights' hashes and median times past, for BIP68.
   public func set_headers(hs : [(Nat, Blob, Nat32)]) : async () {
-    for ((h, hash, mtp) in hs.values()) storeHeader(h, hash, mtp, mtp);
+    for ((h, hash, mtp) in hs.values()) storeHeader(h, hash, mtp, mtp, 0);
   };
 
   // The set's counters back to 0 after the setup (the mempool's version).
@@ -601,8 +625,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     (c1 - c0, p.rows.map<Mempool.Row, Blob>(func r = r.txid));
   };
 
-  // A message that does nothing with its argument: the fixed costs.
-  public func noop(_ : [Blob]) : async () {};
+  // A message that does nothing with its argument: the fixed costs. It
+  // reads the collection of the message before it, as every update does,
+  // for the source that last ran: a collection's reading is replaced by
+  // the next message's own.
+  public func noop(_ : [Blob]) : async () { seeGc() };
 
   // The profiler's sums since `reset_counts` (Prof.mo): by bucket, the
   // instructions, and the Region pages first touched and first written.
@@ -646,6 +673,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     mempool_txs : Nat;
     mempool_bytes : Nat;
     tip : Nat;
+    tip_mtp : Nat32;
     rejections : [Text];
   };
 
@@ -685,6 +713,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       mempool_txs = mempool.txs.size;
       mempool_bytes = mempool.bytes;
       tip = tipHeight;
+      tip_mtp = tipMtp;
       rejections = m.rejections;
     };
   };

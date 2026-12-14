@@ -9,12 +9,14 @@
 import Array "mo:core/Array";
 import Nat "mo:core/Nat";
 
+import Prim "mo:⛔";
+
 module {
   public type StoredBlock = {
     hash : Blob;
     height : Nat;
     cumWork : Nat;
-    value : Blob; // HeaderValue blob: 76 zero bytes here (no first-seen times)
+    value : Blob; // HeaderValue blob: zeros but the first-seen time (s)
     prevHash : Blob;
     isCanonical : Bool;
   };
@@ -30,36 +32,48 @@ module {
 
   // The block being applied: its F's start at `first` (a running count of
   // transactions applied, as block_explorer's F).
-  public type Applying = { hash : Blob; height : Nat; first : Nat; txids : [Blob] };
+  public type Applying = { hash : Blob; height : Nat; first : Nat; txids : [Blob]; seen : Nat32 };
 
   public type State = {
     var bodiesNextHeight : Nat; // the tip's height + 1
     hashAt : Nat -> ?Blob;
     mtpAt : Nat -> ?Nat32;
+    // When the canister first saw the block at a height (s; 0 unknown).
+    seenAt : Nat -> ?Nat32;
     // The height of an unspent output of `txid` in the table: Core's
     // "txn-already-known" test.
     hasTx : Blob -> ?Nat;
     var applying : ?Applying;
   };
 
-  let VALUE : Blob = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00";
+  // HeaderValue's 80 bytes: the first-seen time at 28 (LE), zeros else.
+  func valueOf(seen : Nat32) : Blob = Prim.arrayToBlob(
+    Prim.Array_tabulate<Nat8>(80, func i = if (i >= 28 and i < 32) Prim.natToNat8(Prim.nat32ToNat((seen >> Prim.natToNat32(8 * (i - 28 : Nat))) & 0xff)) else 0)
+  );
 
-  func stored(hash : Blob, height : Nat) : StoredBlock = {
+  func stored(hash : Blob, height : Nat, seen : Nat32) : StoredBlock = {
     hash;
     height;
     cumWork = 0;
-    value = VALUE;
+    value = valueOf(seen);
     prevHash = "";
     isCanonical = true;
   };
 
-  public func canonicalAt(self : State, height : Nat) : ?StoredBlock = switch (self.hashAt(height)) {
-    case (?h) ?stored(h, height);
-    case null null;
+  // The block being applied counts as canonical at its height.
+  public func canonicalAt(self : State, height : Nat) : ?StoredBlock {
+    switch (self.applying) {
+      case (?a) if (a.height == height) return ?stored(a.hash, height, a.seen);
+      case null {};
+    };
+    switch (self.hashAt(height)) {
+      case (?h) ?stored(h, height, switch (self.seenAt(height)) { case (?s) s; case null 0 });
+      case null null;
+    };
   };
 
   public func byHashInternal(self : State, hash : Blob) : ?StoredBlock = switch (self.applying) {
-    case (?a) if (a.hash == hash) ?stored(hash, a.height) else null;
+    case (?a) if (a.hash == hash) ?stored(hash, a.height, a.seen) else null;
     case null null;
   };
 
@@ -111,10 +125,11 @@ module {
     case null [];
   };
 
-  public func new(hashAt : Nat -> ?Blob, mtpAt : Nat -> ?Nat32, hasTx : Blob -> ?Nat) : State = {
+  public func new(hashAt : Nat -> ?Blob, mtpAt : Nat -> ?Nat32, seenAt : Nat -> ?Nat32, hasTx : Blob -> ?Nat) : State = {
     var bodiesNextHeight = 0;
     hashAt;
     mtpAt;
+    seenAt;
     hasTx;
     var applying = null;
   };
