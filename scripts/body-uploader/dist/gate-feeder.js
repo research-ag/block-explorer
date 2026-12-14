@@ -49,12 +49,11 @@ async function seed(summaryFile) {
         }
         throw new Error(`the canister's tip is ${h0} ${displayHex(hash0)}, not the snapshot's ${base}`);
     }
-    // The fill must be whole: every bucket with groups written (a check
-    // first is best: gate-fill check).
+    // The fill must be whole: every bucket written, the empty ones too
+    // (each goes with its header). A check first is best: gate-fill check.
     const [, filled] = await gate.fill_state(0n);
-    const want = summary.buckets - summary.empty_buckets;
-    if (Number(filled) !== want)
-        throw new Error(`the canister holds ${filled} of the dump's ${want} buckets: upload first`);
+    if (Number(filled) !== summary.buckets)
+        throw new Error(`the canister holds ${filled} of the dump's ${summary.buckets} buckets: upload first`);
     const tipHdr = await rpc.call("getblockheader", [base]);
     if (tipHdr.confirmations < 1)
         throw new Error(`the snapshot's block ${base} left the active chain: dump and fill again`);
