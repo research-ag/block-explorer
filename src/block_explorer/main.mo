@@ -2064,7 +2064,11 @@ actor BlockExplorer {
     // update would store, so the routes that read the set (step 1f) and the
     // metrics see it. In a query: kept for this response only.
     let set = live();
-    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, raw, set, Time.now(), func() = false), sha, renderer.renderExposition, req);
+    // The mempool view's reads stop at the typed query's budget, and the
+    // route answers a 503, short of a query's limit (Esplora's "The
+    // mempool view").
+    let stop = func() : Bool = Prim.performanceCounter(0) >= Query.INSTRUCTIONS;
+    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, raw, set, Time.now(), stop), sha, renderer.renderExposition, req);
     // With the instructions so far (`x-instructions`), and for a body over
     // a reply the callback below.
     Esplora.toHttp(r, BlockExplorer.http_request_streaming_callback, Prim.performanceCounter(0));

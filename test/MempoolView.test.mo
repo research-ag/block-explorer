@@ -17,6 +17,7 @@ import { test; suite } "mo:test";
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Nat "mo:core/Nat";
+import Nat16 "mo:core/Nat16";
 import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 import Sha256 "mo:sha2/Sha256";
@@ -25,12 +26,14 @@ import Esplora "../src/block_explorer/Esplora";
 import Mempool "../src/block_explorer/Mempool";
 import Query "../src/block_explorer/Query";
 import B "support/Blocks";
+import Sign "support/Sign";
 import W "support/World";
 import H "support/MempoolHarness";
 
 type Setup = H.Setup;
 let {
   SHA;
+  KEY;
   SCRIPT;
   AMOUNT;
   setup;
@@ -45,6 +48,7 @@ let {
   hex;
   occurrences;
   route;
+  routeStopping;
   expectRoute;
   reads;
   readsStopping;
@@ -623,6 +627,60 @@ suite(
       },
     );
     test(
+      "projected blocks: a child whose parent another child's package took moves up at once",
+      func() {
+        let s = setup(2);
+        // P (100 sat) with two children: A pays for it (20,000), B less
+        // (5,000: 45 sat/vB alone, 20 with P); X (30 sat/vB) between B's
+        // rates.
+        let half = AMOUNT / 2;
+        let pp = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], [(half, SCRIPT), (AMOUNT - half - 100 : Nat, SCRIPT)]);
+        let a = pay([out0(pp, half)], 20_000);
+        let b = pay([(pp.txid, 1, AMOUNT - half - 100 : Nat)], 5_000);
+        expectOutcomes(upload(s, [pp.full, a.full, b.full]), ["admitted", "admitted", "admitted"]);
+        let (vp, va, vb) = (entryOf(s, pp.txid).vsize, entryOf(s, a.txid).vsize, entryOf(s, b.txid).vsize);
+        let x = pay([inOf(s.coins[1])], 30 * vb);
+        expectOutcomes(upload(s, [x.full]), ["admitted"]);
+        assert entryOf(s, x.txid).vsize == vb;
+        assert kvb(5_000, vb) > kvb(30 * vb, vb) and kvb(30 * vb, vb) > kvb(5_100, vp + vb);
+        // Room for P, A and one more: B, at its own rate now, not X.
+        s.pool.template := 4 * (vp + va + vb + 10);
+        let p = poolOf(s);
+        for ((t, n) in [(pp, 1), (a, 1), (b, 1), (x, 2)].values()) assert viewIn(p, t.txid).projected == ?n;
+        assert p.blocks()[0].min_rate == kvb(5_000, vb);
+      },
+    );
+    test(
+      "projected blocks: a long chain costs its links, not their ancestors again at each link",
+      func() {
+        // A chain of `n` links, each paying a little less (so taken link
+        // by link): how many times the projection asks the budget, which
+        // it does for each input it reads.
+        func asks(n : Nat) : Nat {
+          let s = setup(1);
+          var prev = inOf(s.coins[0]);
+          let raws = Array.tabulate<Blob>(n, func i {
+            let fee = 3_000 - 50 * i : Nat;
+            let t = pay([prev], fee);
+            prev := out0(t, prev.2 - fee : Nat);
+            t.full;
+          });
+          expectOutcomes(upload(s, raws), Array.tabulate<Text>(n, func _ = "admitted"));
+          s.pool.stopEvery := 1;
+          var asked = 0;
+          let p = poolOfStopping(s, func() { asked += 1; false });
+          assert p.blocks()[0].count == n and not p.stopped();
+          asked;
+        };
+        let (a5, a25) = (asks(5), asks(25));
+        // Linear: 165 for 25 links, 25 for 5 (7 a link past the first
+        // few). Each link's ancestors walked again at each take above it
+        // was 5,875 and 75; a walk to the chain's head for each link,
+        // some 25 times as many for 25 as for 5.
+        if (a25 > 9 * a5) Runtime.trap("asks: " # a5.toText() # " for 5 links, " # a25.toText() # " for 25");
+      },
+    );
+    test(
       "the typed query's budget: the view's reads stop where it runs out, and answer nothing",
       func() {
         let s = setup(9);
@@ -649,6 +707,14 @@ suite(
         switch (s.pool.info(s.w.chain, s.w.raw, ts[8].txid, func() = true)) {
           case (?i) assert i.view == null and i.fee == 2_000;
           case null assert false;
+        };
+        // The routes (main.mo stops them at the same budget): a 503, not
+        // what the read had so far.
+        let sh = scripthashHex(SCRIPT);
+        for (url in ["/api/mempool", "/api/fee-estimates", "/api/scripthash/" # sh, "/api/scripthash/" # sh # "/txs/mempool"].values()) {
+          let (code, body) = routeStopping(s, url, func() = true);
+          if (code != 503 or not body.contains(#text "Unavailable: the mempool view took more instructions")) Runtime.trap(url # ": " # Nat16.toText(code) # " " # body);
+          assert route(s, url).0 == 200;
         };
         // Several transactions: every body is read before any place, so a
         // place that spends the budget leaves the others' bodies whole.

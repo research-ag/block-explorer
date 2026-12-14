@@ -4318,7 +4318,27 @@ the mainnet check ran:
   for the next block, and smaller ones after it fill the gap. Once a
   block takes part of a transaction's ancestors, the transaction moves
   to the rate of what's left (Core's `mapModifiedTx`), one that waits
-  for the next block too. A block closes after 1,000 misses in a row
+  for the next block too:
+  - **at once where that rate may have risen:** below a package's
+    members other than the transaction it was picked for, walked down
+    from them (100 for each, `GROUP_WALK`);
+  - **else when it's next:** below the transaction picked, a package
+    loses all of that one's, whose rate was the highest, so its rate can
+    only fall; its key stays, and is put right when it's popped (a long
+    chain's links were keyed again, each with its ancestors walked, at
+    each take above them: cubic in the chain's length);
+  - **parked:** a transaction popped while its one parent not taken
+    keys at least its own rate (the parent's own rate, where that one is
+    parked too) can't be next before that parent: it waits below it, and
+    comes back, at its rate now, once that parent is taken, waits, or
+    keys lower. A chain whose links pay less and less costs each link a
+    park, not its walk to what's taken again at each take of one above.
+  A package is kept for each transaction it's computed for, while none
+  of its members is taken (one with one parent not taken is that
+  parent's with it). In lookup mode (more than two blocks behind), a
+  descendant of a held transaction keeps its stored rate until popped,
+  where one below a package the projection took was keyed again before:
+  the blocks there may differ a little from 2e's. A block closes after 1,000 misses in a row
   within 4,000 WU of full (Core's rule), after 2,000 misses in all
   however full (`MAX_MISSES`, ours, so that a read is bounded: a
   package misses only where it's larger than the room left; admission
@@ -4378,6 +4398,12 @@ the mainnet check ran:
     (what electrs counts: outputs paid, outputs spent, their sums, the
     transactions), and their `/txs/mempool`, the newest 50 as
     `/tx/:txid` has them. `/txs` and `/txs/chain` stay 404.
+  Their reads of the view stop at the typed query's budget (4B,
+  `http_request`'s `stop`; since 2026-12-14, never before), and a route
+  whose read stopped answers a 503 ("the mempool view took more
+  instructions than a query may here"), not what the read had so far,
+  rather than trap at a query's limit: on 2026-12-14, a mempool of
+  15,000 mostly in chains of 6 to 25 took `/api/fee-estimates` past 5B.
 - **The typed query:** `mempool_blocks` (the projected blocks and the
   estimates); a mempool transaction's `view` (its package, counted, the
   vsize in front, its projected block), also in `mempool_entry`; a
@@ -4387,8 +4413,8 @@ the mainnet check ran:
   **They stop where the budget runs out** (`Mempool.viewer`'s `stop`,
   asked every 16 steps: a transaction of what a block holds, a pick or a
   skip of the projection, a package that waited or a descendant keyed
-  again, an input its ancestor walk reads, an entry walked), and are
-  then null,
+  again, a parked transaction checked, an input a package's walk reads,
+  an entry walked), and are then null,
   as is every read of the view after it in the call; `mempool_entry`'s
   view stops at the same 4B. An up-front estimate can't bound them
   soundly and stay useful: how many transactions three blocks take
@@ -5466,7 +5492,8 @@ signing):
   16 steps, so it overruns the budget by 16 steps at most (a few M);
   the query keeps 1B of its 5B for the rest of the reply. Counting the
   steps costs about 200 instructions a step: 2% of a walk, 0.4% of the
-  projection (the routes count them too, never stopping).
+  projection (the routes count them too, and stop at the same budget
+  since 2026-12-14).
 - **The sync:** a block mining 100 of the 300, 1.1M a transaction in
   the synthetic world, the block's apply (its header and txids apart,
   8.2M): each mined
@@ -5476,6 +5503,66 @@ signing):
   scripthashes' changes, and the index its scripthashes: a few hundred
   bytes. At the 100 MB cap (about 250,000 transactions), under 0.2 GB,
   under 0.01T cycles a day.
+
+### Calibration, projected blocks of chains (2026-12-14)
+
+On 2026-12-14 the relay's node went to a 0.1 sat/vB floor, and the
+mempool filled with chains of 6 to 25 links at 0.1 to 0.2 sat/vB.
+`/api/fee-estimates` then trapped past a query's 5B, and the typed query's
+`mempool_blocks` was null at its 4B, while `/api/mempool` answered in
+133M (15,324 transactions, 2.08 MvB, all of them within three blocks).
+What it was: each package taken keyed its members' descendants again,
+each one's ancestors walked again (`ancestorEntries`). For a chain of L
+links taken link by link, that is L³ in its length.
+
+Measured on Linux PocketIC (page charges as on mainnet) with a scratch
+canister on Mempool.mo. The mempool is chains of 25 links of 142 vB,
+each spending the link before and paying a 330-sat side output, all of
+them within three blocks. Fees are either random (15 to 29 sat, 1 in
+20 links 260 to 1,299) or falling (40 sat at the chain's head, one
+less a link: each link is taken alone, after its parent). The blocks
+and each transaction's block are the same as main's (ad8f4cd) in every
+row.
+
+| Mempool | Read | main | now |
+|---|---|---|---|
+| 800 chains, random fees (20,000) | projection (an update) | 20.0B | 2.26B |
+| | fee estimates (a query) | 19.3B | 2.13B |
+| 800 chains, falling fees (20,000) | projection (an update) | over 40B | 2.90B |
+| | fee estimates (a query) | | 2.78B |
+| 100 chains, falling fees (2,500) | projection (an update) | 12.0B | 0.31B |
+| 200 chains, falling fees (5,000) | projection (an update) | 24.8B | 0.64B |
+
+- **A package now** (`remaining`) is kept for each transaction it's
+  computed for, while none of its members is taken. One with one parent
+  not taken is that parent's with it: a chain's link costs a lookup,
+  not a walk to what's taken.
+- **Below the transaction picked,** the packages lose all of that one's,
+  whose rate was the highest, so their rates can only fall. Their keys
+  stay, and are put right when popped. Below the package's other members
+  their rates may rise, so those are keyed again at once, walked down
+  from those members (the walk stops at what's below the one picked).
+- **Parked:** a popped transaction whose one parent not taken keys at
+  least its own rate (or has an own rate at least its own, where that
+  parent is parked too) waits below it, until that parent is taken,
+  waits, or keys lower. A falling chain is then one park, one return and
+  one take a link. Without parking, a deep link was popped about log L
+  times, each time walking to what's taken: 4.87B for the 800 falling
+  chains.
+- **Asks of the budget** (a chain of n falling links,
+  test/MempoolView.test.mo), for n = 5, 10, 15, 20, 25: main 75, 450,
+  1,375, 3,100, 5,875; now 25, 60, 95, 130, 165 (7 a link).
+- **What's left** is about 0.11M a transaction (random) to 0.14M
+  (falling): the hash index's and the ranking maps' operations, about
+  thirty a link. That is no more than the projection cost a transaction
+  in 2e's bench. A mempool whose three blocks take 28,000 of the
+  smallest transactions comes to about 4B, which the routes and the
+  typed query stop at (above).
+- **The view's bench** (`bench/mempool-view.bench.mo`, PocketIC 15.0.0,
+  Mac), main against now: the projected blocks of 300, 35.2M to 25.6M;
+  with a block holding 100, 30.0M to 23.4M; the estimates, 36.2M to
+  26.5M; a transaction's place, 35.9M to 26.2M (each with the
+  projection). The other rows are unchanged.
 
 ### Calibration, step 2f (2026-12-11)
 

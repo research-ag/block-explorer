@@ -115,9 +115,13 @@ module {
       n - 1 : Nat;
     };
 
-    public func route(s : Setup, url : Text) : (Nat16, Text) {
+    public func route(s : Setup, url : Text) : (Nat16, Text) = routeStopping(s, url, func() = false);
+
+    // The same, the view's reads stopping where `stop` says (main.mo: at
+    // the routes' budget).
+    public func routeStopping(s : Setup, url : Text, stop : () -> Bool) : (Nat16, Text) {
       let set = ?s.w.eng();
-      let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns, func() = false), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
+      let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns, stop), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
       (r.status_code, switch (r.body.decodeUtf8()) { case (?t) t; case null "<bytes>" });
     };
 
