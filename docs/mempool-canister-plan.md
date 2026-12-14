@@ -59,9 +59,9 @@ chain and the mempool.
   the mempool after every input a block spends. On blocks of chained
   runes mints, that cost up to 10.8G a block. Settling once a block gives
   the same mempool for 3–7× less on those blocks.
-- **Recommendation: go to Gate B** (mainnet, ~20T, on the user's word),
-  after raw transactions move off the heap into an arena Region, for heap
-  margin. Gate A already settles once a block. See "Verdict".
+- **Recommendation: go to Gate B** (mainnet, ~20T, on the user's word).
+  Gate A already settles once a block. Moving raw transactions off the
+  heap is optional: they are ~0.1 GB of the ~0.8 GB. See "Verdict".
 - **What the ratios hold:**
   - **The mempool lines are like for like:** the same code and the same
     stream. They drop from 4.90T to ~2.41T a day, or 3.1× without the
@@ -309,9 +309,11 @@ Its behaviour stays:
   - **The UTXO base:** today's `Mempool.Base` wraps block_explorer's
     `BlockEngine`. The port needs the same interface over the new table:
     `next`, `mtp`, a `version`, and a coin lookup.
-  - **Raw bytes:** raw transactions and their prevouts move to a Region
-    arena (`buddy-alloc`, ours on mops). The heap keeps entries and
-    indexes only.
+  - **Raw bytes (optional):** raw transactions and their prevouts can
+    move to a Region arena (`buddy-alloc`, ours on mops).
+    - Gate A keeps them on the heap. At the 100 MB cap they are ~0.1 GB
+      of its ~0.8 GB heap, so this is only for heap margin ("Gate A:
+      measured").
 
 ### Routes and queries the mempool serves today
 
@@ -461,7 +463,7 @@ end    group data, growing down:
 | Region | UTXO buckets | ~9.0 GB |
 | Region | headers, 44 B a height | ~43 MB |
 | Region | undo ring, 144 blocks | ~65 MB |
-| Region | mempool arena: raw txs and prevouts, at the 100 MB cap | ≤ ~150 MB |
+| Region | mempool arena (optional): raw txs and prevouts, at the 100 MB cap | ≤ ~150 MB |
 | Region | long scripts | < 0.1 GB |
 | heap | mempool entries and indexes (hash indexes, ranking, `byScript`, conflict groups, lost and double-spent records) at the cap | ≤ ~150 MB (est.; ~40% smaller than wasm64's with 4 B pointers) |
 | heap | fork store, last 2,016 headers, undo ring index, config, salt, counters | < 10 MB |
@@ -469,6 +471,9 @@ end    group data, growing down:
 
 - The heap stays under ~0.4 GB with the incremental GC's headroom, well
   under the 1 GB bound.
+  - **Gate A measured ~0.8 GB at the cap,** with the raw bytes on the
+    heap.
+  - The entries and indexes take ~0.7 GB of that, not ~150 MB.
 - Storage is ~9.4 GB, ~0.26T/day, without snapshots. Each canister
   snapshot doubles it.
 
@@ -788,8 +793,15 @@ transactions a day, as in "Per day" above), T cycles:
 - The live heap grows ~3.7 KB a transaction, ~8 B per byte of raw
   transaction: 100 MB at 11.5 MB of mempool.
 - At the 100 MB cap that is **~0.8 GB**. Gate A keeps the raw
-  transactions on the heap. The arena Region the design puts them in
-  would take ~0.1 GB of that off.
+  transactions on the heap.
+  - The cap counts raw bytes, so they are ~0.1 GB of it.
+  - The rest, ~0.7 GB (~3.2 KB a transaction), is everything else:
+    - the entries' parsed copies (`outputs`, and `spent`, the outputs
+      they spend);
+    - their txids and outpoints;
+    - the address index;
+    - the maps' nodes.
+  - The design estimated ≤ ~150 MB for all of that.
 - The heap's high-water mark in wasm memory never shrinks. During the
   synthetic fill it reached 2 GB, from pages built on the heap. A real
   fill writes prepared pages and stays small.
@@ -812,13 +824,17 @@ transactions a day, as in "Per day" above), T cycles:
      change of its own there.
    - It settles once per message, since its raw apply can pause in the
      middle of a block.
-2. **Raw transactions go into an arena Region first,** as designed, for
-   heap margin.
-   - Gate A keeps each mempool transaction's bytes on the heap (`Entry.raw`).
-   - The table's arena Region holds only scripts over 128 bytes.
-
-**Optional:** a lighter block parse (scanning, not building every input
-and output) would bring a block well under 5G.
+**Optional:**
+- **A lighter block parse,** scanning rather than building every input and
+  output, would bring a block well under 5G.
+- **Raw transactions in an arena Region** would free ~0.1 GB of the
+  ~0.8 GB heap at the cap.
+  - Gate A keeps each mempool transaction's bytes on the heap
+    (`Entry.raw`). The table's arena Region holds only scripts over 128
+    bytes.
+  - If heap margin ever matters, a bigger lever is to stop keeping the
+    parsed copies (`outputs`, `spent`), reading them again from the raw
+    bytes or the table when needed.
 
 ## Feed, bootstrap and upgrades
 
