@@ -36,12 +36,22 @@ type Header = { hash: string; height: number; time: number; mediantime: number; 
 
 const internal = (display: string) => Uint8Array.from(Buffer.from(display, "hex").reverse());
 
-async function headersAt(heights: number[]): Promise<Header[]> {
+type HeaderNext = Header & { nextblockhash?: string };
+
+// The headers at heights from..to-1, one request at a time: bitcoind serves
+// block_explorer's relays too, and hundreds of requests in flight starve
+// them (its work queue is shared). Each header names the next one.
+async function headersFrom(from: number, to: number): Promise<Header[]> {
   const out: Header[] = [];
-  for (let i = 0; i < heights.length; i += 500) {
-    const part = heights.slice(i, i + 500);
-    const hashes = await Promise.all(part.map((h) => rpc.call<string>("getblockhash", [h])));
-    out.push(...(await Promise.all(hashes.map((x) => rpc.call<Header>("getblockheader", [x])))));
+  let hash = await rpc.call<string>("getblockhash", [from]);
+  for (let h = from; h < to; h++) {
+    const hdr = await rpc.call<HeaderNext>("getblockheader", [hash]);
+    if (hdr.height !== h) throw new Error(`header ${hash} is at ${hdr.height}, not ${h}`);
+    out.push(hdr);
+    if (h + 1 < to) {
+      if (!hdr.nextblockhash) throw new Error(`header ${h} ${hash} has no successor on the active chain`);
+      hash = hdr.nextblockhash;
+    }
   }
   return out;
 }
@@ -68,18 +78,20 @@ async function seed(summaryFile: string): Promise<void> {
   const cutoff = tipHdr.mediantime - MAX_TIME_LOCK;
   let from = Math.max(0, height - 60_000);
   for (;;) {
-    const [h] = await headersAt([from]);
+    const [h] = await headersFrom(from, from + 1);
     if (h.mediantime < cutoff || from === 0) break;
     from = Math.max(0, from - 5_000);
   }
   log(`headers from ${from}: its MTP is before ${cutoff}, the tip's ${tipHdr.mediantime} less a time lock`);
   for (let a = from; a < height; a += 20_000) {
     const b = Math.min(height, a + 20_000);
-    const hs = await headersAt(Array.from({ length: b - a }, (_, i) => a + i));
+    const t0 = Date.now();
+    const hs = await headersFrom(a, b);
+    const t1 = Date.now();
     await gate.set_headers(hs.map((h) => [BigInt(h.height), internal(h.hash), h.mediantime]));
-    log(`set_headers ${a}–${b - 1}`);
+    log(`set_headers ${a}–${b - 1}: read in ${((t1 - t0) / 1000).toFixed(1)} s, sent in ${((Date.now() - t1) / 1000).toFixed(1)} s`);
   }
-  const last = await headersAt(Array.from({ length: 11 }, (_, i) => height - 10 + i));
+  const last = await headersFrom(height - 10, height + 1);
   if (last[10].hash !== base) throw new Error(`height ${height} is ${last[10].hash} now, not ${base}: dump and fill again`);
   await gate.set_tip(BigInt(height), internal(base), last.map((h) => h.time));
   log(`set_tip ${height} ${base}, times ${last.map((h) => h.time).join(" ")}`);
