@@ -203,6 +203,14 @@ def install(p, canister, wasm, arg, mode="install"):
     p.wait(p.submit(pic.MGMT, "install_code", a, effective=canister))
 
 
+def started(p):
+    """Rounds enough for what a canister's start leaves in flight: Gate asks
+    `raw_rand` for its indexes' seed, and until the answer some 126G cycles
+    are held for it, which would count as the installation's."""
+    for _ in range(5):
+        p.tick()
+
+
 class Gate:
     def __init__(self, p, c):
         self.p, self.c = p, c
@@ -308,6 +316,13 @@ def push_mempool(g, txs, batch, label, log):
     return {"counts": counts, "reasons": reasons, "start": start}
 
 
+def positive(s):
+    n = int(s)
+    if n <= 0:
+        raise argparse.ArgumentTypeError("%s isn't a positive integer" % s)
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("url")
@@ -316,8 +331,8 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--buckets", type=int, default=140_000)
     ap.add_argument("--per", type=int, default=780)
-    ap.add_argument("--batch", type=int, default=40)
-    ap.add_argument("--fill-batch", type=int, default=300)
+    ap.add_argument("--batch", type=positive, default=40)
+    ap.add_argument("--fill-batch", type=positive, default=300)
     ap.add_argument("--no-fill", action="store_true")
     ap.add_argument("--heap", action="store_true",
                     help="the heap's size against the mempool's (use a --force-gc build): every standard transaction "
@@ -396,6 +411,7 @@ def main():
                           [{"salt": salt, "buckets": a.buckets, "verifier": stub}])
         before = p.cycles(c)
         install(p, c, open(a.wasm, "rb").read(), init)
+        started(p)
         out["install_cycles"] = before - p.cycles(c)
         g = Gate(p, c)
         if a.settle_each_input:
@@ -553,10 +569,14 @@ def main():
         u, rec = g.undo("undo")
         ui = u["instructions"]
         after = g.stats()
+        # What it spent is back as it was, an earlier replayed block's
+        # outputs too; what it made itself is gone.
+        spent = {(unhex_id(t), v): (val, bytes.fromhex(script), h, cb) if h < blk["height"] else None
+                 for t, v, val, script, h, cb in blk["prevouts"]}
         bad = 0
         for t in random.Random(3).sample(txs[1:], min(50, len(txs) - 1)):
             for prev, v, _ in t.inputs[:2]:
-                if (prev, v) in coins and g.coin(prev, v) != coins[(prev, v)]:
+                if g.coin(prev, v) != spent[(prev, v)]:
                     bad += 1
             if g.coin(t.txid, 0) is not None:
                 bad += 1
@@ -590,25 +610,35 @@ def main():
                 % (out["undo2"]["same_set"], out["undo2"]["same_mtp"], out["undo2"]["mtps"]))
         before = p.cycles(c)
         install(p, c, open(a.wasm, "rb").read(), init, mode="upgrade")
+        started(p)
         out["upgrade_cycles"] = before - p.cycles(c)
         s = g.stats()
         out["after_upgrade"] = s
         log("upgrade: %.3fG cycles; groups %d, outputs %d" % (out["upgrade_cycles"] / 1e9, s["groups"], s["outputs"]))
         # The mempool is transient: after the upgrade the live mempool's
-        # first batch goes in again (the chain's tip restored).
-        (res,), _ = g.call("push_mempool", [("vec", "blob")], [[t.raw for t in mtxs[:a.batch]]], "after upgrade")
-        ok = res[0] == H("ok")
-        n = sum(OUTCOMES[v[H("outcome")][0]] == "admitted" for v in res[1]) if ok else 0
-        out["after_upgrade_push"] = {"ok": ok, "admitted": n, "of": len(mtxs[:a.batch]), "err": None if ok else res[1]}
-        log("after the upgrade: %s, %d of %d admitted" % ("ok" if ok else "error %r" % (res[1],), n, len(mtxs[:a.batch])))
+        # first batch goes in again (the chain's tip restored), as large as
+        # the replay's first, which wasn't over a batch's estimate.
+        part = mtxs[:PARTS_OUT["mempool"][0]] if mtxs else []
+        if part:
+            (res,), _ = g.call("push_mempool", [("vec", "blob")], [[t.raw for t in part]], "after upgrade")
+            ok = res[0] == H("ok")
+            n = sum(OUTCOMES[v[H("outcome")][0]] == "admitted" for v in res[1]) if ok else 0
+            out["after_upgrade_push"] = {"ok": ok, "admitted": n, "of": len(part), "err": None if ok else res[1]}
+            log("after the upgrade: %s, %d of %d admitted" % ("ok" if ok else "error %r" % (res[1],), n, len(part)))
+        else:
+            out["after_upgrade_push"] = {"skipped": "the mempool's capture is empty"}
+            log("after the upgrade: no push, the mempool's capture is empty")
         out["complete"] = True
     finally:
-        out["calls"] = g.calls if "g" in locals() else []
-        out["parts"] = PARTS_OUT
-        if a.parts_out:
-            json.dump(PARTS_OUT, open(a.parts_out, "w"))
-        json.dump(out, open(a.out, "w"), default=str)
-        p.close()
+        try:
+            out["calls"] = g.calls if "g" in locals() else []
+            out["parts"] = PARTS_OUT
+            # The report first: a bad --parts-out loses only itself.
+            json.dump(out, open(a.out, "w"), default=str)
+            if a.parts_out:
+                json.dump(PARTS_OUT, open(a.parts_out, "w"))
+        finally:
+            p.close()
 
 
 if __name__ == "__main__":
