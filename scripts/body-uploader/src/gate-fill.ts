@@ -19,7 +19,10 @@
  *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js upload OUT_DIR
  *     Names the conversion to the canister (`fill_begin`), which takes one
  *     conversion until it's reinstalled, and only one made for its buckets
- *     and its salt. Then sends the calls to `fill_groups`, CONCURRENCY (6)
+ *     and its salt. Before that, reads fill.bin through: it must have the
+ *     summary's sha256, and each call goes only with the bytes read then
+ *     (the canister can't tell: it has the conversion's name, not the
+ *     payload). Then sends the calls to `fill_groups`, CONCURRENCY (6)
  *     at a time, but those whose buckets the canister says it has: so a
  *     restart, another cut of the calls or a reinstalled canister each
  *     send what it lacks. The canister skips a bucket it filled before, so
@@ -567,10 +570,37 @@ function bucketsOf(fd: number, [at, len]: [number, number, number, number]): num
   return out;
 }
 
+// Call `i`'s bytes.
+function readCall(fd: number, i: number, [at, len]: [number, number, number, number]): Buffer {
+  const data = Buffer.allocUnsafe(len);
+  const got = fs.readSync(fd, data, 0, len, at);
+  if (got !== len) throw new Error(`fill.bin ends inside call ${i}: ${got} of ${len} bytes at ${at}`);
+  return data;
+}
+
+const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+
+// Each call's sha256, of a payload whose whole sha256 is the summary's.
+function checkedCalls(fd: number, idx: [number, number, number, number][], summary: Summary): string[] {
+  const whole = createHash("sha256");
+  let end = 0;
+  const calls = idx.map((call, i) => {
+    if (call[0] !== end) throw new Error(`fill.idx.json: call ${i} starts at ${call[0]}, the one before ends at ${end}: convert again`);
+    end += call[1];
+    const data = readCall(fd, i, call);
+    whole.update(data);
+    return sha256(data);
+  });
+  const has = whole.digest("hex");
+  if (has !== summary.sha256) throw new Error(`fill.bin isn't what was converted (sha256 ${has}, not ${summary.sha256}): convert again`);
+  return calls;
+}
+
 async function upload(dir: string): Promise<void> {
   const gate = await gateActor(log);
   const { summary, idx, fd } = converted(dir);
   const fill = fillOf(summary);
+  const checked = checkedCalls(fd, idx, summary);
   // What the canister has: a call is left when any of its buckets isn't
   // there. An update's answer, so the whole subnet's: a query's may be a
   // replica's from before a reinstall.
@@ -590,10 +620,9 @@ async function upload(dir: string): Promise<void> {
   const worker = async () => {
     while (next < todo.length) {
       const i = todo[next++];
-      const [at, len, b0, b1] = idx[i];
-      const data = Buffer.allocUnsafe(len);
-      const got = fs.readSync(fd, data, 0, len, at);
-      if (got !== len) throw new Error(`fill.bin ends inside call ${i}: ${got} of ${len} bytes at ${at}`);
+      const [, , b0, b1] = idx[i];
+      const data = readCall(fd, i, idx[i]);
+      if (sha256(data) !== checked[i]) throw new Error(`fill.bin changed during the upload (call ${i}): convert again`);
       let ok = false;
       for (let attempt = 1; attempt <= 5 && !ok; attempt++) {
         try {

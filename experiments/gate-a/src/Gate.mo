@@ -148,10 +148,15 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // When the service was last turned off: which stop it is, for
   // `set_serving`. The undo that finds no record leaves the tip as it is,
   // so the tip alone doesn't tell a stop from a later one, nor this
-  // installation from the one before it.
+  // installation from the one before it. Two stops never share a number,
+  // whatever the clock says.
   var stop : Int = 0;
 
-  func turnOff() { serving := false; stop := Time.now() };
+  func turnOff() {
+    serving := false;
+    let now = Time.now();
+    stop := if (now > stop) now else stop + 1;
+  };
 
   // Why Gate doesn't serve; null when it does.
   func outOfService() : ?Text {

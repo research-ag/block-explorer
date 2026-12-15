@@ -25,7 +25,7 @@ OUT="$(abspath "${OUT:-$APP_DIR/fill}")"
 export CANISTER_ID="${CANISTER_ID:-}"
 export BUCKETS="${BUCKETS:-140000}"
 export IC_URL="${IC_URL:-https://icp0.io}"
-export IDENTITY_JSON="${IDENTITY_JSON:-$HOME/body-uploader-identity.json}"
+export IDENTITY_JSON="$(abspath "${IDENTITY_JSON:-$HOME/body-uploader-identity.json}")"
 export BTC_RPC_HOST="${BTC_RPC_HOST:-127.0.0.1}"
 export BTC_RPC_PORT="${BTC_RPC_PORT:-8333}"
 export BTC_RPC_USER="${BTC_RPC_USER:-dappnode}"
@@ -55,41 +55,60 @@ lock() {
   flock -w 30 9 || { echo "$1: another start or stop holds $APP_DIR/$1.lock"; exit 1; }
 }
 
+# The fill's directory is an argument, so the one that runs may be another
+# OUT's: exit 1 then, and leave it and its pidfile alone.
+same_args() { # what pid args
+  local runs
+  runs=$(tr '\0' ' ' < "/proc/$2/cmdline" 2>/dev/null) || return 0
+  case "$runs" in *"$3 ") return 0 ;; esac
+  echo "$1 runs with other arguments (pid $2): $runs"
+  exit 1
+}
+
 start_bg() { # what pattern args...
   local what="$1" pattern="$2" pid; shift 2
   lock "$what"
-  if pid=$(live_pid "$what" "$pattern"); then echo "Already running (pid $pid)"; exit 0; fi
+  if pid=$(live_pid "$what" "$pattern"); then same_args "$what" "$pid" "$*"; echo "Already running (pid $pid)"; exit 0; fi
   cd "$APP_DIR"
   nohup "$NODE" "$@" >>"$APP_DIR/$what.log" 2>&1 </dev/null 9>&- &
   pid=$!
   printf '%s\n' "$pid" > "$APP_DIR/$what.pid"
   disown || true
-  echo "Started $what (pid $pid), log $APP_DIR/$what.log"
+  # Under the lock until the pid is the job's: before its exec, the next
+  # start or stop would take it for another program's.
+  for _ in $(seq 1 100); do
+    if live_pid "$what" "$pattern" >/dev/null; then echo "Started $what (pid $pid), log $APP_DIR/$what.log"; return; fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  echo "$what didn't start: see $APP_DIR/$what.log"
+  exit 1
 }
 
-stop_bg() { # what pattern
+stop_bg() { # what pattern args
   local pid
   lock "$1"
-  if pid=$(live_pid "$1" "$2"); then kill "$pid"; rm -f "$APP_DIR/$1.pid"; echo "Stopped $1 (pid $pid)";
+  if pid=$(live_pid "$1" "$2"); then same_args "$1" "$pid" "$3"; kill "$pid"; rm -f "$APP_DIR/$1.pid"; echo "Stopped $1 (pid $pid)";
   else echo "$1 not running"; rm -f "$APP_DIR/$1.pid"; fi
 }
 
 status_bg() {
   local pid
-  if pid=$(live_pid "$1" "$2"); then echo "$1 running (pid $pid)"; else echo "$1 not running"; fi
+  if pid=$(live_pid "$1" "$2"); then echo "$1 running (pid $pid): $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"; else echo "$1 not running"; fi
 }
 
 FEEDER_CMD="$FEEDER run"
-FILL_CMD="$FILL upload $OUT"
+# Any OUT's: one upload at a time.
+FILL_CMD="$FILL upload"
 
 case "${1:-status}" in
   start) need_canister; start_bg feeder "$FEEDER_CMD" "$FEEDER" run ;;
-  stop) stop_bg feeder "$FEEDER_CMD" ;;
+  stop) stop_bg feeder "$FEEDER_CMD" "$FEEDER_CMD" ;;
   status) status_bg feeder "$FEEDER_CMD"; status_bg fill "$FILL_CMD" ;;
   convert) [ $# -eq 2 ] || { echo "Usage: $0 convert DUMP"; exit 2; }
     exec "$NODE" --max-old-space-size=8192 "$FILL" convert "$2" "$APP_DIR/salt.hex" "$BUCKETS" "$OUT" ;;
   fill-start) need_canister; start_bg fill "$FILL_CMD" "$FILL" upload "$OUT" ;;
-  fill-stop) stop_bg fill "$FILL_CMD" ;;
+  fill-stop) stop_bg fill "$FILL_CMD" "$FILL_CMD $OUT" ;;
   fill-status) status_bg fill "$FILL_CMD"; tail -3 "$APP_DIR/fill.log" 2>/dev/null || true ;;
   check) need_canister; exec "$NODE" "$FILL" check "$OUT" ;;
   seed) need_canister; exec "$NODE" "$FEEDER" seed "$OUT/summary.json" ;;

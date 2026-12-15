@@ -51,6 +51,13 @@ const server = createServer((req, res) => {
             return;
         }
         const r = JSON.parse(data);
+        if (r.method === "endless") {
+            // A reply that goes on, a space at a time, and never ends.
+            res.writeHead(200, { "content-type": "application/json" });
+            const more = setInterval(() => res.write(" "), 20);
+            res.on("close", () => clearInterval(more));
+            return;
+        }
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(r.method === "getblockcount"
             ? { id: r.id, result: 42, error: null }
             : { id: r.id, result: null, error: { code: -32601, message: "Method not found" } }));
@@ -68,6 +75,11 @@ try {
     const wrong = btcRpcFromEnv({ ...env, BTC_RPC_PASSWORD: "wrong" });
     const err = await wrong.call("getblockcount").then(() => "", (e) => e.message);
     check(err.startsWith("bitcoind RPC getblockcount HTTP 401"), `a refused call: ${err}`);
+    const bounded = btcRpcFromEnv(env, 300);
+    check(await bounded.call("getblockcount") === 42, "a call with a deadline");
+    const t0 = Date.now();
+    const late = await bounded.call("endless").then(() => "", (e) => e.name);
+    check(late === "TimeoutError" && Date.now() - t0 < 5_000, `an endless reply: ${late} after ${Date.now() - t0} ms`);
 }
 finally {
     server.close();

@@ -77,7 +77,8 @@ The figures are Linux PocketIC 16.1.0's: macOS's server charges less for
 pages. Once, with the Linux binary for the machine's architecture from the
 [16.1.0 release](https://github.com/dfinity/pocketic/releases/tag/16.1.0)
 unpacked and executable as `./pocket-ic` (the server needs CA certificates,
-which the slim image lacks; `/etc/ssl/cert.pem` is macOS's bundle):
+which the slim image lacks; `/etc/ssl/cert.pem` is macOS's bundle, on
+Debian or Ubuntu it's `/etc/ssl/certs/ca-certificates.crt`):
 
 ```bash
 docker create --name chain-pic -p 127.0.0.1:18080:18080 -e SSL_CERT_FILE=/cert.pem debian:12-slim /pocket-ic -i 0.0.0.0 -p 18080 --ttl 864000
@@ -102,9 +103,11 @@ python3 harness/table_test.py http://127.0.0.1:18080   # exits 1 if a seed fails
 ```
 
 The data stays out of the repository (tens of MB). From the node, read-only.
-capture.py sends the RPC credentials only to the loopback address, with no
-proxy and no redirects (`BTC_RPC_ALLOW_PLAIN_HTTP=1` allows another host on
-the same machine):
+capture.py sends the RPC credentials in clear text, only to the loopback
+address, with no proxy and no redirects. `BTC_RPC_ALLOW_PLAIN_HTTP=1` lets
+it send them to whatever host BTC_RPC_HOST names, unchecked: set it only
+for one on the same machine, such as a container. For a node elsewhere, run
+capture.py there, as here, or through an SSH tunnel:
 
 ```bash
 ssh -J patoshi-rig dappnode@dappnode.lan "bash -c 'source <(grep ^export\ BTC_RPC_ ~/scripts/relay.sh); exec python3 - blocks H N'" < harness/capture.py > blocks.json

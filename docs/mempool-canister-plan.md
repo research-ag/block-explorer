@@ -462,10 +462,20 @@ end    group data, growing down:
   - A full bucket gets an overflow page, linked from its header. A lookup
     there touches 2 pages.
   - Since the salt is secret, nobody can aim at one bucket.
-- **Growth:** past 85% mean fill, re-bucket to a larger B in place.
-  - Fastrange keeps the order of `h`, so going from B to B′ > B can run
-    top-down over the same Region. New bucket j only draws from old
-    buckets ≤ j.
+- **Growth:** past 85% mean fill, re-bucket to a larger B in place. **Not
+  possible with the table as built:** a group's new bucket depends on
+  `h.lo`, and its page holds only `h.hi`. Nor does it hold the txid. Until
+  one of these is done, growing means another fill with a larger B (~15T).
+  - **Store `h.lo` too:** +8 B a group, so ~68 B instead of ~60 and ~10 GB
+    instead of ~9 at 75% fill.
+  - **Or take the bucket from the stored hash:** `(fp × B) >> 64`, with
+    the tag from fp's low 16 bits. No extra bytes. The bucket then fixes
+    ~17 of fp's bits, so a collision in the full set has a chance of
+    ~3 × 10^-4 instead of ~2 × 10^-9, and those go to the `collided` map.
+  - Either is a new page format, so it takes a new fill as well.
+  - Fastrange keeps the order of the hash it's given, so going from B to
+    B′ > B can then run top-down over the same Region. New bucket j only
+    draws from old buckets ≤ j.
   - It runs in timer slices with a cursor. Lookups at or above the cursor
     use B′, below it B.
   - The Region only grows. Regions can't be freed, so this beats copying

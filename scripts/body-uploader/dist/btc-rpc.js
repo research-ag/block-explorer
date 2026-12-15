@@ -24,8 +24,9 @@ export function rpcUrl(host, port) {
     return `http://${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}/`;
 }
 // The node named by the environment, or exit 2 if it isn't loopback and
-// BTC_RPC_REMOTE=1 doesn't allow it.
-export function btcRpcFromEnv(env = process.env) {
+// BTC_RPC_REMOTE=1 doesn't allow it. `timeoutMs`: the longest a call may
+// take, its reply's last byte included; none by default.
+export function btcRpcFromEnv(env = process.env, timeoutMs) {
     const host = env.BTC_RPC_HOST ?? "127.0.0.1";
     const port = Number(env.BTC_RPC_PORT ?? 8332);
     if (!isLoopback(host) && env.BTC_RPC_REMOTE !== "1") {
@@ -43,6 +44,7 @@ export function btcRpcFromEnv(env = process.env) {
                 method: "POST",
                 headers: { "content-type": "application/json", "authorization": auth },
                 body: JSON.stringify({ jsonrpc: "1.0", id: method, method, params }),
+                signal: timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs),
             });
             if (!res.ok)
                 throw new Error(`bitcoind RPC ${method} HTTP ${res.status}: ${await res.text()}`);

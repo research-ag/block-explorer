@@ -51,7 +51,10 @@ import { displayHex, parseBlock, strippedBytes } from "./raw-upload.js";
 
 const log = (m: string) => console.log(`[${new Date().toISOString()}] ${m}`);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const rpc = btcRpcFromEnv();
+// A call that takes longer fails, and `run` tries again: a whole block
+// takes about a second.
+const RPC_TIMEOUT_MS = 120_000;
+const rpc = btcRpcFromEnv(process.env, RPC_TIMEOUT_MS);
 
 type Header = { hash: string; height: number; time: number; mediantime: number; confirmations: number; previousblockhash?: string };
 
@@ -110,8 +113,9 @@ async function seed(summaryFile: string): Promise<void> {
   if (now.confirmations < 1) throw new Error(`the snapshot's block ${base} left the active chain during the seed: reinstall Gate, dump and fill again`);
   await gate.set_tip(BigInt(height), internal(base), last.map((h) => h.time));
   log(`set_tip ${height} ${base}, times ${last.map((h) => h.time).join(" ")}`);
-  const [h1, hash] = await gate.tip();
-  log(`the canister's tip: ${h1} ${displayHex(hash)}; it serves from the feeder's first block on`);
+  // What `set_tip` took, not what `tip` says: a query may reach a replica
+  // that hasn't got there.
+  log(`the canister's tip: ${height} ${base}; it serves from the feeder's first block on`);
 }
 
 async function serve(): Promise<void> {

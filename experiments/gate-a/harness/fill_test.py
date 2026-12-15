@@ -483,6 +483,19 @@ def main():
             g2 = Gate(p, c2)
             write(g2)
             refused("the table holds the bench's groups or coins", lambda: g2.call("fill_begin", [FILL], [fill_record(out_dir)], "setup"))
+        # A payload that isn't what was converted, by one byte: nothing goes.
+        bin_file = os.path.join(out_dir, "fill.bin")
+        def flip():
+            with open(bin_file, "r+b") as f:
+                f.seek(-1, os.SEEK_END)
+                last = f.read(1)[0]
+                f.seek(-1, os.SEEK_END)
+                f.write(bytes([last ^ 1]))
+        flip()
+        if "fill.bin isn't what was converted" not in node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env, fails=True):
+            raise SystemExit("the upload took a payload that changed since the conversion")
+        flip()
+        print("a changed payload: refused", flush=True)
         if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
             raise SystemExit("the upload skipped calls the empty canister lacks")
         fill("check", out_dir)
@@ -702,17 +715,27 @@ def main():
         # say): only a push the verifier's failure fails has called it.
         MODE = ("variant", [("yes", "null"), ("short", "null"), ("long", "null"), ("reject", "null")])
         verifier = lambda mode: p.update(stub, "set_mode", pic.encode([MODE], [(mode, None)]))
-        if part:
-            verifier("reject")
-            (res,), _ = g.call("push_mempool", [("vec", "blob")], [part], "push, to see whether it calls the verifier")
-            verifier("yes")
+        # One over the batch limit has called nothing yet: its halves, then.
+        verifier("reject")
+        batches, part, admitted = [part] if part else [], [], False
+        while batches and not part:
+            batch = batches.pop(0)
+            (res,), _ = g.call("push_mempool", [("vec", "blob")], [batch], "push, to see whether it calls the verifier")
             if res[0] == H("ok"):
-                part = []
-                # What it admitted goes with the block that holds it.
-                apply(0, "to empty the mempool")
-                g.undo("undo of it")
-                if mempool_set(g):
-                    raise SystemExit("the block left its own transactions in the mempool")
+                admitted = True
+            elif "over the batch limit" in res[1] and len(batch) > 1:
+                batches = [batch[:len(batch) // 2], batch[len(batch) // 2:]] + batches
+            elif "the verifier call failed" in res[1]:
+                part = batch
+            else:
+                raise SystemExit("a push with the verifier failing: " + res[1])
+        verifier("yes")
+        if admitted:
+            # What it admitted goes with the block that holds it.
+            apply(0, "to empty the mempool")
+            g.undo("undo of it")
+            if mempool_set(g):
+                raise SystemExit("the block left its own transactions in the mempool")
         if part:
             calls = g.stats()["verifier_calls"]
             for _ in range(30):
