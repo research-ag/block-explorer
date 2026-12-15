@@ -9,7 +9,7 @@ Status: a plan, 2026-12-13, with two experiments built from it
   commit aren't deployed; `experiments/gate-a/README.md`, "Gate B on
   mainnet", lists them.
 - **The live frontend** has the choice between the two backends, as of
-  commit d2c57eb since 2026-12-15 17:42 UTC.
+  commit a97ef3a since 2026-12-15 20:41 UTC.
 
 block_explorer (`5alk6-…`, wasm64, EOP) stays as it is; anything deployed
 from this plan goes to a **new** canister.
