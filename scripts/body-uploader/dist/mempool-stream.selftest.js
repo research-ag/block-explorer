@@ -169,7 +169,7 @@ function tx(parents, salt) {
 // the test lands it).
 // With `hold`, each mempool lookup waits until the test calls the
 // resolver it pushes there; with `fail`, it throws.
-function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000, sendInterval = 0, now = () => Date.now()) {
+function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000, sendInterval = 0, now = () => Date.now(), maxBytes = 1_000_000) {
     const mempool = new Map();
     const wtxids = new Map();
     const calls = [];
@@ -195,7 +195,7 @@ function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000, 
         now,
         log: (m) => logs.push(m),
     };
-    const stream = new Stream(deps, maxInFlight, maxBatch, 1_000_000, maxBacklog, undefined, sendInterval);
+    const stream = new Stream(deps, maxInFlight, maxBatch, maxBytes, maxBacklog, undefined, sendInterval);
     return { stream, mempool, wtxids, node, calls, logs };
 }
 const tick = () => sleep(5);
@@ -649,6 +649,32 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     await tick();
     check("full batch: the next one waits again", h.calls.length === 3 && h.stream.queued === 1, `calls ${h.calls.length}, queued ${h.stream.queued}`);
     h.stream.stop();
+}
+{
+    // Full by bytes: what's queued reaches maxBytes with fewer than maxBatch
+    // transactions. One byte less waits.
+    const ts = Array.from({ length: 3 }, (_, i) => tx([], 141 + i));
+    const ids = ts.map((t) => t.txid);
+    const two = ts[1].raw.length + ts[2].raw.length;
+    for (const [name, maxBytes, goes] of [["at maxBytes", two, true], ["a byte under", two + 1, false]]) {
+        const h = harness(1, 100, null, 10_000, 60_000, undefined, maxBytes);
+        h.stream.endRead(new Set(), new Set());
+        h.stream.go();
+        for (const t of ts)
+            h.mempool.set(t.txid, []);
+        const sent = () => JSON.stringify(h.calls.map((x) => x.txids));
+        h.stream.arrive(ts[0].raw);
+        await tick();
+        h.calls[0].land(admitted([ids[0]]));
+        await tick();
+        h.stream.arrive(ts[1].raw);
+        await tick();
+        check(`full by bytes, ${name}: one waits`, h.calls.length === 1 && h.stream.queued === 1, `${sent()}, queued ${h.stream.queued}`);
+        h.stream.arrive(ts[2].raw);
+        await tick();
+        check(`full by bytes, ${name}: two ${goes ? "go" : "wait"}`, goes ? h.calls.length === 2 && eq(h.calls[1].txids, ids.slice(1, 3)) : h.calls.length === 1 && h.stream.queued === 2, `${sent()}, queued ${h.stream.queued}`);
+        h.stream.stop();
+    }
 }
 {
     // After an early call the interval counts from it: what's left goes once

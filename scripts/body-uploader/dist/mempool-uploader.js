@@ -10,8 +10,9 @@
  * - **The stream** (mempool-stream.ts) sends each transaction the node
  *   accepts, with up to MAX_IN_FLIGHT calls out at once and a send every
  *   SEND_INTERVAL_MS: what arrives in between, or while all calls are out,
- *   goes together in the next. With BATCH_SIZE queued and no call out, one
- *   call goes without waiting for the interval. Arrivals come from the
+ *   goes together in the next. With BATCH_SIZE transactions or
+ *   MAX_BATCH_BYTES bytes queued and no call out, one call goes without
+ *   waiting for the interval. Arrivals come from the
  *   node's ZMQ `rawtx` (zmq-sub.ts, at ZMQ_URL), or, while that's not
  *   connected or not set, from a poll of `getrawmempool` every
  *   FAST_POLL_MS. A child goes in the same call as its parent or after the

@@ -11,11 +11,12 @@
  * a transaction is admitted, its first-seen time. With `sendInterval` 0, a
  * call goes as soon as there's room.
  *
- * - **A full batch doesn't wait:** with `maxBatch` queued and no call out,
- *   one call goes before the interval is up: waiting wouldn't make it
- *   fuller. So in a surge calls follow one another, each as the last comes
- *   back, instead of `maxBatch` an interval. Only with no call out: what
- *   waits for a parent in a call that's out would make it a small one.
+ * - **A full batch doesn't wait:** with `maxBatch` transactions or
+ *   `maxBytes` bytes queued and no call out, one call goes before the
+ *   interval is up: waiting wouldn't make it fuller. So in a surge calls
+ *   follow one another, each as the last comes back, instead of one batch
+ *   an interval. Only with no call out: what waits for a parent in a call
+ *   that's out would make it a small one.
  *
  * - **Arrivals:** `rawtx` also announces each transaction of a block the
  *   node connects. A coinbase is skipped, and so is a txid the stream has
@@ -361,7 +362,7 @@ export class Stream {
         // Elapsed time, not the wall clock: a clock stepped back doesn't hold
         // the queue. With interval 0 there's no wait.
         let wait = this.sendInterval > 0 ? this.lastSend + this.sendInterval - performance.now() : 0;
-        if (wait > 0 && this.flying === 0 && this.queue.length >= this.maxBatch && this.launch())
+        if (wait > 0 && this.flying === 0 && this.full() && this.launch())
             wait = this.sendInterval;
         if (wait > 0) {
             if (this.flying >= this.maxInFlight || this.queue.length === 0)
@@ -374,6 +375,11 @@ export class Stream {
         }
         while (this.flying < this.maxInFlight && this.queue.length > 0 && this.launch())
             ;
+    }
+    // Whether a full batch is queued, by count or by bytes. The bytes are
+    // summed only under maxBatch transactions.
+    full() {
+        return this.queue.length >= this.maxBatch || this.queue.reduce((n, p) => n + p.raw.length, 0) >= this.maxBytes;
     }
     // One call with what can go now: whether anything could.
     launch() {

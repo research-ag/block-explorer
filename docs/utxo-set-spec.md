@@ -3873,7 +3873,8 @@ word.
     calls out at once (default 2) and a send every SEND_INTERVAL_MS
     (default 3 s, since 2026-12-11): what arrives in between, or while
     all calls are out, goes together in the next. A full batch
-    (BATCH_SIZE queued) doesn't wait for the interval.
+    (BATCH_SIZE transactions or 1.8 MB queued, whichever comes first)
+    doesn't wait for the interval.
     - **Why the interval:** each call pays fees per message, about 17M
       cycles with the verifier's, whatever it carries. Sending as soon
       as a call could go, the stream carried about 4 transactions a call
