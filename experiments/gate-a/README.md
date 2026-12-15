@@ -223,7 +223,10 @@ Caveats:
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
   block_explorer for the rest. The projected blocks are PR #127's (linear
   time on chains), as block_explorer's on main.
-- **After 2026-12-15's reviews, not deployed yet:** the fill and the
+- **The live version** is commit 0d0875f (module `0x17bef89e…`), since
+  2026-12-15 20:51 UTC. The one before, 3f40eb3, isn't a way back as it
+  is: moc's compatibility check refuses to drop the new stable variables.
+- **After 2026-12-15's reviews,** live with that version: the fill and the
   seed's headers are bound to one conversion and closed by the seed, no
   block goes in before it, the bench's made-up groups and a conversion
   can't share a table, Gate serves from the feeder's first block after
