@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # --------------------------------------------------------------------------
@@ -324,18 +325,25 @@ class PocketIC:
             return e.code, e.read()
 
     def _http(self, method, path, body=None):
+        deadline = None
         while True:
             status, raw = self._raw(method, path, body)
-            out = json.loads(raw) if raw else None
             if status == 409:  # instance busy
                 time.sleep(0.02)
                 continue
-            if status == 202:  # started: poll for the result
-                path, method, body = "/read_graph/%s/%s" % (out["state_label"], out["op_id"]), "GET", None
+            # The poll below, before the operation has ended: 404. Also one
+            # the server no longer knows, hence the deadline.
+            if status == 404 and deadline is not None and time.time() < deadline:
                 time.sleep(0.05)
                 continue
             if status >= 400:
                 raise RuntimeError("PocketIC %s %s: %d %s" % (method, path, status, raw[:500]))
+            out = json.loads(raw) if raw else None
+            if status == 202:  # started: poll for the result
+                path, method, body = "/read_graph/%s/%s" % tuple(urllib.parse.quote(out[k], safe="") for k in ("state_label", "op_id")), "GET", None
+                deadline = deadline or time.time() + 3600
+                time.sleep(0.05)
+                continue
             return out
 
     def post(self, path, body=None):
