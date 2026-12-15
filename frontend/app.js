@@ -426,7 +426,6 @@ const idlFactoryFor = (gate) => ({ IDL }) => {
       mempool_summary: IDL.Opt(IDL.Null),
       mempool_page: IDL.Opt(IDL.Record({ sort: MempoolSort, descending: IDL.Bool, offset: IDL.Nat, limit: IDL.Nat })),
       mempool_blocks: IDL.Opt(IDL.Null),
-      double_spends: IDL.Opt(IDL.Record({ after: IDL.Opt(Blob) })),
     });
     const GateResponse = IDL.Record({
       state_time: IDL.Nat64,
@@ -435,7 +434,6 @@ const idlFactoryFor = (gate) => ({ IDL }) => {
       mempool_summary: IDL.Opt(MempoolSummary),
       mempool_page: IDL.Opt(MempoolPage),
       mempool_blocks: IDL.Opt(MempoolBlocks),
-      double_spends: IDL.Opt(IDL.Variant({ ok: IDL.Vec(DoubleSpend), err: Error })),
     });
     return IDL.Service({ get: IDL.Func([GateRequest], [GateResponse], ["query"]) });
   }
@@ -477,15 +475,15 @@ const actor = Actor.createActor(idlFactoryFor(false), { agent, canisterId });
 // ---------------------------------------------------------------------------
 // The mempool's backend (the ⚙ button): block_explorer answers every part
 // of a view, or Gate answers the mempool's parts (home's mempool card, the
-// Mempool page, the double-spends) and block_explorer the rest. Gate keeps
-// the UTXO set, recent headers and the mempool only, so blocks,
-// transactions and addresses stay with block_explorer either way. The
-// choice is kept in this browser.
+// Mempool page) and block_explorer the rest. Gate keeps the UTXO set,
+// recent headers and the mempool only, so blocks, transactions, addresses
+// and the double-spends (Gate has no list of them) stay with
+// block_explorer either way. The choice is kept in this browser.
 // ---------------------------------------------------------------------------
 
 const GATE_CANISTER_ID = env["PUBLIC_CANISTER_ID:gate"] ?? "zq5ia-6qaaa-aaaag-azl3a-cai";
 const gateActor = Actor.createActor(idlFactoryFor(true), { agent, canisterId: GATE_CANISTER_ID });
-const GATE_PARTS = ["mempool", "mempool_summary", "mempool_page", "mempool_blocks", "double_spends"];
+const GATE_PARTS = ["mempool", "mempool_summary", "mempool_page", "mempool_blocks"];
 const BACKEND_KEY = "mempoolBackend";
 // This page's choice: the stored one when the page loads, then what's
 // picked here. Another tab's switch changes only the stored one: this page
@@ -2109,8 +2107,7 @@ async function loadDoubleSpends(page = 0, after = null) {
   setUrl(dsReorged ? "#double-spends=reorged" : "#double-spends");
   setStatus($("search-status"), "");
   const sync = opt(r.sync);
-  // The counts are block_explorer's log's: with Gate's list, none.
-  const log = sync && backend() !== "gate" ? opt(sync.status.mempool) : null;
+  const log = sync ? opt(sync.status.mempool) : null;
   setCell("ds-count", log ? fmtNat(log.double_spends) : "—");
   setCell(
     "ds-bytes",
@@ -2134,16 +2131,12 @@ async function loadDoubleSpends(page = 0, after = null) {
     setStatus($("ds-status"), text, "error");
     return false;
   };
-  const gate = backend() === "gate";
-  const older = "The canister doesn't answer this part yet (an older module).";
-  if (!part) return fail(gate ? "Gate didn't answer it." : older);
+  // An older module would answer with the whole list.
+  if (!part || (dsReorged && reorged === null)) return fail("The canister doesn't answer this part yet (an older module).");
   const [k, v] = variant(part);
   // A cursor the log no longer keeps (the ceiling dropped it): only
-  // Newest is left. Gate keeps no list, and says why.
+  // Newest is left.
   if (k === "err") return fail(`Double-spends ${errorText(v)}`);
-  // Whoever doesn't count those after a confirmation doesn't know the
-  // filter either, and answers with the whole list.
-  if (dsReorged && reorged === null) return fail(gate ? "Gate doesn't say which were double-spent after a confirmation." : older);
   dsCursors = [...dsCursors.slice(0, page), after];
   dsPage = page;
   dsNext = v.length === DS_PAGE ? v[v.length - 1].txid : null;
