@@ -4332,13 +4332,15 @@ transaction had.
   applied whole, the engine reports each output it puts back
   (`BlockEngine.Apply`'s `#unspend`: the block, the spending
   transaction's position, the amount, the script). Once a transaction's
-  are all back, it's noted: its inputs' outpoints (from the raw buffer)
-  and the outputs they spent, by txid and by outpoint. That is within the
+  are all back, it's noted: its bytes (from the raw buffer, which may drop
+  them before the note goes), its inputs' outpoints and the outputs they
+  spent, by txid and by outpoint. That is within the
   undo's own steps and their budget, and needs no admission, no verifier
   and no read of the set later, so nothing holds or skips it. The undo's
   end adds the first-seen time of its 2f record, and its confirmations:
   the undone blocks from its own to the highest one undone since a block
-  was last applied.
+  was last applied. That highest one is stable (`Reorged.top`), so an
+  upgrade between two blocks' undos doesn't lower the count.
 - **The match** (`strike`): each outpoint a block of the new branch
   spends is looked up in the notes, while there are any.
   - The transaction that had spent it is in that block itself: no
@@ -4348,18 +4350,27 @@ transaction had.
     (2d's `relation`, 2d.1's rule). One the re-entry did bring back goes
     the old way, through the journal, with the same record. The winner's
     own 2f record counts it as beaten, and as a double-spend (bit 4).
+    Where 2d still keeps a version of it (mined, or lost to another, before
+    the reorg), that one now says what it lost to last, a fee bump too.
   - The block in progress undone: nothing stands, nothing is logged.
 - **The notes end** when a block applied whole holds the transaction
-  again, or LOST_KEPT (24 hours) after the undo. They are on the heap and
-  transient: an upgrade between an undo and the new branch's blocks loses
-  them. Some 1.5 MB for a block of 4,000 transactions and 7,000 inputs.
+  again, or at the first block's end past LOST_KEPT (24 hours) after the
+  undo, one undone block's at each. That bounds the heap, not what counts
+  as a double-spend: if the new branch takes over a day to come, its first
+  block is still matched against them. They are transient: an upgrade
+  between an undo and the new branch's blocks loses them. An estimated
+  4 MB for a block of 4,000 transactions and 7,000 inputs, close to half
+  of it their bytes.
 - **The log's side** (`Mempool.Reorged`, main.mo's `reorgedSpends`): the
   confirmed ones' block (hash, height) and confirmations, by txid, and
   their order in the log. A stable field of its own beside 2d.1's log,
   which keeps its format: a field in its records would need a migration.
   The two are written and dropped together (`enlog`, `unlog`), and each
   entry counts 200 bytes (`REORGED_BYTES`) against the log's ceiling. One
-  that is lost again later keeps what it had.
+  that is lost again later keeps what it had. A module from before this
+  step doesn't have the field, and the upgrade to one is refused
+  (M0169), not done with the confirmations dropped: backing out takes a
+  snapshot, or a migration function that drops it.
 - **Not covered:**
   - a block that never was on the explorer's best chain, or left it
     before it was applied whole: its transactions' bytes aren't there, or
@@ -4368,7 +4379,8 @@ transaction had.
     through its ancestor. One that another transaction double-spends
     directly is logged;
   - double-spends before this step: 2d.1's records of them, if any, don't
-    say that they had been confirmed.
+    say that they had been confirmed. So a null means that none are
+    recorded, and the page shows "—" for it, not 0.
 - **The reads:** `was_confirmed`, `{block_hash, block_height,
   confirmations}` or null, in `/api/mempool/double-spends` and
   `/api/tx/:txid/conflicts`, and as an optional record in the typed
@@ -4387,8 +4399,10 @@ transaction had.
   for its 25 children, one whose re-entry was held: the same record each
   time, the reads at once and past 24 hours; a reorg of three blocks, with
   3 and 2 confirmations, the prevouts in input order; one mined again, one
-  fee-bumped, and the notes' end; a second reorg back; a block in progress
-  undone; the list of them alone; the ceiling and an upgrade.
+  fee-bumped, and the notes' end; a new branch over a day later, the raw
+  buffer without the bytes; an upgrade between two undos; one that had lost
+  before; a second reorg back; a block in progress undone; the list of them
+  alone; the ceiling and an upgrade.
 - **Bench:** Appendix A, "Calibration, step 2d.2".
 
 **2e. The mempool view.** "The mempool view" and the global cap.
@@ -5637,7 +5651,7 @@ as before 2d.2.
 |---|---|---|---|
 | undone | 91.6M | 114.7M | 46K an input |
 | held again | 185.4M | 198.6M | 53K a transaction |
-| double-spent | 172.4M | 262.8M | 362K a transaction |
+| double-spent | 172.3M | 261.4M | 356K a transaction |
 
 - **A mainnet block** of 4,000 transactions and 7,000 inputs: some 0.3B
   more for its undo, within the undo's steps, and 0.2B more for the new

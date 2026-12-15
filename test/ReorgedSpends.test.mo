@@ -258,6 +258,95 @@ suite(
       },
     );
     test(
+      "is logged by a new branch that comes over a day later, the raw buffer without its bytes",
+      func() {
+        let s = setup(2);
+        let t = Array.tabulate<B.Tx>(2, func i = pay([inOf(s.coins[i])], 1_000));
+        let m = s.w.mark();
+        let x1 = s.w.blockOf(Array.tabulate<W.Paid>(2, func i = paid(t[i], [inOf(s.coins[i])], 1_000, SCRIPT)), W.p2wpkh(60), true);
+        mine(s, x1);
+        s.w.back(m);
+        let other = payOther([inOf(s.coins[0])], 5_000);
+        let bump = pay([inOf(s.coins[1])], 5_000);
+        let y1 = s.w.blockOf([paid(other, [inOf(s.coins[0])], 5_000, OTHER), paid(bump, [inOf(s.coins[1])], 5_000, SCRIPT)], W.p2wpkh(61), true);
+        ignore s.w.blockOf([], W.p2wpkh(62), false);
+        s.clock.ns := 50 * SEC;
+        undo(s);
+        // What the ring does once other blocks' bytes are over X1's.
+        s.w.raw.entries.remove(Blob.compare, x1.hash);
+        assert s.w.raw.txBytes(x1.hash, 1) == null;
+        s.clock.ns += Mempool.LOST_KEPT + 3_600 * SEC;
+        mine(s, y1);
+        // T0 double-spent; T1 bumped, as its bytes still tell.
+        assert list(s).map<Esplora.DoubleSpend, (Blob, Blob, ?Esplora.Confirmed)>(func d = (d.txid, d.by, d.was_confirmed)) == [(t[0].txid, other.txid, ?{ hash = x1.hash; height = x1.height; confirmations = 1 })];
+        assert logOf(s, t[0].txid).raw == t[0].full and logOf(s, t[0].txid).fee == 1_000;
+        // The notes went with that block.
+        assert s.pool.undone.size() == 0 and s.pool.undoneSpends.size() == 0;
+      },
+    );
+    test(
+      "an upgrade between two blocks' undos doesn't lower its confirmations",
+      func() {
+        let s = setup(2);
+        let t = Array.tabulate<B.Tx>(2, func i = pay([inOf(s.coins[i])], 1_000));
+        let m = s.w.mark();
+        let x1 = s.w.blockOf([paid(t[0], [inOf(s.coins[0])], 1_000, SCRIPT)], W.p2wpkh(70), true);
+        mine(s, x1);
+        mine(s, s.w.blockOf([paid(t[1], [inOf(s.coins[1])], 1_000, SCRIPT)], W.p2wpkh(71), true));
+        mine(s, s.w.blockOf([], W.p2wpkh(72), false));
+        s.w.back(m);
+        let spends = Array.tabulate<B.Tx>(2, func i = payOther([inOf(s.coins[i])], 5_000));
+        let y1 = s.w.blockOf(Array.tabulate<W.Paid>(2, func i = paid(spends[i], [inOf(s.coins[i])], 5_000, OTHER)), W.p2wpkh(73), true);
+        for (i in Nat.range(0, 3)) ignore s.w.blockOf([], W.p2wpkh(74 + i), false);
+        // X3 and X2 undone; the upgrade, then X1.
+        while (s.pool.undoneBlocks.size() < 2) ignore s.w.raw.step(s.w.chain, SHA, s.w.eng(), B.steps(1));
+        assert s.pool.undone.size() == 1;
+        let pool = Mempool.keeping(s.pool.log, s.pool.reorged, s.pool.records);
+        let after = { s with pool };
+        s.w.onApply := func(a) = pool.applied(s.w.chain, s.w.raw, a, s.clock.ns);
+        undo(after);
+        assert pool.undone.size() == 1;
+        mine(after, y1);
+        // T1's note was lost; T0 had 3 confirmations, not 1.
+        assert list(after).map<Esplora.DoubleSpend, (Blob, ?Esplora.Confirmed)>(func d = (d.txid, d.was_confirmed)) == [(t[0].txid, ?{ hash = x1.hash; height = x1.height; confirmations = 3 })];
+        // Counted afresh from the next reorg.
+        assert pool.reorged.top == null;
+      },
+    );
+    test(
+      "one that had lost before: its conflicts name what it lost to last",
+      func() {
+        for (bumped in [false, true].values()) {
+          let s = setup(1);
+          let ins = [inOf(s.coins[0])];
+          // P, in the mempool, loses to A in X1.
+          let p = pay(ins, 1_000);
+          expectOutcomes(uploadAt(s, [p.full], 0), ["admitted"]);
+          let a = payOther(ins, 5_000);
+          let m = s.w.mark();
+          mine(s, s.w.blockOf([paid(a, ins, 5_000, OTHER)], W.p2wpkh(80), true));
+          assert statusOf(s, p.txid) == ?#double_spent { by = a.txid; height = ?(s.w.height); via = null };
+          // Another branch holds P itself.
+          s.w.back(m);
+          let y1 = s.w.blockOf([paid(p, ins, 1_000, SCRIPT)], W.p2wpkh(81), true);
+          let y2 = s.w.blockOf([], W.p2wpkh(82), false);
+          undo(s);
+          mine(s, y1);
+          mine(s, y2);
+          // A third, in which B beats both.
+          s.w.back(m);
+          let b = if bumped pay(ins, 7_000) else payOther(ins, 7_000);
+          let zs = [s.w.blockOf([paid(b, ins, 7_000, if bumped SCRIPT else OTHER)], W.p2wpkh(83), true), s.w.blockOf([], W.p2wpkh(84), false), s.w.blockOf([], W.p2wpkh(85), false)];
+          undo(s);
+          for (z in zs.values()) mine(s, z);
+          let loss = { by = b.txid; height = ?(zs[0].height); via = null };
+          assert statusOf(s, p.txid) == ?(if bumped #replaced loss else #double_spent loss);
+          assert (do ? { conflictsOf(s, p.txid)!.was_confirmed! }) == ?{ hash = y1.hash; height = y1.height; confirmations = 2 };
+          if (not bumped) assert logOf(s, p.txid).by == b.txid;
+        };
+      },
+    );
+    test(
       "a second reorg back to the first branch: each is logged with what it lost, and shown as what it is now",
       func() {
         let s = setup(1);

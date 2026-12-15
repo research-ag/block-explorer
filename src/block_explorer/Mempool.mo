@@ -457,23 +457,26 @@ module {
   // were double-spent, by txid, and in the log's order (`DoubleSpent.n`),
   // to list them alone: stable beside the log (main.mo's `reorgedSpends`),
   // as a field added to its records would need a migration. `enlog` and
-  // `unlog` keep the two in step.
-  public type Reorged = { txs : Map.Map<Blob, Confirmed>; order : Map.Map<Nat, Blob> };
+  // `unlog` keep the two in step. With them, the highest block undone
+  // since one was last applied whole, which confirmations are counted
+  // from: an upgrade amid a reorg's undos must not lower it.
+  public type Reorged = { txs : Map.Map<Blob, Confirmed>; order : Map.Map<Nat, Blob>; var top : ?Nat };
 
-  public func newReorged() : Reorged = { txs = Map.empty(); order = Map.empty() };
+  public func newReorged() : Reorged = { txs = Map.empty(); order = Map.empty(); var top = null };
 
   // Its heap, estimated, for the log's ceiling.
   public let REORGED_BYTES : Nat = 200;
 
-  // Step 2d.2: a transaction of an undone block: the block, its position
-  // and height; its inputs' outpoints (Policy.outpoint) and the outputs
-  // they spend, in input order; and, once the undo is done with the block,
-  // the first-seen time of its record (`displaced`) and the confirmations
-  // it had (0 till then). Its bytes stay in the raw buffer.
+  // Step 2d.2: a transaction of an undone block: the block and its height;
+  // its bytes (the raw buffer may drop the block's before the note goes);
+  // its inputs' outpoints (Policy.outpoint) and the outputs they spend, in
+  // input order; and, once the undo is done with the block, the first-seen
+  // time of its record (`displaced`) and the confirmations it had (0 till
+  // then).
   public type Undone = {
     hash : Blob;
-    pos : Nat;
     height : Nat;
+    raw : Blob;
     prevouts : [Blob];
     spent : [Types.TxOut];
     var time : Int;
@@ -626,14 +629,13 @@ module {
     var orphansLeft : Bool;
     // Step 2d.2: the transactions of undone blocks (`Undone`), by txid, and
     // by the outpoints they spent, until a block applied whole holds them
-    // again or LOST_KEPT; the undone blocks' txids, oldest first, for
-    // that. The block being undone, and the highest undone since a block
-    // was last applied whole.
+    // again, or the first block's end past LOST_KEPT (`expireUndone`); the
+    // undone blocks' txids, oldest first, for that; and the block being
+    // undone.
     undone : HashIndex.HashIndex<Undone>;
     undoneSpends : HashIndex.HashIndex<[Blob]>;
     undoneBlocks : Queue.Queue<{ hash : Blob; at : Int; txids : [Blob] }>;
     var undoing : ?Undoing;
-    var undoneTop : ?Nat;
     // Of those, what the block in progress double-spent (each with what it
     // lost to) and what it holds itself.
     struck : Map.Map<Blob, Lost>;
@@ -739,7 +741,6 @@ module {
     undoneSpends = HashIndex.empty(SEED);
     undoneBlocks = Queue.empty();
     var undoing = null;
-    var undoneTop = null;
     struck = Map.empty();
     remined = List.empty();
   };
@@ -2798,19 +2799,27 @@ module {
           switch fate {
             case (#lost l) {
               remember(self, e, #lost l, now);
-              if (l.via == null and l.relation != ? #fee_bump) {
-                keep(self, e, l, now);
+              if (l.via == null) {
+                if (l.relation != ? #fee_bump) keep(self, e, l, now);
                 self.struck.remove(Blob.compare, e.txid);
               };
             };
             case (#removed _) {};
           };
         };
-        for ((t, l) in self.struck.entries()) if (l.relation != ? #fee_bump) keepUndone(self, raw, t, l, now);
+        for ((t, l) in self.struck.entries()) {
+          if (l.relation != ? #fee_bump) keepUndone(self, t, l, now);
+          // Its kept version, if any, is of before the reorg: mined, or
+          // lost to another.
+          switch (self.gone.get(t)) {
+            case (?g) remember(self, g.entry, #lost l, now);
+            case null {};
+          };
+        };
         self.struck.clear();
         for (t in self.remined.values()) forgetUndone(self, t);
         self.remined.clear();
-        self.undoneTop := null;
+        self.reorged.top := null;
         expireUndone(self, now);
         // An applied transaction that replaced or beat any is kept too,
         // for their history.
@@ -3005,7 +3014,7 @@ module {
     if (io.inputs.size() != spent.size()) return;
     let prevouts = io.inputs.map(func((t, v) : (Blob, Nat)) : Blob = Policy.outpoint(t, v.toNat32()));
     forgetUndone(self, txid);
-    self.undone.add(txid, { hash = c.hash; pos = c.pos; height = c.height; prevouts; spent; var time = 0 : Int; var confirmations = 0 });
+    self.undone.add(txid, { hash = c.hash; height = c.height; raw = bytes; prevouts; spent; var time = 0 : Int; var confirmations = 0 });
     for (k in prevouts.values()) self.undoneSpends.add(k, listedIn(self.undoneSpends, k).concat([txid]));
   };
 
@@ -3020,6 +3029,9 @@ module {
 
   // The notes of the oldest undone block, past LOST_KEPT, dropped: one
   // block's a call, as a block's end has only what its message has left.
+  // That bounds the heap, not what counts: a note is matched as long as
+  // it's there, so a new branch that takes longer to come still has its
+  // first block's double-spends logged.
   func expireUndone(self : State, now : Int) {
     let ?b = self.undoneBlocks.peekFront() else return;
     if (b.at + LOST_KEPT > now) return;
@@ -3047,7 +3059,7 @@ module {
     } else if (not self.struck.containsKey(Blob.compare, t)) {
       let rel = do ? {
         let u = self.undone.get(t)!;
-        let #ok tx = BitcoinTx.parse(raw.txBytes(u.hash, u.pos)!) else null!;
+        let #ok tx = BitcoinTx.parse(u.raw) else null!;
         relation(tx.outputs, appliedOutputs(self, chain, raw, f)!);
       };
       let height = switch (chain.txidAtIndex(f)) { case (?(_, h)) h; case null 0 };
@@ -3278,9 +3290,9 @@ module {
       case null {};
     };
     self.undoing := null;
-    let top = switch (self.undoneTop) {
+    let top = switch (self.reorged.top) {
       case (?t) Nat.max(t, height);
-      case null { self.undoneTop := ?height; height };
+      case null { self.reorged.top := ?height; height };
     };
     self.undoneBlocks.pushBack({ hash; at = now; txids });
     if (self.spentOuts.size() > 0) {
@@ -3494,13 +3506,11 @@ module {
 
   // Step 2d.2: a transaction of an undone block that isn't in the mempool
   // (the re-entry didn't bring it back), lost to `l.by`, which double-spent
-  // it, into the log: its bytes from the raw buffer, the outputs it spent
-  // and its first-seen time from its note, and its history where the
-  // mempool kept it when it was mined.
-  func keepUndone(self : State, raw : RawBlocks.State, txid : Blob, l : Lost, now : Int) {
+  // it, into the log: from its note, and its history where the mempool
+  // keeps it (mined, or lost before).
+  func keepUndone(self : State, txid : Blob, l : Lost, now : Int) {
     let ?u = self.undone.get(txid) else return;
-    let ?bytes = raw.txBytes(u.hash, u.pos) else return;
-    let #ok tx = BitcoinTx.parse(bytes) else return;
+    let #ok tx = BitcoinTx.parse(u.raw) else return;
     var value = 0;
     for (o in tx.outputs.values()) value += o.value.toNat();
     var paid = 0;
@@ -3510,7 +3520,7 @@ module {
       self,
       txid,
       {
-        raw = bytes;
+        raw = u.raw;
         prevouts = u.spent;
         fee = if (paid > value) paid - value else 0;
         vsize = Policy.sigopVsize(tx.weight, Policy.sigopCost(tx, u.spent.map<Types.TxOut, Blob>(func o = o.script)));
@@ -4515,12 +4525,7 @@ module {
     switch (self.txs.get(txid)) {
       case (?e) liveConflicts(self, chain, e);
       case null switch (kept(self, txid, now)) {
-        case (?g) switch (g.fate, logged(self, chain, txid)) {
-          // Mined, its block undone since, and double-spent without coming
-          // back (step 2d.2).
-          case (#mined _, ?(d, height)) ?loggedConflicts(self, txid, d, height);
-          case _ ?goneConflicts(self, chain, g, now);
-        };
+        case (?g) ?goneConflicts(self, chain, g, now);
         case null do ? {
           let (d, height) = logged(self, chain, txid)!;
           loggedConflicts(self, txid, d, height);

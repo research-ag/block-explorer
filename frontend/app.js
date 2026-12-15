@@ -2074,7 +2074,7 @@ function dsRow(d) {
     el("td", { title }, label),
     was
       ? el("td", { title: `Block ${fmtNat(was.height)} (${hashToHex(was.hash)}) held it, until a reorg undid that block` }, el("span", { class: "bad" }, fmtNat(was.confirmations)))
-      : el("td", { title: "No block had held it, as far as the explorer saw" }, "0"),
+      : el("td", { title: "None recorded: double-spent from the mempool, or before the explorer recorded confirmations" }, "—"),
     el("td", {}, link(`#tx=${byHex}`, `View transaction ${byHex}`, shortHex(byHex), "hash")),
     el("td", { title: `${fmtTime(seen)} UTC` }, fmtAgo(seen)),
     el("td", {}, fmtBtc(d.value)),
