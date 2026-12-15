@@ -3003,7 +3003,8 @@ module {
 
   // The transaction at `c.pos` noted (`Undone`), with the outputs it spent
   // and its inputs' outpoints, from the raw buffer. Not where that lost the
-  // block, nor where an upgrade came amid its inputs.
+  // block (only after two deep reorgs, spec 2d.2, "Not covered"), nor where
+  // an upgrade came amid its inputs.
   func noteUndone(self : State, raw : RawBlocks.State, c : Undoing) {
     let spent = c.spent.toArray().reverse();
     c.spent.clear();

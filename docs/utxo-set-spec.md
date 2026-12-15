@@ -4372,6 +4372,14 @@ transaction had.
   (M0169), not done with the confirmations dropped: backing out takes a
   snapshot, or a migration function that drops it.
 - **Not covered:**
+  - a block whose bytes left the raw buffer before its undo (accepted
+    2026-12-15): without them there is nothing to log. One reorg can't get
+    there: the buffer (512 MiB) holds the last 134 blocks even at 4 MB
+    each, some 300 as they are, and an undo reaches 100 back. It takes a
+    reorg of dozens of blocks, with the new branch's bytes on top of the
+    old one's, and then a second one that goes below the first. Keeping
+    the bytes of every block that can be undone elsewhere would cost up to
+    400 MB, for that case alone;
   - a block that never was on the explorer's best chain, or left it
     before it was applied whole: its transactions' bytes aren't there, or
     weren't all applied;
