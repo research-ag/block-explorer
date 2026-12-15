@@ -160,11 +160,13 @@ def write_dump(path, base, coins, v2=False):
 
 
 def node(args, env, fails=False):
+    """Runs a tool: what it printed. It must end well, or with `fails` in
+    an error."""
     print("$ node", " ".join(args), flush=True)
     r = subprocess.run(["node", *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     print(r.stdout, end="", flush=True)
-    if r.returncode and not fails:
-        raise SystemExit("node exited with %d" % r.returncode)
+    if bool(r.returncode) != fails:
+        raise SystemExit("node exited with %d%s" % (r.returncode, ", not in an error" if fails else ""))
     return r.stdout
 
 
@@ -436,8 +438,8 @@ def main():
         # the fill, whole after it.
         rpc = FakeNode(first - 1, B["tip_hash"], B["times"])
         seed_env = dict(env, BTC_RPC_HOST="127.0.0.1", BTC_RPC_PORT=str(rpc.port), BTC_RPC_USER="test", BTC_RPC_PASSWORD="test")
-        seed = lambda: node([os.path.join(TOOLS, "gate-feeder.js"), "seed", os.path.join(out_dir, "summary.json")], seed_env, fails=True)
-        if "upload first" not in seed():
+        seed = lambda fails=False: node([os.path.join(TOOLS, "gate-feeder.js"), "seed", os.path.join(out_dir, "summary.json")], seed_env, fails=fails)
+        if "upload first" not in seed(fails=True):
             raise SystemExit("the seed took an empty canister")
 
         def out_of_service(when):
