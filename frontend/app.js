@@ -482,7 +482,16 @@ const actor = Actor.createActor(idlFactoryFor(false), { agent, canisterId });
 // ---------------------------------------------------------------------------
 
 const GATE_CANISTER_ID = env["PUBLIC_CANISTER_ID:gate"] ?? "zq5ia-6qaaa-aaaag-azl3a-cai";
-const gateActor = Actor.createActor(idlFactoryFor(true), { agent, canisterId: GATE_CANISTER_ID });
+// How long Gate gets to answer (askSplit). Its agent is its own, with
+// requests that end by then too: those of a Gate that hangs don't pile up,
+// a few more at each poll, beside block_explorer's.
+const GATE_WAIT_MS = 10_000;
+const gateAgent = await HttpAgent.create({
+  host: deriveHost(),
+  rootKey: env.IC_ROOT_KEY,
+  fetch: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(GATE_WAIT_MS) }),
+});
+const gateActor = Actor.createActor(idlFactoryFor(true), { agent: gateAgent, canisterId: GATE_CANISTER_ID });
 const GATE_PARTS = ["mempool", "mempool_summary", "mempool_page", "mempool_blocks"];
 const BACKEND_KEY = "mempoolBackend";
 // This page's choice: the stored one when the page loads, then what's
@@ -590,7 +599,6 @@ function askGet(parts) {
 // reply, and the poll's next turn, don't wait for it any longer. For the
 // badge (`gate_seen`), the two tips compared: Gate behind, or at the same
 // height with another hash (another branch).
-const GATE_WAIT_MS = 10_000;
 async function askSplit(req) {
   const none = Object.fromEntries(GATE_PARTS.map((k) => [k, []]));
   const [r, g] = await Promise.all([
