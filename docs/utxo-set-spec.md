@@ -1924,8 +1924,9 @@ fixed-size record in its own Region:
 - **Percentiles (decided 2026-12-08): Core's `getblockstats`,** which
   is what mempool.space's `/api/v1/block/:hash` serves as `feeRange` and
   `medianFee`. Per transaction, coinbase excluded, the rate is the fee
-  × 4 over the weight in whole sat/vB, rounded down, stored in milli-sat
-  (`BlockEngine.feeRate`). The 10th, 25th, 50th, 75th and 90th
+  × 4 over the weight in whole sat/vB, rounded down. The record keeps
+  that rate in milli-sat/vB, rounded down to one (`BlockEngine.feeRate`;
+  since 2026-12-15, see below). The 10th, 25th, 50th, 75th and 90th
   percentiles are weighted by weight (Core's
   `CalculatePercentilesByWeight`): with the transactions sorted by rate,
   each is the rate of the first whose cumulative weight reaches q % of
@@ -1940,6 +1941,18 @@ fixed-size record in its own Region:
     the node's `getblockstats` and checks them against the rule on each
     transaction's fee and weight (`utxo-snapshot.py e2e-prepare`), and
     the fees against `totalfee`.
+  - **Decimals in the record since 2026-12-15:** it held the whole sat/vB
+    times 1,000, which gave 7 of the 10 blocks up to 980,256 a median of
+    0 or 1. Rounded down
+    to whole sat/vB, each of the seven exact rates is Core's: rounding
+    down keeps the order by rate, so the cumulative weight reaches a
+    share at the same whole rate. So the HTTP routes round down and
+    answer as before, and the typed query (`get`'s `blocks` and `block`)
+    has the exact rates, which the frontend shows to 0.1 sat/vB. Records
+    written before keep whole rates (the fees of their transactions
+    aren't stored), and so does the part already applied of the block in
+    progress at the upgrade; no field says so, but a record whose seven
+    rates are all multiples of 1,000 is taken for an old one.
   - **Until 2026-12-08** the record held the plain rate over the vsize,
     in milli-sat, by nearest rank by count (decided in step 1c). For
     759,892 that gave `[1.014, 2.006, 2.31, 6.347, 10.741, 45.522,

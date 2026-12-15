@@ -169,6 +169,8 @@ codes and error texts as its electrs backend):
   as mempool.space's `/api/v1/block/:hash`: each transaction's fee × 4
   over its weight in whole sat/vB, the percentiles weighted by weight;
   served from the first block applied under that rule (`ratesFrom`).
+  The typed query `get` has them in milli-sat/vB, not rounded to whole
+  sat/vB (for the blocks applied since the record keeps decimals).
 - `GET /api/block/:hash/txids` (JSON array, block order) and
   `/api/block/:hash/txid/:index` (text) — canonical and fork blocks
   whose body is stored; 404 otherwise.
