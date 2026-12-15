@@ -8,9 +8,10 @@
  * Design: a stream for speed, and a pass for completeness.
  *
  * - **The stream** (mempool-stream.ts) sends each transaction the node
- *   accepts, with up to MAX_IN_FLIGHT calls out at once and at most one
- *   send every SEND_INTERVAL_MS: what arrives in between, or while all
- *   calls are out, goes together in the next. Arrivals come from the
+ *   accepts, with up to MAX_IN_FLIGHT calls out at once and a send every
+ *   SEND_INTERVAL_MS: what arrives in between, or while all calls are out,
+ *   goes together in the next. With BATCH_SIZE queued and no call out, one
+ *   call goes without waiting for the interval. Arrivals come from the
  *   node's ZMQ `rawtx` (zmq-sub.ts, at ZMQ_URL), or, while that's not
  *   connected or not set, from a poll of `getrawmempool` every
  *   FAST_POLL_MS. A child goes in the same call as its parent or after the
@@ -67,9 +68,9 @@
  *   BATCH_SIZE=100                        # transactions per update, 1..1000
  *   MAX_IN_FLIGHT=2                       # the stream's calls out at once,
  *                                         # 0..64; 0: no stream
- *   SEND_INTERVAL_MS=3000                 # the stream's sends at most this
- *                                         # often, 0..60000; 0: as soon as
- *                                         # a call can go
+ *   SEND_INTERVAL_MS=3000                 # the stream sends this often, a
+ *                                         # full batch sooner; 0..60000, 0:
+ *                                         # as soon as a call can go
  *   ZMQ_URL=                              # tcp://host:port of the node's
  *                                         # zmqpubrawtx; unset: the poll
  *   ZMQ_URL_CMD=                          # a shell command that prints it,
@@ -690,7 +691,7 @@ async function main(): Promise<number> {
   log(
     `  batches of ${BATCH_SIZE}, a pass every ${PASS_INTERVAL_S}s, stale rejections again after ${RETRY_AFTER_S}s; ` +
     (streaming
-      ? `the stream: ${MAX_IN_FLIGHT} calls out at most, a send every ${SEND_INTERVAL_MS} ms at most, from ${ZMQ_URL || ZMQ_URL_CMD ? `ZMQ (${ZMQ_URL || ZMQ_URL_CMD}), else ` : ""}a poll every ${FAST_POLL_MS} ms`
+      ? `the stream: ${MAX_IN_FLIGHT} calls out at most, a send every ${SEND_INTERVAL_MS} ms, a full batch sooner, from ${ZMQ_URL || ZMQ_URL_CMD ? `ZMQ (${ZMQ_URL || ZMQ_URL_CMD}), else ` : ""}a poll every ${FAST_POLL_MS} ms`
       : "no stream"),
   );
   if (OLD_POLL_INTERVAL !== undefined && process.env.PASS_INTERVAL === undefined) {

@@ -3870,16 +3870,35 @@ word.
   - **The stream**
     ([mempool-stream.ts](../scripts/body-uploader/src/mempool-stream.ts))
     sends each transaction the node accepts, with up to MAX_IN_FLIGHT
-    calls out at once (default 2) and at most one send every
-    SEND_INTERVAL_MS (default 3 s, since 2026-12-11): what arrives in
-    between, or while all calls are out, goes together in the next.
+    calls out at once (default 2) and a send every SEND_INTERVAL_MS
+    (default 3 s, since 2026-12-11): what arrives in between, or while
+    all calls are out, goes together in the next. A full batch
+    (BATCH_SIZE queued) doesn't wait for the interval.
     - **Why the interval:** each call pays fees per message, about 17M
       cycles with the verifier's, whatever it carries. Sending as soon
       as a call could go, the stream carried about 4 transactions a call
       on 2026-12-11 (723 calls for 3,045 transactions, 10:57–11:14 UTC),
       against the 300 "Cost" assumes. Every 3 s it carries about 9 at
       mainnet's 3 a second. The price: a transaction is admitted, and so
-      first seen, up to 3 s later. 0 restores sending at once.
+      first seen, up to 3 s later. 0 restores sending at once. Mainnet's
+      uploader has sent every 10 s, one call at a time, since
+      2026-12-13.
+    - **Why a full batch doesn't wait:** every 10 s at most 100 went,
+      600 a minute. In a surge of rune mints in the night to 2026-12-15,
+      up to 2,900 arrived in a minute, up to 7,313 were queued, and a
+      transaction waited up to 7.6 minutes (the worst minute's median).
+      Blocks 980,184 to 980,236 had 95,058 transactions the canister's
+      mempool didn't hold: about 30,000 were still queued, 39,479 paid
+      less than the node's 0.1 sat/vB or spent one that did, and the
+      rest never reached the node. Waiting doesn't make a full batch
+      fuller, so now one goes as the last call comes back, or as it
+      fills with no call out. At the about 1,450 a minute the pass sent
+      one call at a time after the upgrade of 2026-12-14, a simulation
+      of that night leaves about a third as many late. Only with no call
+      out: beside one, what waits for a parent in it would make the
+      batch a small one. A batch can still come out small when much of
+      the queue waits for parents the pass is sending (the refill after
+      an upgrade).
     - **Arrivals:** Core's ZMQ `rawtx`, through a ZMTP 3.0 subscriber
       of our own ([zmq-sub.ts](../scripts/body-uploader/src/zmq-sub.ts);
       libzmq isn't on the uploader's machine). `rawtx` also announces a

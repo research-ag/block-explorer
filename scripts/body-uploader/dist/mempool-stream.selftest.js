@@ -616,5 +616,68 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     check("interval: a clock stepped back doesn't hold the queue", hc.calls.length === 2 && eq(hc.calls[1].txids, [cs[1].txid]), JSON.stringify(hc.calls.map((x) => x.txids)));
     hc.stream.stop();
 }
+{
+    // A full batch doesn't wait for the interval (far longer than this test):
+    // with a call out it goes as that call comes back, and with none out as
+    // it fills. What's less than a full batch waits.
+    const h = harness(1, 3, null, 10_000, 60_000);
+    h.stream.endRead(new Set(), new Set());
+    h.stream.go();
+    const ts = Array.from({ length: 9 }, (_, i) => tx([], 101 + i));
+    const ids = ts.map((t) => t.txid);
+    for (const t of ts)
+        h.mempool.set(t.txid, []);
+    const sent = () => JSON.stringify(h.calls.map((x) => x.txids));
+    h.stream.arrive(ts[0].raw);
+    await tick();
+    check("full batch: the first goes at once", h.calls.length === 1 && eq(h.calls[0].txids, [ids[0]]), sent());
+    for (const t of ts.slice(1, 6))
+        h.stream.arrive(t.raw);
+    await tick();
+    check("full batch: waits for the call out", h.calls.length === 1 && h.stream.queued === 5, `calls ${h.calls.length}, queued ${h.stream.queued}`);
+    h.calls[0].land(admitted([ids[0]]));
+    await tick();
+    check("full batch: goes as the call comes back", h.calls.length === 2 && eq(h.calls[1].txids, ids.slice(1, 4)), sent());
+    h.calls[1].land(admitted(ids.slice(1, 4)));
+    await tick();
+    check("full batch: the rest, not full, waits", h.calls.length === 2 && h.stream.queued === 2, `calls ${h.calls.length}, queued ${h.stream.queued}`);
+    h.stream.arrive(ts[6].raw);
+    await tick();
+    check("full batch: goes as it fills", h.calls.length === 3 && eq(h.calls[2].txids, ids.slice(4, 7)), sent());
+    h.calls[2].land(admitted(ids.slice(4, 7)));
+    h.stream.arrive(ts[7].raw);
+    await tick();
+    check("full batch: the next one waits again", h.calls.length === 3 && h.stream.queued === 1, `calls ${h.calls.length}, queued ${h.stream.queued}`);
+    h.stream.stop();
+}
+{
+    // After an early call the interval counts from it: what's left goes once
+    // that's up, with the early call still out if there's room for another;
+    // before that a second full batch doesn't go beside the first.
+    const h = harness(2, 2, null, 10_000, 150);
+    h.stream.endRead(new Set(), new Set());
+    h.stream.go();
+    const ts = Array.from({ length: 6 }, (_, i) => tx([], 121 + i));
+    const ids = ts.map((t) => t.txid);
+    for (const t of ts)
+        h.mempool.set(t.txid, []);
+    const sent = () => JSON.stringify(h.calls.map((x) => x.txids));
+    h.stream.arrive(ts[0].raw);
+    await until(() => h.calls.length === 1);
+    h.calls[0].land(admitted([ids[0]]));
+    await sleep(0);
+    const t0 = performance.now();
+    for (const t of ts.slice(1, 4))
+        h.stream.arrive(t.raw);
+    await until(() => h.calls.length === 2);
+    for (const t of ts.slice(4, 6))
+        h.stream.arrive(t.raw);
+    await until(() => h.stream.queued === 3);
+    check("full batch, two in flight: one goes", h.calls.length === 2 && eq(h.calls[1].txids, ids.slice(1, 3)) && h.stream.queued === 3, `${sent()}, queued ${h.stream.queued}`);
+    await until(() => h.calls.length === 3);
+    const after = performance.now() - t0;
+    check("full batch, two in flight: the second at the interval", h.calls.length === 3 && eq(h.calls[2].txids, ids.slice(3, 5)) && after >= 145, `${sent()}, after ${after.toFixed(0)} ms`);
+    h.stream.stop();
+}
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);
