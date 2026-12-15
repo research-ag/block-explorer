@@ -32,6 +32,9 @@ PRIM_BY_CODE = {v: k for k, v in PRIM.items()}
 
 
 def leb(n):
+    # Shifting a negative number never ends at 0.
+    if n < 0:
+        raise ValueError("an unsigned LEB128 can't hold %d" % n)
     out = bytearray()
     while True:
         b = n & 0x7F
