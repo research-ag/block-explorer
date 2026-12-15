@@ -478,15 +478,16 @@ const GATE_CANISTER_ID = env["PUBLIC_CANISTER_ID:gate"] ?? "zq5ia-6qaaa-aaaag-az
 const gateActor = Actor.createActor(idlFactoryFor(true), { agent, canisterId: GATE_CANISTER_ID });
 const GATE_PARTS = ["mempool", "mempool_summary", "mempool_page", "mempool_blocks", "double_spends"];
 const BACKEND_KEY = "mempoolBackend";
-let backendChosen = null; // this page's choice, where storage refused it
-function backend() {
-  if (backendChosen) return backendChosen;
-  try {
-    return localStorage.getItem(BACKEND_KEY) === "gate" ? "gate" : "block_explorer";
-  } catch {
-    return "block_explorer";
-  }
+// This page's choice: the stored one when the page loads, then what's
+// picked here. Another tab's switch changes only the stored one: this page
+// would otherwise ask the other backend under its own badge and order.
+let backendChosen = "block_explorer";
+try {
+  if (localStorage.getItem(BACKEND_KEY) === "gate") backendChosen = "gate";
+} catch {
+  // No storage (a private window's setting).
 }
+const backend = () => backendChosen;
 // What the badge shows: Gate's tip at its last answer (and how it stands
 // to block_explorer's), or its failure.
 let gateSeen = null;
@@ -3698,7 +3699,6 @@ for (const input of document.querySelectorAll('input[name="backend"]')) {
     backendChosen = input.value;
     try {
       localStorage.setItem(BACKEND_KEY, input.value);
-      backendChosen = null;
     } catch {
       // No storage (a private window's setting): the choice lasts this page.
     }
