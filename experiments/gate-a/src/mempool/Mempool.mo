@@ -2624,15 +2624,25 @@ module {
   // A package doesn't depend on any group's ranking, only on the store's
   // links, so one pass does.
   func settle(self : State) {
-    Prof.enter(self.prof, Prof.SETTLE);
-    settle0(self);
-    Prof.leave(self.prof);
+    ignore settleWithin(self, func() = false);
   };
 
-  func settle0(self : State) {
-    if (self.dirty.size() == 0 and self.regroup.size() == 0) return;
+  // As `settle`, till `stop` says so: false then, with the state half
+  // settled, for a caller that drops it whole (`orphaned`).
+  func settleWithin(self : State, stop : () -> Bool) : Bool {
+    Prof.enter(self.prof, Prof.SETTLE);
+    let whole = settle0(self, stop);
+    Prof.leave(self.prof);
+    whole;
+  };
+
+  func settle0(self : State, stop : () -> Bool) : Bool {
+    if (self.dirty.size() == 0 and self.regroup.size() == 0) return true;
     let refresh = Map.empty<Blob, Entry>();
-    for (t in self.dirty.keys()) subtreeInto(self, refresh, t);
+    for (t in self.dirty.keys()) {
+      if (stop()) return false;
+      subtreeInto(self, refresh, t);
+    };
     self.dirty.clear();
     let ups = Map.empty<Blob, [Entry]>();
     func above(e : Entry) : [Entry] = switch (ups.get(Blob.compare, e.txid)) {
@@ -2644,6 +2654,7 @@ module {
       };
     };
     for (e in refresh.values()) {
+      if (stop()) return false;
       var f = e.fee;
       var v = e.vsize;
       for (a in above(e).values()) {
@@ -2654,12 +2665,16 @@ module {
       e.view.vsize := v;
     };
     let seeds = List.empty<Blob>();
-    for (k in self.regroup.keys()) for (s in liveSpenders(self, k).values()) seeds.add(s);
+    for (k in self.regroup.keys()) {
+      if (stop()) return false;
+      for (s in liveSpenders(self, k).values()) seeds.add(s);
+    };
     self.regroup.clear();
     for ((t, e) in refresh.entries()) if (not e.view.own or hasConflict(self, e)) seeds.add(t);
     let ranked = Map.empty<Blob, ()>();
     for (s in seeds.values()) if (not ranked.containsKey(Blob.compare, s)) switch (self.txs.get(s)) {
       case (?e) {
+        if (stop()) return false;
         let members = if (not hasConflict(self, e)) [e] else switch (groupOf(self, s, e.prevouts, GROUP_WALK)) {
           case (?g) g.concat([e]);
           case null [e];
@@ -2677,9 +2692,11 @@ module {
       case null {};
     };
     for (e in refresh.values()) {
+      if (stop()) return false;
       e.view.counted := e.view.own and above(e).all(func(a : Entry) : Bool = a.view.own);
       place(self, e);
     };
+    true;
   };
 
   // The scripts a transaction pays (`outputs`) or spends from (`spent`),
@@ -3186,8 +3203,8 @@ module {
   // and the ranking settles. bitcoind keeps them, and the uploader sends
   // them again, parents first, once the parents are back in its mempool.
   // block_explorer's engine evicts them after the re-entry instead (PR
-  // #130). The number evicted; null once `stop` says so, with some left:
-  // the state is then not settled, and the caller drops it whole.
+  // #130). The number evicted; null once `stop` says so, with some left
+  // to evict or to settle: the caller then drops the state whole.
   public func orphaned(self : State, txids : [Blob], stop : () -> Bool) : ?Nat {
     let before = self.evicted;
     for (t in txids.values()) if (not self.txs.containsKey(t)) {
@@ -3199,7 +3216,7 @@ module {
       };
     };
     let n = self.evicted - before : Nat;
-    if (n > 0) settle(self);
+    if (n > 0 and not settleWithin(self, stop)) return null;
     ?n;
   };
 
