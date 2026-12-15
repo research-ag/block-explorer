@@ -11,8 +11,9 @@ standard), converts it with scripts/body-uploader's gate-fill, sends it to
 a fresh Gate through PocketIC's HTTP gateway, and checks a sample and the
 totals. The canister then says what's left (`fill_bitmap`): a restart and
 a conversion at another call size send nothing, a reinstalled canister
-gets every call again, and a directory without a summary (an interrupted
-conversion) is refused. Then the first block's transactions go in as the
+gets every call again, and a directory converted again while the upload
+opens it, or one without a summary (an interrupted conversion), is
+refused. Then the first block's transactions go in as the
 mempool, and `get` (the typed query's mempool parts) must count them; then
 the blocks apply on the filled set (each of their inputs must find its
 coin), with the last block's transactions in the mempool while the one
@@ -30,7 +31,7 @@ it before the upgrade, which empties the mempool).
 
 Needs `npm run build` in scripts/body-uploader first.
 """
-import hashlib, json, os, random, re, struct, subprocess, sys
+import errno, hashlib, json, os, random, re, struct, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
@@ -313,6 +314,38 @@ def main():
         if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
             raise SystemExit("the upload skipped calls the reinstalled canister lacks")
         fill("check", out_dir)
+        # A conversion that replaces the files while an upload opens them:
+        # the index is a pipe, so the upload waits in its middle until the
+        # summary is another's, and must refuse to mix the two.
+        idx_file, sum_file = os.path.join(out_dir, "fill.idx.json"), os.path.join(out_dir, "summary.json")
+        idx_text, sum_text = open(idx_file).read(), open(sum_file).read()
+        os.remove(idx_file)
+        os.mkfifo(idx_file)
+        up = subprocess.Popen(["node", os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        while True:
+            try:
+                pipe = os.open(idx_file, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as e:
+                if e.errno != errno.ENXIO:
+                    raise
+                if up.poll() is not None:
+                    raise SystemExit("the upload ended before its index: " + up.stdout.read())
+                time.sleep(0.02)
+        os.set_blocking(pipe, True)
+        with open(sum_file, "w") as f:
+            f.write(json.dumps(dict(json.loads(sum_text), base="00" * 32)))
+        with os.fdopen(pipe, "w") as f:
+            f.write(idx_text)
+        said = up.communicate()[0]
+        if up.returncode == 0 or "was converted again meanwhile" not in said:
+            raise SystemExit("the upload mixed two conversions: exit %d, %s" % (up.returncode, said))
+        print("converted again under an upload: refused", flush=True)
+        os.remove(idx_file)
+        for name, text in ((idx_file, idx_text), (sum_file, sum_text)):
+            with open(name, "w") as f:
+                f.write(text)
         # An interrupted conversion leaves no summary, and the upload refuses.
         os.remove(os.path.join(out_dir, "summary.json"))
         try:

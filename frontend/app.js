@@ -532,7 +532,9 @@ function natOpt(x) {
 // the sync status, home's list) are rendered from the newest.
 // With Gate as the mempool's backend, its parts are ordered and kept fresh
 // by Gate's own state time (`gate_state_time`, `newestGate`,
-// `mempoolOrderOf`).
+// `mempoolOrderOf`). A reply Gate failed (`gate_failed`) has no state of
+// its: only when it was sent orders it (time 0n), never block_explorer's
+// clock, which could keep the failure over Gate's next answer.
 let askSeq = 0;
 let newestState = 0n;
 let newestGate = 0n;
@@ -554,7 +556,7 @@ async function ask(parts) {
   if (r.gate_state_time !== undefined) {
     if (r.gate_state_time > newestGate) newestGate = r.gate_state_time;
     gateOrder.set(r, { time: r.gate_state_time, seq, gen });
-  }
+  } else if (r.gate_failed) gateOrder.set(r, { time: 0n, seq, gen });
   return r;
 }
 function askGet(parts) {
@@ -586,7 +588,7 @@ async function askSplit(req) {
         };
     renderBackend();
   }
-  if (g.failed) return { ...r, ...none };
+  if (g.failed) return { ...r, ...none, gate_failed: true };
   return { ...r, ...Object.fromEntries(GATE_PARTS.map((k) => [k, g[k]])), gate_state_time: g.state_time };
 }
 

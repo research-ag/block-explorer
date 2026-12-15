@@ -172,6 +172,10 @@ await test("replies in order: the state's time first, then when they were sent",
   assert.ok(isOlder({ time: 9n, seq: 9, gen: 0 }, { time: 6n, seq: 1, gen: 1 }));
   assert.ok(!isOlder({ time: 6n, seq: 1, gen: 1 }, { time: 9n, seq: 9 }));
   assert.ok(isOlder({ time: 6n, seq: 1, gen: 1 }, { time: 6n, seq: 2, gen: 1 }));
+  // A reply Gate failed (no state of its own, time 0n): the next answer
+  // replaces it whatever its state's time, and one sent before it doesn't.
+  assert.ok(isOlder({ time: 0n, seq: 2, gen: 1 }, { time: 5n, seq: 3, gen: 1 }));
+  assert.ok(isOlder({ time: 9n, seq: 1, gen: 1 }, { time: 0n, seq: 2, gen: 1 }));
 });
 
 // A fake query: answers with the state times in `times`, one per call.

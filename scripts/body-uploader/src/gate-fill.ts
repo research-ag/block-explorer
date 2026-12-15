@@ -512,18 +512,36 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
 // ---------------------------------------------------------------------------
 
 // A converted directory: its summary (only a whole conversion has one),
-// call index and payload, which must be as long as the index says.
+// call index, sample and payload, which must be as long as the index says.
+// All four are one conversion's, also with another one running: a
+// conversion removes the summary before it renames any file into place,
+// and writes it last, so the summary still there and the same after the
+// rest is read means nothing was replaced before that. The payload is the
+// file opened here (`fd`): a rename later leaves it as it is.
 function converted(dir: string) {
-  const summaryFile = path.join(dir, "summary.json");
-  if (!fs.existsSync(summaryFile)) throw new Error(`${dir} has no summary.json: convert (again) first`);
-  const summary = JSON.parse(fs.readFileSync(summaryFile, "utf8")) as {
+  const read = (name: string) => fs.readFileSync(path.join(dir, name), "utf8");
+  const whole = () => {
+    try {
+      return read("summary.json");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`${dir} has no summary.json: convert (again) first`);
+      throw e;
+    }
+  };
+  const before = whole();
+  const fd = fs.openSync(path.join(dir, "fill.bin"), "r");
+  const idxText = read("fill.idx.json");
+  const sampleText = read("sample.json");
+  if (whole() !== before) throw new Error(`${dir} was converted again meanwhile: run this again`);
+  const summary = JSON.parse(before) as {
     base: string; sha256: string; buckets: number; empty_buckets: number; groups: number; outputs: number;
   };
-  const idx = JSON.parse(fs.readFileSync(path.join(dir, "fill.idx.json"), "utf8")) as [number, number, number, number][];
+  const idx = JSON.parse(idxText) as [number, number, number, number][];
+  const sample = JSON.parse(sampleText) as { txid: string; vout: number; value: number; height: number; coinbase: boolean; script: string }[];
   const size = idx.length ? idx[idx.length - 1][0] + idx[idx.length - 1][1] : 0;
-  const file = path.join(dir, "fill.bin");
-  if (fs.statSync(file).size !== size) throw new Error(`fill.bin holds ${fs.statSync(file).size} bytes, its index ${size}: convert again`);
-  return { summary, idx, file };
+  const has = fs.fstatSync(fd).size;
+  if (has !== size) throw new Error(`fill.bin holds ${has} bytes, its index ${size}: convert again`);
+  return { summary, idx, sample, fd };
 }
 
 // The buckets call `i` fills: each bucket's header (bucket u32, groups
@@ -541,8 +559,7 @@ function bucketsOf(fd: number, [at, len]: [number, number, number, number]): num
 
 async function upload(dir: string): Promise<void> {
   const gate = await gateActor(log);
-  const { idx, file } = converted(dir);
-  const fd = fs.openSync(file, "r");
+  const { idx, fd } = converted(dir);
   // What the canister has: a call is left when any of its buckets isn't.
   // A Gate from before `fill_bitmap` gets every call (it skips the
   // buckets it has).
@@ -594,10 +611,7 @@ async function upload(dir: string): Promise<void> {
 
 async function check(dir: string): Promise<void> {
   const gate = await gateActor(log);
-  const { summary } = converted(dir);
-  const sample = JSON.parse(fs.readFileSync(path.join(dir, "sample.json"), "utf8")) as {
-    txid: string; vout: number; value: number; height: number; coinbase: boolean; script: string;
-  }[];
+  const { summary, sample } = converted(dir);
   const stats = await gate.stats();
   log(`canister: groups ${stats.groups}, outputs ${stats.outputs}, pages ${stats.pages}, overflow ${stats.overflow_pages}, collisions ${stats.collisions}, memory ${stats.memory}`);
   log(`dump: groups ${summary.groups}, outputs ${summary.outputs}`);
