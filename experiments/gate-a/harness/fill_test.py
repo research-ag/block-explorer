@@ -411,8 +411,26 @@ def main():
         for name, text in ((idx_file, idx_text), (sum_file, sum_text)):
             with open(name, "w") as f:
                 f.write(text)
-        # An interrupted conversion leaves no summary, and the upload refuses.
-        os.remove(os.path.join(out_dir, "summary.json"))
+        # A second conversion into the directory while one runs (its lock is
+        # there) is refused, and touches nothing.
+        lock = os.path.join(out_dir, "convert.lock")
+        if os.path.exists(lock):
+            raise SystemExit("a conversion that ended left its lock")
+        state = lambda: sorted((f, os.stat(os.path.join(out_dir, f)).st_ino, os.stat(os.path.join(out_dir, f)).st_mtime_ns)
+                               for f in os.listdir(out_dir))
+        with open(lock, "w") as f:
+            f.write("1\n")
+        before = state()
+        convert = [os.path.join(TOOLS, "gate-fill.js"), "convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir]
+        if "another conversion into" not in node(convert, env, fails=True) or state() != before:
+            raise SystemExit("a second conversion ran into the same directory")
+        os.remove(lock)
+        print("a second conversion into the directory: refused", flush=True)
+        # A conversion that fails leaves no summary and no lock, and the
+        # upload refuses.
+        node(convert[:2] + [dump + ".missing"] + convert[3:], env, fails=True)
+        if os.path.exists(lock) or os.path.exists(os.path.join(out_dir, "summary.json")):
+            raise SystemExit("a failed conversion left its lock or a summary")
         try:
             fill("upload", out_dir)
             raise SystemExit("the upload went without a summary")

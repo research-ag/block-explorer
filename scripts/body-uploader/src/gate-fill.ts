@@ -13,7 +13,8 @@
  *     the salt is never logged. summary.json goes first and comes back
  *     last, the others under new names till they're whole: an
  *     interrupted conversion leaves no summary, and nothing reads the
- *     directory without one.
+ *     directory without one. One conversion at a time in a directory
+ *     (OUT_DIR/convert.lock): two would write the same new files.
  *
  *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js upload OUT_DIR
  *     Sends the calls to `fill_groups`, CONCURRENCY (6) at a time, but
@@ -636,8 +637,29 @@ async function check(dir: string): Promise<void> {
   if (bad || !totals) process.exit(1);
 }
 
+// Runs `run` as the only conversion into `out`: the lock file is made only
+// if there's none, before anything else in the directory changes, and goes
+// when `run` ends, also if it throws. A conversion killed leaves it, and
+// only a person takes it away: two that each took over a dead one's lock
+// could both run.
+function alone(out: string, run: () => void): void {
+  fs.mkdirSync(out, { recursive: true });
+  const lock = path.join(out, "convert.lock");
+  try {
+    fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx" });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    throw new Error(`another conversion into ${out} has ${lock} (its pid is in it): wait for it, or remove the file if that process is gone`);
+  }
+  try {
+    run();
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+}
+
 const [cmd, ...args] = process.argv.slice(2);
-if (cmd === "convert" && args.length === 4) convert(args[0], args[1], args[2], args[3]);
+if (cmd === "convert" && args.length === 4) alone(args[3], () => convert(args[0], args[1], args[2], args[3]));
 else if (cmd === "upload" && args.length === 1) await upload(args[0]);
 else if (cmd === "check" && args.length === 1) await check(args[0]);
 else {
