@@ -39,6 +39,13 @@ export const COST_PER_HELD = 120_000; // a `mempool` placeholder: a lookup, no b
 // A piece of a large transaction is estimated at about 141M (1 MiB at 134
 // per byte), so the bound must stay above that.
 export const CHUNK_COST_TARGET = 150_000_000;
+// Placeholders per chunk. Motoko's Candid decoder traps ("IDL error:
+// exceeded value limit") on an argument of more values than its bytes plus
+// 1,024, and a placeholder is two values in one byte: a chunk of nothing
+// else decodes with 1,136 of them and traps with 1,138, where the cost
+// bound alone allows 1,246. A whole transaction brings more bytes than
+// values, so the bound on the placeholders is enough.
+export const MAX_HELD = 1_000;
 // Wtxids per chunk, as the txid upload's chunks: inspect verifies the whole
 // chunk.
 export const MAX_WTXID_CHUNK = 10_000;
@@ -247,7 +254,8 @@ function tailOf(tx) {
  * The raw chunk from transaction `pos` (and `piece`, for a split one), as
  * long as the cost limit allows: whole transactions, a tail last; a middle
  * piece alone; a head first, then whole transactions and maybe a tail.
- * A transaction `held` names (not over a piece) goes as a placeholder.
+ * A transaction `held` names (not over a piece) goes as a placeholder, at
+ * most MAX_HELD a chunk.
  * With the UTXO set too: push_raw only stores, and the canister's chain
  * of self-calls applies, so nothing but inspect's hashing bounds a chunk
  * ("Storing apart from applying" in docs/utxo-set-spec.md).
@@ -258,6 +266,7 @@ export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET, held = NO
         throw new Error(`raw pos ${pos} of ${txs.length}`);
     const entries = [];
     let cost = COST_BASE;
+    let placeholders = 0;
     let i = pos;
     let next;
     const add = (e) => {
@@ -287,8 +296,13 @@ export function rawChunk(block, pos, piece, limit = CHUNK_COST_TARGET, held = NO
     while (i < txs.length) {
         const tx = txs[i];
         if (tx.raw.length <= PIECE) {
-            if (!add(i > 0 && held(i) ? { mempool: null } : { whole: tx.raw }))
+            const placeholder = i > 0 && held(i);
+            if (placeholder && placeholders >= MAX_HELD)
                 break;
+            if (!add(placeholder ? { mempool: null } : { whole: tx.raw }))
+                break;
+            if (placeholder)
+                placeholders += 1;
             i += 1;
             next = { pos: i, piece: null };
         }

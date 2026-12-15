@@ -1311,6 +1311,12 @@ bytes.
   the mempool"). A whole transaction under about 740 bytes is estimated
   lower; the chunks hold fewer transactions, which costs a few messages a
   block against about 1.2M cycles saved a placeholder.
+- **At most 1,000 placeholders a chunk** (`MAX_HELD`, the uploader's,
+  since 2026-12-15): Motoko's Candid decoder traps ("IDL error: exceeded
+  value limit") on an argument of more values than its bytes plus 1,024,
+  and a placeholder is two values in one byte. A chunk of nothing else
+  decodes with 1,136 of them, where the cost alone allows 1,246 (Appendix
+  A, "Calibration, transactions from the mempool").
 - **Which ones:** the free query `raw_held(hash)` returns a bitmap, bit i
   (byte i / 8, from the low bit) for position i, set where the mempool
   holds the transaction with the block's wtxid and it is at most P bytes,
@@ -5911,6 +5917,21 @@ wtxids in. Instructions per entry, the coinbase's chunk subtracted
   shares a heap of about 400 MB with everything else; a placeholder is
   priced at one page charge (80K) more. `raw_held`'s instructions on
   mainnet show whether that holds.
+- **On mainnet** (2026-12-14 20:22 to 2026-12-15 04:58 UTC, blocks
+  980,184 to 980,236): the raw upload cost 3.50B cycles a block, against
+  6.25B in the 16 blocks before placeholders (14:41–17:16 on 2026-12-14,
+  of the same size, 1.63 MB): ingress 1.14B against 3.26B, instructions
+  1.33B against 2.12B, collections 1.01B against 0.85B. The mempool held
+  62.6% of the 254,535 transactions, and 43.8% came as placeholders.
+- **The decoder's limit:** the rest of those held, 48,047 transactions,
+  came whole, in 15 of the 53 blocks: a chunk of placeholders with no
+  whole transaction to speak of trapped in decoding, twice, and the rest
+  of the block went whole, 14.1 MB of the 30.3 MB uploaded. Reproduced on
+  PocketIC (moc 2.2.8) with `push_raw`'s types: an argument decodes while
+  two values an entry and three more (the hash, the position, the list)
+  are at most its bytes plus 1,024. 1,136 placeholders decode at position
+  0 and 1,137 don't; 1,246 do with one whole transaction of 110 bytes,
+  and not with one of 108. Hence `MAX_HELD`.
 
 ## Appendix B: access paths and page counts
 
