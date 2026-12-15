@@ -586,13 +586,16 @@ function askGet(parts) {
 // state_time and tip; Gate's state time comes with them
 // (`gate_state_time`, which orders them: `mempoolOrderOf`). Where Gate
 // doesn't answer, its parts are null: the views say it didn't answer
-// them. For the badge (`gate_seen`), the two tips compared: Gate behind,
-// or at the same height with another hash (another branch).
+// them. So too where it hasn't answered in GATE_WAIT_MS: the rest of the
+// reply, and the poll's next turn, don't wait for it any longer. For the
+// badge (`gate_seen`), the two tips compared: Gate behind, or at the same
+// height with another hash (another branch).
+const GATE_WAIT_MS = 10_000;
 async function askSplit(req) {
   const none = Object.fromEntries(GATE_PARTS.map((k) => [k, []]));
   const [r, g] = await Promise.all([
     actor.get({ ...req, ...none }),
-    gateActor.get(Object.fromEntries(GATE_PARTS.map((k) => [k, req[k]]))).catch((e) => ({ failed: e })),
+    within(GATE_WAIT_MS, gateActor.get(Object.fromEntries(GATE_PARTS.map((k) => [k, req[k]])))).catch((e) => ({ failed: e })),
   ]);
   if (g.failed) return { ...r, ...none, gate_failed: true, gate_seen: { error: String(g.failed.message || g.failed) } };
   const gate_seen = {
@@ -601,6 +604,15 @@ async function askSplit(req) {
     otherBranch: r.tip.height === g.tip.height && hashToHex(r.tip.hash) !== hashToHex(g.tip.hash),
   };
   return { ...r, ...Object.fromEntries(GATE_PARTS.map((k) => [k, g[k]])), gate_state_time: g.state_time, gate_seen };
+}
+
+// `promise`, or an error if it isn't settled in `ms`.
+function within(ms, promise) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer in ${ms / 1000} s`)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
 function requestOf(parts) {
