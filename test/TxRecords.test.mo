@@ -817,6 +817,48 @@ suite(
       },
     );
     test(
+      "a child's child the block in progress double-spends, the parent rejected meanwhile: lost with the block, or evicted if it's undone",
+      func() {
+        for (extra in [0, 1].values()) {
+          let s = setup(3);
+          // K spends P's output; L spends K's and another coin.
+          let p = pay([inOf(s.coins[0])], 1_000);
+          let k = pay([out0(p, AMOUNT - 1_000)], 1_000);
+          let l = pay([out0(k, AMOUNT - 2_000), inOf(s.coins[1])], 1_000);
+          expectOutcomes(uploadAt(s, [p.full, k.full, l.full], 0), ["admitted", "admitted", "admitted"]);
+          let m = s.w.mark();
+          ignore s.w.upload(s.w.blockOf([paid(p, [inOf(s.coins[0])], 1_000, SCRIPT)], W.p2wpkh(113), true), 10, 10_000_000);
+          s.w.notHalted();
+          // Y1 double-spends L's other coin and P; with `extra`, its
+          // coinbase pays a satoshi too many.
+          s.w.back(m);
+          let l2 = payOther([inOf(s.coins[1])], 1_000);
+          let p2 = payOther([inOf(s.coins[0])], 1_000);
+          let last = pay([inOf(s.coins[2])], 1_000);
+          let y1 = s.w.block([(BlockEngine.subsidy(s.w.height + 1) + 3_000 + extra, W.p2wpkh(114))], [l2, p2, last], true);
+          ignore s.w.blockOf([], W.p2wpkh(115), false);
+          ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+          // Paused in the last transaction: L is in the journal, K in the
+          // mempool, and the re-entry finds P's input spent.
+          B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), y1);
+          ignore B.get(B.pushStep(SHA, s.w.raw, s.w.chain, s.w.eng(), y1.hash, 0, y1.txs.map<B.Tx, RawBlocks.Entry>(func t = #whole(t.full)), B.steps(0)));
+          assert s.w.raw.step(s.w.chain, SHA, s.w.eng(), B.steps(7)) == null;
+          assert has(s, k.txid) and not has(s, l.txid) and s.pool.status().dropped == 1;
+          expectOutcomes(reenter(s, 0), ["bad-txns-inputs-missingorspent"]);
+          // Nothing is evicted before the block's end: L stays lost to it.
+          assert s.pool.status().dropped == 1 and s.pool.status().evicted == 0;
+          assert has(s, k.txid) and not s.pool.reentryPending();
+          ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+          s.w.notHalted();
+          assert not has(s, k.txid) and not has(s, l.txid) and s.pool.status().count == 0;
+          // Applied whole: L lost to L2, and logged; K went. Undone: L came
+          // back, and went with K.
+          assert s.pool.log.txs.containsKey(Blob.compare, l.txid) == (extra == 0);
+          assert s.pool.status().dropped == (if (extra == 0) 1 else 0) and s.pool.status().evicted == 1 + extra;
+        };
+      },
+    );
+    test(
       "a mature coinbase's spender, the coinbase's block undone: evicted",
       func() {
         let s = setup(1);

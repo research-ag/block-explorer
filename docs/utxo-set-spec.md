@@ -4595,6 +4595,10 @@ record".
         descendants (counted in `evicted`), as Core does. That's checked
         after each batch of the re-entry, and at the end of an undo and
         of a block applied whole.
+      - **Not within a block that has taken any out of the mempool** (a
+        re-entry held, then let go): a descendant the block double-spent
+        is lost to it and logged (2d.1), not evicted. The block's end or
+        its undo evicts the rest.
       - **Why a parent is rejected:** the new branch double-spent it
         while the re-entry was held; a policy it no longer meets; the
         mempool full, which Core bypasses on a reorg; or more than 24
@@ -4658,8 +4662,8 @@ record".
   LOST_KEPT before a sweep; a reorg below F₀; the block in progress
   undone; the children of a parent that doesn't come back (over the
   descendant limit, double-spent before it was tried, its bytes gone,
-  LOST_KEPT past, a coinbase), of one the new branch holds, and one in
-  the journal meanwhile; the typed query.
+  LOST_KEPT past, a coinbase), of one the new branch holds, and a child
+  or a child's child in the journal meanwhile; the typed query.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
   2f".
 

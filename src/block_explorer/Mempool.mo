@@ -3126,13 +3126,14 @@ module {
   // descendants, as Core does (MaybeUpdateMempoolForReorg), ORPHAN_WALK to
   // a message; the uploader sends again what the node still has, parents
   // first.
-  // A child in the journal, lost to the block in progress, is left there:
-  // applied whole, the block keeps it as lost; undone, it comes back to
-  // the store, and goes the next time this runs (its spend keeps the
-  // parent `awaited`).
+  // Not while the journal holds any (a re-entry held, then let go within a
+  // block): a child, or a child's descendant, that the block in progress
+  // double-spent is lost to it, for the log, and evicting it would take it
+  // out of the journal. The block's end runs this again, as does its undo,
+  // which first puts the journal's back into the store.
   func orphaned(self : State, chain : Chain.State) {
     self.orphansLeft := false;
-    if (self.awaited.size() == 0) return;
+    if (self.awaited.size() == 0 or self.journal.size() > 0) return;
     let before = self.evicted;
     let done = List.empty<Blob>();
     label parents for (p in self.awaited.keys()) {
