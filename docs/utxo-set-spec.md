@@ -1833,7 +1833,9 @@ instructions a conflict against the filter's 0.5M a transaction, so
 - **After a reorg:** undo the confirmed marks of the displaced blocks.
   Their transactions are in the raw-transaction buffer, with witnesses, and
   can re-enter the mempool through the normal admission checks, with their
-  first-seen times restored from the per-transaction record.
+  first-seen times restored from the per-transaction record. The mempool's
+  children of one that doesn't come back are evicted (see 2f, "The
+  children of one that doesn't come back").
 - **The mempool's own rules** (no orphan pool; every transaction's inputs
   are in the UTXO set or in the mempool; eviction takes the descendants
   along) only affect the mempool view, not chain state.
@@ -3793,9 +3795,8 @@ word.
     only a direct upload can extend it. 2f's re-entry from the raw
     buffer brings the parent back, and the new branch's spend then drops
     it with its descendants (built at 2f), when the re-entry admits the
-    parent. One it rejects (no longer standard, or the mempool full)
-    leaves the child waiting still: see 2f's "Why before the new
-    branch".
+    parent. The children of one it doesn't admit are evicted: see 2f's
+    "The children of one that doesn't come back".
 - **The routes** (Esplora's `handleWith`, with the mempool as a `Pool`):
   `/tx/:txid`, `/status`, `/hex`, `/raw` for mempool transactions,
   unconfirmed; the outspends of a mempool transaction's outputs, and a
@@ -4580,14 +4581,36 @@ record".
       connecting the new blocks and evicts the descendants of those that
       fail; for those, the outcome for the mempool is the same, and the
       double-spend is logged.
-    - **Limit: a parent the re-entry rejects** for another reason than
-      the new branch (a policy it no longer meets, such as a version
-      that isn't standard; the mempool full, which Core bypasses on a
-      reorg) leaves its mempool children waiting, as before 2f, until
-      they expire. Core drops them (`removeRecursive`). Not built: a
-      parent the new branch confirms is rejected too, and its children
-      stand, so dropping them would need the set's answer on each
-      parent's outputs.
+    - **The children of one that doesn't come back**
+      (`Mempool.orphaned`, 2026-12-15; until then they waited, an input
+      of theirs in neither the set nor the mempool, until they were
+      mined or the canister upgraded):
+      - **Which parents:** an undo notes the transactions of its block,
+        the coinbase too, that the mempool spends from (`awaited`). It
+        evicts nothing for them yet, as most come back.
+      - **When:** a parent is settled once the re-entry has tried it, or
+        never will (its bytes gone from the ring, LOST_KEPT past, a
+        coinbase). If it's then neither in the mempool nor in a block
+        whose txids the chain has, its children are evicted with their
+        descendants (counted in `evicted`), as Core does. That's checked
+        after each batch of the re-entry, and at the end of an undo and
+        of a block applied whole.
+      - **Why a parent is rejected:** the new branch double-spent it
+        while the re-entry was held; a policy it no longer meets; the
+        mempool full, which Core bypasses on a reorg; or more than 24
+        children in the mempool. The last needs no bad luck: a confirmed
+        payout's outputs have no descendant limit, unconfirmed they do,
+        and the parent could never come back while its children stayed.
+      - **A parent a block of the new branch holds** is rejected too
+        ("in a block"). Its children stay: its outputs come back with
+        that block. If the block leaves the chain before it's applied,
+        they go at the end of the next block applied.
+      - **They come back** as any transaction does: the uploader's next
+        pass sends what the node has and the canister doesn't, parents
+        first.
+      - **About 1,000 evictions at a time** (`ORPHAN_WALK`), the chain
+        going on with the rest: a parent with thousands of children (a
+        batch of mints) mustn't trap the message that ends a block.
     - **The cost:** a reorg's blocks are applied after the re-entry, a
       verifier round a batch: about 15 batches for a block of 4,000
       transactions.
@@ -4633,7 +4656,10 @@ record".
   with another witness, and one re-entered first in first-seen order; a
   block in progress that took a returning transaction, undone, and
   LOST_KEPT before a sweep; a reorg below F₀; the block in progress
-  undone; the typed query.
+  undone; the children of a parent that doesn't come back (over the
+  descendant limit, double-spent before it was tried, its bytes gone,
+  LOST_KEPT past, a coinbase), of one the new branch holds, and one in
+  the journal meanwhile; the typed query.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
   2f".
 

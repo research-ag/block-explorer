@@ -11,12 +11,14 @@
 //     and history (first in first-seen order), and their records written
 //     again; one mined again before it re-enters, with another witness;
 //     a block in progress that took one, undone; LOST_KEPT;
+//   - the mempool's children of one that doesn't come back: evicted,
+//     whatever kept it out, and not of one the new branch holds;
 //   - a reorg below F₀: the reorg's time and no history, the Region
 //     emptied, F₀ set again by the next block;
 //   - the block in progress undone: its records dropped;
 //   - the typed query's `record`.
 //
-// Worlds: one a test (see support/MempoolHarness for why few).
+// Worlds: one or two a test (see support/MempoolHarness for why few).
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
@@ -108,9 +110,10 @@ func record(pending : TxRecords.Pending, replaced : Nat, double_spend : Bool, ot
 // The re-entry, as main.mo runs it, the verifier played by Check.verify:
 // a batch, admitted at `now`, marked tried.
 func reenter(s : H.Setup, now : Int) : [Mempool.Verdict] {
-  let batch = s.pool.reentryBatch(s.w.raw, 100, 1_900_000, s.clock.ns);
+  let batch = s.pool.reentryBatch(s.w.chain, s.w.raw, 100, 1_900_000, s.clock.ns);
+  if (batch.size() == 0) return [];
   let verdicts = uploadAt(s, batch.map<(Blob, Blob), Blob>(func((_, t)) = t), now);
-  s.pool.reentryTried(batch.map<(Blob, Blob), Blob>(func((t, _)) = t));
+  s.pool.reentryTried(s.w.chain, batch.map<(Blob, Blob), Blob>(func((t, _)) = t));
   verdicts;
 };
 
@@ -533,7 +536,7 @@ suite(
         // A day later, before any block finishes: neither re-enters, and
         // an upload of B takes its own time.
         s.clock.ns += Mempool.LOST_KEPT;
-        assert s.pool.reentryBatch(s.w.raw, 100, 1_900_000, s.clock.ns) == [];
+        assert s.pool.reentryBatch(s.w.chain, s.w.raw, 100, 1_900_000, s.clock.ns) == [];
         expectOutcomes(uploadAt(s, [b.full], s.clock.ns), ["admitted"]);
         let e = entryOf(s, b.txid);
         assert e.time == s.clock.ns and e.carried == TxRecords.NO_HISTORY;
@@ -615,6 +618,223 @@ suite(
         // Its records are gone; A is back in the mempool.
         assert s.pool.records.count == 1 and TxRecords.get(s.pool.records, fOf(s, x1.txs[0].txid) + 1) == null;
         assert has(s, a.txid) and s.pool.status().returning == 0;
+      },
+    );
+  },
+);
+
+// --- The children of one that doesn't come back -----------------------------
+
+// A displaced transaction's children in the mempool, admitted while the set
+// had its outputs, wait for the re-entry to bring it back.
+suite(
+  "the children of a displaced transaction",
+  func() {
+    test(
+      "a parent over the descendant limit: rejected, its children evicted; then it comes back, 24 of them with it",
+      func() {
+        let s = setup(2);
+        // P pays 25 outputs, each spent by a child: confirmed, it has no
+        // limit. L is the first child's child; Z has nothing to do with it.
+        // The evictions stop after 10 a message, and the re-entry goes on.
+        s.pool.orphanWalk := 10;
+        let outs = Array.repeat<B.Out>((39_000, SCRIPT), 25);
+        let p = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], outs);
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([(p, outs, AMOUNT - 25 * 39_000 : Nat)], W.p2wpkh(90), true), 10, 10_000_000);
+        s.w.notHalted();
+        let kids = Array.tabulate<B.Tx>(25, func i = pay([(p.txid, i, 39_000)], 1_000));
+        let l = pay([out0(kids[0], 38_000)], 1_000);
+        let z = pay([inOf(s.coins[1])], 1_000);
+        for (v in uploadAt(s, kids.concat([l, z]).map<B.Tx, Blob>(func t = t.full), 0).values()) assert v.outcome == #admitted;
+        s.w.back(m);
+        ignore s.w.blockOf([], W.p2wpkh(91), false);
+        ignore s.w.blockOf([], W.p2wpkh(92), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        // They wait: P hasn't been tried.
+        assert s.pool.status().count == 27;
+        expectOutcomes(reenter(s, 0), ["too-long-mempool-chain: too many descendants"]);
+        assert s.pool.status().returning_untried == 0 and s.pool.reentryPending();
+        assert s.pool.status().evicted == 10;
+        expectOutcomes(reenter(s, 0), []);
+        assert s.pool.status().evicted == 20 and s.pool.reentryPending();
+        expectOutcomes(reenter(s, 0), []);
+        assert not s.pool.reentryPending();
+        // None is left without its input.
+        for (k in kids.values()) assert not has(s, k.txid);
+        assert not has(s, l.txid) and has(s, z.txid);
+        let st = s.pool.status();
+        assert st.count == 1 and st.bytes == z.full.size() and st.evicted == 26;
+        for (i in kids.keys()) assert s.pool.spender(s.w.chain, p.txid, i) == null;
+        let sum = s.pool.summary(0);
+        assert sum.count == 1 and sum.vsize == entryOf(s, z.txid).vsize;
+        // The uploader sends what the node still has, parents first: P
+        // fits the limit now, with 24 of them.
+        let again = [p].concat(kids.sliceToArray(0, 24)).map<B.Tx, Blob>(func t = t.full);
+        for (v in uploadAt(s, again, 0).values()) assert v.outcome == #admitted;
+        switch (s.pool.family(p.txid)) {
+          case (?f) assert f.descendants == 24;
+          case null assert false;
+        };
+      },
+    );
+    test(
+      "a parent the new branch double-spent before it was tried: its children and theirs evicted",
+      func() {
+        let s = setup(2);
+        let p = pay([inOf(s.coins[0])], 1_000);
+        let k = pay([out0(p, AMOUNT - 1_000)], 1_000);
+        let l = pay([out0(k, AMOUNT - 2_000)], 1_000);
+        let z = pay([inOf(s.coins[1])], 1_000);
+        expectOutcomes(uploadAt(s, [p.full, k.full, l.full, z.full], 0), ["admitted", "admitted", "admitted", "admitted"]);
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf([paid(p, [inOf(s.coins[0])], 1_000, SCRIPT)], W.p2wpkh(93), true), 10, 10_000_000);
+        s.w.notHalted();
+        // The new branch is applied before the re-entry (held).
+        s.w.back(m);
+        let p2 = payOther([inOf(s.coins[0])], 5_000);
+        let y1 = s.w.blockOf([paid(p2, [inOf(s.coins[0])], 5_000, OTHER)], W.p2wpkh(94), true);
+        let y2 = s.w.blockOf([], W.p2wpkh(95), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(y1, 10, 10_000_000);
+        ignore s.w.upload(y2, 10, 10_000_000);
+        s.w.notHalted();
+        assert s.pool.status().returning_untried == 1 and has(s, k.txid) and has(s, l.txid);
+        expectOutcomes(reenter(s, 0), ["bad-txns-inputs-missingorspent"]);
+        assert not has(s, k.txid) and not has(s, l.txid) and has(s, z.txid);
+        assert s.pool.status().count == 1 and s.pool.status().evicted == 2;
+      },
+    );
+    test(
+      "a parent never tried, its bytes gone or past LOST_KEPT: its children evicted",
+      func() {
+        for (gone in [true, false].values()) {
+          let s = setup(1);
+          let p = pay([inOf(s.coins[0])], 1_000);
+          let k = pay([out0(p, AMOUNT - 1_000)], 1_000);
+          expectOutcomes(uploadAt(s, [p.full, k.full], 0), ["admitted", "admitted"]);
+          let m = s.w.mark();
+          let x1 = s.w.blockOf([paid(p, [inOf(s.coins[0])], 1_000, SCRIPT)], W.p2wpkh(96), true);
+          ignore s.w.upload(x1, 10, 10_000_000);
+          s.w.notHalted();
+          s.w.back(m);
+          let y1 = s.w.blockOf([], W.p2wpkh(97), false);
+          ignore s.w.blockOf([], W.p2wpkh(98), false);
+          ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+          assert has(s, k.txid) and s.pool.reentryPending();
+          if gone {
+            // The ring has wrapped over X1.
+            s.w.raw.entries.remove(Blob.compare, x1.hash);
+            expectOutcomes(reenter(s, 0), []);
+          } else {
+            // Held for a day: the next block's end sweeps P out.
+            s.clock.ns := Mempool.LOST_KEPT;
+            ignore s.w.upload(y1, 10, 10_000_000);
+            s.w.notHalted();
+          };
+          assert not s.pool.reentryPending() and not has(s, k.txid);
+          assert s.pool.status().count == 0 and s.pool.status().evicted == 1;
+        };
+      },
+    );
+    test(
+      "a parent a block of the new branch holds: its children stay; evicted once that block leaves the chain unapplied",
+      func() {
+        let s = setup(1);
+        let p = pay([inOf(s.coins[0])], 1_000);
+        let k = pay([out0(p, AMOUNT - 1_000)], 1_000);
+        expectOutcomes(uploadAt(s, [p.full, k.full], 0), ["admitted", "admitted"]);
+        let inBlock = [paid(p, [inOf(s.coins[0])], 1_000, SCRIPT)];
+        let m = s.w.mark();
+        ignore s.w.upload(s.w.blockOf(inBlock, W.p2wpkh(100), true), 10, 10_000_000);
+        s.w.notHalted();
+        // Y1 holds P too: the re-entry rejects it, its outputs come with Y1.
+        s.w.back(m);
+        let y1 = s.w.blockOf(inBlock, W.p2wpkh(101), true);
+        let y2 = s.w.blockOf([], W.p2wpkh(102), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        expectOutcomes(reenter(s, 0), ["txn-already-known: in a block"]);
+        assert has(s, k.txid);
+        ignore s.w.upload(y1, 10, 10_000_000);
+        ignore s.w.upload(y2, 10, 10_000_000);
+        s.w.notHalted();
+        assert has(s, k.txid) and s.pool.status().returning == 0 and s.pool.status().evicted == 0;
+        // Z1 holds P as well, but leaves the chain before it is applied,
+        // for a branch without P: no undo, so V1's end finds K.
+        s.w.back(m);
+        ignore s.w.blockOf(inBlock, W.p2wpkh(103), true);
+        ignore s.w.blockOf([], W.p2wpkh(104), false);
+        ignore s.w.blockOf([], W.p2wpkh(105), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        expectOutcomes(reenter(s, 0), ["txn-already-known: in a block"]);
+        assert has(s, k.txid);
+        s.w.back(m);
+        let v1 = s.w.blockOf([], W.p2wpkh(106), false);
+        for (i in Nat.range(0, 3)) ignore s.w.blockOf([], W.p2wpkh(107 + i), false);
+        ignore s.w.upload(v1, 10, 10_000_000);
+        s.w.notHalted();
+        assert not has(s, k.txid) and s.pool.status().evicted == 1;
+      },
+    );
+    test(
+      "a child the block in progress double-spends, its parent rejected meanwhile: lost with the block, or evicted if it's undone",
+      func() {
+        for (extra in [0, 1].values()) {
+          let s = setup(3);
+          // K spends P's output and another coin.
+          let p = pay([inOf(s.coins[0])], 1_000);
+          let k = pay([out0(p, AMOUNT - 1_000), inOf(s.coins[1])], 1_000);
+          expectOutcomes(uploadAt(s, [p.full, k.full], 0), ["admitted", "admitted"]);
+          let m = s.w.mark();
+          ignore s.w.upload(s.w.blockOf([paid(p, [inOf(s.coins[0])], 1_000, SCRIPT)], W.p2wpkh(110), true), 10, 10_000_000);
+          s.w.notHalted();
+          // Y1 double-spends K's other coin and P; with `extra`, its
+          // coinbase pays a satoshi too many.
+          s.w.back(m);
+          let k2 = payOther([inOf(s.coins[1])], 1_000);
+          let p2 = payOther([inOf(s.coins[0])], 1_000);
+          let last = pay([inOf(s.coins[2])], 1_000);
+          let y1 = s.w.block([(BlockEngine.subsidy(s.w.height + 1) + 3_000 + extra, W.p2wpkh(111))], [k2, p2, last], true);
+          ignore s.w.blockOf([], W.p2wpkh(112), false);
+          ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+          assert has(s, k.txid);
+          // Paused in the last transaction: K is in the journal, and the
+          // re-entry finds P's input spent.
+          B.uploadWtxids(SHA, s.w.raw, s.w.chain, s.w.eng(), y1);
+          ignore B.get(B.pushStep(SHA, s.w.raw, s.w.chain, s.w.eng(), y1.hash, 0, y1.txs.map<B.Tx, RawBlocks.Entry>(func t = #whole(t.full)), B.steps(0)));
+          assert s.w.raw.step(s.w.chain, SHA, s.w.eng(), B.steps(7)) == null;
+          assert not has(s, k.txid) and s.pool.status().dropped == 1;
+          expectOutcomes(reenter(s, 0), ["bad-txns-inputs-missingorspent"]);
+          assert s.pool.status().dropped == 1;
+          ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+          s.w.notHalted();
+          assert not has(s, k.txid) and s.pool.status().count == 0;
+          // Applied whole: K lost to K2, and logged. Undone: K came back
+          // without P, and went.
+          assert s.pool.log.txs.containsKey(Blob.compare, k.txid) == (extra == 0);
+          assert s.pool.status().dropped == (if (extra == 0) 1 else 0) and s.pool.status().evicted == extra;
+        };
+      },
+    );
+    test(
+      "a mature coinbase's spender, the coinbase's block undone: evicted",
+      func() {
+        let s = setup(1);
+        let m = s.w.mark();
+        let x1 = s.w.blockOf([], SCRIPT, false);
+        ignore s.w.upload(x1, 10, 10_000_000);
+        for (i in Nat.range(0, 99)) ignore s.w.upload(s.w.blockOf([], W.p2wpkh(120 + i), false), 10, 10_000_000);
+        s.w.notHalted();
+        let k = pay([out0(x1.txs[0], BlockEngine.subsidy(x1.height))], 1_000);
+        let z = pay([inOf(s.coins[0])], 1_000);
+        expectOutcomes(uploadAt(s, [k.full, z.full], 0), ["admitted", "admitted"]);
+        // The window's 100 blocks undone: a coinbase never comes back.
+        s.w.back(m);
+        for (i in Nat.range(0, 101)) ignore s.w.blockOf([], W.p2wpkh(320 + i), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        s.w.notHalted();
+        assert s.w.raw.newest == ?(m.tip, m.height) and not s.pool.reentryPending();
+        assert not has(s, k.txid) and has(s, z.txid) and s.pool.status().evicted == 1;
       },
     );
   },

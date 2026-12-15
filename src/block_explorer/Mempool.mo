@@ -63,6 +63,8 @@
 // block applied whole copies its records back (`displaced`): its
 // transactions wait as `Returning` for the re-entry (main.mo, through
 // `filter` and `admit` as an upload), or for a block of the new branch.
+// The mempool's children of one wait with it, and are evicted if it
+// doesn't come back (`orphaned`).
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -122,6 +124,11 @@ module {
   // upload is rejected (MEMPOOL_FULL). Their descendants' walk is bounded
   // by GROUP_WALK each.
   public let ROOM_WALK : Nat = 200;
+  // `orphaned` stops its evictions at about this many, and the chain
+  // goes on with the rest (`reentryPending`): a parent was confirmed, so no
+  // limit bounds its children (a batch of mints has thousands), and a trap
+  // at a block's end would stop the chain for good.
+  public let ORPHAN_WALK : Nat = 1_000;
 
   // The ranking's fee rates (step 2e): a package's fee over its vsize,
   // times RATE_SCALE (sat/vB to six places). The reads answer sat/kvB
@@ -464,6 +471,7 @@ module {
     var blockVsize : Nat; // BLOCK_VSIZE (`estimatesOf`); tests set a smaller one
     var frontWalk : Nat; // IN_FRONT_WALK (`inFront`); tests set a smaller one
     var roomWalk : Nat; // ROOM_WALK (`roomFor`); tests set a smaller one
+    var orphanWalk : Nat; // ORPHAN_WALK (`orphaned`); tests set a smaller one
     var estimateWalk : Nat; // ESTIMATE_WALK (`estimatesOf`); tests set a smaller one
     var maxMisses : Nat; // MAX_MISSES (`project`); tests set a smaller one
     var stopEvery : Nat; // STOP_EVERY (`viewer`); tests set a smaller one
@@ -471,7 +479,7 @@ module {
     var rejected : Nat;
     var removed : Nat; // applied by the raw upload
     var dropped : Nat; // lost: conflicting with an applied transaction, or its descendant
-    var evicted : Nat; // by the per-group cap, with their descendants
+    var evicted : Nat; // by the per-group cap, or their parent gone (`orphaned`), with their descendants
     var expired : Nat; // lost versions dropped after LOST_KEPT, or for room
     var calls : Nat; // verifier calls in flight
     // The txid of the transaction the block engine applies (`spent`), by
@@ -565,6 +573,13 @@ module {
     untried : Map.Map<(Nat, Blob), ()>;
     var reentered : Nat;
     consumed : List.List<(Returning, Bool)>;
+    // The transactions of undone blocks, coinbases too, that the store's
+    // transactions spent from when the block was undone: until one is
+    // back, in the store or in a block applied whole, or nothing spends
+    // from it any more (`orphaned`). And whether ORPHAN_WALK stopped
+    // `orphaned`, which the re-entry then calls again.
+    awaited : Map.Map<Blob, ()>;
+    var orphansLeft : Bool;
   };
 
   // A mempool with a log and records of its own (tests, benches).
@@ -605,6 +620,7 @@ module {
     var blockVsize = BLOCK_VSIZE;
     var frontWalk = IN_FRONT_WALK;
     var roomWalk = ROOM_WALK;
+    var orphanWalk = ORPHAN_WALK;
     var estimateWalk = ESTIMATE_WALK;
     var maxMisses = MAX_MISSES;
     var stopEvery = STOP_EVERY;
@@ -656,6 +672,8 @@ module {
     untried = Map.empty();
     var reentered = 0;
     consumed = List.empty();
+    awaited = Map.empty();
+    var orphansLeft = false;
   };
 
   public type Status = {
@@ -669,7 +687,8 @@ module {
     removed : Nat;
     dropped : Nat;
     calls : Nat;
-    // Step 2d: evicted by the per-group cap; lost versions (and the mined
+    // Step 2d: evicted by the per-group cap, or because an undo took an
+    // input of theirs for good (`orphaned`); lost versions (and the mined
     // ones they lost to) kept now, and their bytes; those dropped since.
     evicted : Nat;
     gone : Nat;
@@ -2307,8 +2326,8 @@ module {
   // `root` evicted for good with its descendants: the store's, and the
   // journal's, which an undo would otherwise put back without their
   // parent. Not if `keep` is among them (`conflictCheck` and `roomFor`
-  // rule that out). Counted as evicted by a group's cap, or with `cap`,
-  // as trimmed by the global cap.
+  // rule that out). Counted as evicted (a group's cap, `orphaned`), or
+  // with `cap`, as trimmed by the global cap.
   func evict(self : State, root : Blob, keep : ?Blob, cap : Bool) : Bool {
     let below = walkDown(self, root, GROUP_WALK, func c = self.txs.containsKey(c) or self.journaled.containsKey(c), func _ = []);
     switch keep { case (?k) if (isIn(below, k)) return false; case null {} };
@@ -2664,7 +2683,10 @@ module {
   //
   // Step 2f: each transaction applied gets its record (`recordTx`). The
   // records of the block in progress, undone, are dropped; a block applied
-  // whole, undone, copies its records back (`displaced`).
+  // whole, undone, copies its records back (`displaced`). Where a returning
+  // transaction may have been settled without coming back, its children go
+  // (`orphaned`): at the end of an undo and of a block applied whole, and
+  // in the re-entry (`reentryBatch`, `reentryTried`).
   //
   // The ranking (`settle`): a spend only takes transactions out, and
   // leaves its marks; nothing reads the views till the block's end
@@ -2689,8 +2711,12 @@ module {
             if untried self.untried.add(compareUntried, untriedKey(r), ());
           };
           self.consumed.clear();
+          orphaned(self, chain);
         };
-        case null displaced(self, chain, u.hash, u.height, u.txCount, now);
+        case null {
+          displaced(self, chain, u.hash, u.height, u.txCount, now);
+          orphaned(self, chain);
+        };
       };
       case (#finish) {
         settle(self);
@@ -2719,9 +2745,12 @@ module {
         self.journalBytes := 0;
         self.lastF := null;
         self.takenOut.clear();
+        // Back for good, their outputs the set's: nothing awaits them.
+        for ((r, _) in self.consumed.values()) self.awaited.remove(Blob.compare, r.txid);
         self.consumed.clear();
         expire(self, now);
         expireReturning(self, now);
+        orphaned(self, chain);
       };
       case (#undo) {
         restore(self, chain);
@@ -3043,16 +3072,20 @@ module {
   // but the coinbase return (`Returning`), each with its record's
   // first-seen time and history (one not seen before the block: the
   // block's first-seen time), or the undo's time and none where the Region
-  // doesn't cover the block. Then the Region is truncated to the block's
-  // first F, and emptied when that is at or below F₀ (TxRecords.truncate).
+  // doesn't cover the block. Those the store's transactions spend from,
+  // the coinbase too, are `awaited`. Then the Region is truncated to the
+  // block's first F, and emptied when that is at or below F₀
+  // (TxRecords.truncate).
   func displaced(self : State, chain : Chain.State, hash : Blob, height : Nat, txCount : Nat, now : Int) {
     let first = firstOf(self, chain, hash, txCount);
+    let txids = chain.blockTxids(hash, 0, txCount);
+    if (self.spentOuts.size() > 0) {
+      for (t in txids.values()) if (self.spentOuts.containsKey(t)) self.awaited.add(Blob.compare, t, ());
+    };
     if (txCount > 1) {
       let blockSeen = blockSeenOf(self, chain, hash);
-      let txids = chain.blockTxids(hash, 1, txCount - 1 : Nat);
-      for (k in txids.keys()) {
-        let pos = k + 1;
-        let txid = txids[k];
+      for (pos in txids.keys()) if (pos > 0) {
+        let txid = txids[pos];
         let (time, history) = switch (do ? { TxRecords.get(self.records, first! + pos)! }) {
           case (?r) (
             switch (TxRecords.timeOf(blockSeen, r.pending)) {
@@ -3078,6 +3111,63 @@ module {
     };
   };
 
+  // The children of what an undo displaced (`awaited`). While the parent
+  // is out, an input of theirs is in neither the set nor the store. Most
+  // parents come back, so the undo itself evicts nothing: a child stays
+  // while its parent is
+  //   - `untried`: the re-entry hasn't come to it, or is held;
+  //   - in a block whose txids the chain has: the re-entry rejects it as
+  //     known, and its outputs come back with that block.
+  // Otherwise the parent is settled without coming back: rejected (the new
+  // branch double-spent it before it was tried; a policy; the mempool
+  // full; over the descendant limit, as any parent with more than 24
+  // children), never tried (its bytes gone from the ring, LOST_KEPT past),
+  // or a coinbase. Its children in the store are evicted then with their
+  // descendants, as Core does (MaybeUpdateMempoolForReorg), ORPHAN_WALK to
+  // a message; the uploader sends again what the node still has, parents
+  // first.
+  // A child in the journal, lost to the block in progress, is left there:
+  // applied whole, the block keeps it as lost; undone, it comes back to
+  // the store, and goes the next time this runs (its spend keeps the
+  // parent `awaited`).
+  func orphaned(self : State, chain : Chain.State) {
+    self.orphansLeft := false;
+    if (self.awaited.size() == 0) return;
+    let before = self.evicted;
+    let done = List.empty<Blob>();
+    label parents for (p in self.awaited.keys()) {
+      let untried = switch (self.returning.get(Blob.compare, p)) {
+        case (?r) self.untried.containsKey(compareUntried, untriedKey(r));
+        case null false;
+      };
+      if untried continue parents;
+      let back = self.txs.containsKey(p);
+      if (not back and chain.txIndexOf(p) == null) {
+        let children = List.empty<Blob>();
+        label gather for (l in spentOf(self, p)) for ((c, _) in l.values()) {
+          if (children.size() >= self.orphanWalk) {
+            self.orphansLeft := true;
+            break gather;
+          };
+          if (self.txs.containsKey(c)) children.add(c);
+        };
+        // One may have gone already: it spends two outputs, or descends
+        // from another.
+        label going for (c in children.values()) if (self.txs.containsKey(c)) {
+          if (self.evicted - before >= self.orphanWalk) {
+            self.orphansLeft := true;
+            break going;
+          };
+          ignore evict(self, c, null, false);
+        };
+        if (self.orphansLeft) break parents;
+      };
+      if (back or not self.spentOuts.containsKey(p)) done.add(p);
+    };
+    for (p in done.values()) self.awaited.remove(Blob.compare, p);
+    if (self.evicted > before) settle(self);
+  };
+
   // Transaction `txid`'s returning entry, unless past LOST_KEPT (the
   // sweep, `expireReturning`, waits for a block's #finish).
   func returningOf(self : State, txid : Blob, now : Int) : ?Returning = do ? {
@@ -3097,8 +3187,9 @@ module {
   // tried, parents first, at most `max` of them and `maxBytes` of bytes
   // (at least one): each txid with its bytes from the raw buffer. One
   // whose bytes the ring dropped isn't tried: it waits for its next record
-  // only. Nor is one past LOST_KEPT (`now`).
-  public func reentryBatch(self : State, raw : RawBlocks.State, max : Nat, maxBytes : Nat, now : Int) : [(Blob, Blob)] {
+  // only. Nor is one past LOST_KEPT (`now`). The children of those go
+  // (`orphaned`).
+  public func reentryBatch(self : State, chain : Chain.State, raw : RawBlocks.State, max : Nat, maxBytes : Nat, now : Int) : [(Blob, Blob)] {
     let out = List.empty<(Blob, Blob)>();
     let dropped = List.empty<(Nat, Blob)>();
     var bytes = 0;
@@ -3118,19 +3209,23 @@ module {
       };
     };
     for (k in dropped.values()) self.untried.remove(compareUntried, k);
+    if (dropped.size() > 0 or self.orphansLeft) orphaned(self, chain);
     out.toArray();
   };
 
-  // The re-entry tried `txids`: admitted, known, or rejected.
-  public func reentryTried(self : State, txids : [Blob]) {
+  // The re-entry tried `txids`: admitted, known, or rejected. The children
+  // of the rejected go (`orphaned`).
+  public func reentryTried(self : State, chain : Chain.State, txids : [Blob]) {
     for (t in txids.values()) switch (self.returning.get(Blob.compare, t)) {
       case (?r) self.untried.remove(compareUntried, untriedKey(r));
       case null {};
     };
+    orphaned(self, chain);
   };
 
-  // Whether the re-entry has transactions to try.
-  public func reentryPending(self : State) : Bool = self.untried.size() > 0;
+  // Whether the re-entry has transactions to try, or children of some that
+  // didn't come back to evict still.
+  public func reentryPending(self : State) : Bool = self.untried.size() > 0 or self.orphansLeft;
 
   // `e` kept after its block, for LOST_KEPT: lost, or mined.
   func remember(self : State, e : Entry, fate : { #mined : Nat; #lost : Lost }, now : Int) {

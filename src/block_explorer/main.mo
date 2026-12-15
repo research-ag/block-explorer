@@ -470,9 +470,11 @@ actor BlockExplorer {
   // self-call: at most REENTRY_BATCH transactions, parents first
   // (Mempool.reentryBatch), the filter's prefix within Mempool.BATCH_LIMIT
   // (Mempool.affordable). Each transaction is tried once: admitted, known,
-  // or rejected; one whose bytes the ring dropped isn't tried. Ready while
-  // there's one to try and the set can be read (not while a block is
-  // undone). A verifier call that fails holds it (the batch isn't
+  // or rejected; one whose bytes the ring dropped isn't tried. The
+  // mempool's children of one that so doesn't come back are evicted
+  // (Mempool.orphaned), but not of one a block of the new branch holds.
+  // Ready while there's one to try and the set can be read (not while a
+  // block is undone). A verifier call that fails holds it (the batch isn't
   // tried), so that applying goes on; the next start of the chain lets it
   // go (`startChain`: the next push_raw, or `resume`).
   // ---------------------------------------------------------------------
@@ -497,7 +499,7 @@ actor BlockExplorer {
       case (#ok b) b;
       case (#err _) return cost.end(m);
     };
-    let batch = mempool.reentryBatch(raw, REENTRY_BATCH, MEMPOOL_ARG_LIMIT, Time.now());
+    let batch = mempool.reentryBatch(chain, raw, REENTRY_BATCH, MEMPOOL_ARG_LIMIT, Time.now());
     if (batch.size() == 0) return cost.end(m);
     let items = mempool.filter(b, sha, batch.map<(Blob, Blob), Blob>(func((_, t)) = t), true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
     let take = Mempool.affordable(items, Prim.performanceCounter(0).toNat());
@@ -518,7 +520,7 @@ actor BlockExplorer {
         return cost.end(m);
       };
     };
-    mempool.reentryTried(tried);
+    mempool.reentryTried(chain, tried);
     cost.end(m);
   };
 
@@ -563,8 +565,8 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("mempool_rejected", [], func() = mempool.rejected));
   renderer.addValue(PT.newValue("mempool_removed", [], func() = mempool.removed));
   renderer.addValue(PT.newValue("mempool_dropped", [], func() = mempool.dropped));
-  // Step 2d: evicted by the per-group cap; lost versions kept, and dropped
-  // since.
+  // Step 2d: evicted by the per-group cap, or orphaned by an undo
+  // (Mempool.orphaned); lost versions kept, and dropped since.
   renderer.addValue(PT.newValue("mempool_evicted", [], func() = mempool.evicted));
   renderer.addValue(PT.newValue("mempool_gone", [], func() = mempool.status().gone));
   renderer.addValue(PT.newValue("mempool_expired", [], func() = mempool.expired));
