@@ -621,19 +621,21 @@ mempool.
   - **Gate misses it.** The transaction is in neither mempool when the new
     branch's block comes: bitcoind drops it as a conflict, and Gate has no
     re-entry (step 2f). So the block finds nothing to mark as lost.
-  - **block_explorer on main logs it only if the re-entry admitted it
-    first.** Tested on f911a62: not with 25 children in the mempool (over
-    the descendant limit), nor when the re-entry was held.
-  - **The rewrite detects it from the undo record, not from the mempool:**
-    the record has each transaction's txid and the outpoints it spent. An
-    undo keeps those in a map, outpoint to displaced txid, for LOST_KEPT. A
-    block that spends one of them in another transaction has double-spent
-    the displaced one, whether or not that was ever admitted again.
+  - **block_explorer has it on main since PR #135** (step 2d.2 in
+    `utxo-set-spec.md`), not deployed yet as of 2026-12-15. Its engine
+    tells the mempool what each transaction of an undone block spent, and
+    the mempool matches the new branch's spends against those notes. Until
+    then only one the re-entry had admitted first was logged.
+  - **The rewrite does the same from its undo record:** the record has each
+    transaction's txid and the outpoints it spent. An undo keeps those in a
+    map, outpoint to displaced txid, for LOST_KEPT. A block that spends one
+    of them in another transaction has double-spent the displaced one,
+    whether or not that was ever admitted again.
   - **What the log needs besides:** the transaction's bytes, so the undo
     record keeps the block's transactions too (stripped, 1 MB a block at
     most); and the block it had been in, with its height and how many
-    confirmations it had, so that the two kinds can be told apart. The log's
-    record has no field for that today.
+    confirmations it had, so that the two kinds can be told apart. #135
+    keeps those in a stable map beside the log, so the log's format stays.
 
 ### Go/no-go: "way better"
 
