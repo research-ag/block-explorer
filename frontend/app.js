@@ -1988,11 +1988,12 @@ function mpGo() {
 
 // The list from a reply at `order` that asked for page `key` (mpKey): one
 // for another page (the sort or the offset changed since) is dropped, and
-// so is one older than the list's for the same page. With `animate`, on the
+// so is one asked of the other backend before a switch, whatever the page
+// shown meanwhile, and one older than the list's for the same page. With `animate`, on the
 // live view, new rows trickle in (mpTrickle); otherwise, and on a load, the
 // rows are placed as they are.
 function renderMempoolList(p, key, order, animate = true) {
-  if (key !== mpKey()) return;
+  if (key !== mpKey() || (order.gen ?? 0) !== backendGen) return;
   const same = mpShown !== null && mpShown.key === key;
   if (same && isOlder(order, mpShown.order)) return;
   for (const b of document.querySelectorAll("#mempool-page button.sort")) {
