@@ -41,7 +41,7 @@ export const gateIdl = ({ IDL }) => {
         undo_block: IDL.Func([Blob], [Undone], []),
         set_serving: IDL.Func([IDL.Bool], [], []),
         set_tip: IDL.Func([IDL.Nat, Blob, IDL.Vec(IDL.Nat32)], [], []),
-        set_headers: IDL.Func([IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
+        set_headers: IDL.Func([Blob, IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
         coin: IDL.Func([Blob, IDL.Nat32], [IDL.Opt(Coin)], ["query"]),
         stats: IDL.Func([], [Stats], ["query"]),
     });

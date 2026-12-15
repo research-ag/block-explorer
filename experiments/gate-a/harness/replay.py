@@ -162,6 +162,7 @@ def standard(blocks, across=False):
 
 KEY = ("record", [(0, "blob"), (1, "nat32")])
 COIN = ("record", [(0, "blob"), (1, "nat32"), (2, "nat64"), (3, "blob"), (4, "nat32"), (5, "bool")])
+HEADERS = ("vec", ("record", [(0, "nat"), (1, "blob"), (2, "nat32")]))  # height, hash, median time past
 H = pic.field_hash
 OUTCOMES = {H("ok"): "ok", H("admitted"): "admitted", H("known"): "known", H("rejected"): "rejected"}
 STATS = ["push_calls", "push_txs", "admitted", "known", "rejected", "first_instructions", "callback_instructions",
@@ -421,8 +422,8 @@ def main():
         g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
         mt = B.get("mtps", []) + M.get("mtps", [])
         if mt:
-            g.call("set_headers", [("vec", ("record", [(0, "nat"), (1, "blob"), (2, "nat32")]))],
-                   [[(h, unhex_id(x), m) for h, x, m in mt]], "setup")
+            g.call("set_headers", ["blob", HEADERS],
+                   [b"", [(h, unhex_id(x), m) for h, x, m in mt]], "setup")
 
         # 3. The synthetic fill.
         if not a.no_fill:

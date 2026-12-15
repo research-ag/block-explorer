@@ -35,7 +35,7 @@ export interface GateService {
   undo_block(expected: Uint8Array): Promise<Undone>;
   set_serving(on: boolean): Promise<void>;
   set_tip(height: bigint, hash: Uint8Array, times: number[]): Promise<void>;
-  set_headers(hs: [bigint, Uint8Array, number][]): Promise<void>;
+  set_headers(sha256: Uint8Array, hs: [bigint, Uint8Array, number][]): Promise<void>;
   coin(txid: Uint8Array, vout: number): Promise<[] | [Coin]>;
   stats(): Promise<Record<string, unknown>>;
 }
@@ -73,7 +73,7 @@ export const gateIdl: IDL.InterfaceFactory = ({ IDL }) => {
     undo_block: IDL.Func([Blob], [Undone], []),
     set_serving: IDL.Func([IDL.Bool], [], []),
     set_tip: IDL.Func([IDL.Nat, Blob, IDL.Vec(IDL.Nat32)], [], []),
-    set_headers: IDL.Func([IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
+    set_headers: IDL.Func([Blob, IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
     coin: IDL.Func([Blob, IDL.Nat32], [IDL.Opt(Coin)], ["query"]),
     stats: IDL.Func([], [Stats], ["query"]),
   });

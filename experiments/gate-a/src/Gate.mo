@@ -127,31 +127,30 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   public query func get_feeders() : async [Principal] { feeders };
 
-  // Whether Gate serves (`get`, the mempool's uploads): `undo_block` turns
-  // it off when Gate can't follow the chain any more (the snapshot's own
-  // block left it), as Gate's set and mempool are then another branch's;
-  // a reinstall, for a new fill and seed, brings it back. Until that seed
-  // (`set_tip`) there is no tip, and Gate doesn't serve either: its empty
-  // mempool is no answer.
+  // Whether Gate serves (`get`, the mempool's uploads), as `set_serving`
+  // says. Until the seed (`set_tip`) there is no tip, and Gate doesn't
+  // serve either: its empty mempool is no answer.
   var serving = true;
 
-  // Seeded from a fill, and no block applied since. The snapshot's block
-  // may have left the active chain between the seed's last look and its
-  // `set_tip`, so Gate serves only once the feeder has taken over: its
-  // first block says the tip under it was on that chain, and where it
-  // wasn't, the feeder's undo ends the service for good. Without a feeder,
-  // Gate stays out of service.
+  // The tip is the seed's, and the feeder hasn't said that its block is on
+  // the active chain: after the seed (the block may have left the chain
+  // since the seeder last looked), and once the feeder would undo it
+  // (`undo_block`), which nothing can: Gate's set and mempool are another
+  // branch's then. The feeder looks at the tip before each block it
+  // pushes, so a block on this tip ends it, also where the branch comes
+  // back; otherwise a reinstall does, for a new fill and seed. Without a
+  // feeder, Gate stays out of service.
   var awaitingFeeder = false;
 
   // Why Gate doesn't serve; null when it does.
   func outOfService() : ?Text {
-    if (not serving) return ?"Gate is out of service: its tip left the active chain, and nothing can undo it";
+    if (not serving) return ?"Gate is out of service: turned off (set_serving)";
     if (tipHash == "") return ?"Gate is out of service: it has no tip yet (to be filled and seeded)";
-    if (awaitingFeeder) return ?"Gate is out of service: it was seeded, and waits for its feeder's first block";
+    if (awaitingFeeder) return ?"Gate is out of service: it waits for its feeder's next block, as its seed's block may be off the active chain";
     null;
   };
 
-  // On: also without the feeder's first block.
+  // On: also without the feeder's next block.
   public shared ({ caller }) func set_serving(b : Bool) : async () {
     admin(caller);
     serving := b;
@@ -351,7 +350,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     Prof.zero(prof, Prof.G_EVENT + 1);
     Prof.zero(prof, Prof.G_EVENT + 2);
     if (header.size() != 80) Runtime.trap("a header is 80 bytes");
-    if (tipHash != "" and slice(header, 4, 32) != tipHash) Runtime.trap("the block's parent isn't the tip");
+    if (tipHash == "") Runtime.trap("Gate has no tip: fill and seed it first");
+    if (slice(header, 4, 32) != tipHash) Runtime.trap("the block's parent isn't the tip");
     Prof.enter(prof, Prof.PARSE);
     let hash = sha256d(header);
     let parsed = txs.map<Blob, BitcoinTx.Tx>(func r = switch (BitcoinTx.parse(r)) { case (#ok t) t; case (#err e) Runtime.trap("a transaction doesn't parse: " # e) });
@@ -501,7 +501,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     #moved : { height : Nat; hash : Blob };
     // The tip is `expected`, and has no undo record: the seed's, which
     // nothing can undo. Gate stops serving in the same message, so that a
-    // caller that ends here leaves no answers for a branch that's gone.
+    // caller that ends here leaves no answers for a branch that's gone,
+    // until a block on this tip (`awaitingFeeder`).
     #exhausted;
   };
 
@@ -512,7 +513,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public shared ({ caller }) func undo_block(expected : Blob) : async Undone {
     admin(caller);
     if (expected != tipHash) return #moved { height = tipHeight; hash = tipHash };
-    if (undoIndex.size() == 0) { serving := false; return #exhausted };
+    if (undoIndex.size() == 0) { awaitingFeeder := true; return #exhausted };
     seeGc();
     let collecting = Prim.rts_collector_instructions() >= COLLECTOR_STEPS;
     Prof.begin(prof);
@@ -732,6 +733,16 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     if (tipHash != "") Runtime.trap("the fill is closed, Gate is seeded: reinstall it for another fill");
   };
 
+  // Whether a call is of the conversion that fills the table, which is
+  // still open.
+  func ofFill(sha256 : Blob) {
+    openFill();
+    switch fill {
+      case (?f) if (f.sha256 != sha256) Runtime.trap("another conversion fills this table: reinstall Gate for this one");
+      case null Runtime.trap("no fill has begun (fill_begin): start the upload again");
+    };
+  };
+
   // Names the conversion that fills the table, again by a restart or
   // another cut of its calls. Which buckets have it: bit b % 8 of byte
   // b / 8 (140,000 buckets, 17.5 KB), so that the canister, not a local
@@ -758,11 +769,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // in parallel) is skipped. The buckets filled so far.
   public shared ({ caller }) func fill_groups(sha256 : Blob, data : Blob) : async Nat {
     admin(caller);
-    openFill();
-    switch fill {
-      case (?f) if (f.sha256 != sha256) Runtime.trap("another conversion fills this table: reinstall Gate for this one");
-      case null Runtime.trap("no fill has begun (fill_begin): start the upload again");
-    };
+    ofFill(sha256);
     func u32(i : Nat) : Nat = Prim.nat8ToNat(data[i]) + 256 * (Prim.nat8ToNat(data[i + 1]) + 256 * (Prim.nat8ToNat(data[i + 2]) + 256 * Prim.nat8ToNat(data[i + 3])));
     let size = data.size();
     var i = 0;
@@ -830,9 +837,13 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     syncChain();
   };
 
-  // Heights' hashes and median times past, for BIP68.
-  public shared ({ caller }) func set_headers(hs : [(Nat, Blob, Nat32)]) : async () {
+  // Heights' hashes and median times past, for BIP68: after a fill, the
+  // ancestry of its snapshot's block, sent with the conversion's `sha256`
+  // before the seed closes the fill, so that another branch's can't come
+  // in. The bench, without a fill, sends "".
+  public shared ({ caller }) func set_headers(sha256 : Blob, hs : [(Nat, Blob, Nat32)]) : async () {
     admin(caller);
+    if (fill != null or sha256 != "") ofFill(sha256);
     for ((h, hash, mtp) in hs.values()) storeHeader(h, hash, mtp, mtp, 0);
   };
 

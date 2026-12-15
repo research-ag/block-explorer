@@ -19,7 +19,7 @@ step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
 | `harness/report.py` | the replay's figures against the go criteria |
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
 | `harness/table_test.py` | runs TableTest.mo |
-| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, conversions the table must refuse (another dump's, for another salt or bucket count), an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind and the service from the first block after it, a verifier that answers wrong or not at all, `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit). Run it with few buckets (8) and with many, so that some are empty. Mainnet's blocks 525140-525142 with 8 and with 1000 buckets stay under 0.9 GB of memory, server included; full recent blocks, or 4000 buckets, pass 1 GB. The upgrade needs `OLD_GATE` set (that wasm's path); the undos of blocks need a capture of at least 3 blocks; the evictions and their limit also need a transaction of the last block, admitted to the mempool, that spends an output of the block before it. The last line is `ok, all of it`, or `ok, but not tested:` and what was left out |
+| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, conversions the table must refuse (another dump's, for another salt or bucket count), an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind and the service from the first block after it, a verifier that answers wrong or not at all, `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit). Run it with few buckets (8) and with many, so that some are empty. Mainnet's blocks 525140-525142 with 8 and with 1000 buckets stay under 0.9 GB of memory, server included; full recent blocks, or 4000 buckets, pass 1 GB. The upgrade needs `OLD_GATE` set (that wasm's path), and the reinstall after this wasm's own whole fill needs it unset, so a full test is two runs, one each way; the last line names what a run left out; the undos of blocks need a capture of at least 3 blocks; the evictions and their limit also need a transaction of the last block, admitted to the mempool, that spends an output of the block before it. The last line is `ok, all of it`, or `ok, but not tested:` and what was left out |
 
 The edits to Mempool.mo:
 - its `Base` reads coins through a function (the table), not UtxoSet;
@@ -192,10 +192,11 @@ Caveats:
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
   block_explorer for the rest. The projected blocks are PR #127's (linear
   time on chains), as block_explorer's on main.
-- **After 2026-12-15's review, not deployed yet:** the fill is bound to
-  one conversion and closed by the seed, Gate serves from the feeder's
-  first block after a seed, a wrong or missing verifier reply admits
-  nothing, and the mempool's hash indexes get a secret seed at every start.
+- **After 2026-12-15's reviews, not deployed yet:** the fill and the
+  seed's headers are bound to one conversion and closed by the seed, no
+  block goes in before it, Gate serves from the feeder's first block after
+  a seed, a wrong or missing verifier reply admits nothing, and the
+  mempool's hash indexes get a secret seed at every start.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
   the feeder's key only), whose bitcoind validated the block. The undo

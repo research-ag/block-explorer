@@ -1115,6 +1115,10 @@ profiler on and off):
 
 **The seed** (`set_tip`) closes the fill. The canister takes it only once,
 for the block of the conversion that fills it, with every bucket written.
+The headers (`set_headers`) carry the conversion's sha256 too, and come
+only before it: a delayed batch of an earlier installation's seed can't
+put another branch's median times into the BIP68 window. Nor does a block
+get in before the seed (`push_block` refuses without a tip).
 
 **Catching up:** blocks that come during the fill (~1 h) queue in the
 feeder and are applied from the snapshot's height + 1 on.
@@ -1122,6 +1126,15 @@ feeder and are applied from the snapshot's height + 1 on.
   The snapshot's block can leave the active chain after the seeder last
   looked. The feeder looks again before it pushes: if the block is gone,
   its undo finds no record, and Gate stays out of service.
+- **What that doesn't rule out:** the chain can also change between the
+  feeder's look and its first `push_block`, one block fetch and one call
+  later. Gate then takes the block and serves the branch that just lost,
+  until the feeder's next pass undoes it. That is the same window as
+  before every later block: Gate can't see bitcoind's chain, so it is
+  never fresher than its feeder's last look.
+- **If the snapshot's block itself is gone by that next pass,** its undo
+  finds no record and takes Gate out of service again, until a block on it
+  (the branch came back) or a reinstall.
 - **If the handoff stops in between,** Gate stays out of service until a
   feeder runs.
 

@@ -29,9 +29,12 @@ mempool.
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
 
 fills that wasm first and upgrades it to out/gate.opt.wasm, before the
-rest on a reinstalled canister: the upgrade must keep the set's counters and every made-up coin, and the
-same mempool must project the same blocks on both wasms (the old one gets
-it before the upgrade, which empties the mempool).
+rest on a reinstalled canister: the upgrade must keep the set's counters
+and every made-up coin, and the same mempool must project the same blocks
+on both wasms (the old one gets it before the upgrade, which empties the
+mempool). The reinstall after out/gate.opt.wasm's own whole fill is then
+left out: to test everything, run it with OLD_GATE and without. What a run
+leaves out is named in its last line.
 
 Needs `npm run build` in scripts/body-uploader first.
 """
@@ -41,7 +44,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
 sys.path.insert(0, HERE)
 import pic  # noqa: E402
-from replay import GATE, OUTCOMES, STUB, Gate, install, parse_block, push_mempool, unhex_id  # noqa: E402
+from replay import GATE, HEADERS, OUTCOMES, STUB, Gate, install, parse_block, push_mempool, unhex_id  # noqa: E402
 
 TOOLS = os.path.join(HERE, "..", "..", "..", "scripts", "body-uploader", "dist")
 SECP_P = 2**256 - 2**32 - 977
@@ -337,7 +340,8 @@ def main():
         old = os.environ.get("OLD_GATE")
         # What the capture, or the environment, leaves untested: named at
         # the end.
-        skipped = [] if old else ["the upgrade from another wasm (no OLD_GATE)"]
+        skipped = ["the reinstall after this wasm's own whole fill (OLD_GATE is set)" if old
+                   else "the upgrade from another wasm (no OLD_GATE)"]
         wasm = open(old or GATE, "rb").read()
         install(p, c, wasm, init)
         g = Gate(p, c)
@@ -417,6 +421,12 @@ def main():
         refused("only a controller or a feeder", lambda: as_stranger("fill_begin", [FILL], [fill_record(out_dir)]))
         # A call of an upload that began before a reinstall.
         refused("no fill has begun", lambda: g.call("fill_groups", ["blob", "blob"], [b"", b""], "setup"))
+        # Nor the headers of its seed, or a block of its feeder.
+        sha_of = lambda: fill_record(out_dir)["sha256"]
+        set_headers = lambda sha: g.call("set_headers", ["blob", HEADERS], [sha, [(first - 2, b"\x02" * 32, 1)]], "setup")
+        refused("no fill has begun", lambda: set_headers(sha_of()))
+        push_first = lambda: g.call("push_block", ["blob", ("vec", "blob")], [parsed[0][0], [t.stripped for t in txs0]], "setup")
+        refused("Gate has no tip", push_first)
         # The seed (gate-feeder), from a made-up bitcoind: refused before
         # the fill, whole after it.
         rpc = FakeNode(first - 1, B["tip_hash"], B["times"])
@@ -434,10 +444,17 @@ def main():
 
         # Without a tip it doesn't serve: an empty mempool is no answer.
         out_of_service("before the seed")
+        # A fill that has begun, with nothing in it yet: no seed, no block,
+        # no other conversion's headers.
+        g.call("fill_begin", [FILL], [fill_record(out_dir)], "setup")
+        refused("the fill isn't whole: 0 of", lambda: set_tip(unhex_id(B["tip_hash"])))
+        refused("another conversion fills this table", lambda: set_headers(b"\x03" * 32))
+        refused("another conversion fills this table", lambda: set_headers(b""))
         if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
             raise SystemExit("the upload skipped calls the empty canister lacks")
         fill("check", out_dir)
         buckets_filled(g, out_dir)
+        refused("Gate has no tip", push_first)
         # The canister says what's left (fill_begin): a restart sends
         # nothing, nor does the same payload cut into other calls.
         if not re.search(r" 0 to send", fill("upload", out_dir)):
@@ -466,8 +483,6 @@ def main():
             # every call goes again.
             install(p, c, open(GATE, "rb").read(), init, mode="reinstall")
             name_feeder()
-            g.call("fill_begin", [FILL], [fill_record(out_dir)], "setup")
-            refused("the fill isn't whole: 0 of", lambda: set_tip(unhex_id(B["tip_hash"])))
             if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
                 raise SystemExit("the upload skipped calls the reinstalled canister lacks")
             fill("check", out_dir)
@@ -480,7 +495,8 @@ def main():
         if "the fill is closed" not in node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env, fails=True):
             raise SystemExit("the seed left the fill open")
         # A call of it that comes after the seed.
-        refused("the fill is closed", lambda: g.call("fill_groups", ["blob", "blob"], [fill_record(out_dir)["sha256"], b""], "setup"))
+        refused("the fill is closed", lambda: g.call("fill_groups", ["blob", "blob"], [sha_of(), b""], "setup"))
+        refused("the fill is closed", lambda: set_headers(sha_of()))
         out_of_service("after the seed, before the feeder's first block")
         # A conversion that replaces the files while an upload opens them:
         # the index is a pipe, so the upload waits in its middle until the
@@ -587,8 +603,15 @@ def main():
         (res,), _ = g.call("push_mempool", [("vec", "blob")], [[txs0[-1].raw]], "push out of service")
         if r[0] != H("exhausted") or on or res[0] != H("err") or serves(g):
             raise SystemExit("the seed's block undone: %r, serving %r, push %r, get answers %r" % (r, on, res, serves(g)))
-        g.call("set_serving", ["bool"], [True], "setup")
         print("undo of the seed's block: exhausted, and out of service", flush=True)
+        # The seed's block back on the chain: the feeder's next block on it
+        # brings the service back.
+        apply(0, "a block on it again")
+        (on,) = g.query("is_serving", [], [])
+        if not on or not serves(g):
+            raise SystemExit("still out of service after a block on the seed's")
+        g.undo("undo of it")
+        print("a block on it again: in service", flush=True)
 
         # The same undo while a push waits for the verifier: both come in
         # one round, so the undo runs before the verifier's answer. The
@@ -604,6 +627,21 @@ def main():
             if len(part) >= 20:
                 break
         part = part[:20]
+        # And those may hold no signature (a bare OP_TRUE behind a P2SH,
+        # say): only a push the verifier's failure fails has called it.
+        MODE = ("variant", [("yes", "null"), ("short", "null"), ("long", "null"), ("reject", "null")])
+        verifier = lambda mode: p.update(stub, "set_mode", pic.encode([MODE], [(mode, None)]))
+        if part:
+            verifier("reject")
+            (res,), _ = g.call("push_mempool", [("vec", "blob")], [part], "push, to see whether it calls the verifier")
+            verifier("yes")
+            if res[0] == H("ok"):
+                part = []
+                # What it admitted goes with the block that holds it.
+                apply(0, "to empty the mempool")
+                g.undo("undo of it")
+                if mempool_set(g):
+                    raise SystemExit("the block left its own transactions in the mempool")
         if part:
             calls = g.stats()["verifier_calls"]
             for _ in range(30):
@@ -620,17 +658,15 @@ def main():
             print("the same undo under a push: nothing admitted", flush=True)
             # A verifier that answers wrong, or not at all: an error, and
             # nothing admitted.
-            MODE = ("variant", [("yes", "null"), ("short", "null"), ("long", "null"), ("reject", "null")])
-            for mode, want in (("short", "the verifier answered"), ("long", "the verifier answered"), ("reject", "the verifier call failed"), ("yes", None)):
-                p.update(stub, "set_mode", pic.encode([MODE], [(mode, None)]))
-                if want is None:
-                    break
+            for mode, want in (("short", "the verifier answered"), ("long", "the verifier answered"), ("reject", "the verifier call failed")):
+                verifier(mode)
                 (res,), _ = g.call("push_mempool", [("vec", "blob")], [part], "push, verifier " + mode)
                 if res[0] != H("err") or want not in res[1] or mempool_set(g):
                     raise SystemExit("a push with the verifier's answer %s: %r, %d in the mempool" % (mode, res, len(mempool_set(g))))
                 print("the verifier's answer %s: %s" % (mode, res[1][:120]), flush=True)
+            verifier("yes")
         else:
-            skipped.append("the undo under a push, and a verifier that fails (the filter passes none of the first block's transactions)")
+            skipped.append("the undo under a push, and a verifier that fails (none of the first block's transactions that the filter passes calls the verifier)")
 
         # The first block's transactions as the mempool, then the typed
         # query's mempool parts.
