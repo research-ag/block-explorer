@@ -9,11 +9,15 @@ spend (made before its first block) plus made-up edge cases (a 130-output
 transaction, long scripts, uncompressed P2PK, scripts that only look
 standard), converts it with scripts/body-uploader's gate-fill, sends it to
 a fresh Gate through PocketIC's HTTP gateway, and checks a sample and the
-totals. The canister then says what's left (`fill_bitmap`): a restart and
+totals. The canister then says what's left (`fill_begin`): a restart and
 a conversion at another call size send nothing, a reinstalled canister
-gets every call again, and a directory converted again while the upload
-opens it, or one without a summary (an interrupted conversion), is
-refused. Then the first block's transactions go in as the
+gets every call again, and a conversion of another dump, for another salt
+or for another number of buckets is refused. So is a directory converted
+again while the upload opens it, or one without a summary (an interrupted
+conversion). The seed takes only the whole fill of its own conversion and
+closes it, and Gate serves from the first block after it. A verifier that
+answers a verdict too few or too many, or not at all, admits nothing. Then
+the first block's transactions go in as the
 mempool, and `get` (the typed query's mempool parts) must count them; then
 the blocks apply on the filled set (each of their inputs must find its
 coin), with the last block's transactions in the mempool while the one
@@ -24,8 +28,8 @@ mempool.
 
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
 
-installs that wasm first and upgrades to out/gate.opt.wasm once filled:
-the upgrade must keep the set's counters and every made-up coin, and the
+fills that wasm first and upgrades it to out/gate.opt.wasm, before the
+rest on a reinstalled canister: the upgrade must keep the set's counters and every made-up coin, and the
 same mempool must project the same blocks on both wasms (the old one gets
 it before the upgrade, which empties the mempool).
 
@@ -37,7 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
 sys.path.insert(0, HERE)
 import pic  # noqa: E402
-from replay import GATE, STUB, Gate, install, parse_block, push_mempool, unhex_id  # noqa: E402
+from replay import GATE, OUTCOMES, STUB, Gate, install, parse_block, push_mempool, unhex_id  # noqa: E402
 
 TOOLS = os.path.join(HERE, "..", "..", "..", "scripts", "body-uploader", "dist")
 SECP_P = 2**256 - 2**32 - 977
@@ -267,6 +271,28 @@ def serves(g):
         return False
 
 
+FILL = ("record", [("sha256", "blob"), ("base", "blob"), ("buckets", "nat"), ("salt_check", "blob"), ("filled", "nat")])
+
+
+def fill_record(out_dir):
+    """The conversion as `fill_begin` takes it (gate-b.ts's fillOf)."""
+    s = json.load(open(os.path.join(out_dir, "summary.json")))
+    return {"sha256": bytes.fromhex(s["sha256"]), "base": unhex_id(s["base"]), "buckets": s["buckets"],
+            "salt_check": bytes.fromhex(s["salt_check"]), "filled": s["buckets"] - s["empty_buckets"]}
+
+
+def refused(want, f):
+    """`f()` must be refused by the canister, for the reason `want`."""
+    try:
+        f()
+    except pic.Rejected as e:
+        if want not in str(e):
+            raise SystemExit("refused, but not for %r: %s" % (want, e))
+        print("refused: " + want, flush=True)
+        return
+    raise SystemExit("not refused: " + want)
+
+
 def stable_bytes(g):
     """The canister's stable memory: what its Regions ever took."""
     arg = pic.encode([("record", [("canister_id", "principal")])], [{"canister_id": g.c}])
@@ -306,13 +332,14 @@ def main():
         c = p.create_canister()
         init = pic.encode([("record", [("salt", "blob"), ("buckets", "nat"), ("verifier", "principal")])],
                           [{"salt": salt, "buckets": buckets, "verifier": stub}])
-        # OLD_GATE: install that wasm first (the one live on mainnet), and
-        # upgrade to GATE once filled.
+        # OLD_GATE: fill that wasm first (the one live on mainnet), and
+        # upgrade it to GATE.
         old = os.environ.get("OLD_GATE")
         # What the capture, or the environment, leaves untested: named at
         # the end.
         skipped = [] if old else ["the upgrade from another wasm (no OLD_GATE)"]
-        install(p, c, open(old or GATE, "rb").read(), init)
+        wasm = open(old or GATE, "rb").read()
+        install(p, c, wasm, init)
         g = Gate(p, c)
 
         # The fill's identity: a fresh key, a feeder.
@@ -328,14 +355,8 @@ def main():
                               "console.log(Ed25519KeyIdentity.fromJSON(fs.readFileSync(process.argv[1], 'utf8')).getPrincipal().toUint8Array().join(','))",
                               ident], cwd=TOOLS, check=True, capture_output=True, text=True).stdout.strip()
         feeder = bytes(int(x) for x in out.split(","))
-        g.call("set_feeders", [("vec", "principal")], [[feeder]], "setup")
-        # Anyone else is refused.
-        stranger = hashlib.sha256(b"stranger").digest()[:28] + b"\x02"
-        try:
-            p.wait(p.submit(c, "fill_groups", pic.encode(["blob"], [b""]), effective=c, sender=stranger))
-            raise SystemExit("a stranger may fill")
-        except pic.Rejected:
-            print("a stranger's fill is refused", flush=True)
+        name_feeder = lambda: g.call("set_feeders", [("vec", "principal")], [[feeder]], "setup")
+        name_feeder()
 
         # The agent's way in: the HTTP gateway, rounds on their own.
         inst = int(p.instance.rsplit("/", 1)[1])
@@ -347,21 +368,30 @@ def main():
                    FILL_CALL_BYTES="200000", CONCURRENCY="3")
         out_dir = os.path.join(work, "fill")
         fill = lambda *args, **kw: node([os.path.join(TOOLS, "gate-fill.js")] + list(args), kw.get("env", env))
-        fill("convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir)
-        fill("upload", out_dir)
-        fill("check", out_dir)
-
-        if old:
-            buckets_filled(g, out_dir)
-        set_tip = lambda: g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
-        _, txs0 = parse_block(bytes.fromhex(B["blocks"][0]["raw"]))
+        salt_file = os.path.join(work, "salt.hex")
+        fill("convert", dump, salt_file, str(buckets), out_dir)
+        set_tip = lambda tip: g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, tip, B["times"]], "setup")
+        parsed = [parse_block(bytes.fromhex(blk["raw"])) for blk in B["blocks"]]
+        txs0 = parsed[0][1]
         old_blocks = None
         if old:
+            if b"fill_begin" in wasm:
+                fill("upload", out_dir)
+            else:
+                # A wasm from before the fill had a name: its calls, as the
+                # upload of that time sent them.
+                with open(os.path.join(out_dir, "fill.bin"), "rb") as f:
+                    for at, n, _, _ in json.load(open(os.path.join(out_dir, "fill.idx.json"))):
+                        f.seek(at)
+                        g.call("fill_groups", ["blob"], [f.read(n)], "fill (old wasm)")
+            fill("check", out_dir)
+            buckets_filled(g, out_dir)
             p.post("/stop_progress")
             s = g.stats()
             # The old wasm's projected blocks of the mempool below, for the
             # new one to match.
-            set_tip()
+            set_tip(unhex_id(B["tip_hash"]))
+            g.call("set_serving", ["bool"], [True], "setup")
             push_mempool(g, txs0[1:], 100, "mempool (old wasm)", lambda line: print(line, flush=True))
             old_blocks = ask_get(g)["blocks"]
             # The upgrade keeps the set: its counters and every made-up coin.
@@ -370,24 +400,23 @@ def main():
             again = sum(g.coin(t, v) == (val, sc, h, cb) for t, v, val, sc, h, cb in edges)
             if (s2["groups"], s2["outputs"]) != (s["groups"], s["outputs"]) or again != len(edges):
                 raise SystemExit("the upgrade lost part of the set: %r, %d of %d made-up coins" % (s2, again, len(edges)))
-            print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back"
+            # And its service: it had its feeder already.
+            (on,) = g.query("is_serving", [], [])
+            if not on:
+                raise SystemExit("the upgrade ended the service")
+            print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back, serving"
                   % (s2["groups"], s2["outputs"], again, len(edges)), flush=True)
             p.post("/auto_progress", {"artificial_delay_ms": None})
+            install(p, c, open(GATE, "rb").read(), init, mode="reinstall")
+            name_feeder()
 
-        # The canister says what's left (fill_bitmap): a restart sends
-        # nothing, nor does the same payload cut into other calls.
-        if not re.search(r" 0 to send", fill("upload", out_dir)):
-            raise SystemExit("the restart sent calls the canister has")
-        sha = json.load(open(os.path.join(out_dir, "summary.json")))["sha256"]
-        fill("convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir, env=dict(env, FILL_CALL_BYTES="120000"))
-        if json.load(open(os.path.join(out_dir, "summary.json")))["sha256"] != sha:
-            raise SystemExit("the payload changed with the call size")
-        if not re.search(r" 0 to send", fill("upload", out_dir)):
-            raise SystemExit("another cut of the calls sent buckets the canister has")
-        # A reinstall: the same canister, empty, and the same payload: every
-        # call goes again.
-        install(p, c, open(GATE, "rb").read(), init, mode="reinstall")
-        g.call("set_feeders", [("vec", "principal")], [[feeder]], "setup")
+        # Anyone but the feeder and the controllers is refused.
+        stranger = hashlib.sha256(b"stranger").digest()[:28] + b"\x02"
+        as_stranger = lambda method, types, values: p.wait(p.submit(c, method, pic.encode(types, values), effective=c, sender=stranger))
+        refused("only a controller or a feeder", lambda: as_stranger("fill_groups", ["blob", "blob"], [b"", b""]))
+        refused("only a controller or a feeder", lambda: as_stranger("fill_begin", [FILL], [fill_record(out_dir)]))
+        # A call of an upload that began before a reinstall.
+        refused("no fill has begun", lambda: g.call("fill_groups", ["blob", "blob"], [b"", b""], "setup"))
         # The seed (gate-feeder), from a made-up bitcoind: refused before
         # the fill, whole after it.
         rpc = FakeNode(first - 1, B["tip_hash"], B["times"])
@@ -395,19 +424,64 @@ def main():
         seed = lambda: node([os.path.join(TOOLS, "gate-feeder.js"), "seed", os.path.join(out_dir, "summary.json")], seed_env, fails=True)
         if "upload first" not in seed():
             raise SystemExit("the seed took an empty canister")
+
+        def out_of_service(when):
+            (on,) = g.query("is_serving", [], [])
+            (res,), _ = g.call("push_mempool", [("vec", "blob")], [[txs0[-1].raw]], "push " + when)
+            if on or serves(g) or res[0] != H("err"):
+                raise SystemExit("it serves %s: serving %r, push %r" % (when, on, res))
+            print("%s: out of service" % when, flush=True)
+
         # Without a tip it doesn't serve: an empty mempool is no answer.
-        (on,) = g.query("is_serving", [], [])
-        (res,), _ = g.call("push_mempool", [("vec", "blob")], [[txs0[-1].raw]], "push before the seed")
-        if on or serves(g) or res[0] != H("err"):
-            raise SystemExit("it serves before its seed: serving %r, push %r" % (on, res))
-        print("before the seed: out of service", flush=True)
+        out_of_service("before the seed")
         if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
-            raise SystemExit("the upload skipped calls the reinstalled canister lacks")
+            raise SystemExit("the upload skipped calls the empty canister lacks")
         fill("check", out_dir)
         buckets_filled(g, out_dir)
+        # The canister says what's left (fill_begin): a restart sends
+        # nothing, nor does the same payload cut into other calls.
+        if not re.search(r" 0 to send", fill("upload", out_dir)):
+            raise SystemExit("the restart sent calls the canister has")
+        sha = json.load(open(os.path.join(out_dir, "summary.json")))["sha256"]
+        fill("convert", dump, salt_file, str(buckets), out_dir, env=dict(env, FILL_CALL_BYTES="120000"))
+        if json.load(open(os.path.join(out_dir, "summary.json")))["sha256"] != sha:
+            raise SystemExit("the payload changed with the call size")
+        if not re.search(r" 0 to send", fill("upload", out_dir)):
+            raise SystemExit("another cut of the calls sent buckets the canister has")
+        # Conversions that aren't this table's: another dump's, one for
+        # another salt, one for another number of buckets.
+        other, dump2, salt2 = (os.path.join(work, name) for name in ("other", "other.dump", "other.hex"))
+        write_dump(dump2, unhex_id(B["tip_hash"]), items[1:], v2)
+        with open(salt2, "w") as f:
+            f.write(rng.randbytes(16).hex())
+        for a_dump, a_salt, n, want in ((dump2, salt_file, buckets, "another conversion fills this table"),
+                                        (dump, salt2, buckets, "the conversion is for another salt"),
+                                        (dump, salt_file, buckets + 1, "the conversion is for %d buckets" % (buckets + 1))):
+            fill("convert", a_dump, a_salt, str(n), other)
+            if want not in node([os.path.join(TOOLS, "gate-fill.js"), "upload", other], env, fails=True):
+                raise SystemExit("the upload went, not refused with: " + want)
+        refused("another conversion fills this table", lambda: g.call("fill_groups", ["blob", "blob"], [b"", b""], "setup"))
+        if not old:
+            # A reinstall: the same canister, empty, and the same payload:
+            # every call goes again.
+            install(p, c, open(GATE, "rb").read(), init, mode="reinstall")
+            name_feeder()
+            g.call("fill_begin", [FILL], [fill_record(out_dir)], "setup")
+            refused("the fill isn't whole: 0 of", lambda: set_tip(unhex_id(B["tip_hash"])))
+            if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
+                raise SystemExit("the upload skipped calls the reinstalled canister lacks")
+            fill("check", out_dir)
+            buckets_filled(g, out_dir)
+        refused("the tip isn't the block of the snapshot", lambda: set_tip(b"\x01" * 32))
         if "the canister's tip: %d %s" % (first - 1, B["tip_hash"]) not in seed() or "seeded already" not in seed():
             raise SystemExit("the seed failed on a whole fill")
         rpc.close()
+        refused("Gate is seeded already", lambda: set_tip(unhex_id(B["tip_hash"])))
+        if "the fill is closed" not in node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env, fails=True):
+            raise SystemExit("the seed left the fill open")
+        # A call of it that comes after the seed.
+        refused("the fill is closed", lambda: g.call("fill_groups", ["blob", "blob"], [fill_record(out_dir)["sha256"], b""], "setup"))
+        out_of_service("after the seed, before the feeder's first block")
         # A conversion that replaces the files while an upload opens them:
         # the index is a pipe, so the upload waits in its middle until the
         # summary is another's, and must refuse to mix the two.
@@ -449,12 +523,20 @@ def main():
                                for f in os.listdir(out_dir))
         with open(lock, "w") as f:
             f.write("1\n")
-        before = state()
-        convert = [os.path.join(TOOLS, "gate-fill.js"), "convert", dump, os.path.join(work, "salt.hex"), str(buckets), out_dir]
-        if "another conversion into" not in node(convert, env, fails=True) or state() != before:
-            raise SystemExit("a second conversion ran into the same directory")
-        os.remove(lock)
+        convert = [os.path.join(TOOLS, "gate-fill.js"), "convert", dump, salt_file, str(buckets), out_dir]
+        try:
+            before = state()
+            if "another conversion into" not in node(convert, env, fails=True) or state() != before:
+                raise SystemExit("a second conversion ran into the same directory")
+        finally:
+            # This test's own, also when it fails: the next run converts
+            # into the same directory.
+            os.remove(lock)
         print("a second conversion into the directory: refused", flush=True)
+        # Calls over the ingress limit: refused before anything goes.
+        before = {f for f, *_ in state()}
+        if "FILL_CALL_BYTES is from 1" not in node(convert, dict(env, FILL_CALL_BYTES="3000000"), fails=True) or {f for f, *_ in state()} != before:
+            raise SystemExit("a conversion into calls of 3 MB")
         # A conversion that fails leaves no summary and no lock, and the
         # upload refuses.
         node(convert[:2] + [dump + ".missing"] + convert[3:], env, fails=True)
@@ -481,6 +563,22 @@ def main():
         print("after the fill: groups %d, outputs %d, pages %d, overflow %d, collisions %d"
               % (s["groups"], s["outputs"], s["pages"], s["overflow_pages"], s["collisions"]), flush=True)
 
+        def apply(i, label="block"):
+            hdr, txs = parsed[i]
+            (r,), _ = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], label)
+            print("%s %d: %d inputs, %d outputs, %d out of the mempool"
+                  % (label, B["blocks"][i]["height"], r[H("inputs")], r[H("outputs")], r[H("mempool_removed")]), flush=True)
+
+        # The feeder's first block starts the service, and its undo leaves
+        # it on.
+        apply(0, "first block after the seed")
+        on = [g.query("is_serving", [], [])[0]]
+        u, _ = g.undo("undo of the first block")
+        on.append(g.query("is_serving", [], [])[0])
+        if on != [True, True] or not serves(g) or u["height"] != first - 1:
+            raise SystemExit("the first block after the seed: serving %r, undone to %d" % (on, u["height"]))
+        print("the feeder's first block: in service", flush=True)
+
         # The seed's block has no undo record: the undo says so, and Gate
         # stops serving in the same call.
         _, tip_hash = g.query("tip", [], [])
@@ -497,7 +595,15 @@ def main():
         # push began in service, and must admit nothing after it. Which of
         # the two runs first isn't ours to say: again until it's the push
         # (it called the verifier).
-        part = [t.raw for t in txs0[1:21]]
+        # Of the block's transactions, those the filter passes: the others
+        # (with dust, say) never reach the verifier.
+        part = []
+        for i in range(1, len(txs0), 100):
+            (res,) = g.query("mempool_precheck", [("vec", "blob")], [[t.raw for t in txs0[i:i + 100]]])
+            part += [t.raw for t, v in zip(txs0[i:i + 100], res[1]) if OUTCOMES[v[H("outcome")][0]] == "ok"]
+            if len(part) >= 20:
+                break
+        part = part[:20]
         if part:
             calls = g.stats()["verifier_calls"]
             for _ in range(30):
@@ -512,8 +618,19 @@ def main():
             if r[0] != H("exhausted") or res[0] != H("err") or mempool_set(g):
                 raise SystemExit("a push under the undo of the seed: %r, %d in the mempool" % (res[0] == H("ok"), len(mempool_set(g))))
             print("the same undo under a push: nothing admitted", flush=True)
+            # A verifier that answers wrong, or not at all: an error, and
+            # nothing admitted.
+            MODE = ("variant", [("yes", "null"), ("short", "null"), ("long", "null"), ("reject", "null")])
+            for mode, want in (("short", "the verifier answered"), ("long", "the verifier answered"), ("reject", "the verifier call failed"), ("yes", None)):
+                p.update(stub, "set_mode", pic.encode([MODE], [(mode, None)]))
+                if want is None:
+                    break
+                (res,), _ = g.call("push_mempool", [("vec", "blob")], [part], "push, verifier " + mode)
+                if res[0] != H("err") or want not in res[1] or mempool_set(g):
+                    raise SystemExit("a push with the verifier's answer %s: %r, %d in the mempool" % (mode, res, len(mempool_set(g))))
+                print("the verifier's answer %s: %s" % (mode, res[1][:120]), flush=True)
         else:
-            skipped.append("the undo under a push (the first block has only its coinbase)")
+            skipped.append("the undo under a push, and a verifier that fails (the filter passes none of the first block's transactions)")
 
         # The first block's transactions as the mempool, then the typed
         # query's mempool parts.
@@ -537,14 +654,6 @@ def main():
 
         # The blocks, on the filled set: the first takes its transactions
         # out of the mempool.
-        parsed = [parse_block(bytes.fromhex(blk["raw"])) for blk in B["blocks"]]
-
-        def apply(i, label="block"):
-            hdr, txs = parsed[i]
-            (r,), _ = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], label)
-            print("%s %d: %d inputs, %d outputs, %d out of the mempool"
-                  % (label, B["blocks"][i]["height"], r[H("inputs")], r[H("outputs")], r[H("mempool_removed")]), flush=True)
-
         for i in range(len(parsed) - 1):
             apply(i)
         if len(parsed) < 3:

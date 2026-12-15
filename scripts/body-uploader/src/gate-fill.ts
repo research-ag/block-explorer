@@ -17,11 +17,15 @@
  *     (OUT_DIR/convert.lock): two would write the same new files.
  *
  *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js upload OUT_DIR
- *     Sends the calls to `fill_groups`, CONCURRENCY (6) at a time, but
- *     those whose buckets the canister has (`fill_bitmap`): the canister
- *     says what's left, so a restart, another cut of the calls or a
- *     reinstalled canister each send what it lacks. The canister skips a
- *     bucket it filled before, so a call sent twice is harmless.
+ *     Names the conversion to the canister (`fill_begin`), which takes one
+ *     conversion until it's reinstalled, and only one made for its buckets
+ *     and its salt. Then sends the calls to `fill_groups`, CONCURRENCY (6)
+ *     at a time, but those whose buckets the canister says it has: so a
+ *     restart, another cut of the calls or a reinstalled canister each
+ *     send what it lacks. The canister skips a bucket it filled before, so
+ *     a call sent twice is harmless. Ends well only if the canister then
+ *     says it has every bucket. Once it's seeded (gate-feeder), the fill
+ *     is closed.
  *
  *   CANISTER_ID=… IDENTITY_JSON=… node dist/gate-fill.js check OUT_DIR
  *     Compares the sample's coins and the totals with the canister.
@@ -38,14 +42,15 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 
-import { H, MAX_BUCKETS, bucketOf, gateActor, keyOf, sipHash } from "./gate-b.js";
-import type { Key } from "./gate-b.js";
+import { H, MAX_BUCKETS, bucketOf, fillOf, gateActor, keyOf, saltCheck, sipHash } from "./gate-b.js";
+import type { Key, Summary } from "./gate-b.js";
 
 const log = (m: string) => console.log(`[${new Date().toISOString()}] ${m}`);
 
-// The most a call carries: under the 2 MiB ingress limit with room for
-// the envelope.
+// The most a call carries: under the 2 MiB (2,097,152 bytes) ingress limit
+// with room for the envelope, so FILL_CALL_BYTES is 2,000,000 at most.
 const CALL_BYTES = Number(process.env.FILL_CALL_BYTES ?? 1_950_000);
+const MAX_CALL_BYTES = 2_000_000;
 const MAX_INLINE = 128;
 const SAMPLE = 2_000;
 
@@ -247,6 +252,7 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
   const key: Key = keyOf(salt);
   const buckets = Number(bucketsArg);
   if (!Number.isInteger(buckets) || buckets <= 0 || buckets > MAX_BUCKETS) throw new Error(`BUCKETS is from 1 to ${MAX_BUCKETS}`);
+  if (!Number.isInteger(CALL_BYTES) || CALL_BYTES <= 0 || CALL_BYTES > MAX_CALL_BYTES) throw new Error(`FILL_CALL_BYTES is from 1 to ${MAX_CALL_BYTES}, not ${process.env.FILL_CALL_BYTES}`);
   fs.mkdirSync(out, { recursive: true });
   // No summary while the others are rewritten (see the header).
   fs.rmSync(path.join(out, "summary.json"), { force: true });
@@ -485,7 +491,7 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
 
   let empty = 0;
   for (let b = 0; b < buckets; b++) if (perBucket[b] === 0) empty++;
-  const summary = {
+  const summary: Summary & Record<string, unknown> = {
     // This conversion's own: two of the same dump are told apart
     // (`converted`).
     id: randomBytes(16).toString("hex"),
@@ -503,6 +509,7 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
     long_scripts: longScripts,
     types,
     sha256: sha.digest("hex"),
+    salt_check: saltCheck(salt),
   };
   fs.writeFileSync(part("fill.idx.json"), JSON.stringify(idx));
   fs.writeFileSync(part("sample.json"), JSON.stringify(sample));
@@ -538,9 +545,7 @@ function converted(dir: string) {
   const idxText = read("fill.idx.json");
   const sampleText = read("sample.json");
   if (whole() !== before) throw new Error(`${dir} was converted again meanwhile: run this again`);
-  const summary = JSON.parse(before) as {
-    base: string; sha256: string; buckets: number; empty_buckets: number; groups: number; outputs: number;
-  };
+  const summary = JSON.parse(before) as Summary;
   const idx = JSON.parse(idxText) as [number, number, number, number][];
   const sample = JSON.parse(sampleText) as { txid: string; vout: number; value: number; height: number; coinbase: boolean; script: string }[];
   const size = idx.length ? idx[idx.length - 1][0] + idx[idx.length - 1][1] : 0;
@@ -564,19 +569,17 @@ function bucketsOf(fd: number, [at, len]: [number, number, number, number]): num
 
 async function upload(dir: string): Promise<void> {
   const gate = await gateActor(log);
-  const { idx, fd } = converted(dir);
-  // What the canister has: a call is left when any of its buckets isn't.
-  // A Gate from before `fill_bitmap` gets every call (it skips the
-  // buckets it has).
-  let bitmap: Uint8Array | null = null;
-  try {
-    bitmap = await gate.fill_bitmap();
-  } catch (e) {
-    if (!/fill_bitmap|no query method|not found/i.test(String(e))) throw e;
-    log(`the canister has no fill_bitmap: every call goes`);
-  }
-  const has = (b: number) => bitmap !== null && (bitmap[b >> 3] & (1 << (b & 7))) !== 0;
-  const todo = idx.map((_, i) => i).filter((i) => !bucketsOf(fd, idx[i]).every(has));
+  const { summary, idx, fd } = converted(dir);
+  const fill = fillOf(summary);
+  // What the canister has: a call is left when any of its buckets isn't
+  // there. An update's answer, so the whole subnet's: a query's may be a
+  // replica's from before a reinstall.
+  const missing = async () => {
+    const bitmap = await gate.fill_begin(fill);
+    const has = (b: number) => (bitmap[b >> 3] & (1 << (b & 7))) !== 0;
+    return idx.map((_, i) => i).filter((i) => !bucketsOf(fd, idx[i]).every(has));
+  };
+  const todo = await missing();
   log(`${idx.length} calls, ${idx.length - todo.length} in the canister already, ${todo.length} to send`);
   const conc = Number(process.env.CONCURRENCY ?? 6);
   if (!Number.isInteger(conc) || conc < 1) throw new Error(`CONCURRENCY is a positive integer, not ${process.env.CONCURRENCY}`);
@@ -594,7 +597,7 @@ async function upload(dir: string): Promise<void> {
       let ok = false;
       for (let attempt = 1; attempt <= 5 && !ok; attempt++) {
         try {
-          const n = await gate.fill_groups(data);
+          const n = await gate.fill_groups(fill.sha256, data);
           ok = true;
           sent++;
           if (sent % 25 === 0 || sent === todo.length) {
@@ -602,6 +605,9 @@ async function upload(dir: string): Promise<void> {
             log(`  ${sent} of ${todo.length} calls (buckets ${b0}–${b1}), ${n} buckets filled, ${(s / sent * (todo.length - sent) / 60).toFixed(0)} min left`);
           }
         } catch (e) {
+          // The canister was reinstalled or seeded, or has another
+          // conversion: no call will go.
+          if (/reinstall|no fill has begun/.test(String(e))) throw e;
           log(`  call ${i} (buckets ${b0}–${b1}), attempt ${attempt}: ${String(e).slice(0, 300)}`);
           await new Promise((r) => setTimeout(r, 5_000 * attempt));
         }
@@ -610,8 +616,9 @@ async function upload(dir: string): Promise<void> {
     }
   };
   await Promise.all(Array.from({ length: conc }, worker));
-  log(`sent ${sent}, failed ${failed}; run again to send the failed ones`);
-  if (failed) process.exit(1);
+  const left = await missing();
+  log(`sent ${sent}, failed ${failed}; ${left.length ? `the canister lacks buckets of ${left.length} calls: run again` : "the canister has every bucket"}`);
+  if (left.length) process.exit(1);
 }
 
 async function check(dir: string): Promise<void> {
@@ -649,13 +656,21 @@ async function check(dir: string): Promise<void> {
 function alone(out: string, run: () => void): void {
   fs.mkdirSync(out, { recursive: true });
   const lock = path.join(out, "convert.lock");
+  let fd: number;
   try {
-    fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx" });
+    fd = fs.openSync(lock, "wx");
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     throw new Error(`another conversion into ${out} has ${lock} (its pid is in it): wait for it, or remove the file if that process is gone`);
   }
+  // Ours from here on, so it goes whatever fails, the pid's write too (a
+  // full disk).
   try {
+    try {
+      fs.writeFileSync(fd, `${process.pid}\n`);
+    } finally {
+      fs.closeSync(fd);
+    }
     run();
   } finally {
     fs.rmSync(lock, { force: true });

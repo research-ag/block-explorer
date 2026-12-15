@@ -11,8 +11,11 @@
  *     a BIP68 time lock of the tip's (65,535 × 512 s, ~388 days), and one
  *     more. A coin older than that passes any time lock. Then `set_tip`,
  *     last, with the hash and the last 11 blocks' times: a canister with a
- *     tip is seeded. A seed that stopped before `set_tip` can be run
- *     again.
+ *     tip is seeded. The canister takes it only for the conversion that
+ *     fills it, whole. A seed that stopped before `set_tip` can be run
+ *     again. The canister answers for the mempool only after `run`'s
+ *     first block: the snapshot's block may leave the active chain between
+ *     the seed's last look and `set_tip`, and `run` looks again.
  *
  *   node dist/gate-feeder.js run
  *     Pushes each block after the canister's tip, its transactions
@@ -22,14 +25,14 @@
  *     (5,000). If the snapshot's own block leaves the active chain,
  *     nothing can undo it: the canister turns its serving off (`get`
  *     and the mempool's uploads then fail, rather than answer for another
- *     branch) and stops (exit 3) for a new dump and fill.
+ *     branch) and stops (exit 3) for a reinstall, a new dump and a fill.
  *
  * Env: CANISTER_ID, IDENTITY_JSON (a feeder or controller), IC_URL
  * (https://icp0.io), BTC_RPC_HOST/PORT/USER/PASSWORD.
  */
 import * as fs from "node:fs";
 import { btcRpcFromEnv } from "./btc-rpc.js";
-import { gateActor } from "./gate-b.js";
+import { fillOf, gateActor } from "./gate-b.js";
 import { displayHex, parseBlock, strippedBytes } from "./raw-upload.js";
 const log = (m) => console.log(`[${new Date().toISOString()}] ${m}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -56,9 +59,12 @@ async function seed(summaryFile) {
     const want = summary.buckets - summary.empty_buckets;
     if (Number(filled) !== want)
         throw new Error(`the canister holds ${filled} of the dump's ${want} buckets with coins: upload first`);
+    // And it must be this conversion that filled them: the canister refuses
+    // another's name.
+    await gate.fill_begin(fillOf(summary));
     const tipHdr = await rpc.call("getblockheader", [base]);
     if (tipHdr.confirmations < 1)
-        throw new Error(`the snapshot's block ${base} left the active chain: dump and fill again`);
+        throw new Error(`the snapshot's block ${base} left the active chain: reinstall Gate, dump and fill again`);
     const height = tipHdr.height;
     // The snapshot block's ancestry, one request at a time (bitcoind serves
     // block_explorer's relays too, and hundreds of requests in flight
@@ -83,11 +89,11 @@ async function seed(summaryFile) {
     const last = chain.slice(-11);
     const now = await rpc.call("getblockheader", [base]);
     if (now.confirmations < 1)
-        throw new Error(`the snapshot's block ${base} left the active chain during the seed: dump and fill again`);
+        throw new Error(`the snapshot's block ${base} left the active chain during the seed: reinstall Gate, dump and fill again`);
     await gate.set_tip(BigInt(height), internal(base), last.map((h) => h.time));
     log(`set_tip ${height} ${base}, times ${last.map((h) => h.time).join(" ")}`);
     const [h1, hash] = await gate.tip();
-    log(`the canister's tip: ${h1} ${displayHex(hash)}`);
+    log(`the canister's tip: ${h1} ${displayHex(hash)}; it serves from the feeder's first block on`);
 }
 async function run() {
     const gate = await gateActor(log);
@@ -126,7 +132,7 @@ async function run() {
                     known = Number(r.moved.height);
                 }
                 else {
-                    log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Gate stopped serving; dump and fill again.`);
+                    log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Gate stopped serving: reinstall it, dump and fill again.`);
                     process.exit(3);
                 }
                 knownAt = Date.now();

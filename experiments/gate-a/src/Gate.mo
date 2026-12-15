@@ -17,17 +17,20 @@
 // - `stats`: instructions by part, the garbage collector's, heap, table.
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
+import Error "mo:core/Error";
 import List "mo:core/List";
 import Map "mo:core/Map";
 import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
 import Principal "mo:core/Principal";
+import Random "mo:core/Random";
 import Region "mo:core/Region";
 import Result "mo:core/Result";
 import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 import Time "mo:core/Time";
+import Timer "mo:core/Timer";
 import VarArray "mo:core/VarArray";
 
 import Sha256 "mo:sha2/Sha256";
@@ -88,6 +91,14 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // it whole. New ones would each leave a Region that nothing reclaims.
   let records = TxRecords.newIn(prof);
   transient var mempool = Mempool.keeping(Mempool.newLog(), records);
+  // Every start: the mempool's hash indexes get a secret seed from
+  // `raw_rand`, as block_explorer's do, so that nobody can choose txids
+  // that pile into one run of a table (Mempool.SEED until then; the
+  // mempool starts empty). Kept for the mempool that `undo_block` starts
+  // afresh.
+  transient var indexSeed : ?Nat64 = null;
+  func reseed() = switch indexSeed { case (?s) Mempool.reseed(mempool, s); case null {} };
+  ignore Timer.setTimer<system>(#seconds 0, func() : async () { indexSeed := ?(await Random.nat64()); reseed() });
   transient let verifier = actor (Principal.toText(init.verifier)) : actor {
     verify_paid : [Checks.Check] -> async [Bool];
   };
@@ -124,14 +135,28 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // mempool is no answer.
   var serving = true;
 
+  // Seeded from a fill, and no block applied since. The snapshot's block
+  // may have left the active chain between the seed's last look and its
+  // `set_tip`, so Gate serves only once the feeder has taken over: its
+  // first block says the tip under it was on that chain, and where it
+  // wasn't, the feeder's undo ends the service for good. Without a feeder,
+  // Gate stays out of service.
+  var awaitingFeeder = false;
+
   // Why Gate doesn't serve; null when it does.
   func outOfService() : ?Text {
     if (not serving) return ?"Gate is out of service: its tip left the active chain, and nothing can undo it";
     if (tipHash == "") return ?"Gate is out of service: it has no tip yet (to be filled and seeded)";
+    if (awaitingFeeder) return ?"Gate is out of service: it was seeded, and waits for its feeder's first block";
     null;
   };
 
-  public shared ({ caller }) func set_serving(b : Bool) : async () { admin(caller); serving := b };
+  // On: also without the feeder's first block.
+  public shared ({ caller }) func set_serving(b : Bool) : async () {
+    admin(caller);
+    serving := b;
+    if b awaitingFeeder := false;
+  };
 
   public query func is_serving() : async Bool { outOfService() == null };
 
@@ -401,6 +426,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     tipMtp := median(times);
     tipHeight := height;
     tipHash := hash;
+    awaitingFeeder := false;
     storeHeader(height, hash, tipMtp, time, seen);
     fCount += txs.size();
     chain.applying := null;
@@ -549,6 +575,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
         let settleEachInput = mempool.settleEachInput;
         mempool := Mempool.keeping(Mempool.newLog(), records);
         mempool.settleEachInput := settleEachInput;
+        reseed();
         held;
       };
     };
@@ -601,13 +628,22 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     Prof.copySlot(prof, Prof.G_LAST_FIRST, Prof.G_FIRST_STAMP);
     lastSource := #first;
     Prof.endInto(prof, Prof.FIRST);
+    // Each group's verdicts, one per check, or nothing is admitted: a
+    // reply of another length would move the later groups' verdicts onto
+    // other checks. After a failure the other calls, sent already, are
+    // still awaited, their answers dropped.
     let verdicts = List.empty<Bool>();
-    for (c in calls.values()) {
-      let r = await c;
+    var failure : ?Text = null;
+    for (i in groups.keys()) {
+      try {
+        let r = await calls.at(i);
+        if (r.size() != groups[i].size()) failure := ?("the verifier answered " # r.size().toText() # " verdicts for " # groups[i].size().toText() # " checks");
+        for (v in r.values()) verdicts.add(v);
+      } catch (e) failure := ?("the verifier call failed: " # e.message());
       // The collection at the end of the message before.
       seeGc();
-      for (v in r.values()) verdicts.add(v);
     };
+    switch failure { case (?e) return #err e; case null {} };
     // Without a verifier call, the admission runs in the first message.
     if (calls.size() > 0) Prof.begin(prof) else Prof.resume(prof);
     // Again: an undo may have ended the service while the verifier ran,
@@ -668,15 +704,65 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     n;
   };
 
-  // The fill (Gate B): groups the offline tool encoded from
-  // `dumptxoutset`, by bucket: per bucket `bucket u32 | groups u32 |
-  // bytes u32` (LE), then its groups (UtxoPages.fillGroup). A bucket
-  // filled before (a call sent again, or in parallel) is skipped. The
-  // buckets filled so far.
-  var fillBuckets : Nat = 0;
+  // The fill (Gate B): groups the offline tool (gate-fill) encoded from
+  // `dumptxoutset`. One conversion fills the table, `fill`: the first
+  // `fill_begin` names it, and nothing else goes in until a reinstall.
+  public type Fill = {
+    sha256 : Blob; // of the whole payload, however it's cut into calls
+    base : Blob; // the snapshot's block
+    // What the groups are laid out for: the table's buckets, and the salt
+    // (`saltCheck`).
+    buckets : Nat;
+    salt_check : Blob;
+    filled : Nat; // the buckets with groups: what a whole fill writes
+  };
+  var fill : ?Fill = null;
+  var fillBuckets : Nat = 0; // the buckets it wrote so far
 
-  public shared ({ caller }) func fill_groups(data : Blob) : async Nat {
+  // Says which salt it is without giving it away: the salt is 16 random
+  // bytes.
+  func saltCheck() : Blob {
+    let d = Sha256.new(#sha256);
+    d.writeBlob(Text.encodeUtf8("gate-fill salt"));
+    d.writeBlob(init.salt);
+    d.sum();
+  };
+
+  func openFill() {
+    if (tipHash != "") Runtime.trap("the fill is closed, Gate is seeded: reinstall it for another fill");
+  };
+
+  // Names the conversion that fills the table, again by a restart or
+  // another cut of its calls. Which buckets have it: bit b % 8 of byte
+  // b / 8 (140,000 buckets, 17.5 KB), so that the canister, not a local
+  // checkpoint, says what's left. An update, as a query's answer may be a
+  // replica's from before a reinstall.
+  public shared ({ caller }) func fill_begin(f : Fill) : async Blob {
     admin(caller);
+    openFill();
+    if (f.buckets != init.buckets) Runtime.trap("the conversion is for " # f.buckets.toText() # " buckets, the table has " # init.buckets.toText());
+    if (f.salt_check != saltCheck()) Runtime.trap("the conversion is for another salt");
+    switch fill {
+      case (?g) if (f != g) Runtime.trap("another conversion fills this table: reinstall Gate for this one");
+      case null {
+        if (fillBuckets > 0) Runtime.trap("the table holds buckets of an unnamed conversion: reinstall Gate");
+        fill := ?f;
+      };
+    };
+    Blob.fromVarArray(filled);
+  };
+
+  // Buckets of the conversion whose payload is `sha256`: per bucket
+  // `bucket u32 | groups u32 | bytes u32` (LE), then its groups
+  // (UtxoPages.fillGroup). A bucket filled before (a call sent again, or
+  // in parallel) is skipped. The buckets filled so far.
+  public shared ({ caller }) func fill_groups(sha256 : Blob, data : Blob) : async Nat {
+    admin(caller);
+    openFill();
+    switch fill {
+      case (?f) if (f.sha256 != sha256) Runtime.trap("another conversion fills this table: reinstall Gate for this one");
+      case null Runtime.trap("no fill has begun (fill_begin): start the upload again");
+    };
     func u32(i : Nat) : Nat = Prim.nat8ToNat(data[i]) + 256 * (Prim.nat8ToNat(data[i + 1]) + 256 * (Prim.nat8ToNat(data[i + 2]) + 256 * Prim.nat8ToNat(data[i + 3])));
     let size = data.size();
     var i = 0;
@@ -713,12 +799,6 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     (b < init.buckets and filled[b / 8] & (Prim.natToNat8(1) << Prim.natToNat8(b % 8)) != 0, fillBuckets);
   };
 
-  // Which buckets the fill wrote: bit b % 8 of byte b / 8 (140,000
-  // buckets, 17.5 KB). The upload skips a call whose buckets are all
-  // written, so the canister, not a local checkpoint, says what's left
-  // (a reinstalled canister has none).
-  public query func fill_bitmap() : async Blob = async Blob.fromVarArray(filled);
-
   // Real outputs: (txid, vout, value, script, height, coinbase).
   public shared ({ caller }) func add_coins(coins : [(Blob, Nat32, Nat64, Blob, Nat32, Bool)]) : async () {
     admin(caller);
@@ -727,9 +807,20 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     };
   };
 
-  // The tip the replay starts from, with the last 11 blocks' times.
+  // The tip the replay starts from, with the last 11 blocks' times. After
+  // a fill: its seed, which must be the conversion's own block, on a whole
+  // fill, once. It closes the fill.
   public shared ({ caller }) func set_tip(height : Nat, hash : Blob, lastTimes : [Nat32]) : async () {
     admin(caller);
+    switch fill {
+      case (?f) {
+        if (tipHash != "") Runtime.trap("Gate is seeded already");
+        if (hash != f.base) Runtime.trap("the tip isn't the block of the snapshot that fills the table");
+        if (fillBuckets != f.filled) Runtime.trap("the fill isn't whole: " # fillBuckets.toText() # " of " # f.filled.toText() # " buckets");
+        awaitingFeeder := true;
+      };
+      case null {};
+    };
     tipHeight := height;
     tipHash := hash;
     times := lastTimes;

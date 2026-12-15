@@ -5,6 +5,7 @@
  * UtxoPages.mo computes it.
  */
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
 import { HttpAgent, Actor } from "@icp-sdk/core/agent";
 import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 export const gateIdl = ({ IDL }) => {
@@ -25,15 +26,16 @@ export const gateIdl = ({ IDL }) => {
         block_calls: IDL.Nat,
     });
     const Blob = IDL.Vec(IDL.Nat8);
+    const Fill = IDL.Record({ sha256: Blob, base: Blob, buckets: IDL.Nat, salt_check: Blob, filled: IDL.Nat });
     const Undone = IDL.Variant({
         undone: IDL.Record({ height: IDL.Nat, hash: Blob, evicted: IDL.Nat, instructions: IDL.Nat }),
         moved: IDL.Record({ height: IDL.Nat, hash: Blob }),
         exhausted: IDL.Null,
     });
     return IDL.Service({
-        fill_groups: IDL.Func([Blob], [IDL.Nat], []),
+        fill_begin: IDL.Func([Fill], [Blob], []),
+        fill_groups: IDL.Func([Blob, Blob], [IDL.Nat], []),
         fill_state: IDL.Func([IDL.Nat], [IDL.Bool, IDL.Nat], ["query"]),
-        fill_bitmap: IDL.Func([], [Blob], ["query"]),
         tip: IDL.Func([], [IDL.Nat, Blob], ["query"]),
         push_block: IDL.Func([Blob, IDL.Vec(Blob)], [BlockResult], []),
         undo_block: IDL.Func([Blob], [Undone], []),
@@ -44,6 +46,20 @@ export const gateIdl = ({ IDL }) => {
         stats: IDL.Func([], [Stats], ["query"]),
     });
 };
+// Which salt it is, without giving it away (Gate.mo's saltCheck).
+export const saltCheck = (salt) => createHash("sha256").update("gate-fill salt").update(salt).digest("hex");
+// The conversion of a summary, as the canister knows it.
+export function fillOf(s) {
+    if (!/^[0-9a-f]{64}$/.test(s.salt_check ?? ""))
+        throw new Error("the conversion doesn't say which salt it is for (an older gate-fill's): convert again");
+    return {
+        sha256: Buffer.from(s.sha256, "hex"),
+        base: Buffer.from(s.base, "hex").reverse(),
+        buckets: BigInt(s.buckets),
+        salt_check: Buffer.from(s.salt_check, "hex"),
+        filled: BigInt(s.buckets - s.empty_buckets),
+    };
+}
 // The mainnet API hosts: the pinned root key holds for them only.
 const MAINNET_HOSTS = ["icp0.io", "ic0.app"];
 const isMainnet = (url) => {

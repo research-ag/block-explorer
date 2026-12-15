@@ -5,6 +5,7 @@
  * UtxoPages.mo computes it.
  */
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
 
 import { HttpAgent, Actor } from "@icp-sdk/core/agent";
 import type { ActorSubclass } from "@icp-sdk/core/agent";
@@ -20,10 +21,15 @@ export type Undone =
   | { moved: { height: bigint; hash: Uint8Array } }
   | { exhausted: null };
 
+// The conversion that fills the table (Gate.mo's Fill): its payload's
+// sha256, the snapshot's block, the buckets and the salt its groups are
+// laid out for, and how many buckets have groups.
+export type Fill = { sha256: Uint8Array; base: Uint8Array; buckets: bigint; salt_check: Uint8Array; filled: bigint };
+
 export interface GateService {
-  fill_groups(data: Uint8Array): Promise<bigint>;
+  fill_begin(f: Fill): Promise<Uint8Array>;
+  fill_groups(sha256: Uint8Array, data: Uint8Array): Promise<bigint>;
   fill_state(b: bigint): Promise<[boolean, bigint]>;
-  fill_bitmap(): Promise<Uint8Array>;
   tip(): Promise<[bigint, Uint8Array]>;
   push_block(header: Uint8Array, txs: Uint8Array[]): Promise<BlockResult>;
   undo_block(expected: Uint8Array): Promise<Undone>;
@@ -52,15 +58,16 @@ export const gateIdl: IDL.InterfaceFactory = ({ IDL }) => {
     block_calls: IDL.Nat,
   });
   const Blob = IDL.Vec(IDL.Nat8);
+  const Fill = IDL.Record({ sha256: Blob, base: Blob, buckets: IDL.Nat, salt_check: Blob, filled: IDL.Nat });
   const Undone = IDL.Variant({
     undone: IDL.Record({ height: IDL.Nat, hash: Blob, evicted: IDL.Nat, instructions: IDL.Nat }),
     moved: IDL.Record({ height: IDL.Nat, hash: Blob }),
     exhausted: IDL.Null,
   });
   return IDL.Service({
-    fill_groups: IDL.Func([Blob], [IDL.Nat], []),
+    fill_begin: IDL.Func([Fill], [Blob], []),
+    fill_groups: IDL.Func([Blob, Blob], [IDL.Nat], []),
     fill_state: IDL.Func([IDL.Nat], [IDL.Bool, IDL.Nat], ["query"]),
-    fill_bitmap: IDL.Func([], [Blob], ["query"]),
     tip: IDL.Func([], [IDL.Nat, Blob], ["query"]),
     push_block: IDL.Func([Blob, IDL.Vec(Blob)], [BlockResult], []),
     undo_block: IDL.Func([Blob], [Undone], []),
@@ -71,6 +78,26 @@ export const gateIdl: IDL.InterfaceFactory = ({ IDL }) => {
     stats: IDL.Func([], [Stats], ["query"]),
   });
 };
+
+// What a conversion's summary.json says of it (gate-fill convert).
+export type Summary = {
+  base: string; sha256: string; salt_check: string; buckets: number; empty_buckets: number; groups: number; outputs: number;
+};
+
+// Which salt it is, without giving it away (Gate.mo's saltCheck).
+export const saltCheck = (salt: Uint8Array): string => createHash("sha256").update("gate-fill salt").update(salt).digest("hex");
+
+// The conversion of a summary, as the canister knows it.
+export function fillOf(s: Summary): Fill {
+  if (!/^[0-9a-f]{64}$/.test(s.salt_check ?? "")) throw new Error("the conversion doesn't say which salt it is for (an older gate-fill's): convert again");
+  return {
+    sha256: Buffer.from(s.sha256, "hex"),
+    base: Buffer.from(s.base, "hex").reverse(),
+    buckets: BigInt(s.buckets),
+    salt_check: Buffer.from(s.salt_check, "hex"),
+    filled: BigInt(s.buckets - s.empty_buckets),
+  };
+}
 
 // The mainnet API hosts: the pinned root key holds for them only.
 const MAINNET_HOSTS = ["icp0.io", "ic0.app"];

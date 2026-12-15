@@ -1083,9 +1083,17 @@ profiler on and off):
 3. Sort by bucket and lay out each bucket's groups.
 
 **Upload:**
-- `fill_groups(first_bucket, bytes)`, ~1.9 MB a call, ~3,600 calls, in
-  bucket order. The canister builds each page's directory itself, which
-  saves the directory's 0.6 GB of ingress.
+- `fill_groups(sha256 : Blob, data : Blob)`, ~1.9 MB a call, ~3,600
+  calls, in bucket order. `data` is whole buckets, each with its number,
+  group count and length. The canister builds each page's directory
+  itself, which saves the directory's 0.6 GB of ingress.
+- **One conversion fills the table.** `fill_begin` names it first: the
+  payload's sha256 (the same however the calls are cut), the snapshot's
+  block, the buckets and the salt its groups are laid out for (a hash of
+  the salt, not the salt). The canister refuses a conversion for another
+  salt or bucket count, any second conversion until a reinstall, and calls
+  that carry another sha256. Two dumps mixed in one table would pass every
+  count: each fills nearly every bucket.
 - **Ingress:** ~6.8 GB × 2,000 ≈ 13.6T cycles (~$18), the bulk of it.
 - **Instructions:** ~140K pages × 160K plus ~112M groups × ~1K ≈ 0.13T.
 - Uploading unsorted would scatter every call's writes over ~28K pages:
@@ -1103,8 +1111,17 @@ profiler on and off):
   `gettxoutsetinfo` gives a hash, but computing MuHash in Motoko over 162M
   coins is too expensive.
 
+**The seed** (`set_tip`) closes the fill. The canister takes it only once,
+for the block of the conversion that fills it, with every bucket written.
+
 **Catching up:** blocks that come during the fill (~1 h) queue in the
 feeder and are applied from the snapshot's height + 1 on.
+- **Gate serves from the feeder's first block on,** not from the seed.
+  The snapshot's block can leave the active chain after the seeder last
+  looked. The feeder looks again before it pushes: if the block is gone,
+  its undo finds no record, and Gate stays out of service.
+- **If the handoff stops in between,** Gate stays out of service until a
+  feeder runs.
 
 **Rejected:**
 - **HTTPS outcalls:** ~800 × 13 cycles a byte, 5× ingress.
@@ -1116,14 +1133,20 @@ feeder and are applied from the snapshot's height + 1 on.
 A small new process, `stripped-block-feeder`, on the DAppNode beside the
 running uploaders, which stay unchanged. It follows bitcoind:
 - `getblock <hash> 0`, strip the witnesses, then
-  `push_block(header : Blob, stripped : Blob)`.
+  `push_block(header : Blob, txs : [Blob])`, one blob a transaction.
 - A stripped block is ≤ 1 MB by consensus (weight ≤ 4M), so it always
   fits one ingress message.
-- The canister checks the header against its chain (PoW, the heaviest
-  branch) and the merkle root over the stripped transactions' txids.
-- A block whose parent isn't the tip makes it undo back to the fork point
-  and apply the new branch.
-- Only the feeder's principal may call `push_block` (a caller check).
+- **What Gate B checks:** the header's parent is the tip, and the merkle
+  root matches the stripped transactions' txids.
+- **Planned, not built:** proof of work, and the choice of the heaviest
+  branch. Until then Gate B trusts its feeder for both, and the feeder
+  its bitcoind.
+- On a reorg the feeder undoes blocks until the tip is on the active chain
+  again (`undo_block`, each only at the tip it checked), then pushes the
+  new branch. The canister doesn't choose: it refuses a block whose parent
+  isn't the tip.
+- Only the controllers and the feeder's principal may call `push_block`
+  and `undo_block` (a caller check).
 
 ### Mempool transactions: a second uploader process
 
