@@ -192,8 +192,8 @@
 // /api/tx/:txid/conflicts answers for it, and it's listed:
 //   GET /api/mempool/double-spends        -> json [{txid, by, block_height,
 //                                            status, first_seen, fee,
-//                                            vsize, value}, ...], 25,
-//                                            newest first; status
+//                                            vsize, value, was_confirmed},
+//                                            ...], 25, newest first; status
 //                                            double-spent, or confirmed
 //                                            (a block holds it), or
 //                                            pending (none holds its
@@ -202,6 +202,13 @@
 //                                         -> the 25 after that one (a
 //                                            record kept again keeps its
 //                                            place)
+//   GET /api/mempool/double-spends/reorged[/:last_seen_txid]
+//                                         -> only those a block had
+//                                            confirmed until a reorg undid
+//                                            it (step 2d.2): was_confirmed
+//                                            {block_hash, block_height,
+//                                            confirmations}, null in the
+//                                            others; /conflicts has it too
 //
 // The mempool view (step 2e), by package fee rate (a transaction with its
 // ancestors in the mempool), over the transactions the ranking counts and
@@ -651,7 +658,7 @@ module {
     // query's, or the routes'): what it and every read after it answer is
     // incomplete.
     stopped : () -> Bool;
-    doubleSpends : (lastSeen : ?Blob) -> ?[DoubleSpend];
+    doubleSpends : (lastSeen : ?Blob, reorged : Bool) -> ?[DoubleSpend];
     // Step 2f: the record of the transaction at F `f` (TxRecords), and
     // the height of the first block with records (null while there's none).
     record : (f : Nat) -> ?TxRecords.Record;
@@ -755,6 +762,10 @@ module {
   // it lost to a mined one and is kept for a while.
   public type VersionState = { #pending; #outranked; #confirmed : { height : Nat }; #lost };
 
+  // The block that held a transaction before a reorg undid it, and the
+  // confirmations the transaction had then (step 2d.2).
+  public type Confirmed = { hash : Blob; height : Nat; confirmations : Nat };
+
   // A version: when first seen (ns), its fee, vsize (the policy's) and what
   // its outputs pay, and its relation to the transaction asked about.
   public type Version = {
@@ -769,7 +780,8 @@ module {
 
   // A transaction's conflicts: its status; whether Bitcoin Core would have
   // refused it as a replacement of the versions it displaced when it came
-  // (its fee rules, see Mempool.coreRefuses); the versions it displaced
+  // (its fee rules, see Mempool.coreRefuses); the confirmations it had if
+  // a reorg undid its block; the versions it displaced
   // then (`replaces`) and the one that displaced it (`replaced_by`); and
   // the other versions of its conflict group, the first by the ranking
   // first (for a lost one: those lost to the same transaction, and that
@@ -777,6 +789,7 @@ module {
   public type Conflicts = {
     status : ConflictStatus;
     core_would_refuse : Bool;
+    was_confirmed : ?Confirmed;
     replaces : [Blob];
     replaced_by : ?Blob;
     versions : [Version];
@@ -818,7 +831,9 @@ module {
 
   // A double-spend kept (step 2d.1): the version lost, the transaction
   // that double-spent it and the height of the block that holds that one
-  // now, what the lost one is now, and its figures.
+  // now, what the lost one is now, its figures, and the confirmations it
+  // had if a reorg undid its block (step 2d.2; null: none, as far as the
+  // explorer saw).
   public type DoubleSpend = {
     txid : Blob;
     by : Blob;
@@ -828,6 +843,7 @@ module {
     fee : Nat;
     vsize : Nat;
     value : Nat;
+    was_confirmed : ?Confirmed;
   };
 
   // An item of `/mempool/recent`: Esplora's {txid, fee, vsize, value},
@@ -899,7 +915,12 @@ module {
       };
       versions #= (if (i > 0) "," else "") # "{\"txid\":\"" # hashHex(v.txid) # "\",\"relation\":\"" # relationText(v.relation) # "\",\"status\":\"" # state # "\",\"block_height\":" # optNat(h) # ",\"first_seen\":" # secs(v.first_seen) # ",\"fee\":" # v.fee.toText() # ",\"vsize\":" # v.vsize.toText() # ",\"value\":" # v.value.toText() # "}";
     };
-    "{\"txid\":\"" # hashHex(txid) # "\",\"status\":\"" # status # "\",\"by\":" # optHash(by) # ",\"block_height\":" # optNat(height) # ",\"via\":" # optHash(via) # ",\"core_would_refuse\":" # debug_show c.core_would_refuse # ",\"replaces\":" # hashList(c.replaces) # ",\"replaced_by\":" # optHash(c.replaced_by) # ",\"versions\":" # versions # "]}";
+    "{\"txid\":\"" # hashHex(txid) # "\",\"status\":\"" # status # "\",\"by\":" # optHash(by) # ",\"block_height\":" # optNat(height) # ",\"via\":" # optHash(via) # ",\"core_would_refuse\":" # debug_show c.core_would_refuse # ",\"was_confirmed\":" # confirmedJson(c.was_confirmed) # ",\"replaces\":" # hashList(c.replaces) # ",\"replaced_by\":" # optHash(c.replaced_by) # ",\"versions\":" # versions # "]}";
+  };
+
+  func confirmedJson(c : ?Confirmed) : Text = switch c {
+    case (?x) "{\"block_hash\":\"" # hashHex(x.hash) # "\",\"block_height\":" # x.height.toText() # ",\"confirmations\":" # x.confirmations.toText() # "}";
+    case null "null";
   };
 
   // `/api/mempool/replacements`: the latest replacements, newest first.
@@ -912,13 +933,13 @@ module {
     out # "]";
   };
 
-  // `/api/mempool/double-spends[/:last_seen_txid]`: the double-spends
-  // kept, newest first.
+  // `/api/mempool/double-spends[/reorged][/:last_seen_txid]`: the
+  // double-spends kept, newest first.
   func doubleSpendsJson(ds : [DoubleSpend]) : Text {
     var out = "[";
     for (i in ds.keys()) {
       let d = ds[i];
-      out #= (if (i > 0) "," else "") # "{\"txid\":\"" # hashHex(d.txid) # "\",\"by\":\"" # hashHex(d.by) # "\",\"block_height\":" # optNat(d.block_height) # ",\"status\":\"" # (switch (d.status) { case (#double_spent) "double-spent"; case (#confirmed) "confirmed"; case (#pending) "pending" }) # "\",\"first_seen\":" # secs(d.first_seen) # ",\"fee\":" # d.fee.toText() # ",\"vsize\":" # d.vsize.toText() # ",\"value\":" # d.value.toText() # "}";
+      out #= (if (i > 0) "," else "") # "{\"txid\":\"" # hashHex(d.txid) # "\",\"by\":\"" # hashHex(d.by) # "\",\"block_height\":" # optNat(d.block_height) # ",\"status\":\"" # (switch (d.status) { case (#double_spent) "double-spent"; case (#confirmed) "confirmed"; case (#pending) "pending" }) # "\",\"first_seen\":" # secs(d.first_seen) # ",\"fee\":" # d.fee.toText() # ",\"vsize\":" # d.vsize.toText() # ",\"value\":" # d.value.toText() # ",\"was_confirmed\":" # confirmedJson(d.was_confirmed) # "}";
     };
     out # "]";
   };
@@ -1721,14 +1742,17 @@ module {
       return json(200, body);
     };
 
-    // /api/mempool/double-spends[/:last_seen_txid] (step 2d.1)
-    if (p[0] == "mempool" and (p.size() == 2 or p.size() == 3) and p[1] == "double-spends") {
+    // /api/mempool/double-spends[/reorged][/:last_seen_txid] (steps 2d.1
+    // and 2d.2)
+    if (p[0] == "mempool" and p.size() >= 2 and p.size() <= 4 and p[1] == "double-spends" and (p.size() < 4 or p[2] == "reorged")) {
       let ?pl = pool else return notFound("not found");
-      let lastSeen = if (p.size() == 2) null else switch (Parse.hash(p[2])) {
+      let reorged = p.size() > 2 and p[2] == "reorged";
+      let at = if reorged 3 else 2;
+      let lastSeen = if (p.size() == at) null else switch (Parse.hash(p[at])) {
         case (?t) ?t;
         case null return error(#invalidHex);
       };
-      let ?ds = pl.doubleSpends(lastSeen) else return badRequest("last_seen_txid=" # p[2] # " is not a double-spend the explorer keeps");
+      let ?ds = pl.doubleSpends(lastSeen, reorged) else return badRequest("last_seen_txid=" # p[at] # " is not a double-spend the explorer keeps" # (if reorged ", of those a block had confirmed" else ""));
       return json(200, doubleSpendsJson(ds));
     };
 
@@ -1760,7 +1784,7 @@ module {
         case (?c) return json(200, conflictsJson(txid, c));
         case null {};
       };
-      let none = { core_would_refuse = false; replaces = []; replaced_by = null; versions = [] };
+      let none = { core_would_refuse = false; was_confirmed = null; replaces = []; replaced_by = null; versions = [] };
       switch (chain.indexedTxLocation(txid)) {
         case (?l) return json(200, conflictsJson(txid, { none with status = #confirmed { height = l.height } }));
         case null {};

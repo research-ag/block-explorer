@@ -3324,7 +3324,7 @@ stay the public API; `get_view` and the other queries stay as they are.
 - first-seen times kept across upgrades (optional, 2h).
 
 **Stage 2 in steps (2026-12-08).** Like Stage 1, Stage 2 is built and
-deployed in seven steps; 2d.1 and the optional 2h came later. Each step
+deployed in seven steps; 2d.1, 2d.2 and the optional 2h came later. Each step
 either deploys nothing or ends in something that can be checked on
 mainnet on its own. The typed query and the frontend follow each step.
 
@@ -3335,6 +3335,7 @@ mainnet on its own. The typed query and the frontend follow each step.
 | 2c The mempool, first-seen | The upload, `inspect`'s filter, admission in the verifier's callback, a store that rejects conflicts, the sync, the mempool uploader | Unconfirmed transactions in `/tx/:txid`, the mempool's txid lists, outspends that name a mempool spender |
 | 2d Conflicts kept | Spent-by sets, conflict groups and their statuses, fee bump or double-spend, the per-group cap | Replacement history and pending double-spends |
 | 2d.1 Double-spends kept | A log on the heap, not transient, of the versions a block double-spent | Those double-spends past 24 hours and across upgrades, `/api/mempool/double-spends`, and (after 2e) the Double-spends page |
+| 2d.2 Double-spends of confirmed transactions (after 2f) | Notes of what an undone block's transactions spent, matched against the new branch's spends | Every double-spend of a transaction a reorg unconfirmed, in 2d.1's log with the confirmations it had |
 | 2e The mempool view | Package fee rates, the counting rule, eviction under the global cap, the mempool's address index | Fee advice, "how many are in front", `/mempool`, `/fee-estimates`, address `mempool_stats` |
 | 2f The per-transaction record | The Region, written by the raw upload; re-entry after a reorg from the raw buffer | Time pending and history for confirmed transactions |
 | 2g `POST /api/tx` | The HTTP upgrade; single uploads sharing a verifier call | Submitting a transaction over HTTP, into the explorer's mempool only |
@@ -3356,7 +3357,8 @@ mainnet on its own. The typed query and the frontend follow each step.
   Before 2f none of that goes into a permanent record, so 2c to 2e accept
   the loss at their upgrades. Each of them can change the store's format
   without a migration, unlike the set's. The exception is 2d.1's log of
-  double-spends: an upgrade keeps it, and it has a format of its own.
+  double-spends (with 2d.2's confirmations beside it): an upgrade keeps
+  it, and it has a format of its own.
 - **The one permanent piece comes late** (2f). The per-transaction
   record is kept forever, so it waits until 2d has settled the history it
   holds. From 2f on, a dropped mempool loses first-seen times that would
@@ -4301,6 +4303,80 @@ upgrade can discard it.
   part and the Double-spends page with `c3314b0` (2026-12-11, 08:48 UTC,
   the log's 597 records kept through it; `deployed/MANIFEST.md`).
 
+**2d.2. Double-spends of confirmed transactions.** Decided 2026-12-15: a
+double-spend of a transaction that a block had confirmed, till a reorg
+undid that block, matters more than one that happens in the mempool only
+(1 confirmation against 0), so each is logged, with the confirmations the
+transaction had.
+- **What was missing:** 2d.1 logs what a block takes out of the mempool.
+  A transaction of an undone block is there only if the re-entry (2f)
+  admitted it before the new branch was applied. One it rejected (over 24
+  children, a full mempool, a policy) or came to too late (the re-entry
+  held by a verifier failure) was double-spent without a trace; and none
+  in the log said that it had been confirmed.
+- **The notes** (`Mempool.Undone`): while an undo takes back a block
+  applied whole, the engine reports each output it puts back
+  (`BlockEngine.Apply`'s `#unspend`: the block, the spending
+  transaction's position, the amount, the script). Once a transaction's
+  are all back, it's noted: its inputs' outpoints (from the raw buffer)
+  and the outputs they spent, by txid and by outpoint. That is within the
+  undo's own steps and their budget, and needs no admission, no verifier
+  and no read of the set later, so nothing holds or skips it. The undo's
+  end adds the first-seen time of its 2f record, and its confirmations:
+  the undone blocks from its own to the highest one undone since a block
+  was last applied.
+- **The match** (`strike`): each outpoint a block of the new branch
+  spends is looked up in the notes, while there are any.
+  - The transaction that had spent it is in that block itself: no
+    double-spend. Its note goes at the block's end.
+  - Another spends it: the noted transaction is lost to it, and logged at
+    the block's end (`keepUndone`) unless the other is a fee bump of it
+    (2d's `relation`, 2d.1's rule). One the re-entry did bring back goes
+    the old way, through the journal, with the same record. The winner's
+    own 2f record counts it as beaten, and as a double-spend (bit 4).
+  - The block in progress undone: nothing stands, nothing is logged.
+- **The notes end** when a block applied whole holds the transaction
+  again, or LOST_KEPT (24 hours) after the undo. They are on the heap and
+  transient: an upgrade between an undo and the new branch's blocks loses
+  them. Some 1.5 MB for a block of 4,000 transactions and 7,000 inputs.
+- **The log's side** (`Mempool.Reorged`, main.mo's `reorgedSpends`): the
+  confirmed ones' block (hash, height) and confirmations, by txid, and
+  their order in the log. A stable field of its own beside 2d.1's log,
+  which keeps its format: a field in its records would need a migration.
+  The two are written and dropped together (`enlog`, `unlog`), and each
+  entry counts 200 bytes (`REORGED_BYTES`) against the log's ceiling. One
+  that is lost again later keeps what it had.
+- **Not covered:**
+  - a block that never was on the explorer's best chain, or left it
+    before it was applied whole: its transactions' bytes aren't there, or
+    weren't all applied;
+  - a descendant of a double-spent transaction, as in 2d.1: it lost
+    through its ancestor. One that another transaction double-spends
+    directly is logged;
+  - double-spends before this step: 2d.1's records of them, if any, don't
+    say that they had been confirmed.
+- **The reads:** `was_confirmed`, `{block_hash, block_height,
+  confirmations}` or null, in `/api/mempool/double-spends` and
+  `/api/tx/:txid/conflicts`, and as an optional record in the typed
+  query's `double_spends` and `conflicts`. A list of them alone:
+  `/api/mempool/double-spends/reorged[/:last_seen_txid]`, and
+  `double_spends = ?{after; reorged = ?true}`. A transaction that 2d
+  still keeps as mined (it had replaced another) is answered from the log
+  once it's double-spent.
+- **The frontend:** the Double-spends page has a column with each one's
+  confirmations, a count, and a link to those with any
+  (`#double-spends=reorged`); a transaction's page says "double-spent
+  after 1 confirmation", not "never mined", and names the block.
+- **The metric and the status:** `mempool_double_spends_reorged` and
+  `double_spends_reorged`.
+- **Tests** (test/ReorgedSpends.test.mo): one re-entered, one rejected
+  for its 25 children, one whose re-entry was held: the same record each
+  time, the reads at once and past 24 hours; a reorg of three blocks, with
+  3 and 2 confirmations, the prevouts in input order; one mined again, one
+  fee-bumped, and the notes' end; a second reorg back; a block in progress
+  undone; the list of them alone; the ceiling and an upgrade.
+- **Bench:** Appendix A, "Calibration, step 2d.2".
+
 **2e. The mempool view.** "The mempool view" and the global cap.
 - **Package fee rates,** with each transaction's unconfirmed ancestors.
   Only counted transactions take part (the rule under "Conflicts are
@@ -4606,7 +4682,8 @@ record".
       for a parent the re-entry admits. Bitcoin Core re-adds them after
       connecting the new blocks and evicts the descendants of those that
       fail; for those, the outcome for the mempool is the same, and the
-      double-spend is logged.
+      double-spend is logged. Since 2d.2, so is that of a displaced
+      transaction the re-entry doesn't admit, or not in time.
     - **The children of one that doesn't come back**
       (`Mempool.orphaned`, 2026-12-15; until then they waited, an input
       of theirs in neither the set nor the mempool, until they were
@@ -5533,6 +5610,28 @@ every other row is within 0.5% of 2d's.
   A winner the mempool had (a replacement mined) skips the parse.
 - **A fee bump's loss** costs nothing more than in 2d: one comparison
   of its relation.
+
+### Calibration, step 2d.2 (2026-12-15)
+
+`bench/mempool-reorg.bench.mo` (PocketIC 15.0.0): a block of 250
+transactions of 2 inputs and 2 outputs, never in the mempool, is undone;
+then the new branch's block holds the same transactions, or double-spends
+each of them. "No notes": the mempool isn't told what the undo puts back,
+as before 2d.2.
+
+| Row | no notes | notes | the notes |
+|---|---|---|---|
+| undone | 91.6M | 114.7M | 46K an input |
+| held again | 185.4M | 198.6M | 53K a transaction |
+| double-spent | 172.4M | 262.8M | 362K a transaction |
+
+- **A mainnet block** of 4,000 transactions and 7,000 inputs: some 0.3B
+  more for its undo, within the undo's steps, and 0.2B more for the new
+  branch's block that holds them again. Were every one double-spent, 1.4B.
+  The step's budget of 20B leaves as much again in its message, so a
+  block's end has room for it.
+- **Not in it:** the pages touched, charged on mainnet, and the engine's
+  read of the script for each output put back, which both columns have.
 
 ### Calibration, step 2e (2026-12-10)
 

@@ -352,7 +352,7 @@ suite(
         // D and E kept; A, which a fee bump replaced, and the children of A
         // and E aren't.
         let st = s.pool.status();
-        func listed(m : Mempool.State, lastSeen : ?Blob) : ?[Blob] = do ? { m.doubleSpends(s.w.chain, lastSeen)!.map<Esplora.DoubleSpend, Blob>(func r = r.txid) };
+        func listed(m : Mempool.State, lastSeen : ?Blob) : ?[Blob] = do ? { m.doubleSpends(s.w.chain, lastSeen, false)!.map<Esplora.DoubleSpend, Blob>(func r = r.txid) };
         func recordOf(t : Blob) : Nat = switch (s.pool.log.txs.get(t)) { case (?r) Mempool.recordBytes(r); case null 0 };
         assert st.dropped == 5 and st.double_spends == 2 and st.double_spends_dropped == 0;
         assert st.double_spends_bytes == recordOf(d.txid) + recordOf(e.txid) and recordOf(d.txid) > d.full.size();
@@ -390,7 +390,7 @@ suite(
         expectRoute(s, "/api/mempool/double-spends/xyz", 400, "");
         // The typed query's part, as the route: E with its figures, a page
         // after a txid of the list, #not_found for one it doesn't keep.
-        func page(after : ?Blob) : ?{ #ok : [Esplora.DoubleSpend]; #err : Query.Error } = Query.doubleSpends(reads(s, Query.REPLY_BYTES), after);
+        func page(after : ?Blob) : ?{ #ok : [Esplora.DoubleSpend]; #err : Query.Error } = Query.doubleSpends(reads(s, Query.REPLY_BYTES), after, false);
         func pageTxids(after : ?Blob) : ?[Blob] = switch (page(after)) { case (?#ok l) ?l.map<Esplora.DoubleSpend, Blob>(func r = r.txid); case _ null };
         switch (page(null)) {
           case (?#ok l) assert l.size() == 2 and l[0].by == x.txid and l[0].block_height == h and l[0].status == #double_spent and l[0].first_seen == 5 * SEC and l[0].fee == 1_000;
@@ -399,7 +399,7 @@ suite(
         assert pageTxids(null) == ?[e.txid, d.txid] and pageTxids(?e.txid) == ?[d.txid] and pageTxids(?d.txid) == ?[];
         switch (page(?a.txid)) { case (?#err(#not_found _)) {}; case _ assert false };
         // An upgrade: a new mempool over the same log answers the same.
-        let m2 = Mempool.keeping(s.pool.log, s.pool.records);
+        let m2 = Mempool.keeping(s.pool.log, s.pool.reorged, s.pool.records);
         assert m2.status().double_spends == 2 and listed(m2, null) == ?[e.txid, d.txid];
         assert do ? { m2.conflicts(s.w.chain, d.txid, later)!.status } == ?#double_spent { by = a2.txid; height = h; via = null };
         assert m2.pool(s.w.chain, s.w.raw, ?s.w.eng(), later, func() = false).gone(e.txid) != null;
@@ -437,7 +437,10 @@ suite(
         assert not has(s, a.txid) and statusOf(s, a.txid) == null;
         expectRoute(s, "/api/tx/" # hex(a.txid) # "/conflicts", 200, "\"status\":\"confirmed\"");
         expectRoute(s, "/api/mempool/double-spends", 200, "\"block_height\":null,\"status\":\"confirmed\"");
-        assert s.pool.status().double_spends == 1;
+        // X, which had a confirmation in the undone block, lost to A: kept
+        // too (2d.2).
+        assert s.pool.status().double_spends == 2 and s.pool.status().double_spends_reorged == 1;
+        assert statusOf(s, x.txid) == ?#double_spent { by = a.txid; height = ?b.height; via = null };
       },
     );
     test(
@@ -485,7 +488,7 @@ suite(
         ignore s.w.upload(s.w.blockOf([(x, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(63), true), 10, 10_000_000);
         ignore s.w.upload(s.w.blockOf([(y, [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(64), true), 10, 10_000_000);
         s.w.notHalted();
-        func listed(lastSeen : ?Blob) : ?[Blob] = do ? { s.pool.doubleSpends(s.w.chain, lastSeen)!.map<Esplora.DoubleSpend, Blob>(func r = r.txid) };
+        func listed(lastSeen : ?Blob) : ?[Blob] = do ? { s.pool.doubleSpends(s.w.chain, lastSeen, false)!.map<Esplora.DoubleSpend, Blob>(func r = r.txid) };
         assert listed(null) == ?[b.txid, a.txid];
         // A branch without X and Y; A comes again, and X, mined again,
         // beats it again: A keeps its place, after B.
@@ -518,7 +521,7 @@ suite(
           ignore s.w.upload(s.w.blockOf([(x[i], [(AMOUNT - 3_000 : Nat, OTHER)], 3_000)], W.p2wpkh(n), true), 10, 10_000_000);
           s.w.notHalted();
         };
-        func listed() : ?[Blob] = do ? { s.pool.doubleSpends(s.w.chain, null)!.map<Esplora.DoubleSpend, Blob>(func r = r.txid) };
+        func listed() : ?[Blob] = do ? { s.pool.doubleSpends(s.w.chain, null, false)!.map<Esplora.DoubleSpend, Blob>(func r = r.txid) };
         mine(0, 63);
         mine(1, 64);
         let two = s.pool.status().double_spends_bytes;

@@ -217,10 +217,11 @@ module {
   // A page of the double-spends the log keeps (step 2d.1), as
   // `/api/mempool/double-spends`: Mempool.DOUBLE_SPENDS_PAGE of them,
   // newest first, from the newest or after `after` (a txid of the list,
-  // internal byte order), each with what it is now. An `after` the log
-  // doesn't keep is #not_found. Null without a mempool.
-  public func doubleSpends(r : Reads, after : ?Blob) : ?{ #ok : [Esplora.DoubleSpend]; #err : Error } = do ? {
-    switch (r.pool!.doubleSpends(after)) {
+  // internal byte order), each with what it is now; with `reorged`, only
+  // those a block had confirmed before (step 2d.2). An `after` the list
+  // doesn't hold is #not_found. Null without a mempool.
+  public func doubleSpends(r : Reads, after : ?Blob, reorged : Bool) : ?{ #ok : [Esplora.DoubleSpend]; #err : Error } = do ? {
+    switch (r.pool!.doubleSpends(after, reorged)) {
       case (?page) #ok page;
       case null #err(#not_found("Not a double-spend the explorer keeps"));
     };

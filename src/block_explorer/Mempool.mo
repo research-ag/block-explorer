@@ -65,6 +65,12 @@
 // `filter` and `admit` as an upload), or for a block of the new branch.
 // The mempool's children of one wait with it, and are evicted if it
 // doesn't come back (`orphaned`).
+//
+// The double-spends of confirmed transactions (step 2d.2): what an undone
+// block's transactions spent is noted as the undo puts it back (`Undone`,
+// `unspent`), so one the new branch double-spends goes into the log
+// (`strike`) with the confirmations it had, whether or not it came back
+// into the mempool.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -74,6 +80,7 @@ import List "mo:core/List";
 import Map "mo:core/Map";
 import Nat "mo:core/Nat";
 import Order "mo:core/Order";
+import Queue "mo:core/Queue";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
 import Nat8 "mo:core/Nat8";
@@ -441,6 +448,42 @@ module {
     n;
   };
 
+  // Step 2d.2: a block that held a transaction and was undone (a reorg),
+  // and the confirmations the transaction had then: its block and those
+  // above it, as far as they were applied.
+  public type Confirmed = { hash : Blob; height : Nat; confirmations : Nat };
+
+  // Those of the log's transactions that a block had confirmed before they
+  // were double-spent, by txid, and in the log's order (`DoubleSpent.n`),
+  // to list them alone: stable beside the log (main.mo's `reorgedSpends`),
+  // as a field added to its records would need a migration. `enlog` and
+  // `unlog` keep the two in step.
+  public type Reorged = { txs : Map.Map<Blob, Confirmed>; order : Map.Map<Nat, Blob> };
+
+  public func newReorged() : Reorged = { txs = Map.empty(); order = Map.empty() };
+
+  // Its heap, estimated, for the log's ceiling.
+  public let REORGED_BYTES : Nat = 200;
+
+  // Step 2d.2: a transaction of an undone block: the block, its position
+  // and height; its inputs' outpoints (Policy.outpoint) and the outputs
+  // they spend, in input order; and, once the undo is done with the block,
+  // the first-seen time of its record (`displaced`) and the confirmations
+  // it had (0 till then). Its bytes stay in the raw buffer.
+  public type Undone = {
+    hash : Blob;
+    pos : Nat;
+    height : Nat;
+    prevouts : [Blob];
+    spent : [Types.TxOut];
+    var time : Int;
+    var confirmations : Nat;
+  };
+
+  // The block being undone: its txids, and the outputs put back so far for
+  // the transaction at `pos`, the last input's first.
+  public type Undoing = { hash : Blob; height : Nat; txids : [Blob]; var pos : Nat; spent : List.List<Types.TxOut> };
+
   // The double-spends a page of the list holds (`doubleSpends`).
   public let DOUBLE_SPENDS_PAGE : Nat = 25;
 
@@ -450,6 +493,7 @@ module {
     // lives here, not in the log, so that a new value in the code applies
     // at the next upgrade.
     log : Log;
+    reorged : Reorged;
     var logCap : Nat;
     // The store (and the indexes looked up by key below) are hash indexes
     // (HashIndex.mo): a lookup touches one to four pages where mo:core's
@@ -580,10 +624,24 @@ module {
     // `orphaned`, which the re-entry then calls again.
     awaited : Map.Map<Blob, ()>;
     var orphansLeft : Bool;
+    // Step 2d.2: the transactions of undone blocks (`Undone`), by txid, and
+    // by the outpoints they spent, until a block applied whole holds them
+    // again or LOST_KEPT; the undone blocks' txids, oldest first, for
+    // that. The block being undone, and the highest undone since a block
+    // was last applied whole.
+    undone : HashIndex.HashIndex<Undone>;
+    undoneSpends : HashIndex.HashIndex<[Blob]>;
+    undoneBlocks : Queue.Queue<{ hash : Blob; at : Int; txids : [Blob] }>;
+    var undoing : ?Undoing;
+    var undoneTop : ?Nat;
+    // Of those, what the block in progress double-spent (each with what it
+    // lost to) and what it holds itself.
+    struck : Map.Map<Blob, Lost>;
+    remined : List.List<Blob>;
   };
 
   // A mempool with a log and records of its own (tests, benches).
-  public func new() : State = keeping(newLog(), TxRecords.new());
+  public func new() : State = keeping(newLog(), newReorged(), TxRecords.new());
 
   // The hash indexes' seed until `reseed`: the canister calls it with one
   // from `raw_rand` at every start, so that keys can't be chosen to pile
@@ -600,13 +658,16 @@ module {
     self.replacedBy.reseed(seed);
     self.journaled.reseed(seed);
     self.byScript.reseed(seed);
+    self.undone.reseed(seed);
+    self.undoneSpends.reseed(seed);
   };
 
-  // A mempool that keeps its double-spends in `log` and writes the
-  // per-transaction records into `records`: main.mo's, which an upgrade
-  // keeps.
-  public func keeping(log : Log, records : TxRecords.State) : State = {
+  // A mempool that keeps its double-spends in `log` (and `reorged`) and
+  // writes the per-transaction records into `records`: main.mo's, which an
+  // upgrade keeps.
+  public func keeping(log : Log, reorged : Reorged, records : TxRecords.State) : State = {
     log;
+    reorged;
     var logCap = LOG_CAP_BYTES;
     txs = HashIndex.empty(SEED);
     spentBy = HashIndex.empty(SEED);
@@ -674,6 +735,13 @@ module {
     consumed = List.empty();
     awaited = Map.empty();
     var orphansLeft = false;
+    undone = HashIndex.empty(SEED);
+    undoneSpends = HashIndex.empty(SEED);
+    undoneBlocks = Queue.empty();
+    var undoing = null;
+    var undoneTop = null;
+    struck = Map.empty();
+    remined = List.empty();
   };
 
   public type Status = {
@@ -701,6 +769,8 @@ module {
     double_spends : Nat;
     double_spends_bytes : Nat;
     double_spends_dropped : Nat;
+    // Step 2d.2: those of them that a block had confirmed before.
+    double_spends_reorged : Nat;
     // Step 2f: the transactions an undo displaced that wait for their next
     // record, those the re-entry hasn't tried yet, and those re-entered
     // since the last upgrade.
@@ -728,6 +798,7 @@ module {
     double_spends = self.log.txs.size();
     double_spends_bytes = self.log.bytes;
     double_spends_dropped = self.log.dropped;
+    double_spends_reorged = self.reorged.txs.size();
     returning = self.returning.size();
     returning_untried = self.untried.size();
     reentered = self.reentered;
@@ -2679,7 +2750,8 @@ module {
   // `now`: when the block engine reports it (lost versions are kept for
   // LOST_KEPT from the block that applied their conflict). A lost version
   // the block double-spent goes into the log too (step 2d.1), not its
-  // descendants.
+  // descendants; and so does one that an undone block had confirmed,
+  // whether or not it's in the mempool (step 2d.2, `strike`).
   //
   // Step 2f: each transaction applied gets its record (`recordTx`). The
   // records of the block in progress, undone, are dropped; a block applied
@@ -2702,6 +2774,7 @@ module {
       case (#spend(f, txid, vout)) spent(self, chain, raw, f, txid, vout);
       case (#rest) settle(self);
       case (#tx t) recordTx(self, chain, raw, t, now);
+      case (#unspend u) unspent(self, chain, raw, u);
       case (#undone u) switch (u.inProgress) {
         case (?first) {
           TxRecords.truncate(self.records, first);
@@ -2714,7 +2787,7 @@ module {
           orphaned(self, chain);
         };
         case null {
-          displaced(self, chain, u.hash, u.height, u.txCount, now);
+          displaced(self, chain, raw, u.hash, u.height, u.txCount, now);
           orphaned(self, chain);
         };
       };
@@ -2725,11 +2798,20 @@ module {
           switch fate {
             case (#lost l) {
               remember(self, e, #lost l, now);
-              if (l.via == null and l.relation != ? #fee_bump) keep(self, e, l, now);
+              if (l.via == null and l.relation != ? #fee_bump) {
+                keep(self, e, l, now);
+                self.struck.remove(Blob.compare, e.txid);
+              };
             };
             case (#removed _) {};
           };
         };
+        for ((t, l) in self.struck.entries()) if (l.relation != ? #fee_bump) keepUndone(self, raw, t, l, now);
+        self.struck.clear();
+        for (t in self.remined.values()) forgetUndone(self, t);
+        self.remined.clear();
+        self.undoneTop := null;
+        expireUndone(self, now);
         // An applied transaction that replaced or beat any is kept too,
         // for their history.
         // One that isn't is gone for good, and so is its link to what
@@ -2756,6 +2838,8 @@ module {
         restore(self, chain);
         self.lastF := null;
         self.takenOut.clear();
+        self.struck.clear();
+        self.remined.clear();
         // What came back may be over the cap (step 2e).
         trimToCap(self, chain);
         settle(self);
@@ -2806,8 +2890,9 @@ module {
   func spent(self : State, chain : Chain.State, raw : RawBlocks.State, f : Nat, prevTxid : Blob, vout : Nat) {
     if (vout >= 0x1_0000_0000) return;
     let mine = self.lastF == ?f and self.takenOut.size() > 0;
-    if (self.txs.size() == 0 and not mine) return;
+    if (self.txs.size() == 0 and not mine and self.undoneSpends.size() == 0) return;
     let key = Policy.outpoint(prevTxid, vout.toNat32());
+    if (self.undoneSpends.size() > 0) strike(self, chain, raw, f, key);
     // Step 2f: a spender of this input that an earlier input of the same
     // transaction took out (as a lost version's descendant) was beaten by
     // it too, for its record.
@@ -2820,14 +2905,7 @@ module {
     };
     let spenders = liveSpenders(self, key);
     if (spenders.size() == 0) return;
-    if (self.lastF != ?f) {
-      self.lastF := ?f;
-      self.lastTxid := switch (chain.txidAtIndex(f)) { case (?(t, _)) t; case null "" };
-      self.lastOutputs := null;
-      self.beaten.clear();
-      self.beatDouble := false;
-      self.takenOut.clear();
-    };
+    spending(self, chain, f);
     let height = switch (chain.txidAtIndex(f)) { case (?(_, h)) h; case null 0 };
     for (s in spenders.values()) switch (self.txs.get(s)) {
       case (?e) {
@@ -2853,6 +2931,17 @@ module {
     if (self.settleEachInput) settle(self);
   };
 
+  // The transaction at F `f` is the one whose spends come now.
+  func spending(self : State, chain : Chain.State, f : Nat) {
+    if (self.lastF == ?f) return;
+    self.lastF := ?f;
+    self.lastTxid := switch (chain.txidAtIndex(f)) { case (?(t, _)) t; case null "" };
+    self.lastOutputs := null;
+    self.beaten.clear();
+    self.beatDouble := false;
+    self.takenOut.clear();
+  };
+
   // The outputs of the transaction at F `f`, which the raw upload applies:
   // the mempool's copy, or its bytes in the raw buffer.
   func appliedOutputs(self : State, chain : Chain.State, raw : RawBlocks.State, f : Nat) : ?[BitcoinTx.Output] {
@@ -2872,6 +2961,110 @@ module {
     };
     self.lastOutputs := outs;
     outs;
+  };
+
+  // ------------------------------------------------------------------
+  // Step 2d.2: the double-spends of transactions a reorg unconfirmed.
+  // ------------------------------------------------------------------
+
+  // An undo puts back an output that transaction `pos` of block `hash`
+  // spent (BlockEngine's #unspend). Its records hold them all, so this
+  // needs neither the set nor the mempool: once a transaction's last is
+  // back (the next is another's), it's noted.
+  func unspent(self : State, chain : Chain.State, raw : RawBlocks.State, u : { hash : Blob; height : Nat; pos : Nat; amount : Nat; script : Blob }) {
+    let c = switch (self.undoing) {
+      case (?c) if (c.hash == u.hash) ?c else null;
+      case null null;
+    };
+    let cur = switch c {
+      case (?c) c;
+      case null {
+        // Its last transaction that spends comes first.
+        let n : Undoing = { hash = u.hash; height = u.height; txids = chain.blockTxids(u.hash, 0, u.pos + 1); var pos = u.pos; spent = List.empty() };
+        self.undoing := ?n;
+        n;
+      };
+    };
+    if (cur.pos != u.pos) {
+      noteUndone(self, raw, cur);
+      cur.pos := u.pos;
+    };
+    cur.spent.add({ value = u.amount; script = u.script });
+  };
+
+  // The transaction at `c.pos` noted (`Undone`), with the outputs it spent
+  // and its inputs' outpoints, from the raw buffer. Not where that lost the
+  // block, nor where an upgrade came amid its inputs.
+  func noteUndone(self : State, raw : RawBlocks.State, c : Undoing) {
+    let spent = c.spent.toArray().reverse();
+    c.spent.clear();
+    if (spent.size() == 0 or c.pos >= c.txids.size()) return;
+    let txid = c.txids[c.pos];
+    let ?bytes = raw.txBytes(c.hash, c.pos) else return;
+    let ?io = BlockEngine.parseIO(bytes) else return;
+    if (io.inputs.size() != spent.size()) return;
+    let prevouts = io.inputs.map(func((t, v) : (Blob, Nat)) : Blob = Policy.outpoint(t, v.toNat32()));
+    forgetUndone(self, txid);
+    self.undone.add(txid, { hash = c.hash; pos = c.pos; height = c.height; prevouts; spent; var time = 0 : Int; var confirmations = 0 });
+    for (k in prevouts.values()) self.undoneSpends.add(k, listedIn(self.undoneSpends, k).concat([txid]));
+  };
+
+  // An undone transaction's note dropped.
+  func forgetUndone(self : State, txid : Blob) {
+    let ?u = self.undone.take(txid) else return;
+    for (k in u.prevouts.values()) {
+      let rest = listedIn(self.undoneSpends, k).filter(func(t : Blob) : Bool = t != txid);
+      if (rest.size() == 0) self.undoneSpends.remove(k) else self.undoneSpends.add(k, rest);
+    };
+  };
+
+  // The notes of the oldest undone block, past LOST_KEPT, dropped: one
+  // block's a call, as a block's end has only what its message has left.
+  func expireUndone(self : State, now : Int) {
+    let ?b = self.undoneBlocks.peekFront() else return;
+    if (b.at + LOST_KEPT > now) return;
+    ignore self.undoneBlocks.popFront();
+    // Undone again since: its notes are that undo's.
+    for (x in self.undoneBlocks.values()) if (x.hash == b.hash) return;
+    for (t in b.txids.values()) switch (self.undone.get(t)) {
+      // Nor one that a later undo noted again, of another block.
+      case (?u) if (u.hash == b.hash) forgetUndone(self, t);
+      case null {};
+    };
+  };
+
+  // The transaction at F `f`, which the raw upload applies, spends outpoint
+  // `key`. One of an undone block that spent it is mined again, or
+  // double-spent (or bumped) by it for good while its block stands: kept
+  // for the block's end, the first that it lost to. A version beaten, for
+  // the record of the one that beat it, as one in the mempool is.
+  func strike(self : State, chain : Chain.State, raw : RawBlocks.State, f : Nat, key : Blob) {
+    let txids = listedIn(self.undoneSpends, key);
+    if (txids.size() == 0) return;
+    spending(self, chain, f);
+    for (t in txids.values()) if (t == self.lastTxid) {
+      if (self.remined.last() != ?t) self.remined.add(t);
+    } else if (not self.struck.containsKey(Blob.compare, t)) {
+      let rel = do ? {
+        let u = self.undone.get(t)!;
+        let #ok tx = BitcoinTx.parse(raw.txBytes(u.hash, u.pos)!) else null!;
+        relation(tx.outputs, appliedOutputs(self, chain, raw, f)!);
+      };
+      let height = switch (chain.txidAtIndex(f)) { case (?(_, h)) h; case null 0 };
+      self.struck.add(Blob.compare, t, { by = self.lastTxid; height; relation = rel; via = null });
+      self.beaten.add(t);
+      if (rel != ? #fee_bump) self.beatDouble := true;
+    };
+  };
+
+  // The block a transaction had when a reorg undid it, and its
+  // confirmations then: its note's, or the log's once the note is gone.
+  func confirmedBefore(self : State, txid : Blob) : ?Confirmed {
+    switch (self.undone.get(txid)) {
+      case (?u) if (u.confirmations > 0) return ?{ hash = u.hash; height = u.height; confirmations = u.confirmations };
+      case null {};
+    };
+    self.reorged.txs.get(Blob.compare, txid);
   };
 
   // ------------------------------------------------------------------
@@ -3072,13 +3265,24 @@ module {
   // but the coinbase return (`Returning`), each with its record's
   // first-seen time and history (one not seen before the block: the
   // block's first-seen time), or the undo's time and none where the Region
-  // doesn't cover the block. Those the store's transactions spend from,
+  // doesn't cover the block. Its notes (`Undone`) get that time, and the
+  // confirmations it had. Those the store's transactions spend from,
   // the coinbase too, are `awaited`. Then the Region is truncated to the
   // block's first F, and emptied when that is at or below F₀
   // (TxRecords.truncate).
-  func displaced(self : State, chain : Chain.State, hash : Blob, height : Nat, txCount : Nat, now : Int) {
+  func displaced(self : State, chain : Chain.State, raw : RawBlocks.State, hash : Blob, height : Nat, txCount : Nat, now : Int) {
     let first = firstOf(self, chain, hash, txCount);
     let txids = chain.blockTxids(hash, 0, txCount);
+    switch (self.undoing) {
+      case (?c) if (c.hash == hash) noteUndone(self, raw, c);
+      case null {};
+    };
+    self.undoing := null;
+    let top = switch (self.undoneTop) {
+      case (?t) Nat.max(t, height);
+      case null { self.undoneTop := ?height; height };
+    };
+    self.undoneBlocks.pushBack({ hash; at = now; txids });
     if (self.spentOuts.size() > 0) {
       for (t in txids.values()) if (self.spentOuts.containsKey(t)) self.awaited.add(Blob.compare, t, ());
     };
@@ -3103,6 +3307,13 @@ module {
         let r : Returning = { txid; hash; pos; height; time; history; at = now };
         self.returning.add(Blob.compare, txid, r);
         self.untried.add(compareUntried, untriedKey(r), ());
+        switch (self.undone.get(txid)) {
+          case (?u) if (u.hash == hash) {
+            u.time := time;
+            u.confirmations := top - height + 1;
+          };
+          case null {};
+        };
       };
     };
     switch first {
@@ -3245,30 +3456,25 @@ module {
     };
   };
 
+  // What the log's record `d` of `txid` counts for in its ceiling.
+  func loggedBytes(self : State, txid : Blob, d : DoubleSpent) : Nat = recordBytes(d) + (if (self.reorged.txs.containsKey(Blob.compare, txid)) REORGED_BYTES else 0);
+
   // A record out of the log.
-  func unlog(log : Log, txid : Blob) {
-    let ?d = log.txs.take(Blob.compare, txid) else return;
+  func unlog(self : State, txid : Blob) {
+    let log = self.log;
+    let ?d = log.txs.get(Blob.compare, txid) else return;
+    log.bytes -= Nat.min(loggedBytes(self, txid, d), log.bytes);
+    log.txs.remove(Blob.compare, txid);
     log.order.remove(Nat.compare, d.n);
-    log.bytes -= Nat.min(recordBytes(d), log.bytes);
+    self.reorged.txs.remove(Blob.compare, txid);
+    self.reorged.order.remove(Nat.compare, d.n);
   };
 
-  // `e`, lost to `l.by`, which double-spent it, into the log, with the
-  // winner's figures where the mempool had it (journaled, removed by this
-  // block). One the log holds (it came again and lost again) keeps its
-  // place, so that a page's cursor stays where it was. Past the ceiling,
-  // the oldest records go, never this one.
-  func keep(self : State, e : Entry, l : Lost, now : Int) {
-    let log = self.log;
-    let n = switch (log.txs.get(Blob.compare, e.txid)) {
-      case (?old) old.n;
-      case null { log.n += 1; log.n - 1 : Nat };
-    };
-    unlog(log, e.txid);
-    let winner = do ? {
-      let w = self.journaled.get(l.by)!;
-      { first_seen = w.time; fee = w.fee; vsize = w.vsize; value = valueOf(w) };
-    };
-    let d : DoubleSpent = {
+  // `e`, lost to `l.by`, which double-spent it, into the log.
+  func keep(self : State, e : Entry, l : Lost, now : Int) = enlog(
+    self,
+    e.txid,
+    {
       raw = e.raw;
       prevouts = prevoutsOf(e);
       fee = e.fee;
@@ -3281,12 +3487,78 @@ module {
       by = l.by;
       height = l.height;
       at = now;
-      winner;
-      n;
+      winner = winnerOf(self, l.by);
+      n = 0;
+    },
+  );
+
+  // Step 2d.2: a transaction of an undone block that isn't in the mempool
+  // (the re-entry didn't bring it back), lost to `l.by`, which double-spent
+  // it, into the log: its bytes from the raw buffer, the outputs it spent
+  // and its first-seen time from its note, and its history where the
+  // mempool kept it when it was mined.
+  func keepUndone(self : State, raw : RawBlocks.State, txid : Blob, l : Lost, now : Int) {
+    let ?u = self.undone.get(txid) else return;
+    let ?bytes = raw.txBytes(u.hash, u.pos) else return;
+    let #ok tx = BitcoinTx.parse(bytes) else return;
+    var value = 0;
+    for (o in tx.outputs.values()) value += o.value.toNat();
+    var paid = 0;
+    for (o in u.spent.values()) paid += o.value;
+    let before = do ? { self.gone.get(txid)!.entry };
+    enlog(
+      self,
+      txid,
+      {
+        raw = bytes;
+        prevouts = u.spent;
+        fee = if (paid > value) paid - value else 0;
+        vsize = Policy.sigopVsize(tx.weight, Policy.sigopCost(tx, u.spent.map<Types.TxOut, Blob>(func o = o.script)));
+        value;
+        first_seen = u.time;
+        core_refuses = switch before { case (?e) e.coreRefuses; case null false };
+        replaces = switch before { case (?e) e.replaces; case null [] };
+        replaced_by = self.replacedBy.get(txid);
+        by = l.by;
+        height = l.height;
+        at = now;
+        winner = winnerOf(self, l.by);
+        n = 0;
+      },
+    );
+  };
+
+  // The winner's figures, where the mempool had it (journaled, removed by
+  // this block).
+  func winnerOf(self : State, txid : Blob) : ?{ first_seen : Int; fee : Nat; vsize : Nat; value : Nat } = do ? {
+    let w = self.journaled.get(txid)!;
+    { first_seen = w.time; fee = w.fee; vsize = w.vsize; value = valueOf(w) };
+  };
+
+  // `new`, the record of `txid`, into the log, with the confirmations it
+  // had if a reorg undid its block (`Reorged`). One the log holds (it came
+  // again and lost again) keeps its place (`n`), so that a page's cursor
+  // stays where it was. Past the ceiling, the oldest records go, never
+  // this one.
+  func enlog(self : State, txid : Blob, new : DoubleSpent) {
+    let log = self.log;
+    let n = switch (log.txs.get(Blob.compare, txid)) {
+      case (?old) old.n;
+      case null { log.n += 1; log.n - 1 : Nat };
     };
-    log.txs.add(Blob.compare, e.txid, d);
-    log.order.add(Nat.compare, n, e.txid);
-    log.bytes += recordBytes(d);
+    let confirmed = confirmedBefore(self, txid);
+    unlog(self, txid);
+    let d : DoubleSpent = { new with n };
+    log.txs.add(Blob.compare, txid, d);
+    log.order.add(Nat.compare, n, txid);
+    switch confirmed {
+      case (?c) {
+        self.reorged.txs.add(Blob.compare, txid, c);
+        self.reorged.order.add(Nat.compare, n, txid);
+      };
+      case null {};
+    };
+    log.bytes += loggedBytes(self, txid, d);
     if (log.bytes <= self.logCap) return;
     // The oldest first, skipping this one, till what they hold brings the
     // log within the ceiling.
@@ -3294,16 +3566,16 @@ module {
     let oldest = List.empty<Blob>();
     label pick for ((_, t) in log.order.entries()) {
       if (over == 0) break pick;
-      if (t != e.txid) switch (log.txs.get(Blob.compare, t)) {
+      if (t != txid) switch (log.txs.get(Blob.compare, t)) {
         case (?r) {
           oldest.add(t);
-          over -= Nat.min(recordBytes(r), over);
+          over -= Nat.min(loggedBytes(self, t, r), over);
         };
         case null {};
       };
     };
     for (t in oldest.values()) {
-      unlog(log, t);
+      unlog(self, t);
       log.dropped += 1;
     };
   };
@@ -4243,10 +4515,15 @@ module {
     switch (self.txs.get(txid)) {
       case (?e) liveConflicts(self, chain, e);
       case null switch (kept(self, txid, now)) {
-        case (?g) ?goneConflicts(self, chain, g, now);
+        case (?g) switch (g.fate, logged(self, chain, txid)) {
+          // Mined, its block undone since, and double-spent without coming
+          // back (step 2d.2).
+          case (#mined _, ?(d, height)) ?loggedConflicts(self, txid, d, height);
+          case _ ?goneConflicts(self, chain, g, now);
+        };
         case null do ? {
           let (d, height) = logged(self, chain, txid)!;
-          loggedConflicts(d, height);
+          loggedConflicts(self, txid, d, height);
         };
       };
     };
@@ -4255,9 +4532,10 @@ module {
   // A logged double-spend's conflicts (step 2d.1): lost to the
   // transaction that double-spent it, at the block that holds that one
   // (`height`), with that one's version where the mempool had it.
-  func loggedConflicts(d : DoubleSpent, height : Nat) : Esplora.Conflicts = {
+  func loggedConflicts(self : State, txid : Blob, d : DoubleSpent, height : Nat) : Esplora.Conflicts = {
     status = #double_spent { by = d.by; height = ?height; via = null };
     core_would_refuse = d.core_refuses;
+    was_confirmed = confirmedBefore(self, txid);
     replaces = d.replaces;
     replaced_by = d.replaced_by;
     versions = switch (d.winner) {
@@ -4311,6 +4589,7 @@ module {
     ?{
       status;
       core_would_refuse = e.coreRefuses;
+      was_confirmed = confirmedBefore(self, e.txid);
       replaces = e.replaces;
       replaced_by = replacedBy;
       versions = versions.toArray();
@@ -4360,6 +4639,7 @@ module {
     {
       status;
       core_would_refuse = e.coreRefuses;
+      was_confirmed = confirmedBefore(self, e.txid);
       replaces = e.replaces;
       replaced_by = self.replacedBy.get(e.txid);
       versions;
@@ -4573,15 +4853,11 @@ module {
         { raw = e.raw; fee = e.fee; first_seen = e.time; vsize = e.vsize; prevouts = prevoutsOf(e) };
       };
       gone = func(txid : Blob) : ?Esplora.PoolEntry = switch (kept(self, txid, now)) {
-        case (?g) switch (g.fate) {
-          case (#lost _) {
-            let e = g.entry;
-            ?{ raw = e.raw; fee = e.fee; first_seen = e.time; vsize = e.vsize; prevouts = prevoutsOf(e) };
-          };
-          case (#mined _) null;
-        };
-        // Past LOST_KEPT, or after an upgrade: a double-spend the log keeps.
-        case null do ? {
+        case (?{ entry = e; fate = #lost _ }) ?{ raw = e.raw; fee = e.fee; first_seen = e.time; vsize = e.vsize; prevouts = prevoutsOf(e) };
+        // A double-spend the log keeps: past LOST_KEPT, after an upgrade,
+        // or one that an undone block had confirmed (step 2d.2; kept as
+        // mined till then, perhaps).
+        case _ do ? {
           let (d, _) = logged(self, chain, txid)!;
           { raw = d.raw; fee = d.fee; first_seen = d.first_seen; vsize = d.vsize; prevouts = d.prevouts };
         };
@@ -4589,7 +4865,7 @@ module {
       conflicts = func(txid : Blob) : ?Esplora.Conflicts = conflicts(self, chain, txid, now);
       rbf = func(txid : Blob) : Esplora.Rbf = rbf(self, chain, txid, now);
       replacements = func() : [Esplora.Replacement] = replacements(self, now);
-      doubleSpends = func(lastSeen : ?Blob) : ?[Esplora.DoubleSpend] = doubleSpends(self, chain, lastSeen);
+      doubleSpends = func(lastSeen : ?Blob, reorged : Bool) : ?[Esplora.DoubleSpend] = doubleSpends(self, chain, lastSeen, reorged);
       record = func(f : Nat) : ?TxRecords.Record = TxRecords.get(self.records, f);
       recordsFrom = func() : ?Nat = do ? { self.records.first!.height };
     };
@@ -4597,18 +4873,21 @@ module {
 
   // The double-spends the log keeps, newest first (step 2d.1): a page of
   // DOUBLE_SPENDS_PAGE, from the newest or after `lastSeen`; null if the
-  // log doesn't keep `lastSeen`. Every record, each with what it is now
+  // list doesn't hold `lastSeen`. With `reorged`, only those a block had
+  // confirmed before (step 2d.2). Every record, each with what it is now
   // (so that a page reads DOUBLE_SPENDS_PAGE records at most): confirmed
   // if a block holds it, double-spent while a block holds its winner (at
   // that block's height), else pending.
-  public func doubleSpends(self : State, chain : Chain.State, lastSeen : ?Blob) : ?[Esplora.DoubleSpend] {
+  public func doubleSpends(self : State, chain : Chain.State, lastSeen : ?Blob, reorged : Bool) : ?[Esplora.DoubleSpend] {
     let log = self.log;
+    let order = if reorged self.reorged.order else log.order;
     let from = switch lastSeen {
-      case null log.order.reverseEntries();
+      case null order.reverseEntries();
       case (?t) {
         let ?d = log.txs.get(Blob.compare, t) else return null;
+        if (reorged and not self.reorged.txs.containsKey(Blob.compare, t)) return null;
         if (d.n == 0) return ?[];
-        log.order.reverseEntriesFrom(Nat.compare, d.n - 1 : Nat);
+        order.reverseEntriesFrom(Nat.compare, d.n - 1 : Nat);
       };
     };
     let out = List.empty<Esplora.DoubleSpend>();
@@ -4617,7 +4896,7 @@ module {
       let ?d = log.txs.get(Blob.compare, t) else continue page;
       let block_height = do ? { chain.indexedTxLocation(d.by)!.height };
       let status = if (mined(chain, t)) #confirmed else if (block_height != null) #double_spent else #pending;
-      out.add({ txid = t; by = d.by; block_height; status; first_seen = d.first_seen; fee = d.fee; vsize = d.vsize; value = d.value });
+      out.add({ txid = t; by = d.by; block_height; status; first_seen = d.first_seen; fee = d.fee; vsize = d.vsize; value = d.value; was_confirmed = self.reorged.txs.get(Blob.compare, t) });
     };
     ?out.toArray();
   };
