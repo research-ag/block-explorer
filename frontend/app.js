@@ -667,12 +667,12 @@ function fmtRate(milli) {
   return Number.isInteger(n) ? `${n}` : n.toFixed(3).replace(/0+$/, "");
 }
 
-// A block's seven fee rates (milli-sat/vB) as sat/vB, to 0.1. The blocks
-// applied before block_explorer kept decimals have whole rates, rounded
-// down: those stay whole ("2" is 2 to 3, not 2.0).
+// A block's seven fee rates (milli-sat/vB) as sat/vB, to 0.1. A whole rate
+// is shown without a decimal, as it may be one of those block_explorer
+// rounded down before it kept decimals (a "2" that is 2 to 3, not 2.0):
+// all of an older block's, some of the block applied across the upgrade.
 function fmtBlockRates(fees) {
-  const whole = fees.rates.every((r) => r % 1000n === 0n);
-  return fees.rates.map((r) => (Number(r) / 1000).toFixed(whole ? 0 : 1));
+  return fees.rates.map((r) => (Number(r) / 1000).toFixed(r % 1000n === 0n ? 0 : 1));
 }
 
 function vsizeOf(weight) {

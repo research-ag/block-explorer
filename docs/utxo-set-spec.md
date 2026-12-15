@@ -1923,10 +1923,11 @@ fixed-size record in its own Region:
   saturates at 2^32 − 1.
 - **Percentiles (decided 2026-12-08): Core's `getblockstats`,** which
   is what mempool.space's `/api/v1/block/:hash` serves as `feeRange` and
-  `medianFee`. Per transaction, coinbase excluded, the rate is the fee
-  × 4 over the weight in whole sat/vB, rounded down. The record keeps
-  that rate in milli-sat/vB, rounded down to one (`BlockEngine.feeRate`;
-  since 2026-12-15, see below). The 10th, 25th, 50th, 75th and 90th
+  `medianFee`. Per transaction, coinbase excluded, Core's rate is
+  ⌊fee × 4 / weight⌋, in whole sat/vB. The record's is
+  ⌊fee × 4,000 / weight⌋, in milli-sat/vB, saturating as above
+  (`BlockEngine.feeRate`; since 2026-12-15, see below); only the HTTP
+  routes round it down to whole sat/vB. The 10th, 25th, 50th, 75th and 90th
   percentiles are weighted by weight (Core's
   `CalculatePercentilesByWeight`): with the transactions sorted by rate,
   each is the rate of the first whose cumulative weight reaches q % of
@@ -1951,8 +1952,8 @@ fixed-size record in its own Region:
     has the exact rates, which the frontend shows to 0.1 sat/vB. Records
     written before keep whole rates (the fees of their transactions
     aren't stored), and so does the part already applied of the block in
-    progress at the upgrade; no field says so, but a record whose seven
-    rates are all multiples of 1,000 is taken for an old one.
+    progress at the upgrade. No field says so: the frontend shows any
+    whole rate without a decimal.
   - **Until 2026-12-08** the record held the plain rate over the vsize,
     in milli-sat, by nearest rank by count (decided in step 1c). For
     759,892 that gave `[1.014, 2.006, 2.31, 6.347, 10.741, 45.522,
