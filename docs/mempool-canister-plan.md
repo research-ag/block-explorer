@@ -609,7 +609,9 @@ mempool.
   - **With one under way it can be all that's left of it:** up to 24
     instructions a byte of the heap, measured on a synthetic heap of
     15-55 MB. That is ~3B at 100 MB of heap, and more than 5B from ~200 MB.
-    So Gate then keeps 30 a byte for it, and stops earlier.
+    So Gate then keeps 30 a byte for it, and stops earlier: at ~22B from
+    a heap of 100 MB, as evictions allocate ~20 MB per 1B (extrapolated
+    from small undos).
 - **What re-admits the disconnected transactions:** bitcoind puts those
   that are still valid back in its mempool, and the second uploader's txid
   diff pushes them again.
