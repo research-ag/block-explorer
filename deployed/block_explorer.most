@@ -41,6 +41,7 @@ type BodyChunks__525190424 =
 type BufEntry__315061345 = BufEntry__949151475;
 type BufEntry__949151475 =
   {var complete : Nat; offsets : [var Nat32]; start : Nat64};
+type Confirmed__572035481 = {confirmations : Nat; hash : Blob; height : Nat};
 type Cursor__676792028 =
   {inSum : Nat; input : Nat; outSum : Nat; output : Nat};
 type Data__788600287<K, V> =
@@ -323,6 +324,12 @@ actor {
       var blockIndex : Nat__402453670;
       var blocks : [var [var ?Progress__107011179]];
       var elementIndex : Nat__402453670
+    };
+  stable reorgedSpends :
+    {
+      order : Map__708614415<Nat, Blob>;
+      var top : ?Nat;
+      txs : Map__708614415<Blob, Confirmed__572035481>
     };
   stable var spentIndex : ?State__315104457;
   stable txRecords :
