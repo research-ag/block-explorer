@@ -3700,6 +3700,8 @@ for (const input of document.querySelectorAll('input[name="backend"]')) {
     const floor = { ...NO_ORDER, gen: backendGen };
     mempoolOrder = mpSummaryOrder = mpBlocksOrder = floor;
     mpShown = { key: mpKey(), order: floor };
+    // Rows of the old backend still waiting to slide in: none comes.
+    mpStopTrickle();
     gateSeen = null;
     renderBackend();
     loadFromUrl().catch(queryFailed);

@@ -82,7 +82,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   transient let zero32 : Blob = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00";
   transient let sha = Sha256.new(#sha256);
   transient let raw = RawBlocks.new();
-  transient let mempool = Mempool.newIn(prof);
+  transient var mempool = Mempool.newIn(prof);
   transient let verifier = actor (Principal.toText(init.verifier)) : actor {
     verify_paid : [Checks.Check] -> async [Bool];
   };
@@ -111,10 +111,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   public query func get_feeders() : async [Principal] { feeders };
 
-  // Whether Gate serves (`get`, the mempool's uploads): the feeder turns
+  // Whether Gate serves (`get`, the mempool's uploads): `undo_block` turns
   // it off when Gate can't follow the chain any more (the snapshot's own
   // block left it), as Gate's set and mempool are then another branch's;
-  // a new fill and seed bring it back.
+  // a reinstall, for a new fill and seed, brings it back.
   var serving = true;
 
   func inService() {
@@ -428,16 +428,23 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     };
   };
 
+  // `undo_block`'s evictions stop past this many instructions of the
+  // message's 40B: the rest is the last one's, the ranking's settling and
+  // the undo's end.
+  transient var evictLimit : Nat64 = 20_000_000_000;
+
   // What `undo_block` did.
   public type Undone = {
     // The tip was `expected`, and is undone: the new tip, the mempool's
-    // transactions it evicted (`Mempool.orphaned`), the instructions.
+    // transactions it evicted (`Mempool.orphaned`; all of them when those
+    // were too many for the message), the instructions.
     #undone : { height : Nat; hash : Blob; evicted : Nat; instructions : Nat };
     // The tip isn't `expected` (it changed since the caller read it, or
     // the caller's last undo did go through): nothing undone.
     #moved : { height : Nat; hash : Blob };
     // The tip is `expected`, and has no undo record: the seed's, which
-    // nothing can undo.
+    // nothing can undo. Gate stops serving in the same message, so that a
+    // caller that ends here leaves no answers for a branch that's gone.
     #exhausted;
   };
 
@@ -448,7 +455,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public shared ({ caller }) func undo_block(expected : Blob) : async Undone {
     admin(caller);
     if (expected != tipHash) return #moved { height = tipHeight; hash = tipHash };
-    if (undoIndex.size() == 0) return #exhausted;
+    if (undoIndex.size() == 0) { serving := false; return #exhausted };
     seeGc();
     Prof.begin(prof);
     let (height, hash, start, _) = undoIndex[undoIndex.size() - 1];
@@ -500,7 +507,19 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     };
     Prof.enter(prof, Prof.MEMPOOL);
     Mempool.applied(mempool, chain, raw, #undone { hash; height; txCount = n; inProgress = null }, Time.now());
-    let evicted = Mempool.orphaned(mempool, all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0));
+    let held = mempool.txs.size;
+    let evicted = switch (Mempool.orphaned(mempool, all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0), func() = Prim.performanceCounter(0) > evictLimit)) {
+      case (?n) n;
+      // Too many for this message, which must end for the undo to hold:
+      // the whole mempool goes instead, as at an upgrade, and the uploader
+      // fills it again.
+      case null {
+        let settleEachInput = mempool.settleEachInput;
+        mempool := Mempool.newIn(prof);
+        mempool.settleEachInput := settleEachInput;
+        held;
+      };
+    };
     Prof.leave(prof);
     chain.applying := null;
     undoIndex := Array.tabulate<(Nat, Blob, Nat64, Nat64)>(undoIndex.size() - 1, func j = undoIndex[j]);
@@ -718,6 +737,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     };
     (c1 - c0 : Nat, c2 - c1 : Nat, instructions() - c2 : Nat);
   };
+
+  // For fill_test: another limit of `undo_block`'s evictions (an upgrade
+  // restores it).
+  public shared ({ caller }) func set_evict_limit(n : Nat64) : async () { admin(caller); evictLimit := n };
 
   // Gate A's variant: settle the mempool once a block (Mempool.spent).
   public shared ({ caller }) func set_settle_each_input(b : Bool) : async () { admin(caller); mempool.settleEachInput := b };

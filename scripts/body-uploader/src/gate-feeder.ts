@@ -20,7 +20,7 @@
  *     reorg), undoes blocks until it is back on it, each undo only while
  *     the canister's tip is the one it checked. Polls every POLL_MS
  *     (5,000). If the snapshot's own block leaves the active chain,
- *     nothing can undo it: it turns the canister's serving off (`get`
+ *     nothing can undo it: the canister turns its serving off (`get`
  *     and the mempool's uploads then fail, rather than answer for another
  *     branch) and stops (exit 3) for a new dump and fill.
  *
@@ -45,7 +45,7 @@ const internal = (display: string) => Uint8Array.from(Buffer.from(display, "hex"
 const MAX_TIME_LOCK = 65_535 * 512;
 
 async function seed(summaryFile: string): Promise<void> {
-  const summary = JSON.parse(fs.readFileSync(summaryFile, "utf8")) as { base: string; buckets: number };
+  const summary = JSON.parse(fs.readFileSync(summaryFile, "utf8")) as { base: string; buckets: number; empty_buckets: number };
   const base = summary.base;
   const gate = await gateActor(log);
   const [h0, hash0] = await gate.tip();
@@ -56,10 +56,12 @@ async function seed(summaryFile: string): Promise<void> {
     }
     throw new Error(`the canister's tip is ${h0} ${displayHex(hash0)}, not the snapshot's ${base}`);
   }
-  // The fill must be whole: every bucket written, the empty ones too
-  // (each goes with its header). A check first is best: gate-fill check.
+  // The fill must be whole: every bucket that has groups (the conversion
+  // sends nothing for an empty one, and the canister doesn't count it).
+  // A check first is best: gate-fill check.
   const [, filled] = await gate.fill_state(0n);
-  if (Number(filled) !== summary.buckets) throw new Error(`the canister holds ${filled} of the dump's ${summary.buckets} buckets: upload first`);
+  const want = summary.buckets - summary.empty_buckets;
+  if (Number(filled) !== want) throw new Error(`the canister holds ${filled} of the dump's ${want} buckets with coins: upload first`);
   const tipHdr = await rpc.call<Header>("getblockheader", [base]);
   if (tipHdr.confirmations < 1) throw new Error(`the snapshot's block ${base} left the active chain: dump and fill again`);
   const height = tipHdr.height;
@@ -126,8 +128,7 @@ async function run(): Promise<void> {
           log(`  not undone: the canister's tip is ${r.moved.height} ${displayHex(r.moved.hash)} by now`);
           known = Number(r.moved.height);
         } else {
-          log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Gate stops serving; dump and fill again.`);
-          await gate.set_serving(false);
+          log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Gate stopped serving; dump and fill again.`);
           process.exit(3);
         }
         knownAt = Date.now();

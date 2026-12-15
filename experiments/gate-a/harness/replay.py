@@ -33,8 +33,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
 import pic  # noqa: E402
 
-GATE = os.path.join(HERE, "..", "out", "gate.opt.wasm")
-STUB = os.path.join(HERE, "..", "out", "stub.opt.wasm")
+
+def built(name):
+    """build.sh's wasm `name`: the optimized one if there is one (it makes
+    them when wasm-opt is on the PATH), else the plain one."""
+    opt = os.path.join(HERE, "..", "out", name + ".opt.wasm")
+    return opt if os.path.exists(opt) else os.path.join(HERE, "..", "out", name + ".wasm")
+
+
+GATE = built("gate")
+STUB = built("stub")
 
 # ---------------------------------------------------------------------------
 # Transactions and blocks.

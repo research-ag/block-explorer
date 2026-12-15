@@ -3185,18 +3185,22 @@ module {
   // each is evicted with its descendants (`evict`, counted as evicted),
   // and the ranking settles. bitcoind keeps them, and the uploader sends
   // them again, parents first, once the parents are back in its mempool.
-  // block_explorer's `displaced` leaves them (a gap of main's too). The
-  // number evicted.
-  public func orphaned(self : State, txids : [Blob]) : Nat {
+  // block_explorer's engine evicts them after the re-entry instead (PR
+  // #130). The number evicted; null once `stop` says so, with some left:
+  // the state is then not settled, and the caller drops it whole.
+  public func orphaned(self : State, txids : [Blob], stop : () -> Bool) : ?Nat {
     let before = self.evicted;
     for (t in txids.values()) if (not self.txs.containsKey(t)) {
       let spenders = List.empty<Blob>();
       for (l in spentOf(self, t)) for ((s, _) in l.values()) if (self.txs.containsKey(s)) spenders.add(s);
-      for (s in spenders.values()) if (self.txs.containsKey(s)) ignore evict(self, s, null, false);
+      for (s in spenders.values()) if (self.txs.containsKey(s)) {
+        if (stop()) return null;
+        ignore evict(self, s, null, false);
+      };
     };
     let n = self.evicted - before : Nat;
     if (n > 0) settle(self);
-    n;
+    ?n;
   };
 
   // Transaction `txid`'s returning entry, unless past LOST_KEPT (the

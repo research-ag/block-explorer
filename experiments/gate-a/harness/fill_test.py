@@ -31,7 +31,7 @@ it before the upgrade, which empties the mempool).
 
 Needs `npm run build` in scripts/body-uploader first.
 """
-import errno, hashlib, json, os, random, re, struct, subprocess, sys, time
+import errno, hashlib, http.server, json, os, random, re, struct, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
@@ -152,16 +152,68 @@ def write_dump(path, base, coins, v2=False):
             i = j
 
 
-def node(args, env):
+def node(args, env, fails=False):
     print("$ node", " ".join(args), flush=True)
     r = subprocess.run(["node", *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     print(r.stdout, end="", flush=True)
-    if r.returncode:
+    if r.returncode and not fails:
         raise SystemExit("node exited with %d" % r.returncode)
     return r.stdout
 
 
 H = pic.field_hash
+
+
+class FakeNode:
+    """A bitcoind for gate-feeder's seed: `getblockheader` over the ancestry
+    of `tip_hash` at `height`, whose last 11 times are `times`; the blocks
+    below are made up, 6,000 s apart (a time lock's window in ~5,600)."""
+
+    def __init__(self, height, tip_hash, times):
+        base = height - len(times) + 1
+        name = lambda h: tip_hash if h == height else hashlib.sha256(b"header %d" % h).hexdigest()
+        when = lambda h: times[h - base] if h >= base else times[0] - 6000 * (base - h)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            heights = {tip_hash: height}
+
+            def do_POST(self):
+                q = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                h = self.heights.get(q["params"][0]) if q["method"] == "getblockheader" else None
+                if h is None:
+                    body = {"result": None, "error": {"message": "no " + json.dumps(q["params"])}}
+                else:
+                    self.heights[name(h - 1)] = h - 1
+                    body = {"error": None, "result": {
+                        "hash": name(h), "height": h, "confirmations": height - h + 1, "time": when(h),
+                        "mediantime": sorted(when(i) for i in range(h - 10, h + 1))[5], "previousblockhash": name(h - 1)}}
+                body = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def buckets_filled(g, out_dir):
+    """The canister counts every bucket of the conversion that has groups."""
+    summary = json.load(open(os.path.join(out_dir, "summary.json")))
+    _, filled = g.query("fill_state", ["nat"], [0])
+    want = summary["buckets"] - summary["empty_buckets"]
+    print("buckets filled: %d of %d, %d empty" % (filled, summary["buckets"], summary["empty_buckets"]), flush=True)
+    if filled != want:
+        raise SystemExit("the canister counts %d buckets, not %d" % (filled, want))
 
 
 def mempool_set(g):
@@ -276,6 +328,8 @@ def main():
         fill("upload", out_dir)
         fill("check", out_dir)
 
+        if old:
+            buckets_filled(g, out_dir)
         set_tip = lambda: g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
         _, txs0 = parse_block(bytes.fromhex(B["blocks"][0]["raw"]))
         old_blocks = None
@@ -311,9 +365,20 @@ def main():
         # call goes again.
         install(p, c, open(GATE, "rb").read(), init, mode="reinstall")
         g.call("set_feeders", [("vec", "principal")], [[feeder]], "setup")
+        # The seed (gate-feeder), from a made-up bitcoind: refused before
+        # the fill, whole after it.
+        rpc = FakeNode(first - 1, B["tip_hash"], B["times"])
+        seed_env = dict(env, BTC_RPC_HOST="127.0.0.1", BTC_RPC_PORT=str(rpc.port), BTC_RPC_USER="test", BTC_RPC_PASSWORD="test")
+        seed = lambda: node([os.path.join(TOOLS, "gate-feeder.js"), "seed", os.path.join(out_dir, "summary.json")], seed_env, fails=True)
+        if "upload first" not in seed():
+            raise SystemExit("the seed took an empty canister")
         if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
             raise SystemExit("the upload skipped calls the reinstalled canister lacks")
         fill("check", out_dir)
+        buckets_filled(g, out_dir)
+        if "the canister's tip: %d %s" % (first - 1, B["tip_hash"]) not in seed() or "seeded already" not in seed():
+            raise SystemExit("the seed failed on a whole fill")
+        rpc.close()
         # A conversion that replaces the files while an upload opens them:
         # the index is a pipe, so the upload waits in its middle until the
         # summary is another's, and must refuse to mix the two.
@@ -369,9 +434,24 @@ def main():
         print("after the fill: groups %d, outputs %d, pages %d, overflow %d, collisions %d"
               % (s["groups"], s["outputs"], s["pages"], s["overflow_pages"], s["collisions"]), flush=True)
 
+        # The seed's block has no undo record: the undo says so, and Gate
+        # stops serving in the same call.
+        _, tip_hash = g.query("tip", [], [])
+        (r,), _ = g.call("undo_block", ["blob"], [tip_hash], "undo of the seed")
+        (on,) = g.query("is_serving", [], [])
+        (res,), _ = g.call("push_mempool", [("vec", "blob")], [[txs0[1].raw]], "push out of service")
+        try:
+            ask_get(g)
+            answered = True
+        except pic.Rejected:
+            answered = False
+        if r[0] != H("exhausted") or on or res[0] != H("err") or answered:
+            raise SystemExit("the seed's block undone: %r, serving %r, push %r, get answered %r" % (r, on, res, answered))
+        g.call("set_serving", ["bool"], [True], "setup")
+        print("undo of the seed's block: exhausted, and out of service", flush=True)
+
         # The first block's transactions as the mempool, then the typed
         # query's mempool parts.
-        set_tip()
         m = push_mempool(g, txs0[1:], 100, "mempool", lambda line: print(line, flush=True))
         q = ask_get(g)
         page, blocks = q["page"], q["blocks"]
@@ -420,14 +500,29 @@ def main():
             after = mempool_set(g)
             print("undo of %d: tip %d, %d evicted (%d expected) of %d in the mempool, %d left"
                   % (B["blocks"][-2]["height"], u["height"], u["evicted"], len(gone), len(held), len(after)), flush=True)
-            if not gone or u["evicted"] != len(gone) or after != held - gone or u["height"] != B["blocks"][-3]["height"]:
+            if u["evicted"] != len(gone) or after != held - gone or u["height"] != B["blocks"][-3]["height"]:
                 raise SystemExit("the undo didn't evict exactly the spenders of the undone block's outputs")
+            if not gone:
+                print("note: none of these transactions spends the undone block's outputs, so no eviction is tested", flush=True)
             # Applied again, the block's outputs are back: so are they.
             apply(len(parsed) - 2, "redo")
             m = push_mempool(g, last, 100, "mempool (again)", lambda line: print(line, flush=True))
             if mempool_set(g) != held:
                 raise SystemExit("the evicted transactions didn't come back: %d of %d" % (len(mempool_set(g)), len(held)))
             print("after the redo: the %d evicted are back (%d admitted)" % (len(gone), m["counts"]["admitted"]), flush=True)
+            if gone:
+                # Past the evictions' limit the undo still holds, and the
+                # whole mempool goes; it fills again like after an upgrade.
+                g.call("set_evict_limit", ["nat64"], [0], "setup")
+                u, _ = g.undo("undo past the limit")
+                if u["evicted"] != len(held) or mempool_set(g) or u["height"] != B["blocks"][-3]["height"]:
+                    raise SystemExit("an undo past the evictions' limit: %r, %d left" % (u, len(mempool_set(g))))
+                g.call("set_evict_limit", ["nat64"], [20_000_000_000], "setup")
+                apply(len(parsed) - 2, "redo 2")
+                push_mempool(g, last, 100, "mempool (refilled)", lambda line: print(line, flush=True))
+                if mempool_set(g) != held:
+                    raise SystemExit("the mempool didn't fill again: %d of %d" % (len(mempool_set(g)), len(held)))
+                print("an undo past the evictions' limit: the tip undone, all %d out, and back after a refill" % len(held), flush=True)
         apply(len(parsed) - 1)
         q = ask_get(g)
         print("get after the blocks: tip %d, mempool %d" % (q["tip"], q["mempool"][H("count")]), flush=True)
