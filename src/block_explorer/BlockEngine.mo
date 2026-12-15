@@ -158,7 +158,10 @@ module {
   // undone, so its spends so far don't stand. `#undone`: an undo is done
   // with block `hash` at `height`, of `txCount` transactions: the block in
   // progress (`inProgress`, its F), or one applied whole (null), whose
-  // transactions re-enter the mempool (step 2f). `#rest`: the step of the
+  // transactions re-enter the mempool (step 2f). `#unspend`: before that,
+  // for one applied whole, each output its transaction at `pos` spent, as
+  // the undo puts it back: the last transaction's last input first.
+  // `#rest`: the step of the
   // chain that applies ends (RawBlocks.step, not the engine), and its
   // message with it: a block may be half applied, and the reads come
   // before the next step.
@@ -167,6 +170,7 @@ module {
     #tx : { f : Nat; pos : Nat; hash : Blob; height : Nat; rbf : Bool };
     #finish;
     #undo;
+    #unspend : { hash : Blob; height : Nat; pos : Nat; amount : Nat; script : Blob };
     #undone : { hash : Blob; height : Nat; txCount : Nat; inProgress : ?Nat };
     #rest;
   };
@@ -528,6 +532,7 @@ module {
     };
     if (log.undoing != ?l.hash) Runtime.trap("BlockEngine: the mark isn't on the newest log");
     self.onApply(#undo);
+    let whole = switch (self.state.block) { case (?b) b.hash != l.hash; case null true };
     // The transaction of the last record: the end only moves down, so the
     // search goes on from where the last one stopped (not from `begun`
     // each time, which is quadratic in the block's transactions).
@@ -561,6 +566,13 @@ module {
         undoRecords(self, records.toArray());
         l.end := gs;
         log.head := gs;
+        if whole switch (records.at(0)) {
+          case (#removed r) switch (self.state.set.recordAt(r.other, r.address)) {
+            case (?a) self.onApply(#unspend { hash = l.hash; height = l.height; pos = t - 1; amount = r.amount; script = self.state.set.scriptOf(a) });
+            case null {}; // never: `unspend` just stored it
+          };
+          case _ {};
+        };
       };
     };
     let popped = log.pop();

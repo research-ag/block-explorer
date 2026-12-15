@@ -317,6 +317,11 @@ actor BlockExplorer {
   // them, and one that drops this field discards them.
   let doubleSpends : Mempool.Log = Mempool.newLog();
 
+  // Step 2d.2: those of them that a block had confirmed before a reorg, by
+  // txid, with the confirmations they had (Mempool.Reorged). Beside the
+  // log: a field in its records would need a migration.
+  let reorgedSpends : Mempool.Reorged = Mempool.newReorged();
+
   // Step 2f: the per-transaction records (TxRecords.mo), a Region kept
   // forever: each transaction the raw upload applies gets its time pending
   // and history, from its mempool entry. The upgrade that adds this field
@@ -328,7 +333,7 @@ actor BlockExplorer {
   // mempool uploader sends the node's whole mempool again at its start.
   // From step 2f on, an upgrade loses the first-seen times of what it
   // holds (the records of what is mined later say "not seen").
-  transient let mempool = Mempool.keeping(doubleSpends, txRecords);
+  transient let mempool = Mempool.keeping(doubleSpends, reorgedSpends, txRecords);
 
   // The verifier canister (verifier/, step 2b) on the explorer's subnet:
   // `verify_paid` answers whether each check passes, for the cycles the
@@ -580,6 +585,7 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("mempool_double_spends", [], func() = doubleSpends.txs.size));
   renderer.addValue(PT.newValue("mempool_double_spends_bytes", [], func() = doubleSpends.bytes));
   renderer.addValue(PT.newValue("mempool_double_spends_dropped", [], func() = doubleSpends.dropped));
+  renderer.addValue(PT.newValue("mempool_double_spends_reorged", [], func() = reorgedSpends.txs.size));
   // Step 2f: the per-transaction records and the height of their first
   // block (0 while there's none); the transactions an undo displaced that
   // wait for their next record, those the re-entry hasn't tried, those
@@ -1705,8 +1711,9 @@ actor BlockExplorer {
   //   double_spends  a page of the double-spends the explorer keeps (step
   //             2d.1, Query.doubleSpends, as `/api/mempool/double-spends`):
   //             25, newest first, after `after` (a txid of the list, internal
-  //             byte order), each with what it is now; #not_found for an
-  //             `after` the log doesn't keep.
+  //             byte order), each with what it is now; with `reorged`, only
+  //             those a block had confirmed before a reorg (step 2d.2);
+  //             #not_found for an `after` the list doesn't hold.
   //
   // The reply always holds the tip's height, hash and time, and the time
   // of the state it was read from (`state_time`: the replica's block time,
@@ -1735,7 +1742,7 @@ actor BlockExplorer {
     mempool_summary : ?();
     mempool_page : ?{ sort : Mempool.Sort; descending : Bool; offset : Nat; limit : Nat };
     mempool_blocks : ?();
-    double_spends : ?{ after : ?Blob };
+    double_spends : ?{ after : ?Blob; reorged : ?Bool };
   };
 
   public type ChainInfo = {
@@ -1821,7 +1828,7 @@ actor BlockExplorer {
       let q = req.mempool_page!;
       mempool.page(chain, q.sort, q.descending, q.offset, q.limit);
     };
-    let doubleSpendsPage = do ? { Query.doubleSpends(reads, req.double_spends!.after)! };
+    let doubleSpendsPage = do ? { Query.doubleSpends(reads, req.double_spends!.after, req.double_spends!.reorged == ?true)! };
     let blocks = do ? {
       let q = req.blocks!;
       Query.blocks(chain, raw, en, q.from, q.count);

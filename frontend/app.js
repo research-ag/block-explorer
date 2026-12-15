@@ -133,9 +133,14 @@ const idlFactoryFor = (gate) => ({ IDL }) => {
   // Step 2d: a transaction's conflicts (Esplora.Conflicts). Optional, so
   // an older canister's answer, without it, decodes.
   const Loss = IDL.Record({ by: Blob, height: IDL.Opt(IDL.Nat), via: IDL.Opt(Blob) });
+  // Step 2d.2: the block that held a transaction before a reorg undid it,
+  // and the confirmations it had then. Optional in itself, so an older
+  // canister's answer decodes.
+  const WasConfirmed = IDL.Opt(IDL.Record({ hash: Blob, height: IDL.Nat, confirmations: IDL.Nat }));
   const Conflicts = IDL.Record({
     status: IDL.Variant({ pending: IDL.Null, replaced: Loss, double_spent: Loss, confirmed: IDL.Record({ height: IDL.Nat }) }),
     core_would_refuse: IDL.Bool,
+    was_confirmed: WasConfirmed,
     replaces: IDL.Vec(Blob),
     replaced_by: IDL.Opt(Blob),
     versions: IDL.Vec(
@@ -220,7 +225,8 @@ const idlFactoryFor = (gate) => ({ IDL }) => {
   const MempoolBlocks = IDL.Record({ blocks: IDL.Vec(ProjectedBlock), estimates: IDL.Vec(Estimate) });
   // A double-spend the explorer keeps (step 2d.1): the version lost, the
   // transaction that double-spent it and the height of the block that holds
-  // that one now, what the lost one is now, and its figures.
+  // that one now, what the lost one is now, its figures, and the
+  // confirmations it had before a reorg (step 2d.2).
   const DoubleSpend = IDL.Record({
     txid: Blob,
     by: Blob,
@@ -230,6 +236,7 @@ const idlFactoryFor = (gate) => ({ IDL }) => {
     fee: IDL.Nat,
     vsize: IDL.Nat,
     value: IDL.Nat,
+    was_confirmed: WasConfirmed,
   });
   const TxPage = IDL.Record({ start: IDL.Nat, txs: IDL.Vec(Tx), next: IDL.Opt(IDL.Nat) });
   const Utxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Nat });
@@ -320,8 +327,10 @@ const idlFactoryFor = (gate) => ({ IDL }) => {
     wtxid_blocks: IDL.Nat,
     set: IDL.Opt(SetStatus),
     // The mempool's status: of its fields, what the double-spends page
-    // shows (step 2d.1's log).
-    mempool: IDL.Opt(IDL.Record({ double_spends: IDL.Nat, double_spends_bytes: IDL.Nat, double_spends_dropped: IDL.Nat })),
+    // shows (step 2d.1's log; `double_spends_reorged` from 2d.2 on).
+    mempool: IDL.Opt(
+      IDL.Record({ double_spends: IDL.Nat, double_spends_bytes: IDL.Nat, double_spends_dropped: IDL.Nat, double_spends_reorged: IDL.Opt(IDL.Nat) }),
+    ),
   });
   const Loading = IDL.Record({ chunk: IDL.Nat, count: IDL.Nat });
   const WtxidsNext = IDL.Variant({
@@ -392,7 +401,7 @@ const idlFactoryFor = (gate) => ({ IDL }) => {
     mempool_summary: IDL.Opt(IDL.Null),
     mempool_page: IDL.Opt(IDL.Record({ sort: MempoolSort, descending: IDL.Bool, offset: IDL.Nat, limit: IDL.Nat })),
     mempool_blocks: IDL.Opt(IDL.Null),
-    double_spends: IDL.Opt(IDL.Record({ after: IDL.Opt(Blob) })),
+    double_spends: IDL.Opt(IDL.Record({ after: IDL.Opt(Blob), reorged: IDL.Opt(IDL.Bool) })),
   });
   const QueryResponse = IDL.Record({
     state_time: IDL.Opt(IDL.Nat64),
@@ -624,7 +633,7 @@ function requestOf(parts) {
         ]
       : [],
     mempool_blocks: parts.mempool_blocks ? [null] : [],
-    double_spends: parts.double_spends ? [{ after: parts.double_spends.after ? [parts.double_spends.after] : [] }] : [],
+    double_spends: parts.double_spends ? [{ after: parts.double_spends.after ? [parts.double_spends.after] : [], reorged: [parts.double_spends.reorged] }] : [],
   };
 }
 
@@ -2070,7 +2079,8 @@ $("mp-body").addEventListener("pointerleave", () => {
 
 // ---------------------------------------------------------------------------
 // The double-spends the explorer keeps (step 2d.1): the versions of a
-// transaction the mempool had that a block double-spent, kept across
+// transaction the mempool had that a block double-spent, and transactions
+// double-spent after a reorg undid their block (step 2d.2), kept across
 // upgrades. Newest first, DS_PAGE a page; an older page is asked for after
 // the last txid of the one before, as the address page's, so the page
 // number lives here, not in the URL.
@@ -2078,6 +2088,7 @@ $("mp-body").addEventListener("pointerleave", () => {
 
 const DS_PAGE = 25; // Mempool.DOUBLE_SPENDS_PAGE
 const DS_CEILING = 100_000_000; // Mempool.LOG_CAP_BYTES
+let dsReorged = false; // only those double-spent after a confirmation (#double-spends=reorged)
 let dsPage = 0; // the page shown
 let dsCursors = [null]; // the cursor each page shown was asked with
 let dsNext = null; // the last txid shown, when the page was full
@@ -2091,11 +2102,11 @@ const DS_STATUS = {
 async function loadDoubleSpends(page = 0, after = null) {
   const current = startNav();
   setStatus($("search-status"), "Loading…");
-  const r = await askView(current, { ...VIEW, double_spends: { after } });
+  const r = await askView(current, { ...VIEW, double_spends: { after, reorged: dsReorged } });
   if (!r) return null;
   renderCommon(r);
   show("double-spends");
-  setUrl("#double-spends");
+  setUrl(dsReorged ? "#double-spends=reorged" : "#double-spends");
   setStatus($("search-status"), "");
   const sync = opt(r.sync);
   // The counts are block_explorer's log's: with Gate's list, none.
@@ -2107,6 +2118,10 @@ async function loadDoubleSpends(page = 0, after = null) {
     log ? el("span", { class: "sub" }, `of ${fmtBytesShort(DS_CEILING)}`) : null,
   );
   setCell("ds-dropped", log ? fmtNat(log.double_spends_dropped) : "—");
+  const reorged = log ? opt(log.double_spends_reorged) : null;
+  setCell("ds-reorged", reorged !== null ? fmtNat(reorged) : "—");
+  $("ds-filter").href = dsReorged ? "#double-spends" : "#double-spends=reorged";
+  $("ds-filter").textContent = dsReorged ? "show all" : "only after a confirmation";
   const part = opt(r.double_spends);
   const fail = (text) => {
     $("ds-body").replaceChildren();
@@ -2119,18 +2134,24 @@ async function loadDoubleSpends(page = 0, after = null) {
     setStatus($("ds-status"), text, "error");
     return false;
   };
-  if (!part) return fail(backend() === "gate" ? "Gate didn't answer it." : "The canister doesn't answer this part yet (an older module).");
+  const gate = backend() === "gate";
+  const older = "The canister doesn't answer this part yet (an older module).";
+  if (!part) return fail(gate ? "Gate didn't answer it." : older);
   const [k, v] = variant(part);
   // A cursor the log no longer keeps (the ceiling dropped it): only
-  // Newest is left.
+  // Newest is left. Gate keeps no list, and says why.
   if (k === "err") return fail(`Double-spends ${errorText(v)}`);
+  // Whoever doesn't count those after a confirmation doesn't know the
+  // filter either, and answers with the whole list.
+  if (dsReorged && reorged === null) return fail(gate ? "Gate doesn't say which were double-spent after a confirmation." : older);
   dsCursors = [...dsCursors.slice(0, page), after];
   dsPage = page;
   dsNext = v.length === DS_PAGE ? v[v.length - 1].txid : null;
   setStatus($("ds-status"), "");
   $("ds-body").replaceChildren(...v.map(dsRow));
   $("ds-empty").style.display = v.length || page > 0 ? "none" : "";
-  const total = log ? fmtNat(log.double_spends) : null;
+  $("ds-empty").textContent = dsReorged ? "None double-spent after a confirmation yet." : "No double-spends yet.";
+  const total = log ? fmtNat(dsReorged ? reorged : log.double_spends) : null;
   $("ds-shown").textContent = v.length
     ? page === 0
       ? `${range("double-spend", 1, v.length)}${total ? ` of ${total}` : ""}, newest first`
@@ -2151,12 +2172,16 @@ function dsRow(d) {
   const [label, title] = DS_STATUS[variant(d.status)[0]] ?? [variant(d.status)[0], ""];
   const height = opt(d.block_height);
   const rate = Number(d.fee) / Number(d.vsize);
+  const was = opt(d.was_confirmed);
   return el(
     "tr",
     {},
     el("td", {}, height !== null ? heightLink(height) : "—"),
     el("td", {}, link(`#tx=${hex}`, `View transaction ${hex}`, shortHex(hex), "hash")),
     el("td", { title }, label),
+    was
+      ? el("td", { title: `Block ${fmtNat(was.height)} (${hashToHex(was.hash)}) held it, until a reorg undid that block` }, el("span", { class: "bad" }, fmtNat(was.confirmations)))
+      : el("td", { title: "None recorded: double-spent from the mempool, or before the explorer recorded confirmations" }, "—"),
     el("td", {}, link(`#tx=${byHex}`, `View transaction ${byHex}`, shortHex(byHex), "hash")),
     el("td", { title: `${fmtTime(seen)} UTC` }, fmtAgo(seen)),
     el("td", {}, fmtBtc(d.value)),
@@ -2628,12 +2653,14 @@ function renderTx(tx, tip) {
   const losing = ck === "replaced" || ck === "double_spent";
   // Step 2f: a confirmed transaction's record.
   const record = opt(tx.record);
-  // Lost to a mined transaction: kept a while, never mined itself.
+  // Lost to a mined transaction: kept a while, never mined itself, or only
+  // in a block that a reorg undid (step 2d.2).
   const lostAt = losing ? opt(loss.height) : null;
+  const was = conflicts ? opt(conflicts.was_confirmed) : null;
 
   if (pool && lostAt !== null) {
     const seen = nsToSecs(pool.first_seen);
-    setCell("tx-view-status-cell", el("span", { class: "bad" }, ck === "replaced" ? "replaced" : "double-spent"), el("span", { class: "sub" }, " never mined"));
+    setCell("tx-view-status-cell", el("span", { class: "bad" }, ck === "replaced" ? "replaced" : "double-spent"), el("span", { class: "sub" }, was ? ` after ${plural(was.confirmations, "confirmation")}` : " never mined"));
     setCell("tx-view-block", missing("lost to a mined transaction"), el("span", { class: "sub" }, ` first seen ${fmtAgo(seen)}, ${fmtTime(seen)} UTC`));
     setCell("tx-view-block-hash", "—");
   } else if (pool) {
@@ -2799,6 +2826,8 @@ function renderConflicts(c, ck, loss) {
     if (via) notes.push(el("div", {}, "Its ancestor ", txLink(via, shortHex(hashToHex(via))), " lost: ", how.toLowerCase(), txLink(loss.by, shortHex(hashToHex(loss.by))), ...at, "."));
     else notes.push(el("div", {}, how, txLink(loss.by, shortHex(hashToHex(loss.by))), ...at, "."));
   }
+  const was = opt(c.was_confirmed);
+  if (was) notes.push(el("div", {}, `It had ${plural(was.confirmations, "confirmation")}, in block `, blockLink(was.hash), ` at height ${fmtNat(was.height)}, which a reorg undid.`));
   const by = opt(c.replaced_by);
   const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
   if (by && !(losing && same(by, loss.by))) notes.push(el("div", {}, "Replaced, when it came, by ", txLink(by, shortHex(hashToHex(by))), "."));
@@ -3617,7 +3646,10 @@ async function loadFromUrl() {
   if ((m = h.match(/^#address=(.+)$/))) return loadAddress(m[1]);
   if (h === "#status") return loadStatus();
   if (h === "#mempool") return loadMempool();
-  if (h === "#double-spends") return loadDoubleSpends();
+  if (h === "#double-spends" || h === "#double-spends=reorged") {
+    dsReorged = h !== "#double-spends";
+    return loadDoubleSpends();
+  }
   return loadHome();
 }
 

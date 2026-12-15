@@ -586,15 +586,17 @@
         <div class="card-head">
           <h2>Double-spends</h2>
           <span class="spacer"></span>
+          <a id="ds-filter" class="linkish" href="#double-spends=reorged" title="All of them, or only those a block had confirmed, till a reorg undid that block">only after a confirmation</a>
           <a class="linkish" href="#mempool" title="The Mempool page">‹ mempool</a>
           <span
             class="muted"
-            title="Versions of a transaction the canister had in its mempool that a block double-spent: the block holds another transaction spending one of the same coins, which leaves out one of its payees or pays more than one of them less. A fee bump, which takes only from one output, isn't one, nor a version lost with its ancestor. The canister keeps them across upgrades, up to 100 MB, the oldest going first. Newest first."
+            title="Versions of a transaction the canister had in its mempool that a block double-spent: the block holds another transaction spending one of the same coins, which leaves out one of its payees or pays more than one of them less. A fee bump, which takes only from one output, isn't one, nor a version lost with its ancestor. Transactions that a block had confirmed, until a reorg undid that block and the new branch double-spent them, are here too, with the confirmations they had. The canister keeps them across upgrades, up to 100 MB, the oldest going first. Newest first."
             >ⓘ</span
           >
         </div>
         <div class="tiles">
           <div class="tile" title="The double-spends the explorer keeps"><span class="label">Kept</span><span id="ds-count" class="value"></span></div>
+          <div class="tile" title="Of them, those a block had confirmed, till a reorg undid that block"><span class="label">After a confirmation</span><span id="ds-reorged" class="value"></span></div>
           <div class="tile" title="What they take of the heap, as the canister estimates it, and the ceiling past which the oldest go">
             <span class="label">Size</span><span id="ds-bytes" class="value"></span>
           </div>
@@ -607,6 +609,7 @@
                 <th title="The block that holds the transaction that double-spent it; the list is newest first by when a block double-spent them">Block</th>
                 <th>Txid</th>
                 <th title="What the version is now: double-spent while a block holds the transaction that double-spent it; pending if a reorg undid that block; confirmed if a block holds this version itself">Status</th>
+                <th title="How many it had when a reorg undid the block that held it, so that another block could double-spend it; — if none are recorded">Confirmations</th>
                 <th>Double-spent by</th>
                 <th title="When the canister's mempool first saw this version">First seen</th>
                 <th>Value (BTC)</th>
