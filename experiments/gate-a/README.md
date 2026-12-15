@@ -55,6 +55,16 @@ followed it to a heap page of its own. On wasm64 nothing changes.
 
 ## Running it
 
+The packages come from the repository's `mops.toml`, through
+[mops](https://mops.one) (`npm i -g ic-mops`). Once, at the repository's
+root:
+
+```bash
+mops install
+```
+
+Then here. The compiler is Gate's own, not the one `mops.toml` pins:
+
 ```bash
 # moc 1.16.2 (legacy persistence): any 1.16.x from the motoko releases
 MOC=/path/to/moc ./build.sh                    # out/gate.wasm, out/stub.wasm, out/tabletest.wasm, out/gate-forcegc.wasm
@@ -62,6 +72,26 @@ MOC=/path/to/moc ./build.sh                    # out/gate.wasm, out/stub.wasm, o
 
 With `wasm-opt` on the PATH it also writes an optimized `.opt.wasm` of each,
 which the harnesses then take.
+
+The figures are Linux PocketIC 16.1.0's: macOS's server charges less for
+pages. Once, with the Linux binary for the machine's architecture from the
+[16.1.0 release](https://github.com/dfinity/pocketic/releases/tag/16.1.0)
+unpacked and executable as `./pocket-ic` (the server needs CA certificates,
+which the slim image lacks; `/etc/ssl/cert.pem` is macOS's bundle):
+
+```bash
+docker create --name chain-pic -p 127.0.0.1:18080:18080 -e SSL_CERT_FILE=/cert.pem debian:12-slim /pocket-ic -i 0.0.0.0 -p 18080 --ttl 864000
+```
+
+```bash
+docker cp pocket-ic chain-pic:/pocket-ic
+```
+
+```bash
+docker cp /etc/ssl/cert.pem chain-pic:/cert.pem
+```
+
+Then, each time:
 
 ```bash
 docker start chain-pic                          # Linux PocketIC 16.1.0 on 127.0.0.1:18080
@@ -194,7 +224,8 @@ Caveats:
   time on chains), as block_explorer's on main.
 - **After 2026-12-15's reviews, not deployed yet:** the fill and the
   seed's headers are bound to one conversion and closed by the seed, no
-  block goes in before it, Gate serves from the feeder's first block after
+  block goes in before it, the bench's made-up groups and a conversion
+  can't share a table, Gate serves from the feeder's first block after
   a seed, a wrong or missing verifier reply admits nothing, and the
   mempool's hash indexes get a secret seed at every start.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof

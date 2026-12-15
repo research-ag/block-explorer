@@ -44,7 +44,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
 sys.path.insert(0, HERE)
 import pic  # noqa: E402
-from replay import GATE, HEADERS, OUTCOMES, STUB, Gate, install, parse_block, push_mempool, unhex_id  # noqa: E402
+from replay import COIN, GATE, HEADERS, KEY, OUTCOMES, STUB, Gate, install, parse_block, push_mempool, unhex_id  # noqa: E402
 
 TOOLS = os.path.join(HERE, "..", "..", "..", "scripts", "body-uploader", "dist")
 SECP_P = 2**256 - 2**32 - 977
@@ -377,7 +377,6 @@ def main():
         set_tip = lambda tip: g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, tip, B["times"]], "setup")
         parsed = [parse_block(bytes.fromhex(blk["raw"])) for blk in B["blocks"]]
         txs0 = parsed[0][1]
-        old_blocks = None
         if old:
             if b"fill_begin" in wasm:
                 fill("upload", out_dir)
@@ -410,6 +409,12 @@ def main():
                 raise SystemExit("the upgrade ended the service")
             print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back, serving"
                   % (s2["groups"], s2["outputs"], again, len(edges)), flush=True)
+            # The same mempool again, which the upgrade emptied.
+            push_mempool(g, txs0[1:], 100, "mempool (upgraded)", lambda line: print(line, flush=True))
+            blocks = ask_get(g)["blocks"]
+            if not blocks or not blocks[H("blocks")] or blocks != old_blocks:
+                raise SystemExit("the same mempool projects other blocks after the upgrade")
+            print("projected blocks: the same as the old wasm's", flush=True)
             p.post("/auto_progress", {"artificial_delay_ms": None})
             install(p, c, open(GATE, "rb").read(), init, mode="reinstall")
             name_feeder()
@@ -450,6 +455,18 @@ def main():
         refused("the fill isn't whole: 0 of", lambda: set_tip(unhex_id(B["tip_hash"])))
         refused("another conversion fills this table", lambda: set_headers(b"\x03" * 32))
         refused("another conversion fills this table", lambda: set_headers(b""))
+        # Nor the bench's made-up groups and coins.
+        add_coin = lambda to: to.call("add_coins", [("vec", COIN)], [[(b"\x04" * 32, 0, 1, b"\x51", 1, False)]], "setup")
+        synthetic = lambda to: to.call("fill_synthetic", [("vec", KEY), "nat", "nat64"], [[(b"\x04" * 32, 0)], 1, 7], "setup")
+        refused("a conversion fills this table", lambda: add_coin(g))
+        refused("a conversion fills this table", lambda: synthetic(g))
+        # And no conversion into a table that holds them.
+        for write in (add_coin, synthetic):
+            c2 = p.create_canister()
+            install(p, c2, open(GATE, "rb").read(), init)
+            g2 = Gate(p, c2)
+            write(g2)
+            refused("the table holds the bench's groups or coins", lambda: g2.call("fill_begin", [FILL], [fill_record(out_dir)], "setup"))
         if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
             raise SystemExit("the upload skipped calls the empty canister lacks")
         fill("check", out_dir)
@@ -558,12 +575,8 @@ def main():
         node(convert[:2] + [dump + ".missing"] + convert[3:], env, fails=True)
         if os.path.exists(lock) or os.path.exists(os.path.join(out_dir, "summary.json")):
             raise SystemExit("a failed conversion left its lock or a summary")
-        try:
-            fill("upload", out_dir)
-            raise SystemExit("the upload went without a summary")
-        except SystemExit as e:
-            if "node exited" not in str(e):
-                raise
+        if "has no summary.json" not in node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env, fails=True):
+            raise SystemExit("the upload didn't refuse for want of a summary")
         print("without a summary, the upload refuses", flush=True)
         p.post("/stop_progress")
 
@@ -604,14 +617,18 @@ def main():
         if r[0] != H("exhausted") or on or res[0] != H("err") or serves(g):
             raise SystemExit("the seed's block undone: %r, serving %r, push %r, get answers %r" % (r, on, res, serves(g)))
         print("undo of the seed's block: exhausted, and out of service", flush=True)
-        # The seed's block back on the chain: the feeder's next block on it
-        # brings the service back.
-        apply(0, "a block on it again")
+        # A block sent before that undo and applied after it doesn't bring
+        # the service back: only `set_serving` does (or a reinstall).
+        apply(0, "a block on it, late")
+        (on,) = g.query("is_serving", [], [])
+        if on or serves(g):
+            raise SystemExit("a late block on the seed's brought the service back")
+        g.undo("undo of it")
+        g.call("set_serving", ["bool"], [True], "setup")
         (on,) = g.query("is_serving", [], [])
         if not on or not serves(g):
-            raise SystemExit("still out of service after a block on the seed's")
-        g.undo("undo of it")
-        print("a block on it again: in service", flush=True)
+            raise SystemExit("set_serving didn't bring the service back")
+        print("a late block on it: still out of service, until set_serving", flush=True)
 
         # The same undo while a push waits for the verifier: both come in
         # one round, so the undo runs before the verifier's answer. The
@@ -683,10 +700,6 @@ def main():
                 or page[H("total")] != admitted or len(page[H("rows")]) != min(25, admitted) or not blocks
                 or (admitted and not blocks[H("blocks")])):
             raise SystemExit("get's mempool parts don't match the %d admitted" % admitted)
-        if old:
-            if blocks != old_blocks:
-                raise SystemExit("the same mempool projects other blocks after the upgrade")
-            print("projected blocks: the same as the old wasm's", flush=True)
 
         # The blocks, on the filled set: the first takes its transactions
         # out of the mempool.

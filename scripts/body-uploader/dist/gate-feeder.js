@@ -27,8 +27,9 @@
  *     nothing can undo it: the canister stops serving (`get` and the
  *     mempool's uploads then fail, rather than answer for another branch)
  *     and this stops (exit 3), for a reinstall, a new dump and a fill. If
- *     the block comes back instead, start it again: its next block brings
- *     the service back.
+ *     the block comes back instead, turn the serving on (`set_serving`)
+ *     and start this again: no block does it by itself, as one sent before
+ *     the undo may come after it.
  *
  * Env: CANISTER_ID, IDENTITY_JSON (a feeder or controller), IC_URL
  * (https://icp0.io), BTC_RPC_HOST/PORT/USER/PASSWORD.
@@ -136,7 +137,7 @@ async function run() {
                     known = Number(r.moved.height);
                 }
                 else {
-                    log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Gate stopped serving: reinstall it, dump and fill again (or start this again if the block comes back).`);
+                    log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Gate stopped serving: reinstall it, dump and fill again (or, if the block comes back, set_serving(true) and start this again).`);
                     process.exit(3);
                 }
                 knownAt = Date.now();

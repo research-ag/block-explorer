@@ -1,7 +1,14 @@
 # A separate wasm32 mempool canister: plan (experiment)
 
-Status: a plan, 2026-12-13, with Gate A built and measured on Linux
-PocketIC (`experiments/gate-a/`, "Gate A: measured"). Nothing is deployed.
+Status: a plan, 2026-12-13, with two experiments built from it
+(`experiments/gate-a/`):
+- **Gate A** is measured on Linux PocketIC ("Gate A: measured").
+- **Gate B runs on mainnet** since 2026-12-14, as a canister of its own
+  (`zq5ia-…`) with its own verifier and uploaders. It has the code of
+  commit 3f40eb3 since 2026-12-15 10:27 UTC. Changes after that commit
+  aren't deployed; `experiments/gate-a/README.md`, "Gate B on mainnet",
+  lists them.
+
 block_explorer (`5alk6-…`, wasm64, EOP) stays as it is; anything deployed
 from this plan goes to a **new** canister.
 
@@ -278,8 +285,11 @@ blocks) and BIP68 relative locks.
   its creations are deleted and its spends restored in reverse order.
 - **Size:** ~8,000 spends × ~40 B plus ~3,500 txids × 34 B ≈ 0.45 MB a
   block. Writing it costs ~7 page writes, ~1.1M.
-- **The ring:** keep 144 blocks (a day), ~65 MB in a Region. A deeper reorg
-  needs a new fill. The deepest reorg since 2013 was 24 blocks.
+- **The ring (planned, not built):** keep 144 blocks (a day), ~65 MB in a
+  Region. A deeper reorg needs a new fill. The deepest reorg since 2013 was
+  24 blocks.
+- **Gate B has no cap yet:** it appends every block's record, so its undo
+  Region grows by ~65 MB a day, ~2 GB a month, until the ring is built.
 
 ### New blocks
 
@@ -480,7 +490,7 @@ end    group data, growing down:
 |---|---|---:|
 | Region | UTXO buckets | ~9.0 GB |
 | Region | headers, 44 B a height, written from the BIP68 window's start | ~43 MB |
-| Region | undo ring, 144 blocks | ~65 MB |
+| Region | undo ring, 144 blocks (planned; Gate B keeps every block's, +~65 MB a day) | ~65 MB |
 | Region | mempool arena (optional): raw txs and prevouts, at the 100 MB cap | ≤ ~150 MB |
 | Region | long scripts | < 0.1 GB |
 | heap | mempool entries and indexes (hash indexes, ranking, `byScript`, conflict groups, lost and double-spent records) at the cap | ≤ ~150 MB (est.; ~40% smaller than wasm64's with 4 B pointers) |
@@ -615,6 +625,18 @@ mempool.
 - **What re-admits the disconnected transactions:** bitcoind puts those
   that are still valid back in its mempool, and the second uploader's txid
   diff pushes them again.
+- **Not rechecked: what the lower tip makes early again.** An undo evicts
+  the spenders of the outputs it takes away, not a transaction whose
+  inputs are all still there but which the block before the new tip
+  couldn't hold yet: a coinbase spent at exactly 100 confirmations, or a
+  lock time or BIP68 lock that had just run out.
+  - Gate lists such a one until the new branch's blocks come. That branch
+    has more work, so in practice at least as many blocks, and then
+    coinbase maturity and height locks hold again. A time lock can stay
+    early a little longer, as the new branch's median time may be lower.
+  - Core rechecks these after a reorg (`removeForReorg`); block_explorer
+    doesn't, and Gate does as it does. The cost of doing so is a pass over
+    the mempool, or a mark on the entries with such an input.
 - **One the new branch double-spends must be logged** (the user,
   2026-12-15). It is a double-spend of a confirmed transaction, and matters
   more than one of a transaction that was only ever in the mempool.
@@ -1133,8 +1155,9 @@ feeder and are applied from the snapshot's height + 1 on.
   before every later block: Gate can't see bitcoind's chain, so it is
   never fresher than its feeder's last look.
 - **If the snapshot's block itself is gone by that next pass,** its undo
-  finds no record and takes Gate out of service again, until a block on it
-  (the branch came back) or a reinstall.
+  finds no record and ends Gate's service. Only a reinstall or
+  `set_serving` brings it back, not a block on it: one sent before that
+  undo may be applied after it, when the feeder has already stopped.
 - **If the handoff stops in between,** Gate stays out of service until a
   feeder runs.
 

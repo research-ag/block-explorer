@@ -127,30 +127,33 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   public query func get_feeders() : async [Principal] { feeders };
 
-  // Whether Gate serves (`get`, the mempool's uploads), as `set_serving`
-  // says. Until the seed (`set_tip`) there is no tip, and Gate doesn't
-  // serve either: its empty mempool is no answer.
+  // Whether Gate serves (`get`, the mempool's uploads): `undo_block` turns
+  // it off when Gate can't follow the chain any more (the snapshot's own
+  // block left it), as Gate's set and mempool are then another branch's.
+  // That holds until someone says otherwise: a reinstall, for a new fill
+  // and seed, or `set_serving` if the block came back. No block does: one
+  // sent before the undo may come after it, with no feeder left to undo
+  // it. Until the seed (`set_tip`) there is no tip, and Gate doesn't serve
+  // either: its empty mempool is no answer.
   var serving = true;
 
-  // The tip is the seed's, and the feeder hasn't said that its block is on
-  // the active chain: after the seed (the block may have left the chain
-  // since the seeder last looked), and once the feeder would undo it
-  // (`undo_block`), which nothing can: Gate's set and mempool are another
-  // branch's then. The feeder looks at the tip before each block it
-  // pushes, so a block on this tip ends it, also where the branch comes
-  // back; otherwise a reinstall does, for a new fill and seed. Without a
+  // Seeded from a fill, and no block applied since. The snapshot's block
+  // may have left the active chain between the seed's last look and its
+  // `set_tip`, so Gate serves only once the feeder has taken over: its
+  // first block says the tip under it was on that chain, and where it
+  // wasn't, the feeder's undo ends the service (`serving`). Without a
   // feeder, Gate stays out of service.
   var awaitingFeeder = false;
 
   // Why Gate doesn't serve; null when it does.
   func outOfService() : ?Text {
-    if (not serving) return ?"Gate is out of service: turned off (set_serving)";
+    if (not serving) return ?"Gate is out of service: its seed's block left the active chain, which nothing can undo, or it was turned off (set_serving)";
     if (tipHash == "") return ?"Gate is out of service: it has no tip yet (to be filled and seeded)";
-    if (awaitingFeeder) return ?"Gate is out of service: it waits for its feeder's next block, as its seed's block may be off the active chain";
+    if (awaitingFeeder) return ?"Gate is out of service: it was seeded, and waits for its feeder's first block";
     null;
   };
 
-  // On: also without the feeder's next block.
+  // On: also without the feeder's first block.
   public shared ({ caller }) func set_serving(b : Bool) : async () {
     admin(caller);
     serving := b;
@@ -501,8 +504,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     #moved : { height : Nat; hash : Blob };
     // The tip is `expected`, and has no undo record: the seed's, which
     // nothing can undo. Gate stops serving in the same message, so that a
-    // caller that ends here leaves no answers for a branch that's gone,
-    // until a block on this tip (`awaitingFeeder`).
+    // caller that ends here leaves no answers for a branch that's gone.
     #exhausted;
   };
 
@@ -513,7 +515,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public shared ({ caller }) func undo_block(expected : Blob) : async Undone {
     admin(caller);
     if (expected != tipHash) return #moved { height = tipHeight; hash = tipHash };
-    if (undoIndex.size() == 0) { awaitingFeeder := true; return #exhausted };
+    if (undoIndex.size() == 0) { serving := false; return #exhausted };
     seeGc();
     let collecting = Prim.rts_collector_instructions() >= COLLECTOR_STEPS;
     Prof.begin(prof);
@@ -684,10 +686,21 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // The bench's setup.
   // ------------------------------------------------------------------
 
+  // The bench wrote made-up groups or single coins into the table: no
+  // conversion may fill it then (`fill_begin`), nor the bench write into
+  // one that a conversion fills (`fixture`).
+  var fixtures = false;
+
+  func fixture() {
+    if (fill != null) Runtime.trap("a conversion fills this table: no made-up groups or single coins in it");
+    fixtures := true;
+  };
+
   // The buckets of outpoints `keys` (txid, vout), each filled with `per`
   // made-up groups unless filled before. The pages filled.
   public shared ({ caller }) func fill_synthetic(keys : [(Blob, Nat32)], per : Nat, seed : Nat64) : async Nat {
     admin(caller);
+    fixture();
     var n = 0;
     for ((txid, vout) in keys.values()) {
       let (lo, _) = UtxoPages.hash(table, txid, vout >> 6);
@@ -757,6 +770,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       case (?g) if (f != g) Runtime.trap("another conversion fills this table: reinstall Gate for this one");
       case null {
         if (fillBuckets > 0) Runtime.trap("the table holds buckets of an unnamed conversion: reinstall Gate");
+        if (fixtures) Runtime.trap("the table holds the bench's groups or coins: reinstall Gate");
         fill := ?f;
       };
     };
@@ -809,6 +823,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // Real outputs: (txid, vout, value, script, height, coinbase).
   public shared ({ caller }) func add_coins(coins : [(Blob, Nat32, Nat64, Blob, Nat32, Bool)]) : async () {
     admin(caller);
+    fixture();
     for ((txid, vout, value, script, height, coinbase) in coins.values()) {
       UtxoPages.add(table, txid, vout, { value; script; height = Prim.nat32ToNat(height); coinbase });
     };

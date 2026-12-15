@@ -375,7 +375,7 @@ def main():
 
     # The coins the set must have at H-1: the blocks' prevouts made before
     # H, and the mempool's coins made before H (later ones come from the
-    # blocks).
+    # blocks, or with --heap from their transactions in the mempool).
     coins = {}
     for blk, _, _ in blocks:
         for t, v, val, script, h, cb in blk["prevouts"]:
@@ -384,6 +384,16 @@ def main():
     for t, v, val, script, h, cb in M["coins"]:
         if h < first:
             coins[(unhex_id(t), v)] = (val, bytes.fromhex(script), h, cb)
+    if a.heap:
+        # No block is applied, and the blocks' transactions go in as
+        # mempool ones, but not those `standard` leaves out: the coins that
+        # the live mempool spends of theirs are there from the start.
+        pending, nongo = standard(blocks, across=True)
+        pushed = {t.txid for part in pending for t in part}
+        left = {(unhex_id(t), v): (val, bytes.fromhex(script), h, cb)
+                for t, v, val, script, h, cb in M["coins"] if h >= first and unhex_id(t) not in pushed}
+        coins.update(left)
+        log("--heap: %d of the mempool's coins made by transactions of the blocks that aren't pushed" % len(left))
     # Every key the replay may hash: inputs, output groups, txids.
     keys = set()
     for _, _, txs in blocks:
@@ -468,11 +478,10 @@ def main():
             log("no table bench: %s" % e.message[:100])
 
         if a.heap:
-            # The coins stay those before the first block, the tip moves to
-            # the last: the blocks' transactions are all final, and their
-            # chains are mempool chains.
+            # The coins stay those before the first block (and the few
+            # above), the tip moves to the last: the blocks' transactions
+            # are all final, and their chains are mempool chains.
             g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [last, unhex_id(M["tip_hash"]), M["times"]], "setup")
-            pending, nongo = standard(blocks, across=True)
             out["nonstandard_dropped"] = nongo
             out["pushes"], out["heap_points"] = [], []
             for blk, push in list(zip([b[0]["height"] for b in blocks], pending)) + [("mempool", mtxs)]:
