@@ -570,7 +570,7 @@ def main():
             if u["evicted"] != len(gone) or after != held - gone or u["height"] != B["blocks"][-3]["height"]:
                 raise SystemExit("the undo didn't evict exactly the spenders of the undone block's outputs")
             if not gone:
-                skipped.append("the evictions and their limit (none of the last block's transactions spends the undone block's outputs)")
+                skipped.append("the evictions and their limit (none of the last block's transactions admitted to the mempool spends the undone block's outputs)")
             # Applied again, the block's outputs are back: so are they.
             apply(len(parsed) - 2, "redo")
             m = push_mempool(g, last, 100, "mempool (again)", lambda line: print(line, flush=True))
