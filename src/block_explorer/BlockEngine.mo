@@ -216,12 +216,17 @@ module {
 
   // The record's fee rates follow Core's `getblockstats`, which is what
   // mempool.space's block API serves (`extras.feeRange` and `medianFee`;
-  // checked on 2026-12-08 against blocks 759,892 and 978,500 to 979,201).
-  // A transaction's rate is its fee times 4 over its weight, in whole
-  // sat/vB, rounded down (Core's `(txfee * WITNESS_SCALE_FACTOR) /
-  // weight`). The record stores it in milli-sat/vB, so times 1,000,
-  // saturating at 2^32 - 1 (above about 4.29M sat/vB).
-  public func feeRate(fee : Nat, weight : Nat) : Nat32 = if (weight == 0) 0 else Nat.min(fee * 4 / weight * 1000, MAX_RATE).toNat32();
+  // checked on 2026-12-08 against blocks 759,892 and 978,500 to 979,201),
+  // but in milli-sat/vB, rounded down, where Core has whole sat/vB (its
+  // `(txfee * WITNESS_SCALE_FACTOR) / weight`): many blocks' median
+  // is below 1 sat/vB. Saturates at 2^32 - 1 (above about 4.29M sat/vB).
+  // Rounded down to whole sat/vB, each of the record's seven rates is
+  // Core's: rounding down keeps the transactions' order by rate, so the
+  // cumulative weight reaches a share at the same whole rate
+  // (Esplora.blockOf). The records written before 2026-12-15's rule, and
+  // the transactions applied before it of the block in progress at that
+  // upgrade, hold whole sat/vB times 1,000.
+  public func feeRate(fee : Nat, weight : Nat) : Nat32 = if (weight == 0) 0 else Nat.min(fee * 4_000 / weight, MAX_RATE).toNat32();
 
   // A transaction's rate and weight, as `percentiles` takes them: sorted as
   // Nat64, by rate, then by weight (Core sorts the same pairs).

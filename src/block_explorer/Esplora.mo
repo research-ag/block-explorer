@@ -459,7 +459,20 @@ module {
   // and the records follow the canonical chain through reorgs: those above
   // the fork point are dropped, and the block being undone hides its own
   // (RawBlocks.hideMarked).
+  //
+  // The rates are Core's, in whole sat/vB: the record's rounded down (see
+  // BlockEngine.feeRate). `exactBlockOf` has them as the record does, for
+  // the typed query (Query.summaryOf).
   public func blockOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock) : Types.Block {
+    let x = exactBlockOf(chain, raw, set, b);
+    let fees : ?Types.BlockFees = switch (x.fees) {
+      case (?f) ?{ f with feeRange = f.feeRange.map(func(r : Nat) : Nat = r / 1000 * 1000) };
+      case null null;
+    };
+    { x with fees };
+  };
+
+  public func exactBlockOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock) : Types.Block {
     let v = b.value;
     let record = recordOf(raw, b);
     let fees : ?Types.BlockFees = switch (record, set) {

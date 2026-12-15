@@ -538,6 +538,7 @@ suite(
         assert list.size() == 5 and list[0].height == w.height and list[0].hash == b.hash;
         let r = w.record(b.height);
         assert list[0].tx_count == ?31 and list[0].size == ?r.size and list[0].weight == ?r.weight;
+        // The rates as the record has them, not rounded to whole sat/vB.
         assert list[0].fees == ?{ total = r.fees; rates = r.feeRates };
         for (i in Nat.range(1, 5)) assert list[i].height + i == w.height;
         // From a height; past the tip; near genesis.

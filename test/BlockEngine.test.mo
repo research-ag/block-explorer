@@ -17,6 +17,7 @@ import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import List "mo:core/List";
 import Nat "mo:core/Nat";
+import Nat64 "mo:core/Nat64";
 import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 
@@ -158,12 +159,12 @@ suite(
         assert BlockEngine.subsidy(840_000) == 312_500_000;
         assert BlockEngine.subsidy(63 * 210_000) == 0; // 5e9 >> 63
         assert BlockEngine.subsidy(64 * 210_000) == 0;
-        // Core's rate: fee * 4 / weight in whole sat/vB, rounded down; stored
-        // in milli-sat/vB.
+        // Core's rate, fee * 4 / weight, but in milli-sat/vB, rounded down.
         assert BlockEngine.feeRate(1_000, 1_000) == 4_000;
-        assert BlockEngine.feeRate(1_000, 999) == 4_000; // 4.004
-        assert BlockEngine.feeRate(19_300, 767) == 100_000; // 100.65
-        assert BlockEngine.feeRate(1, 12) == 0; // 0.33
+        assert BlockEngine.feeRate(1_000, 999) == 4_004;
+        assert BlockEngine.feeRate(19_300, 767) == 100_651; // 100.6519
+        assert BlockEngine.feeRate(1, 12) == 333;
+        assert BlockEngine.feeRate(1, 4_001) == 0; // 0.0009998
         assert BlockEngine.feeRate(0, 100) == 0;
         assert BlockEngine.feeRate(5, 0) == 0;
         assert BlockEngine.feeRate(2_100_000_000_000_000, 4) == 0xffff_ffff;
@@ -183,7 +184,24 @@ suite(
         // getblockstats the same. The old rule (by count, fee over vsize)
         // gave 1.014, 2.006, 2.31, 6.347, 10.741, 45.522, 100.52.
         let b759892 : [(Nat, Nat)] = [(19_300, 767), (5_144, 449), (18_418, 2_175), (1_912, 712), (2_223, 984), (852, 437), (895, 564), (643, 442), (355, 609), (409, 708), (380, 755), (289, 573), (205, 806)];
-        assert BlockEngine.percentiles(b759892.map(func(t : (Nat, Nat)) : Nat64 = BlockEngine.pack(BlockEngine.feeRate(t.0, t.1), t.1.toNat32()))) == [1_000, 2_000, 2_000, 9_000, 33_000, 45_000, 100_000];
+        let rates = BlockEngine.percentiles(b759892.map(func(t : (Nat, Nat)) : Nat64 = BlockEngine.pack(BlockEngine.feeRate(t.0, t.1), t.1.toNat32())));
+        assert rates == [1_017, 2_013, 2_310, 9_036, 33_872, 45_826, 100_651];
+        assert rates.map(func(r : Nat) : Nat = r / 1000) == [1, 2, 2, 9, 33, 45, 100];
+        // Rounded down to whole sat/vB, the seven rates are always Core's:
+        // those of the transactions' rates each rounded down (feeRate), also
+        // where many share a whole rate.
+        var seed : Nat64 = 1;
+        func next(n : Nat) : Nat {
+          seed := seed *% 6_364_136_223_846_793_005 +% 1_442_695_040_888_963_407;
+          (seed >> 33).toNat() % n;
+        };
+        for (round in Nat.range(0, 200)) {
+          let txs = Array.tabulate<(Nat, Nat)>(1 + next(40), func _ = (next(1_500), 400 + next(3_600)));
+          func seven(rate : (Nat, Nat) -> Nat32) : [Nat] = BlockEngine.percentiles(txs.map(func(t : (Nat, Nat)) : Nat64 = BlockEngine.pack(rate(t.0, t.1), t.1.toNat32())));
+          let exact = seven(BlockEngine.feeRate);
+          let core = seven(func(fee, weight) = (fee * 4 / weight).toNat32());
+          assert exact.map(func(r : Nat) : Nat = r / 1000) == core;
+        };
       },
     );
 
