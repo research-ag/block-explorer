@@ -601,9 +601,37 @@ mempool.
 
 - **Depth 1:** undo one block (~11K page writes) and apply the new one,
   ~9G cycles.
-- **What re-admits the disconnected transactions:** bitcoind puts them
-  back in its mempool, and the second uploader's txid diff pushes them
-  again. No extra code is needed.
+- **The undo must fit one message** (40B instructions), its evictions
+  and the ranking's settling with it. Past 35B (the user, 2026-12-15) the
+  whole mempool goes instead, and the uploader fills it again.
+  - **The collector's increment counts too, after the body.** With no
+    collection under way it is 0.3-0.7B, and 35B leaves room for it.
+  - **With one under way it can be all that's left of it:** up to 24
+    instructions a byte of the heap, measured on a synthetic heap of
+    15-55 MB. That is ~3B at 100 MB of heap, and more than 5B from ~200 MB.
+    So Gate then keeps 30 a byte for it, and stops earlier.
+- **What re-admits the disconnected transactions:** bitcoind puts those
+  that are still valid back in its mempool, and the second uploader's txid
+  diff pushes them again.
+- **One the new branch double-spends must be logged** (the user,
+  2026-12-15). It is a double-spend of a confirmed transaction, and matters
+  more than one of a transaction that was only ever in the mempool.
+  - **Gate misses it.** The transaction is in neither mempool when the new
+    branch's block comes: bitcoind drops it as a conflict, and Gate has no
+    re-entry (step 2f). So the block finds nothing to mark as lost.
+  - **block_explorer on main logs it only if the re-entry admitted it
+    first.** Tested on f911a62: not with 25 children in the mempool (over
+    the descendant limit), nor when the re-entry was held.
+  - **The rewrite detects it from the undo record, not from the mempool:**
+    the record has each transaction's txid and the outpoints it spent. An
+    undo keeps those in a map, outpoint to displaced txid, for LOST_KEPT. A
+    block that spends one of them in another transaction has double-spent
+    the displaced one, whether or not that was ever admitted again.
+  - **What the log needs besides:** the transaction's bytes, so the undo
+    record keeps the block's transactions too (stripped, 1 MB a block at
+    most); and the block it had been in, with its height and how many
+    confirmations it had, so that the two kinds can be told apart. The log's
+    record has no field for that today.
 
 ### Go/no-go: "way better"
 
