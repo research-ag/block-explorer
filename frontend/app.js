@@ -496,8 +496,9 @@ try {
 }
 const backend = () => backendChosen;
 // What the badge shows: Gate's tip at its last answer (and how it stands
-// to block_explorer's), or its failure.
+// to block_explorer's), or its failure, from the reply at `gateSeenOrder`.
 let gateSeen = null;
+let gateSeenOrder = NO_ORDER;
 // The page's choice of mempool backend, counted: each switch is a new
 // generation, and a reply sent before it is older than any after
 // (`isOlder`), so a poll still out at the switch shows nothing.
@@ -565,6 +566,14 @@ async function ask(parts) {
     if (r.gate_state_time > newestGate) newestGate = r.gate_state_time;
     gateOrder.set(r, { time: r.gate_state_time, seq, gen });
   } else if (r.gate_failed) gateOrder.set(r, { time: 0n, seq, gen });
+  // The badge, in the order of the parts it stands for: an older reply
+  // (a poll's that fails after a view's answered) leaves it.
+  const order = gateOrder.get(r);
+  if (order && gen === backendGen && !isOlder(order, gateSeenOrder)) {
+    gateSeen = r.gate_seen;
+    gateSeenOrder = order;
+    renderBackend();
+  }
   return r;
 }
 function askGet(parts) {
@@ -577,27 +586,21 @@ function askGet(parts) {
 // state_time and tip; Gate's state time comes with them
 // (`gate_state_time`, which orders them: `mempoolOrderOf`). Where Gate
 // doesn't answer, its parts are null: the views say it didn't answer
-// them. The badge compares the two tips: Gate behind, or at the same
-// height with another hash (another branch).
+// them. For the badge (`gate_seen`), the two tips compared: Gate behind,
+// or at the same height with another hash (another branch).
 async function askSplit(req) {
-  const gen = backendGen;
   const none = Object.fromEntries(GATE_PARTS.map((k) => [k, []]));
   const [r, g] = await Promise.all([
     actor.get({ ...req, ...none }),
     gateActor.get(Object.fromEntries(GATE_PARTS.map((k) => [k, req[k]]))).catch((e) => ({ failed: e })),
   ]);
-  if (gen === backendGen) {
-    gateSeen = g.failed
-      ? { error: String(g.failed.message || g.failed) }
-      : {
-          height: g.tip.height,
-          behind: r.tip.height > g.tip.height ? r.tip.height - g.tip.height : 0n,
-          otherBranch: r.tip.height === g.tip.height && hashToHex(r.tip.hash) !== hashToHex(g.tip.hash),
-        };
-    renderBackend();
-  }
-  if (g.failed) return { ...r, ...none, gate_failed: true };
-  return { ...r, ...Object.fromEntries(GATE_PARTS.map((k) => [k, g[k]])), gate_state_time: g.state_time };
+  if (g.failed) return { ...r, ...none, gate_failed: true, gate_seen: { error: String(g.failed.message || g.failed) } };
+  const gate_seen = {
+    height: g.tip.height,
+    behind: r.tip.height > g.tip.height ? r.tip.height - g.tip.height : 0n,
+    otherBranch: r.tip.height === g.tip.height && hashToHex(r.tip.hash) !== hashToHex(g.tip.hash),
+  };
+  return { ...r, ...Object.fromEntries(GATE_PARTS.map((k) => [k, g[k]])), gate_state_time: g.state_time, gate_seen };
 }
 
 function requestOf(parts) {
@@ -3577,7 +3580,7 @@ async function poll() {
     const r = await ask(parts);
     // A newer reply already rendered (a view's load sent after this poll
     // and answered first, or this one from a replica behind even after
-    // askFresh's retries): this reply is dropped.
+    // askFresh's retries): this reply's common parts are dropped.
     if (renderCommon(r)) {
       renderStrip(r);
       const blocks = opt(r.blocks) ?? [];
@@ -3586,14 +3589,16 @@ async function poll() {
         if (recentSigOf(blocks) !== recentSig) showRecent(blocks, orderOf(r));
         else if (isOlder(recentOrder, orderOf(r))) recentOrder = orderOf(r);
       }
-      // Only a reply that asked for it: one sent before home was shown
-      // has no mempool part, which would clear the rows.
-      if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), mempoolOrderOf(r));
-      if (parts.mempool_summary && shownKind === "mempool") {
-        renderMempoolSummary(opt(r.mempool_summary), r, mempoolOrderOf(r));
-        renderNextBlock(opt(r.mempool_blocks), mempoolOrderOf(r));
-        if (listKey !== null && !mp.paused) renderMempoolList(opt(r.mempool_page), listKey, mempoolOrderOf(r));
-      }
+    }
+    // The mempool's parts have an order of their own, Gate's where it
+    // answers them: fresh ones may come with an older block_explorer reply.
+    // Only a reply that asked for it: one sent before home was shown has
+    // no mempool part, which would clear the rows.
+    if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), mempoolOrderOf(r));
+    if (parts.mempool_summary && shownKind === "mempool") {
+      renderMempoolSummary(opt(r.mempool_summary), r, mempoolOrderOf(r));
+      renderNextBlock(opt(r.mempool_blocks), mempoolOrderOf(r));
+      if (listKey !== null && !mp.paused) renderMempoolList(opt(r.mempool_page), listKey, mempoolOrderOf(r));
     }
   } catch (e) {
     failed = true;
