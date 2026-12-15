@@ -8,6 +8,7 @@
 #        gate-b.sh fill-start|fill-stop|fill-status   the fill's upload, in the background
 #        gate-b.sh check                      the sample and the totals against the canister
 #        gate-b.sh seed                       the headers, then set_tip, at the dump's block (OUT/summary.json)
+#        gate-b.sh serve                      the service on again, if the canister's tip is on the active chain
 set -euo pipefail
 
 # Absolute before anything changes directory, so that every command (and
@@ -92,5 +93,6 @@ case "${1:-status}" in
   fill-status) status_bg fill "$FILL_CMD"; tail -3 "$APP_DIR/fill.log" 2>/dev/null || true ;;
   check) need_canister; exec "$NODE" "$FILL" check "$OUT" ;;
   seed) need_canister; exec "$NODE" "$FEEDER" seed "$OUT/summary.json" ;;
-  *) echo "Usage: $0 start|stop|status|convert DUMP|fill-start|fill-stop|fill-status|check|seed"; exit 2 ;;
+  serve) need_canister; exec "$NODE" "$FEEDER" serve ;;
+  *) echo "Usage: $0 start|stop|status|convert DUMP|fill-start|fill-stop|fill-status|check|seed|serve"; exit 2 ;;
 esac

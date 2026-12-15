@@ -1160,6 +1160,11 @@ feeder and are applied from the snapshot's height + 1 on.
   finds no record and ends Gate's service. Only a reinstall or
   `set_serving` brings it back, not a block on it: one sent before that
   undo may be applied after it, when the feeder has already stopped.
+  `set_serving` names the tip that was checked (`gate-feeder serve` looks
+  it up in bitcoind), and Gate refuses if its tip is another by then.
+- **If that undo's reply is lost** and the block comes back, the feeder
+  goes on feeding a Gate that doesn't serve. It asks Gate at every look and
+  logs the reason, but doesn't turn it on.
 - **If the handoff stops in between,** Gate stays out of service until a
   feeder runs.
 

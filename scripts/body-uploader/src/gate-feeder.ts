@@ -27,9 +27,16 @@
  *     nothing can undo it: the canister stops serving (`get` and the
  *     mempool's uploads then fail, rather than answer for another branch)
  *     and this stops (exit 3), for a reinstall, a new dump and a fill. If
- *     the block comes back instead, turn the serving on (`set_serving`)
- *     and start this again: no block does it by itself, as one sent before
- *     the undo may come after it.
+ *     the block comes back instead, `serve`, then start this again: no
+ *     block turns the service on by itself, as one sent before the undo
+ *     may come after it. While the canister is out of service and the feed
+ *     goes on (that undo's reply was lost, say), this logs why, again at
+ *     each block.
+ *
+ *   node dist/gate-feeder.js serve
+ *     Turns the service on again, if bitcoind has the canister's tip on
+ *     its active chain. The canister refuses if its tip is another block
+ *     by then.
  *
  * Env: CANISTER_ID, IDENTITY_JSON (a feeder or controller), IC_URL
  * (https://icp0.io), BTC_RPC_HOST/PORT/USER/PASSWORD.
@@ -106,6 +113,17 @@ async function seed(summaryFile: string): Promise<void> {
   log(`the canister's tip: ${h1} ${displayHex(hash)}; it serves from the feeder's first block on`);
 }
 
+async function serve(): Promise<void> {
+  const gate = await gateActor(log);
+  const [height, hashBytes] = await gate.tip();
+  if (hashBytes.length === 0) throw new Error("the canister has no tip: seed it first");
+  const hash = displayHex(hashBytes);
+  const hdr = await rpc.call<Header>("getblockheader", [hash]);
+  if (hdr.confirmations < 0) throw new Error(`the canister's tip ${height} ${hash} isn't on the active chain: not turned on`);
+  await gate.set_serving([hashBytes]);
+  log(`the service is on, at ${height} ${hash}`);
+}
+
 async function run(): Promise<void> {
   const gate = await gateActor(log);
   const poll = Number(process.env.POLL_MS ?? 5_000);
@@ -116,6 +134,8 @@ async function run(): Promise<void> {
   // query shows this height (30 s at most), it waits.
   let known: number | null = null;
   let knownAt = 0;
+  // Why the canister didn't serve at the last look, if logged.
+  let told = "";
   for (;;) {
     try {
       const [h, hashBytes] = await gate.tip();
@@ -140,12 +160,17 @@ async function run(): Promise<void> {
           log(`  not undone: the canister's tip is ${r.moved.height} ${displayHex(r.moved.hash)} by now`);
           known = Number(r.moved.height);
         } else {
-          log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Gate stopped serving: reinstall it, dump and fill again (or, if the block comes back, set_serving(true) and start this again).`);
+          log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Gate stopped serving: reinstall it, dump and fill again (or, if the block comes back, gate-feeder serve and start this again).`);
           process.exit(3);
         }
         knownAt = Date.now();
         continue;
       }
+      // The feed may go on while the service is off. A failure of this
+      // look doesn't stop the feed.
+      const why = (await gate.out_of_service().catch(() => [] as []))[0] ?? "";
+      if (why !== told && why) log(`${why}. The feed goes on; gate-feeder serve turns the service on.`);
+      told = why;
       const best = await rpc.call<number>("getblockcount");
       if (best <= height) {
         if (waitingAt !== height) log(`at the tip ${height}`);
@@ -162,6 +187,7 @@ async function run(): Promise<void> {
       const r = await gate.push_block(block.header, txs);
       known = Number(r.height);
       knownAt = Date.now();
+      told = "";
       log(`block ${r.height} ${nextHash}: ${r.txs} txs, ${r.inputs} inputs, ${r.outputs} outputs, ${r.mempool_removed} out of the mempool, ${bytes.toLocaleString()} bytes, ${((Date.now() - t0) / 1000).toFixed(1)} s`);
     } catch (e) {
       log(`error: ${String(e).slice(0, 500)}`);
@@ -174,7 +200,8 @@ async function run(): Promise<void> {
 const [cmd, ...args] = process.argv.slice(2);
 if (cmd === "seed" && args.length === 1) await seed(args[0]);
 else if (cmd === "run" && args.length === 0) await run();
+else if (cmd === "serve" && args.length === 0) await serve();
 else {
-  console.error("usage: gate-feeder seed SUMMARY.json | run");
+  console.error("usage: gate-feeder seed SUMMARY.json | run | serve");
   process.exit(2);
 }

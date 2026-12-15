@@ -174,8 +174,9 @@ H = pic.field_hash
 
 
 class FakeNode:
-    """A bitcoind for gate-feeder's seed: `getblockheader` over the ancestry
-    of `tip_hash` at `height`, whose last 11 times are `times`; the blocks
+    """A bitcoind for gate-feeder: `getblockcount`, and `getblockheader`
+    over the ancestry of `tip_hash` at `height` (off the active chain while
+    `handler.active` is False), whose last 11 times are `times`; the blocks
     below are made up, 6,000 s apart (a time lock's window in ~5,600), down
     to the genesis block, which has no parent."""
 
@@ -187,16 +188,19 @@ class FakeNode:
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
             heights = {tip_hash: height}
+            active = True
 
             def do_POST(self):
                 q = json.loads(self.rfile.read(int(self.headers["content-length"])))
                 h = self.heights.get(q["params"][0]) if q["method"] == "getblockheader" else None
-                if h is None:
+                if q["method"] == "getblockcount":
+                    body = {"error": None, "result": height}
+                elif h is None:
                     body = {"result": None, "error": {"message": "no " + json.dumps(q["params"])}}
                 else:
                     last = sorted(when(i) for i in range(max(0, h - 10), h + 1))
                     body = {"error": None, "result": {
-                        "hash": name(h), "height": h, "confirmations": height - h + 1, "time": when(h),
+                        "hash": name(h), "height": h, "confirmations": height - h + 1 if self.active else -1, "time": when(h),
                         "mediantime": last[len(last) // 2]}}
                     if h > 0:
                         self.heights[name(h - 1)] = h - 1
@@ -210,6 +214,7 @@ class FakeNode:
             def log_message(self, *args):
                 pass
 
+        self.handler = Handler
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -377,6 +382,7 @@ def main():
         salt_file = os.path.join(work, "salt.hex")
         fill("convert", dump, salt_file, str(buckets), out_dir)
         set_tip = lambda tip: g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, tip, B["times"]], "setup")
+        turn_on = lambda tip: g.call("set_serving", [("opt", "blob")], [[tip]], "setup")
         parsed = [parse_block(bytes.fromhex(blk["raw"])) for blk in B["blocks"]]
         txs0 = parsed[0][1]
         if old:
@@ -396,7 +402,10 @@ def main():
             # The old wasm's projected blocks of the mempool below, for the
             # new one to match.
             set_tip(unhex_id(B["tip_hash"]))
-            g.call("set_serving", ["bool"], [True], "setup")
+            if b"out_of_service" in wasm:
+                turn_on(unhex_id(B["tip_hash"]))
+            else:
+                g.call("set_serving", ["bool"], [True], "setup")
             push_mempool(g, txs0[1:], 100, "mempool (old wasm)", lambda line: print(line, flush=True))
             old_blocks = ask_get(g)["blocks"]
             # The upgrade keeps the set: its counters and every made-up coin.
@@ -412,9 +421,9 @@ def main():
             print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back, serving"
                   % (s2["groups"], s2["outputs"], again, len(edges)), flush=True)
             # The same mempool again, which the upgrade emptied.
-            push_mempool(g, txs0[1:], 100, "mempool (upgraded)", lambda line: print(line, flush=True))
+            m = push_mempool(g, txs0[1:], 100, "mempool (upgraded)", lambda line: print(line, flush=True))
             blocks = ask_get(g)["blocks"]
-            if not blocks or not blocks[H("blocks")] or blocks != old_blocks:
+            if not blocks or (m["counts"]["admitted"] and not blocks[H("blocks")]) or blocks != old_blocks:
                 raise SystemExit("the same mempool projects other blocks after the upgrade")
             print("projected blocks: the same as the old wasm's", flush=True)
             p.post("/auto_progress", {"artificial_delay_ms": None})
@@ -509,7 +518,6 @@ def main():
         refused("the tip isn't the block of the snapshot", lambda: set_tip(b"\x01" * 32))
         if "the canister's tip: %d %s" % (first - 1, B["tip_hash"]) not in seed() or "seeded already" not in seed():
             raise SystemExit("the seed failed on a whole fill")
-        rpc.close()
         refused("Gate is seeded already", lambda: set_tip(unhex_id(B["tip_hash"])))
         if "the fill is closed" not in node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env, fails=True):
             raise SystemExit("the seed left the fill open")
@@ -620,17 +628,41 @@ def main():
             raise SystemExit("the seed's block undone: %r, serving %r, push %r, get answers %r" % (r, on, res, serves(g)))
         print("undo of the seed's block: exhausted, and out of service", flush=True)
         # A block sent before that undo and applied after it doesn't bring
-        # the service back: only `set_serving` does (or a reinstall).
+        # the service back: only `set_serving` does (or a reinstall), for
+        # the tip that was checked.
         apply(0, "a block on it, late")
         (on,) = g.query("is_serving", [], [])
         if on or serves(g):
             raise SystemExit("a late block on the seed's brought the service back")
+        refused("Gate's tip is another block by now", lambda: turn_on(tip_hash))
         g.undo("undo of it")
-        g.call("set_serving", ["bool"], [True], "setup")
+        print("a late block on it: still out of service", flush=True)
+        # The feeder, with that tip on the active chain, has nothing to
+        # undo, and says that Gate is out of service. `gate-feeder serve`
+        # turns it on, unless bitcoind has the tip off the active chain.
+        p.post("/auto_progress", {"artificial_delay_ms": None})
+        feeder_js = os.path.join(TOOLS, "gate-feeder.js")
+        run = subprocess.Popen(["node", feeder_js, "run"], env=dict(seed_env, POLL_MS="200"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        late = threading.Timer(60, run.kill)
+        late.start()
+        said = next((line for line in run.stdout if "out of service" in line), None)
+        late.cancel()
+        run.kill()
+        run.communicate()
+        if said is None:
+            raise SystemExit("the feeder didn't say that Gate is out of service")
+        print("the feeder: " + said.strip(), flush=True)
+        rpc.handler.active = False
+        if "isn't on the active chain" not in node([feeder_js, "serve"], seed_env, fails=True) or serves(g):
+            raise SystemExit("the service came on for a tip off the active chain")
+        rpc.handler.active = True
+        node([feeder_js, "serve"], seed_env)
         (on,) = g.query("is_serving", [], [])
         if not on or not serves(g):
-            raise SystemExit("set_serving didn't bring the service back")
-        print("a late block on it: still out of service, until set_serving", flush=True)
+            raise SystemExit("gate-feeder serve didn't bring the service back")
+        rpc.close()
+        p.post("/stop_progress")
+        print("gate-feeder serve: in service", flush=True)
 
         # The same undo while a push waits for the verifier: both come in
         # one round, so the undo runs before the verifier's answer. The
@@ -667,7 +699,7 @@ def main():
                 push = p.submit(c, "push_mempool", pic.encode([("vec", "blob")], [part]), effective=c)
                 undo = p.submit(c, "undo_block", pic.encode(["blob"], [tip_hash]), effective=c)
                 (r,), (res,) = pic.decode(p.wait(undo)), pic.decode(p.wait(push))
-                g.call("set_serving", ["bool"], [True], "setup")
+                turn_on(tip_hash)
                 if g.stats()["verifier_calls"] > calls:
                     break
             else:

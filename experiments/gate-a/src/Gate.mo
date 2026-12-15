@@ -153,14 +153,26 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     null;
   };
 
-  // On: also without the feeder's first block.
-  public shared ({ caller }) func set_serving(b : Bool) : async () {
+  // Off: null. On: the tip whose block the caller saw on the active chain,
+  // which must still be Gate's, as a block sent earlier may have moved it
+  // since (`gate-feeder serve` looks and calls this). Also without the
+  // feeder's first block.
+  public shared ({ caller }) func set_serving(on : ?Blob) : async () {
     admin(caller);
-    serving := b;
-    if b awaitingFeeder := false;
+    switch on {
+      case (?checked) {
+        if (checked != tipHash) Runtime.trap("not turned on: Gate's tip is another block by now");
+        serving := true;
+        awaitingFeeder := false;
+      };
+      case null serving := false;
+    };
   };
 
   public query func is_serving() : async Bool { outOfService() == null };
+
+  // Why not; null when it does.
+  public query func out_of_service() : async ?Text { outOfService() };
 
   // The tip: its height and hash ("" before `set_tip`).
   public query func tip() : async (Nat, Blob) { (tipHeight, tipHash) };

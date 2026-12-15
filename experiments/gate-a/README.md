@@ -216,7 +216,8 @@ Caveats:
   lock back (`gate-feeder seed`), then each block's.
 - **On the node** (`~/gate-b/`, apart from block_explorer's uploaders):
   `gate-b.sh` (`scripts/body-uploader/gate-b.sh`: `convert`, `fill-start`,
-  `check`, `seed`, `start` the block feeder) and `mempool/gate-mempool.sh`,
+  `check`, `seed`, `start` the block feeder, `serve` to turn a stopped
+  service on again) and `mempool/gate-mempool.sh`,
   a copy of the mempool uploader that sends to Gate.
 - **`get`:** block_explorer's typed query for the mempool's parts, in its
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
@@ -226,8 +227,9 @@ Caveats:
   seed's headers are bound to one conversion and closed by the seed, no
   block goes in before it, the bench's made-up groups and a conversion
   can't share a table, Gate serves from the feeder's first block after
-  a seed, a wrong or missing verifier reply admits nothing, and the
-  mempool's hash indexes get a secret seed at every start.
+  a seed, a stopped service comes on again only for a tip that was checked
+  (`gate-feeder serve`), a wrong or missing verifier reply admits nothing,
+  and the mempool's hash indexes get a secret seed at every start.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
   the feeder's key only), whose bitcoind validated the block. The undo
