@@ -672,7 +672,11 @@ function fmtRate(milli) {
 // rounded down before it kept decimals (a "2" that is 2 to 3, not 2.0):
 // all of an older block's, some of the block applied across the upgrade.
 function fmtBlockRates(fees) {
-  return fees.rates.map((r) => (Number(r) / 1000).toFixed(r % 1000n === 0n ? 0 : 1));
+  return fees.rates.map((r) => {
+    if (r % 1000n === 0n) return `${r / 1000n}`;
+    const tenths = (r + 50n) / 100n; // rounded in integers: 1.15 is 1.2, not toFixed's 1.1
+    return `${tenths / 10n}.${tenths % 10n}`;
+  });
 }
 
 function vsizeOf(weight) {
