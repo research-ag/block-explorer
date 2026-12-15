@@ -34,9 +34,10 @@
  *     each block.
  *
  *   node dist/gate-feeder.js serve
- *     Turns the service on again, if bitcoind has the canister's tip on
+ *     Ends a stop of the service, if bitcoind has the canister's tip on
  *     its active chain. The canister refuses if its tip is another block
- *     by then.
+ *     by then, or if it was stopped again. A canister that was only seeded
+ *     isn't stopped: its service starts with `run`'s first block.
  *
  * Env: CANISTER_ID, IDENTITY_JSON (a feeder or controller), IC_URL
  * (https://icp0.io), BTC_RPC_HOST/PORT/USER/PASSWORD.
@@ -109,15 +110,21 @@ async function seed(summaryFile) {
 }
 async function serve() {
     const gate = await gateActor(log);
-    const [height, hashBytes] = await gate.tip();
-    if (hashBytes.length === 0)
+    // The stop first, then bitcoind: what it says is newer than the stop.
+    const [off] = await gate.out_of_service();
+    if (off === undefined)
+        return log("the canister is in service already");
+    const [stop] = off.stop;
+    if (stop === undefined)
+        throw new Error(`there is no stop to end: ${off.why}`);
+    if (off.tip.length === 0)
         throw new Error("the canister has no tip: seed it first");
-    const hash = displayHex(hashBytes);
+    const hash = displayHex(off.tip);
     const hdr = await rpc.call("getblockheader", [hash]);
     if (hdr.confirmations < 0)
-        throw new Error(`the canister's tip ${height} ${hash} isn't on the active chain: not turned on`);
-    await gate.set_serving([hashBytes]);
-    log(`the service is on, at ${height} ${hash}`);
+        throw new Error(`the canister's tip ${hash} isn't on the active chain: not turned on`);
+    const [still] = await gate.set_serving([{ tip: off.tip, stop }]);
+    log(still === undefined ? `the service is on, at ${hdr.height} ${hash}` : `the stop at ${hdr.height} ${hash} is over, but: ${still}`);
 }
 async function run() {
     const gate = await gateActor(log);
@@ -166,9 +173,10 @@ async function run() {
             }
             // The feed may go on while the service is off. A failure of this
             // look doesn't stop the feed.
-            const why = (await gate.out_of_service().catch(() => []))[0] ?? "";
+            const [off] = await gate.out_of_service().catch(() => []);
+            const why = off?.why ?? "";
             if (why !== told && why)
-                log(`${why}. The feed goes on; gate-feeder serve turns the service on.`);
+                log(`${why}. The feed goes on${off?.stop.length ? "; gate-feeder serve turns the service on" : ""}.`);
             told = why;
             const best = await rpc.call("getblockcount");
             if (best <= height) {

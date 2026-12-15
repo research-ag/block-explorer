@@ -8,7 +8,7 @@
 #        gate-b.sh fill-start|fill-stop|fill-status   the fill's upload, in the background
 #        gate-b.sh check                      the sample and the totals against the canister
 #        gate-b.sh seed                       the headers, then set_tip, at the dump's block (OUT/summary.json)
-#        gate-b.sh serve                      the service on again, if the canister's tip is on the active chain
+#        gate-b.sh serve                      a stopped service on again, if the canister's tip is on the active chain
 set -euo pipefail
 
 # Absolute before anything changes directory, so that every command (and

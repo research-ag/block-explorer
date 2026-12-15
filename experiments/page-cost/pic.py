@@ -105,6 +105,8 @@ def _enc_val(t, v):
     t = _norm(t)
     if t == "nat":
         return leb(v)
+    if t == "int":
+        return sleb(v)
     if t == "nat64":
         return v.to_bytes(8, "little")
     if t == "nat32":

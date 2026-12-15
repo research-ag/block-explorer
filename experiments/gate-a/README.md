@@ -227,9 +227,10 @@ Caveats:
   seed's headers are bound to one conversion and closed by the seed, no
   block goes in before it, the bench's made-up groups and a conversion
   can't share a table, Gate serves from the feeder's first block after
-  a seed, a stopped service comes on again only for a tip that was checked
-  (`gate-feeder serve`), a wrong or missing verifier reply admits nothing,
-  and the mempool's hash indexes get a secret seed at every start.
+  a seed, a stopped service comes on again only for the stop and the tip
+  that were checked (`gate-feeder serve`), a wrong or missing verifier
+  reply admits nothing, and the mempool's hash indexes get a secret seed at
+  every start.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
   the feeder's key only), whose bitcoind validated the block. The undo

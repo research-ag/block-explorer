@@ -382,7 +382,13 @@ def main():
         salt_file = os.path.join(work, "salt.hex")
         fill("convert", dump, salt_file, str(buckets), out_dir)
         set_tip = lambda tip: g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, tip, B["times"]], "setup")
-        turn_on = lambda tip: g.call("set_serving", [("opt", "blob")], [[tip]], "setup")
+
+        def stopped():
+            """Gate's tip and which stop it is in: what `set_serving` takes."""
+            ((off,),) = g.query("out_of_service", [], [])
+            return {"tip": off[H("tip")], "stop": off[H("stop")][0]}
+
+        turn_on = lambda off: g.call("set_serving", [("opt", ("record", [("tip", "blob"), ("stop", "int")]))], [[off]], "setup")
         parsed = [parse_block(bytes.fromhex(blk["raw"])) for blk in B["blocks"]]
         txs0 = parsed[0][1]
         if old:
@@ -402,10 +408,9 @@ def main():
             # The old wasm's projected blocks of the mempool below, for the
             # new one to match.
             set_tip(unhex_id(B["tip_hash"]))
-            if b"out_of_service" in wasm:
-                turn_on(unhex_id(B["tip_hash"]))
-            else:
-                g.call("set_serving", ["bool"], [True], "setup")
+            # In service from the feeder's first block on, where it waits for it.
+            g.call("push_block", ["blob", ("vec", "blob")], [parsed[0][0], [t.stripped for t in txs0]], "block (old wasm)")
+            g.undo("undo (old wasm)")
             push_mempool(g, txs0[1:], 100, "mempool (old wasm)", lambda line: print(line, flush=True))
             old_blocks = ask_get(g)["blocks"]
             # The upgrade keeps the set: its counters and every made-up coin.
@@ -525,6 +530,16 @@ def main():
         refused("the fill is closed", lambda: g.call("fill_groups", ["blob", "blob"], [sha_of(), b""], "setup"))
         refused("the fill is closed", lambda: set_headers(sha_of()))
         out_of_service("after the seed, before the feeder's first block")
+        # `gate-feeder serve` doesn't stand in for that block: there is no
+        # stop to end, and where there is (the seed's block left and came
+        # back), Gate still waits.
+        feeder_js = os.path.join(TOOLS, "gate-feeder.js")
+        if "there is no stop to end" not in node([feeder_js, "serve"], seed_env, fails=True):
+            raise SystemExit("gate-feeder serve took a Gate that was only seeded")
+        g.call("undo_block", ["blob"], [unhex_id(B["tip_hash"])], "undo of the seed, before the first block")
+        if "waits for its feeder's first block" not in node([feeder_js, "serve"], seed_env):
+            raise SystemExit("gate-feeder serve didn't say that Gate still waits")
+        out_of_service("after the seed, a stop and gate-feeder serve")
         # A conversion that replaces the files while an upload opens them:
         # the index is a pipe, so the upload waits in its middle until the
         # summary is another's, and must refuse to mix the two.
@@ -630,18 +645,23 @@ def main():
         # A block sent before that undo and applied after it doesn't bring
         # the service back: only `set_serving` does (or a reinstall), for
         # the tip that was checked.
+        off = stopped()
         apply(0, "a block on it, late")
         (on,) = g.query("is_serving", [], [])
         if on or serves(g):
             raise SystemExit("a late block on the seed's brought the service back")
-        refused("Gate's tip is another block by now", lambda: turn_on(tip_hash))
+        refused("Gate's tip is another block by now", lambda: turn_on(off))
         g.undo("undo of it")
         print("a late block on it: still out of service", flush=True)
+        # Nor does a `set_serving` for a stop before the last, at the same tip.
+        g.call("undo_block", ["blob"], [tip_hash], "undo of the seed, again")
+        refused("Gate was stopped again since", lambda: turn_on(off))
+        if stopped()["tip"] != off["tip"] or serves(g):
+            raise SystemExit("the second stop: %r after %r, serves %r" % (stopped(), off, serves(g)))
         # The feeder, with that tip on the active chain, has nothing to
         # undo, and says that Gate is out of service. `gate-feeder serve`
         # turns it on, unless bitcoind has the tip off the active chain.
         p.post("/auto_progress", {"artificial_delay_ms": None})
-        feeder_js = os.path.join(TOOLS, "gate-feeder.js")
         run = subprocess.Popen(["node", feeder_js, "run"], env=dict(seed_env, POLL_MS="200"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         late = threading.Timer(60, run.kill)
         late.start()
@@ -699,7 +719,7 @@ def main():
                 push = p.submit(c, "push_mempool", pic.encode([("vec", "blob")], [part]), effective=c)
                 undo = p.submit(c, "undo_block", pic.encode(["blob"], [tip_hash]), effective=c)
                 (r,), (res,) = pic.decode(p.wait(undo)), pic.decode(p.wait(push))
-                turn_on(tip_hash)
+                turn_on(stopped())
                 if g.stats()["verifier_calls"] > calls:
                     break
             else:

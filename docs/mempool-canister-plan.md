@@ -1160,8 +1160,14 @@ feeder and are applied from the snapshot's height + 1 on.
   finds no record and ends Gate's service. Only a reinstall or
   `set_serving` brings it back, not a block on it: one sent before that
   undo may be applied after it, when the feeder has already stopped.
-  `set_serving` names the tip that was checked (`gate-feeder serve` looks
-  it up in bitcoind), and Gate refuses if its tip is another by then.
+  `set_serving` names the stop it ends and the tip that was checked
+  (`gate-feeder serve` reads both, then looks the tip up in bitcoind).
+  Gate refuses if its tip is another by then, or if it was stopped again:
+  such an undo leaves the tip as it is.
+- **`gate-feeder serve` doesn't stand in for the first block.** It ends a
+  stop, and a Gate that was only seeded isn't stopped. If the seed's block
+  left and came back before any block went in, `serve` ends the stop, and
+  Gate still waits for its feeder's first block.
 - **If that undo's reply is lost** and the block comes back, the feeder
   goes on feeding a Gate that doesn't serve. It asks Gate at every look and
   logs the reason, but doesn't turn it on.

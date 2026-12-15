@@ -145,6 +145,14 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // feeder, Gate stays out of service.
   var awaitingFeeder = false;
 
+  // When the service was last turned off: which stop it is, for
+  // `set_serving`. The undo that finds no record leaves the tip as it is,
+  // so the tip alone doesn't tell a stop from a later one, nor this
+  // installation from the one before it.
+  var stop : Int = 0;
+
+  func turnOff() { serving := false; stop := Time.now() };
+
   // Why Gate doesn't serve; null when it does.
   func outOfService() : ?Text {
     if (not serving) return ?"Gate is out of service: its seed's block left the active chain, which nothing can undo, or it was turned off (set_serving)";
@@ -153,26 +161,36 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     null;
   };
 
-  // Off: null. On: the tip whose block the caller saw on the active chain,
-  // which must still be Gate's, as a block sent earlier may have moved it
-  // since (`gate-feeder serve` looks and calls this). Also without the
-  // feeder's first block.
-  public shared ({ caller }) func set_serving(on : ?Blob) : async () {
+  // Off: null. On: the tip and the stop that `out_of_service` gave before
+  // the caller saw that tip's block on the active chain (`gate-feeder
+  // serve` does both). Both must still be Gate's: a block sent earlier may
+  // have moved the tip since, and the tip may have left the chain again,
+  // which is another stop. It ends that stop only: after a seed, Gate
+  // still waits for the feeder's first block. The reply says why Gate
+  // doesn't serve yet; null when it does.
+  public shared ({ caller }) func set_serving(on : ?{ tip : Blob; stop : Int }) : async ?Text {
     admin(caller);
     switch on {
       case (?checked) {
-        if (checked != tipHash) Runtime.trap("not turned on: Gate's tip is another block by now");
+        if (checked.tip != tipHash) Runtime.trap("not turned on: Gate's tip is another block by now");
+        if (checked.stop != stop) Runtime.trap("not turned on: Gate was stopped again since");
         serving := true;
-        awaitingFeeder := false;
       };
-      case null serving := false;
+      case null turnOff();
     };
+    outOfService();
   };
 
   public query func is_serving() : async Bool { outOfService() == null };
 
-  // Why not; null when it does.
-  public query func out_of_service() : async ?Text { outOfService() };
+  // Why not, at which tip, and the stop `set_serving` can end (null: there
+  // is none to end); null when it serves.
+  public query func out_of_service() : async ?{ why : Text; tip : Blob; stop : ?Int } {
+    switch (outOfService()) {
+      case (?why) ?{ why; tip = tipHash; stop = if serving null else ?stop };
+      case null null;
+    };
+  };
 
   // The tip: its height and hash ("" before `set_tip`).
   public query func tip() : async (Nat, Blob) { (tipHeight, tipHash) };
@@ -527,7 +545,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public shared ({ caller }) func undo_block(expected : Blob) : async Undone {
     admin(caller);
     if (expected != tipHash) return #moved { height = tipHeight; hash = tipHash };
-    if (undoIndex.size() == 0) { serving := false; return #exhausted };
+    if (undoIndex.size() == 0) { turnOff(); return #exhausted };
     seeGc();
     let collecting = Prim.rts_collector_instructions() >= COLLECTOR_STEPS;
     Prof.begin(prof);
