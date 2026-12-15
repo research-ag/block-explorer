@@ -5,9 +5,11 @@ Status: a plan, 2026-12-13, with two experiments built from it
 - **Gate A** is measured on Linux PocketIC ("Gate A: measured").
 - **Gate B runs on mainnet** since 2026-12-14, as a canister of its own
   (`zq5ia-…`) with its own verifier and uploaders. It has the code of
-  commit 3f40eb3 since 2026-12-15 10:27 UTC. Changes after that commit
-  aren't deployed; `experiments/gate-a/README.md`, "Gate B on mainnet",
-  lists them.
+  commit 3f40eb3 since 2026-12-15 10:27 UTC. Gate's changes after that
+  commit aren't deployed; `experiments/gate-a/README.md`, "Gate B on
+  mainnet", lists them.
+- **The live frontend** has the choice between the two backends, as of
+  commit d2c57eb since 2026-12-15 17:42 UTC.
 
 block_explorer (`5alk6-…`, wasm64, EOP) stays as it is; anything deployed
 from this plan goes to a **new** canister.
@@ -643,8 +645,8 @@ mempool.
   - **Gate misses it.** The transaction is in neither mempool when the new
     branch's block comes: bitcoind drops it as a conflict, and Gate has no
     re-entry (step 2f). So the block finds nothing to mark as lost.
-  - **block_explorer has it on main since PR #135** (step 2d.2 in
-    `utxo-set-spec.md`), not deployed yet as of 2026-12-15. Its engine
+  - **block_explorer does since PR #135** (step 2d.2 in
+    `utxo-set-spec.md`), live since 2026-12-15 14:46 UTC. Its engine
     tells the mempool what each transaction of an undone block spent, and
     the mempool matches the new branch's spends against those notes. Until
     then only one the re-entry had admitted first was logged.
