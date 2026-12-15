@@ -11,8 +11,8 @@
 //     the cap's slack), a version beside a journaled conflict, and the
 //     routes and the typed query that show them..
 //
-// The mempool's tests are four files (Mempool, MempoolSync, MempoolConflicts,
-// MempoolView.test.mo) sharing support/MempoolHarness, so that no one
+// The mempool's tests are five files (Mempool, MempoolSync, MempoolConflicts,
+// MempoolView, MempoolSettle.test.mo) sharing support/MempoolHarness, so that no one
 // wasmtime process holds them all: see the harness for why.
 
 import { test; suite } "mo:test";

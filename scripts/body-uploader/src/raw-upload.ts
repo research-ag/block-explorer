@@ -12,6 +12,11 @@
  * chunk's proof against W (chunk-proof's `closes`), a raw chunk's cost
  * against the inspect limit, a tail against its wtxid.
  *
+ * A transaction the canister's mempool holds can go as a placeholder,
+ * `{ mempool: null }`, instead of its bytes: the canister takes the
+ * mempool's, whose wtxid it checks against the block's. Which ones: the
+ * `raw_held` query's bitmap (`heldOf`), passed to `rawChunk`.
+ *
  * Hashes are in Bitcoin's internal byte order throughout.
  */
 
@@ -28,6 +33,7 @@ export const INSPECT_LIMIT = 190_000_000;
 const COST_BASE = 420_000;
 const COST_PER_BYTE = 134;
 const COST_PER_ENTRY = 21_000;
+export const COST_PER_HELD = 120_000; // a `mempool` placeholder: a lookup, no bytes
 
 // The uploader's own bound on a raw chunk's estimated cost, below the
 // canister's INSPECT_LIMIT. Inspect's real cost can run past the estimate
@@ -39,6 +45,14 @@ const COST_PER_ENTRY = 21_000;
 // A piece of a large transaction is estimated at about 141M (1 MiB at 134
 // per byte), so the bound must stay above that.
 export const CHUNK_COST_TARGET = 150_000_000;
+
+// Placeholders per chunk. Motoko's Candid decoder traps ("IDL error:
+// exceeded value limit") on an argument of more values than its bytes plus
+// 1,024, and a placeholder is two values in one byte: a chunk of nothing
+// else decodes with 1,136 of them and traps with 1,138, where the cost
+// bound alone allows 1,246. A whole transaction brings more bytes than
+// values, so the bound on the placeholders is enough.
+export const MAX_HELD = 1_000;
 
 // Wtxids per chunk, as the txid upload's chunks: inspect verifies the whole
 // chunk.
@@ -230,15 +244,31 @@ function entryBytes(e: Entry): number {
   if ("whole" in e) return e.whole.length;
   if ("head" in e) return e.head.length;
   if ("middle" in e) return e.middle.bytes.length + 32;
-  return e.tail.bytes.length + 32;
+  if ("tail" in e) return e.tail.bytes.length + 32;
+  return 0; // mempool
+}
+
+function entryCost(e: Entry): number {
+  return "mempool" in e ? COST_PER_HELD : COST_PER_BYTE * entryBytes(e) + COST_PER_ENTRY;
 }
 
 /** The canister's estimate of a raw chunk's cost in inspect. */
 export function chunkCost(entries: Entry[]): number {
   let c = COST_BASE;
-  for (const e of entries) c += COST_PER_BYTE * entryBytes(e) + COST_PER_ENTRY;
+  for (const e of entries) c += entryCost(e);
   return c;
 }
+
+/**
+ * The positions of the `raw_held` bitmap: bit i (byte i / 8, from the low
+ * bit) for transaction i of the block. Never the coinbase.
+ */
+export function heldOf(bitmap: Uint8Array): (i: number) => boolean {
+  return (i) => i > 0 && i < bitmap.length * 8 && ((bitmap[i >> 3] >> (i & 7)) & 1) === 1;
+}
+
+/** No placeholders: every transaction goes whole. */
+export const NONE_HELD = (_: number): boolean => false;
 
 function pieceCount(length: number): number {
   return Math.ceil(length / PIECE);
@@ -268,19 +298,22 @@ export interface RawChunk {
  * The raw chunk from transaction `pos` (and `piece`, for a split one), as
  * long as the cost limit allows: whole transactions, a tail last; a middle
  * piece alone; a head first, then whole transactions and maybe a tail.
+ * A transaction `held` names (not over a piece) goes as a placeholder, at
+ * most MAX_HELD a chunk.
  * With the UTXO set too: push_raw only stores, and the canister's chain
  * of self-calls applies, so nothing but inspect's hashing bounds a chunk
  * ("Storing apart from applying" in docs/utxo-set-spec.md).
  */
-export function rawChunk(block: Block, pos: number, piece: number | null, limit: number = CHUNK_COST_TARGET): RawChunk {
+export function rawChunk(block: Block, pos: number, piece: number | null, limit: number = CHUNK_COST_TARGET, held: (i: number) => boolean = NONE_HELD): RawChunk {
   const txs = block.txs;
   if (pos >= txs.length) throw new Error(`raw pos ${pos} of ${txs.length}`);
   const entries: Entry[] = [];
   let cost = COST_BASE;
+  let placeholders = 0;
   let i = pos;
   let next: { pos: number; piece: number | null };
   const add = (e: Entry): boolean => {
-    const c = COST_PER_BYTE * entryBytes(e) + COST_PER_ENTRY;
+    const c = entryCost(e);
     if (cost + c > limit) return false;
     entries.push(e);
     cost += c;
@@ -304,7 +337,10 @@ export function rawChunk(block: Block, pos: number, piece: number | null, limit:
   while (i < txs.length) {
     const tx = txs[i];
     if (tx.raw.length <= PIECE) {
-      if (!add({ whole: tx.raw })) break;
+      const placeholder = i > 0 && held(i);
+      if (placeholder && placeholders >= MAX_HELD) break;
+      if (!add(placeholder ? { mempool: null } : { whole: tx.raw })) break;
+      if (placeholder) placeholders += 1;
       i += 1;
       next = { pos: i, piece: null };
     } else {
@@ -323,11 +359,11 @@ export function rawChunk(block: Block, pos: number, piece: number | null, limit:
 }
 
 /** The whole raw upload of a block, chunk by chunk (for tests and dry runs). */
-export function rawChunks(block: Block, limit: number = CHUNK_COST_TARGET): RawChunk[] {
+export function rawChunks(block: Block, limit: number = CHUNK_COST_TARGET, held: (i: number) => boolean = NONE_HELD): RawChunk[] {
   const out: RawChunk[] = [];
   let at: { pos: number; piece: number | null } = { pos: 0, piece: null };
   while (at.pos < block.txs.length) {
-    const c = rawChunk(block, at.pos, at.piece, limit);
+    const c = rawChunk(block, at.pos, at.piece, limit, held);
     out.push(c);
     at = c.next;
   }

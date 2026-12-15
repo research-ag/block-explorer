@@ -1,9 +1,9 @@
 // The harness shared by the mempool's tests (Mempool, MempoolSync,
-// MempoolConflicts and MempoolView.test.mo): a world with coins and a
-// mempool, transactions signed for real, the update's and the routes'
-// paths, the typed query's reads.
+// MempoolConflicts, MempoolView and MempoolSettle.test.mo): a world with
+// coins and a mempool, transactions signed for real, the update's and the
+// routes' paths, the typed query's reads.
 //
-// Why four files: under wasi a test file runs as one program, so its heap
+// Why five files: under wasi a test file runs as one program, so its heap
 // is never collected, and each World reserves about 126 MB of stable
 // memory (15 regions, each a block of 128 pages at least) that's never
 // freed. Past 4 GiB wasmtime moves a memory, and the copy makes every
@@ -115,9 +115,13 @@ module {
       n - 1 : Nat;
     };
 
-    public func route(s : Setup, url : Text) : (Nat16, Text) {
+    public func route(s : Setup, url : Text) : (Nat16, Text) = routeStopping(s, url, func() = false);
+
+    // The same, the view's reads stopping where `stop` says (main.mo: at
+    // the routes' budget).
+    public func routeStopping(s : Setup, url : Text, stop : () -> Bool) : (Nat16, Text) {
       let set = ?s.w.eng();
-      let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns, func() = false), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
+      let r = Esplora.handleWith(s.w.chain, s.w.raw, set, ?s.pool.pool(s.w.chain, s.w.raw, set, s.clock.ns, stop), SHA, func() = "", { method = "GET"; url; headers = []; body = "" });
       (r.status_code, switch (r.body.decodeUtf8()) { case (?t) t; case null "<bytes>" });
     };
 

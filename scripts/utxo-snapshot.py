@@ -34,10 +34,11 @@ Subcommands:
       (OUT/extra.txt), from the node's undo data (getblock verbosity 3);
       and each block's fee fields as the record holds them
       (OUT/blockstats.json: the fees, getblockstats' totalfee, and the
-      seven fee rates in milli-sat/vB: getblockstats' minfeerate,
-      feerate_percentiles and maxfeerate times 1,000, checked against
-      the same computed here from the node's per-transaction fee and
-      weight as BlockEngine.feeRate and BlockEngine.percentiles do).
+      seven fee rates in milli-sat/vB, computed here from the node's
+      per-transaction fee and weight as BlockEngine.feeRate and
+      BlockEngine.percentiles do, and checked, rounded down to whole
+      sat/vB, against getblockstats' minfeerate, feerate_percentiles and
+      maxfeerate).
 
   records DUMP WORK [--workers N] [--span H] [--reuse-buckets]
       Every coin of the dump (step 1d), in (F, vout) order, in
@@ -959,11 +960,11 @@ def digest_cmd(args):
 
 def fee_rates(txs):
     """A record's seven fee rates (milli-sat/vB) from (fee, weight) of the
-    non-coinbase transactions, as Core's getblockstats: each rate fee * 4 //
-    weight in whole sat/vB; min, the 10th to 90th percentile by weight
-    (CalculatePercentilesByWeight), max; times 1,000, as BlockEngine.feeRate
-    and BlockEngine.percentiles."""
-    pairs = sorted(((fee * 4 // weight if weight else 0), weight) for fee, weight in txs)
+    non-coinbase transactions, as Core's getblockstats but not rounded to
+    whole sat/vB: each rate fee * 4,000 // weight; min, the 10th to 90th
+    percentile by weight (CalculatePercentilesByWeight), max; as
+    BlockEngine.feeRate and BlockEngine.percentiles."""
+    pairs = sorted(((min(fee * 4000 // weight, 2**32 - 1) if weight else 0), weight) for fee, weight in txs)
     if not pairs:
         return [0] * 7
     total = sum(w for _, w in pairs)
@@ -974,7 +975,7 @@ def fee_rates(txs):
         while len(at) < 5 and cumulative * shares[len(at)][1] >= total * shares[len(at)][0]:
             at.append(rate)
     at += [pairs[-1][0]] * (5 - len(at))
-    return [min(r * 1000, 2**32 - 1) for r in [pairs[0][0]] + at + [pairs[-1][0]]]
+    return [pairs[0][0]] + at + [pairs[-1][0]]
 
 
 def e2e_prepare(args):
@@ -1004,9 +1005,9 @@ def e2e_prepare(args):
         bs = rpc.call("getblockstats", bh, ["totalfee", "minfeerate", "feerate_percentiles", "maxfeerate"])
         total = bs["totalfee"]
         assert total == sum(fees), (h, total, sum(fees))
-        rates = [min(r * 1000, 2**32 - 1) for r in [bs["minfeerate"]] + bs["feerate_percentiles"] + [bs["maxfeerate"]]]
-        mine = fee_rates([(f, tx["weight"]) for f, tx in zip(fees, b["tx"][1:])])
-        assert rates == mine, (h, rates, mine)
+        core = [min(r, (2**32 - 1) // 1000) for r in [bs["minfeerate"]] + bs["feerate_percentiles"] + [bs["maxfeerate"]]]
+        rates = fee_rates([(f, tx["weight"]) for f, tx in zip(fees, b["tx"][1:])])
+        assert core == [r // 1000 for r in rates], (h, core, rates)
         stats[h] = {"fees": total, "fee_rates": rates}
         log(f"block {h:,}: {len(b['tx']):,} transactions")
     with open(os.path.join(args.out, "extra.txt"), "w") as f:
@@ -1039,12 +1040,13 @@ def selftest(_args):
     # Fee rates as Core's getblockstats, as BlockEngine.percentiles.
     assert fee_rates([]) == [0] * 7
     assert fee_rates([(i, 4) for i in range(100, 0, -1)]) == [1000, 10000, 25000, 50000, 75000, 90000, 100000]
-    assert fee_rates([(7, 12)]) == [2000] * 7
+    assert fee_rates([(7, 12)]) == [2333] * 7
     # By weight, not by count: one heavy transaction takes the middle.
     assert fee_rates([(25, 100), (50, 100), (50000, 4000), (75, 100), (2250, 100)]) == [1000, 50000, 50000, 50000, 50000, 50000, 90000]
-    # Block 759,892 (test/BlockEngine.test.mo): mempool.space's feeRange.
+    # Block 759,892 (test/BlockEngine.test.mo): mempool.space's feeRange is
+    # [1, 2, 2, 9, 33, 45, 100].
     b759892 = [(19300, 767), (5144, 449), (18418, 2175), (1912, 712), (2223, 984), (852, 437), (895, 564), (643, 442), (355, 609), (409, 708), (380, 755), (289, 573), (205, 806)]
-    assert fee_rates(b759892) == [1000, 2000, 2000, 9000, 33000, 45000, 100000]
+    assert fee_rates(b759892) == [1017, 2013, 2310, 9036, 33872, 45826, 100651]
     # A fixed snapshot: test/Snapshot.test.mo checks the same root.
     groups = [
         (1, bytes(range(32)), [(0, 5_000_000_000, bytes.fromhex("76a914" + "11" * 20 + "88ac"))]),

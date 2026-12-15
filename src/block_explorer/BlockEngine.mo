@@ -84,9 +84,14 @@ module {
   // ---------------------------------------------------------------------
 
   // A step's budget for applying, by the instruction counter (spec
-  // "Storing apart from applying"): 1.8B, so a step ends within one DTS
-  // slice and a round runs one step, two at most.
-  public let APPLY_LIMIT : Nat = 1_800_000_000;
+  // "Storing apart from applying"): 20B since 2026-12-14 (1.8B before, a
+  // step a round), so a mainnet block, 12–17B, is applied in one step: a
+  // message over several rounds (DTS), while the canister's other updates
+  // wait. The worst block consensus allows (about 111K outputs, some
+  // 34–45B) takes two or three, each within the message's 40B, with room
+  // for what runs past the budget (the last input or output, the block's
+  // end, the mempool's settle).
+  public let APPLY_LIMIT : Nat = 20_000_000_000;
 
   // ---------------------------------------------------------------------
   // Types.
@@ -153,13 +158,17 @@ module {
   // undone, so its spends so far don't stand. `#undone`: an undo is done
   // with block `hash` at `height`, of `txCount` transactions: the block in
   // progress (`inProgress`, its F), or one applied whole (null), whose
-  // transactions re-enter the mempool (step 2f).
+  // transactions re-enter the mempool (step 2f). `#rest`: the step of the
+  // chain that applies ends (RawBlocks.step, not the engine), and its
+  // message with it: a block may be half applied, and the reads come
+  // before the next step.
   public type Apply = {
     #spend : (Nat, Blob, Nat);
     #tx : { f : Nat; pos : Nat; hash : Blob; height : Nat; rbf : Bool };
     #finish;
     #undo;
     #undone : { hash : Blob; height : Nat; txCount : Nat; inProgress : ?Nat };
+    #rest;
   };
 
   // An `onApply` that does nothing.
@@ -203,12 +212,17 @@ module {
 
   // The record's fee rates follow Core's `getblockstats`, which is what
   // mempool.space's block API serves (`extras.feeRange` and `medianFee`;
-  // checked on 2026-12-08 against blocks 759,892 and 978,500 to 979,201).
-  // A transaction's rate is its fee times 4 over its weight, in whole
-  // sat/vB, rounded down (Core's `(txfee * WITNESS_SCALE_FACTOR) /
-  // weight`). The record stores it in milli-sat/vB, so times 1,000,
-  // saturating at 2^32 - 1 (above about 4.29M sat/vB).
-  public func feeRate(fee : Nat, weight : Nat) : Nat32 = if (weight == 0) 0 else Nat.min(fee * 4 / weight * 1000, MAX_RATE).toNat32();
+  // checked on 2026-12-08 against blocks 759,892 and 978,500 to 979,201),
+  // but in milli-sat/vB, rounded down, where Core has whole sat/vB (its
+  // `(txfee * WITNESS_SCALE_FACTOR) / weight`): many blocks' median
+  // is below 1 sat/vB. Saturates at 2^32 - 1 (above about 4.29M sat/vB).
+  // Rounded down to whole sat/vB, each of the record's seven rates is
+  // Core's: rounding down keeps the transactions' order by rate, so the
+  // cumulative weight reaches a share at the same whole rate
+  // (Esplora.blockOf). The records written before 2026-12-15's rule, and
+  // the transactions applied before it of the block in progress at that
+  // upgrade, hold whole sat/vB times 1,000.
+  public func feeRate(fee : Nat, weight : Nat) : Nat32 = if (weight == 0) 0 else Nat.min(fee * 4_000 / weight, MAX_RATE).toNat32();
 
   // A transaction's rate and weight, as `percentiles` takes them: sorted as
   // Nat64, by rate, then by weight (Core sorts the same pairs).

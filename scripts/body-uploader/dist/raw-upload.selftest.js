@@ -9,9 +9,11 @@
  *   npm run selftest:raw
  */
 import { createHash, randomBytes } from "node:crypto";
+import { IDL } from "@icp-sdk/core/candid";
+import { idlFactory } from "../block_explorer.did.js";
 import { sha256d } from "./chunk-proof.js";
 import { midstateAfter, midstateContinue, sha256From } from "./sha256-midstate.js";
-import { CHUNK_COST_TARGET, INSPECT_LIMIT, PIECE, equal, parseBlock, rawChunk, rawChunks, sizeAndWeight, wtxidChunk, } from "./raw-upload.js";
+import { CHUNK_COST_TARGET, INSPECT_LIMIT, MAX_HELD, NONE_HELD, PIECE, chunkCost, equal, heldOf, parseBlock, rawChunk, rawChunks, sizeAndWeight, wtxidChunk, } from "./raw-upload.js";
 let checked = 0;
 let failures = 0;
 function check(ok, msg) {
@@ -140,8 +142,18 @@ function outputsEndOf(tx) {
 // ---------------------------------------------------------------------------
 // The raw upload, replayed as the canister checks it.
 // ---------------------------------------------------------------------------
-function replay(name, s, b) {
-    const chunks = rawChunks(b);
+// push_raw's argument, as the agent encodes it, and what Motoko's decoder
+// makes of it: it traps past one value a byte plus 1,024. The hash, the
+// position and the list are three; a placeholder or a whole transaction is
+// two (the variant and what it carries). Measured on PocketIC (moc 2.2.8),
+// to the entry. A tail or a middle is a few more, in far more bytes.
+const pushRaw = idlFactory({ IDL })._fields.find(([n]) => n === "push_raw")[1];
+function decodes(entries) {
+    const arg = IDL.encode(pushRaw.argTypes, [new Uint8Array(32), 0n, entries]);
+    return 2 * entries.length + 3 <= arg.length + 1_024;
+}
+function replay(name, s, b, held = NONE_HELD) {
+    const chunks = rawChunks(b, CHUNK_COST_TARGET, held);
     const got = s.txs.map(() => new Uint8Array(0));
     const pending = new Map(); // pieces of a split tx, by piece number
     let trusted = null;
@@ -150,15 +162,24 @@ function replay(name, s, b) {
         const where = `${name} chunk ${ci}`;
         check(c.pos === at.pos && c.piece === at.piece, `${where} starts where the last one ended`);
         check(c.cost <= CHUNK_COST_TARGET && CHUNK_COST_TARGET < INSPECT_LIMIT, `${where} cost ${c.cost} under the uploader's bound`);
-        // The uploader calls rawChunk without a limit: its default gives the same chunk.
-        const direct = rawChunk(b, c.pos, c.piece);
+        check(c.cost === chunkCost(c.entries), `${where} cost is the canister's estimate`);
+        check(decodes(c.entries), `${where} of ${c.entries.length} entries within the canister's decoding limit`);
+        // The uploader calls rawChunk with the default limit: the same chunk.
+        const direct = rawChunk(b, c.pos, c.piece, CHUNK_COST_TARGET, held);
         check(direct.cost === c.cost && direct.entries.length === c.entries.length && direct.next.pos === c.next.pos && direct.next.piece === c.next.piece, `${where} is rawChunk's chunk with the default bound`);
         let i = c.pos;
         for (const [k, e] of c.entries.entries()) {
             if ("whole" in e) {
                 check(e.whole.length <= PIECE, `${where} whole under a piece`);
                 check(equal(Uint8Array.from(e.whole), s.txs[i]), `${where} whole is transaction ${i}`);
+                check(i === 0 || !held(i), `${where} transaction ${i} whole, not held`);
                 got[i] = Uint8Array.from(e.whole);
+                i += 1;
+            }
+            else if ("mempool" in e) {
+                // The canister takes the mempool's bytes.
+                check(i > 0 && held(i) && s.txs[i].length <= PIECE, `${where} placeholder for held transaction ${i}`);
+                got[i] = s.txs[i];
                 i += 1;
             }
             else if ("tail" in e) {
@@ -250,6 +271,34 @@ function replay(name, s, b) {
     check(b.w === null && b.wtxidLevels === null, "legacy: no commitment");
     replay("legacy", s, b);
     throws(() => wtxidChunk(b, 0), "legacy: no wtxid upload");
+}
+{
+    // Placeholders for the transactions the mempool holds: never the
+    // coinbase, never one over a piece; a block all held goes in chunks of
+    // MAX_HELD placeholders.
+    const bits = heldOf(Uint8Array.of(0b0001_0111));
+    check(!bits(0) && bits(1) && bits(2) && !bits(3) && bits(4) && !bits(5) && !bits(8) && !bits(100), "held: the bitmap's bits, never the coinbase");
+    const others = [
+        ...Array.from({ length: 200 }, () => segwit(300)), segwit(PIECE + 1 - 147), ...Array.from({ length: 100 }, legacy),
+    ];
+    const s = block(others, true);
+    const b = parseBlock(s.raw, s.hash);
+    const everyOther = (i) => i % 2 === 1;
+    const mixed = replay("held", s, b, everyOther);
+    const kinds = mixed.flatMap((c) => c.entries.map((e) => Object.keys(e)[0]));
+    check(kinds.filter((k) => k === "mempool").length === 150 && kinds[0] === "whole", `held: ${kinds.filter((k) => k === "mempool").length} placeholders`);
+    // Transaction 201 is over a piece: held, but in pieces.
+    check(everyOther(201) && kinds.includes("tail"), "held: one over a piece goes in pieces");
+    const all = block(Array.from({ length: 5000 }, legacy), false);
+    const ab = parseBlock(all.raw, all.hash);
+    const chunks = replay("all held", all, ab, () => true);
+    // The coinbase and 1,000 placeholders, then 1,000 a chunk: the bound is
+    // theirs, not the cost's.
+    check(chunks[0].entries.length === 1 + MAX_HELD && chunks.slice(1).every((c) => c.entries.length === MAX_HELD) && chunks.length === 5, `all held: ${chunks.length} chunks of ${chunks.map((c) => c.entries.length).join(", ")}`);
+    // As many as the cost allows trapped on mainnet (block 980,236).
+    const placeholders = (n) => Array.from({ length: n }, () => ({ mempool: null }));
+    check(decodes(placeholders(1_136)) && !decodes(placeholders(1_137)) && !decodes(placeholders(1_246)), "held: the decoding limit, as measured");
+    check(chunkCost(placeholders(1_246)) <= CHUNK_COST_TARGET, "held: the cost alone allows 1,246 placeholders");
 }
 {
     // Broken blocks are refused.

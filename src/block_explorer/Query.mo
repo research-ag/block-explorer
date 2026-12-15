@@ -102,6 +102,8 @@ module {
   // the fee rates of its transactions but the coinbase by Core's
   // getblockstats rule, in milli-sat/vB: the minimum, the 10th, 25th,
   // 50th (the median), 75th and 90th percentile by weight, the maximum.
+  // Rounded down to a milli-sat/vB; to a whole sat/vB, as Core's own, in
+  // the blocks applied before 2026-12-15's rule (BlockEngine.feeRate).
   public type Fees = { total : Nat; rates : [Nat] };
 
   // A block as a list shows it. `tx_count` once its txids are indexed;
@@ -383,9 +385,10 @@ module {
     case (#hash h) if (h.size() == 32) chain.byHashInternal(h) else null;
   };
 
-  // Block `b` as a list shows it: what `/block/:hash` shows (Esplora.blockOf).
+  // Block `b` as a list shows it: what `/block/:hash` shows, but the fee
+  // rates as the record has them (Esplora.exactBlockOf).
   public func summaryOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock) : BlockSummary {
-    let x = Esplora.blockOf(chain, raw, set, b);
+    let x = Esplora.exactBlockOf(chain, raw, set, b);
     {
       height = x.height;
       hash = x.id;

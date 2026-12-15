@@ -993,10 +993,13 @@ suite(
         ignore w.upload(b3, 10, 1_000);
         w.notHalted();
         w.expectFees(b3, func(i) = if (i == 1) 1_000 else 5_000);
-        // mempool.space's fields, from the record (the rates' format is the
-        // esplora package's, tested there).
+        // mempool.space's fields, from the record: its rates rounded down
+        // to whole sat/vB, as Core's (the rates' format is the esplora
+        // package's, tested there).
         let r = w.record(3);
-        let extras = ",\"extras\":{\"totalFees\":6000,\"medianFee\":" # Json.feeRate(r.feeRates[3]) # ",\"feeRange\":[" # r.feeRates.map(Json.feeRate).values().join(",") # "]}";
+        assert r.feeRates.any(func(x : Nat) : Bool = x % 1000 != 0);
+        let whole = r.feeRates.map(func(x : Nat) : Text = (x / 1000).toText());
+        let extras = ",\"extras\":{\"totalFees\":6000,\"medianFee\":" # whole[3] # ",\"feeRange\":[" # whole.values().join(",") # "]}";
         assert wok(w, "/api/block/" # be(b3.hash)).contains(#text extras);
         assert wok(w, "/api/blocks/3").contains(#text extras);
         assert wok(w, "/api/blocks").contains(#text extras);

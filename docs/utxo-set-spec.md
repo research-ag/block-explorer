@@ -594,14 +594,18 @@ canonical blocks made:
 
 ## Block uploads and the mempool (decided)
 
-**The chain path never takes transactions from the mempool.** Every
+**The chain path takes nothing on the mempool's word.** Every
 transaction of every block above the start height (see "Stage 1 in
-steps" under "Implementation stages") is uploaded in full, with its
-witness, by a dedicated body uploader. The UTXO set, the block
+steps" under "Implementation stages") is uploaded by a dedicated body
+uploader, in full with its witness, or as a placeholder for one the
+canister's mempool holds (since 2026-12-14: see "Transactions from the
+mempool" below). Either way its bytes hash to the block's wtxid at its
+position, which the header commits to. The UTXO set, the block
 statistics and the raw-transaction buffer of the last 100 blocks are
-built only from these uploads. The mempool is a separate,
-optional view: it can be dropped, rebuilt or never built without affecting
-chain state, and the uploader stays stateless.
+built only from these bytes. The mempool is a separate, optional view: it
+can be dropped, rebuilt or never built without affecting chain state (a
+placeholder for a transaction it doesn't hold is refused, and the
+uploader sends the transaction whole), and the uploader stays stateless.
 
 **Every update repeats the checks of its `inspect`.** `inspect_message`
 runs only for ingress messages, on one replica. A call from another
@@ -984,9 +988,9 @@ part; where a passage below says "today", it means before it.
   - **A step** does the first of these that applies, in the order
     `continue_raw()` uses today: undo steps of a marked block, pending
     frees, then the stored transactions not yet applied, in block order.
-    It stops at a budget by the instruction counter (`budget()`, 1.8B:
-    `APPLY_LIMIT` stays, as the step's budget; see "Measured"), or when
-    that work is done.
+    It stops at a budget by the instruction counter (`budget()`,
+    `APPLY_LIMIT`: 1.8B, then 20B since 2026-12-14; see "Measured" and
+    "The step's budget, 20B"), or when that work is done.
   - **Work is pending** while any of these is left:
     - a block to undo: the newest applied block, or the block being
       applied, is no longer canonical, or failed a check (the mark);
@@ -1257,7 +1261,7 @@ transaction at position j:
    followed by whole transactions j + 1, … if there is room. It can end
    with the next big transaction's tail.
 
-An entry is a variant with four forms:
+An entry is a variant with five forms:
 
 | Form | Allowed where |
 |---|---|
@@ -1265,6 +1269,7 @@ An entry is a variant with four forms:
 | Tail, with its midstate and the total length | only as a chunk's last entry |
 | Middle piece, with its midstate | alone in its call |
 | Head | only as a chunk's first entry |
+| Placeholder (`#mempool`), no bytes | anywhere a whole transaction is, but the coinbase (see below) |
 
 So a chunk can be [head of j, whole j + 1 … k − 1, tail of k]. A
 transaction of up to 2 MiB needs only a tail and a head, and takes no
@@ -1275,6 +1280,66 @@ call of its own.
 - **`inspect`'s limit** of about 190M (see "Verification in `inspect`")
   leaves about 0.2 MB for the other entries next to a head or a tail of
   1 MiB.
+
+**Transactions from the mempool** (decided 2026-12-14). A block's
+transaction that the mempool holds was uploaded once already, by the
+mempool uploader. Ingress costs 2,000 cycles a byte, most of the raw
+upload's cost of about 1.2M cycles a transaction (Appendix A,
+"Calibration, transactions from the mempool"), so such a transaction
+comes as a placeholder, `#mempool`, and the canister takes the mempool's
+bytes.
+- **The check:** the mempool holds the position's txid (from the txid
+  upload), and its wtxid for it is the block's: the position's wtxid from
+  the wtxid upload, or, in a block without a witness commitment, the txid
+  itself (a transaction without a witness). The mempool computed that
+  wtxid from those bytes when it admitted them, so they are the block's
+  bytes, as surely as a whole transaction checked against the same
+  wtxid. Anything else is refused, in `inspect` and in the update: a
+  placeholder for a transaction the mempool lacks, or holds with another
+  witness (a malleated version, the same txid).
+- **Never the coinbase,** which the mempool never holds, and never a
+  transaction over P bytes, which comes in pieces as before: its tail
+  is checked against the wtxid, not against the mempool.
+- **No parse:** a placeholder's totals for the per-block record come from
+  the mempool's entry: its size, its stripped size as (weight − size) / 3
+  and its counts of inputs and outputs. The bytes are copied into the raw
+  buffer as a whole transaction's are; applying reads them from there.
+- **In the chunk limit,** a placeholder counts `COST_PER_HELD`, 120K,
+  instead of its bytes and `COST_PER_ENTRY`: the mempool's lookup, 34–39K
+  where its entries lie close together, and one 64 KiB page charge more
+  for mainnet's sparser heap (Appendix A, "Calibration, transactions from
+  the mempool"). A whole transaction under about 740 bytes is estimated
+  lower; the chunks hold fewer transactions, which costs a few messages a
+  block against about 1.2M cycles saved a placeholder.
+- **At most 1,000 placeholders a chunk** (`MAX_HELD`, the uploader's,
+  since 2026-12-15): Motoko's Candid decoder traps ("IDL error: exceeded
+  value limit") on an argument of more values than its bytes plus 1,024,
+  and a placeholder is two values in one byte. A chunk of nothing else
+  decodes with 1,136 of them, where the cost alone allows 1,246 (Appendix
+  A, "Calibration, transactions from the mempool").
+- **Which ones:** the free query `raw_held(hash)` returns a bitmap, bit i
+  (byte i / 8, from the low bit) for position i, set where the mempool
+  holds the transaction with the block's wtxid and it is at most P bytes,
+  and the instructions the query took, page charges included: a lookup a
+  position, so mainnet's real cost of a placeholder can be read for free.
+  Null unless the raw upload expects the block, as `push_raw` checks it
+  (never a fork's, never one stored whole, applied or not), and until its
+  txids, coinbase and wtxids are in.
+- **The uploader asks before each chunk.** The mempool can drop a
+  transaction between the query and the call (eviction, expiry, a
+  replacement, a query on a replica that lags). The chunk is then
+  refused, in `inspect` or by the update, and goes again after a fresh
+  query, as a retry, not an error; after two refused chunks
+  with placeholders in one block, the rest of the block goes whole. A
+  canister without the query gets whole chunks.
+- **What a block's own transactions can't lose:** the mempool keeps a
+  block's transactions until the block is applied, and storing runs ahead
+  of applying. A transaction of block N + 1 can't conflict with one of
+  block N, so applying N drops none of them.
+- **Candid:** `Entry` gains the case `mempool`, which older uploaders never
+  send (an input variant's new case is backward compatible), and the
+  query `raw_held`. Entries aren't stored, so the stable types don't
+  change.
 
 - **The uploader stays stateless:** a query returns what's expected next
   (see "What's expected next" below), so a restarted uploader picks up
@@ -1774,7 +1839,9 @@ instructions a conflict against the filter's 0.5M a transaction, so
 - **After a reorg:** undo the confirmed marks of the displaced blocks.
   Their transactions are in the raw-transaction buffer, with witnesses, and
   can re-enter the mempool through the normal admission checks, with their
-  first-seen times restored from the per-transaction record.
+  first-seen times restored from the per-transaction record. The mempool's
+  children of one that doesn't come back are evicted (see 2f, "The
+  children of one that doesn't come back").
 - **The mempool's own rules** (no orphan pool; every transaction's inputs
   are in the UTXO set or in the mempool; eviction takes the descendants
   along) only affect the mempool view, not chain state.
@@ -1856,9 +1923,11 @@ fixed-size record in its own Region:
   saturates at 2^32 − 1.
 - **Percentiles (decided 2026-12-08): Core's `getblockstats`,** which
   is what mempool.space's `/api/v1/block/:hash` serves as `feeRange` and
-  `medianFee`. Per transaction, coinbase excluded, the rate is the fee
-  × 4 over the weight in whole sat/vB, rounded down, stored in milli-sat
-  (`BlockEngine.feeRate`). The 10th, 25th, 50th, 75th and 90th
+  `medianFee`. Per transaction, coinbase excluded, Core's rate is
+  ⌊fee × 4 / weight⌋, in whole sat/vB. The record's is
+  ⌊fee × 4,000 / weight⌋, in milli-sat/vB, saturating as above
+  (`BlockEngine.feeRate`; since 2026-12-15, see below); only the HTTP
+  routes round it down to whole sat/vB. The 10th, 25th, 50th, 75th and 90th
   percentiles are weighted by weight (Core's
   `CalculatePercentilesByWeight`): with the transactions sorted by rate,
   each is the rate of the first whose cumulative weight reaches q % of
@@ -1873,6 +1942,18 @@ fixed-size record in its own Region:
     the node's `getblockstats` and checks them against the rule on each
     transaction's fee and weight (`utxo-snapshot.py e2e-prepare`), and
     the fees against `totalfee`.
+  - **Decimals in the record since 2026-12-15:** it held the whole sat/vB
+    times 1,000, which gave 7 of the 10 blocks up to 980,256 a median of
+    0 or 1. Rounded down
+    to whole sat/vB, each of the seven exact rates is Core's: rounding
+    down keeps the order by rate, so the cumulative weight reaches a
+    share at the same whole rate. So the HTTP routes round down and
+    answer as before, and the typed query (`get`'s `blocks` and `block`)
+    has the exact rates, which the frontend shows to 0.1 sat/vB. Records
+    written before keep whole rates (the fees of their transactions
+    aren't stored), and so does the part already applied of the block in
+    progress at the upgrade. No field says so: the frontend shows any
+    whole rate without a decimal.
   - **Until 2026-12-08** the record held the plain rate over the vsize,
     in milli-sat, by nearest rank by count (decided in step 1c). For
     759,892 that gave `[1.014, 2.006, 2.31, 6.347, 10.741, 45.522,
@@ -3604,9 +3685,11 @@ word.
   - `mempool_inspect`, a query (2026-12-11): what `inspect` makes of a
     batch (`passes`) and the instructions it takes, counted to its end
     (a query has 5B) where `inspect` stops at the IC's 200M.
-  - `mempool_txids(start, max)`, a query: the store's txids in txid
-    order, in pages of up to 10,000 (with those confirmed and not yet
-    applied).
+  - `mempool_txids(start, max)`, a query: the store's txids in pages of
+    up to 10,000 (with those confirmed and not yet applied). In txid
+    order at first; in first-seen order since the store became a hash
+    index (2026-12-13), with `next` an opaque cursor (the next one's
+    first-seen time and number).
   - `mempool_entry(txid)`, a query: when it was first seen, its fee and
     sizes, its parents and children, and whether a block whose txids are
     complete holds it, with the same witness or another.
@@ -3732,9 +3815,8 @@ word.
     only a direct upload can extend it. 2f's re-entry from the raw
     buffer brings the parent back, and the new branch's spend then drops
     it with its descendants (built at 2f), when the re-entry admits the
-    parent. One it rejects (no longer standard, or the mempool full)
-    leaves the child waiting still: see 2f's "Why before the new
-    branch".
+    parent. The children of one it doesn't admit are evicted: see 2f's
+    "The children of one that doesn't come back".
 - **The routes** (Esplora's `handleWith`, with the mempool as a `Pool`):
   `/tx/:txid`, `/status`, `/hex`, `/raw` for mempool transactions,
   unconfirmed; the outspends of a mempool transaction's outputs, and a
@@ -3802,16 +3884,36 @@ word.
   - **The stream**
     ([mempool-stream.ts](../scripts/body-uploader/src/mempool-stream.ts))
     sends each transaction the node accepts, with up to MAX_IN_FLIGHT
-    calls out at once (default 2) and at most one send every
-    SEND_INTERVAL_MS (default 3 s, since 2026-12-11): what arrives in
-    between, or while all calls are out, goes together in the next.
+    calls out at once (default 2) and a send every SEND_INTERVAL_MS
+    (default 3 s, since 2026-12-11): what arrives in between, or while
+    all calls are out, goes together in the next. A full batch
+    (BATCH_SIZE transactions or 1.8 MB queued, whichever comes first)
+    doesn't wait for the interval.
     - **Why the interval:** each call pays fees per message, about 17M
       cycles with the verifier's, whatever it carries. Sending as soon
       as a call could go, the stream carried about 4 transactions a call
       on 2026-12-11 (723 calls for 3,045 transactions, 10:57–11:14 UTC),
       against the 300 "Cost" assumes. Every 3 s it carries about 9 at
       mainnet's 3 a second. The price: a transaction is admitted, and so
-      first seen, up to 3 s later. 0 restores sending at once.
+      first seen, up to 3 s later. 0 restores sending at once. Mainnet's
+      uploader has sent every 10 s, one call at a time, since
+      2026-12-13.
+    - **Why a full batch doesn't wait:** every 10 s at most 100 went,
+      600 a minute. In a surge of rune mints in the night to 2026-12-15,
+      up to 2,900 arrived in a minute, up to 7,313 were queued, and a
+      transaction waited up to 7.6 minutes (the worst minute's median).
+      Blocks 980,184 to 980,236 had 95,058 transactions the canister's
+      mempool didn't hold: about 30,000 were still queued, 39,479 paid
+      less than the node's 0.1 sat/vB or spent one that did, and the
+      rest never reached the node. Waiting doesn't make a full batch
+      fuller, so now one goes as the last call comes back, or as it
+      fills with no call out. At the about 1,450 a minute the pass sent
+      one call at a time after the upgrade of 2026-12-14, a simulation
+      of that night leaves about a third as many late. Only with no call
+      out: beside one, what waits for a parent in it would make the
+      batch a small one. A batch can still come out small when much of
+      the queue waits for parents the pass is sending (the refill after
+      an upgrade).
     - **Arrivals:** Core's ZMQ `rawtx`, through a ZMTP 3.0 subscriber
       of our own ([zmq-sub.ts](../scripts/body-uploader/src/zmq-sub.ts);
       libzmq isn't on the uploader's machine). `rawtx` also announces a
@@ -4277,8 +4379,13 @@ the mainnet check ran:
   progress applied is confirmed). Kept as the store changes: a
   transaction in or out marks its descendants' packages and its
   outpoints' conflict groups, and `settle` brings them up to date after
-  each admission, a block's spends and an undo. A package doesn't depend
-  on any group's ranking, so one pass does.
+  each admission and an undo. A block's spends only take transactions
+  out, and nothing reads the views between them, so `settle` runs once a
+  block (`#finish`) and once a step of the chain that applies (`#rest`,
+  where its message ends): the reads between two steps of a block see the
+  views of what is left, and a chain the block confirms link by link is
+  ranked again once, not once a link. A package doesn't depend on any
+  group's ranking, so one pass does.
 - **The counting rule, by package:** a conflict group ranks its versions
   by package fee rate (2d: by their own). A version is `own` if its
   group's ranking counts it, `counted` if it and each of its ancestors
@@ -4311,7 +4418,39 @@ the mainnet check ran:
   for the next block, and smaller ones after it fill the gap. Once a
   block takes part of a transaction's ancestors, the transaction moves
   to the rate of what's left (Core's `mapModifiedTx`), one that waits
-  for the next block too. A block closes after 1,000 misses in a row
+  for the next block too:
+  - **at once where that rate may have risen:** below a package's
+    members other than the transaction it was picked for, walked down
+    from them (100 for each, `GROUP_WALK`);
+  - **else when it's next:** below the transaction picked, a package
+    loses all of that one's, whose rate was the highest, so its rate can
+    only fall; its key stays, and is put right when it's popped (a long
+    chain's links were keyed again, each with its ancestors walked, at
+    each take above them: cubic in the chain's length). Up to the
+    rounding: a key is the rate to six places, rounded down, and of two
+    keyed alike the one admitted first goes first. So a descendant keyed
+    at the picked one's rate may have had a higher rate than its
+    package, and its rate may rise past that key once the package is
+    taken. It then goes after others keyed alike that it would have
+    gone before (2e's projection keyed it again at once), which can
+    move it to the next block: the rates differ in the sixth place,
+    within the key's rounding. Kept so (decided 2026-12-14, found by
+    CodeRabbit on #127): keying again what ties the picked one's rate
+    costs a walk of its descendants at each take, quadratic again on
+    chains whose links pay alike;
+  - **parked:** a transaction popped while its one parent not taken
+    keys at least its own rate (the parent's own rate, where that one is
+    parked too) can't be next before that parent: it waits below it, and
+    comes back, at its rate now, once that parent is taken, waits, or
+    keys lower. A chain whose links pay less and less costs each link a
+    park, not its walk to what's taken again at each take of one above.
+  A package is kept for each transaction it's computed for, while none
+  of its members is taken (one with one parent not taken is that
+  parent's with it). In lookup mode (more than two blocks behind), a
+  descendant of a held transaction keeps its stored rate until popped,
+  where one below a package the projection took was keyed again before:
+  the blocks there may differ a little from 2e's, as they may where
+  rates tie in their rounding (above). A block closes after 1,000 misses in a row
   within 4,000 WU of full (Core's rule), after 2,000 misses in all
   however full (`MAX_MISSES`, ours, so that a read is bounded: a
   package misses only where it's larger than the room left; admission
@@ -4371,6 +4510,12 @@ the mainnet check ran:
     (what electrs counts: outputs paid, outputs spent, their sums, the
     transactions), and their `/txs/mempool`, the newest 50 as
     `/tx/:txid` has them. `/txs` and `/txs/chain` stay 404.
+  Their reads of the view stop at the typed query's budget (4B,
+  `http_request`'s `stop`; since 2026-12-14, never before), and a route
+  whose read stopped answers a 503 ("the mempool view took more
+  instructions than a query may here"), not what the read had so far,
+  rather than trap at a query's limit: on 2026-12-14, a mempool of
+  15,000 mostly in chains of 6 to 25 took `/api/fee-estimates` past 5B.
 - **The typed query:** `mempool_blocks` (the projected blocks and the
   estimates); a mempool transaction's `view` (its package, counted, the
   vsize in front, its projected block), also in `mempool_entry`; a
@@ -4380,8 +4525,8 @@ the mainnet check ran:
   **They stop where the budget runs out** (`Mempool.viewer`'s `stop`,
   asked every 16 steps: a transaction of what a block holds, a pick or a
   skip of the projection, a package that waited or a descendant keyed
-  again, an input its ancestor walk reads, an entry walked), and are
-  then null,
+  again, a parked transaction checked, an input a package's walk reads,
+  an entry walked), and are then null,
   as is every read of the view after it in the call; `mempool_entry`'s
   view stops at the same 4B. An up-front estimate can't bound them
   soundly and stay useful: how many transactions three blocks take
@@ -4476,14 +4621,40 @@ record".
       connecting the new blocks and evicts the descendants of those that
       fail; for those, the outcome for the mempool is the same, and the
       double-spend is logged.
-    - **Limit: a parent the re-entry rejects** for another reason than
-      the new branch (a policy it no longer meets, such as a version
-      that isn't standard; the mempool full, which Core bypasses on a
-      reorg) leaves its mempool children waiting, as before 2f, until
-      they expire. Core drops them (`removeRecursive`). Not built: a
-      parent the new branch confirms is rejected too, and its children
-      stand, so dropping them would need the set's answer on each
-      parent's outputs.
+    - **The children of one that doesn't come back**
+      (`Mempool.orphaned`, 2026-12-15; until then they waited, an input
+      of theirs in neither the set nor the mempool, until they were
+      mined or the canister upgraded):
+      - **Which parents:** an undo notes the transactions of its block,
+        the coinbase too, that the mempool spends from (`awaited`). It
+        evicts nothing for them yet, as most come back.
+      - **When:** a parent is settled once the re-entry has tried it, or
+        never will (its bytes gone from the ring, LOST_KEPT past, a
+        coinbase). If it's then neither in the mempool nor in a block
+        whose txids the chain has, its children are evicted with their
+        descendants (counted in `evicted`), as Core does. That's checked
+        after each batch of the re-entry, and at the end of an undo and
+        of a block applied whole.
+      - **Not within a block that has taken any out of the mempool** (a
+        re-entry held, then let go): a descendant the block double-spent
+        is lost to it and logged (2d.1), not evicted. The block's end or
+        its undo evicts the rest.
+      - **Why a parent is rejected:** the new branch double-spent it
+        while the re-entry was held; a policy it no longer meets; the
+        mempool full, which Core bypasses on a reorg; or more than 24
+        children in the mempool. The last needs no bad luck: a confirmed
+        payout's outputs have no descendant limit, unconfirmed they do,
+        and the parent could never come back while its children stayed.
+      - **A parent a block of the new branch holds** is rejected too
+        ("in a block"). Its children stay: its outputs come back with
+        that block. If the block leaves the chain before it's applied,
+        they go at the end of the next block applied.
+      - **They come back** as any transaction does: the uploader's next
+        pass sends what the node has and the canister doesn't, parents
+        first.
+      - **About 1,000 evictions at a time** (`ORPHAN_WALK`), the chain
+        going on with the rest: a parent with thousands of children (a
+        batch of mints) mustn't trap the message that ends a block.
     - **The cost:** a reorg's blocks are applied after the re-entry, a
       verifier round a batch: about 15 batches for a block of 4,000
       transactions.
@@ -4529,7 +4700,10 @@ record".
   with another witness, and one re-entered first in first-seen order; a
   block in progress that took a returning transaction, undone, and
   LOST_KEPT before a sweep; a reorg below F₀; the block in progress
-  undone; the typed query.
+  undone; the children of a parent that doesn't come back (over the
+  descendant limit, double-spent before it was tried, its bytes gone,
+  LOST_KEPT past, a coinbase), of one the new branch holds, and a child
+  or a child's child in the journal meanwhile; the typed query.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
   2f".
 
@@ -5459,7 +5633,8 @@ signing):
   16 steps, so it overruns the budget by 16 steps at most (a few M);
   the query keeps 1B of its 5B for the rest of the reply. Counting the
   steps costs about 200 instructions a step: 2% of a walk, 0.4% of the
-  projection (the routes count them too, never stopping).
+  projection (the routes count them too, and stop at the same budget
+  since 2026-12-14).
 - **The sync:** a block mining 100 of the 300, 1.1M a transaction in
   the synthetic world, the block's apply (its header and txids apart,
   8.2M): each mined
@@ -5469,6 +5644,66 @@ signing):
   scripthashes' changes, and the index its scripthashes: a few hundred
   bytes. At the 100 MB cap (about 250,000 transactions), under 0.2 GB,
   under 0.01T cycles a day.
+
+### Calibration, projected blocks of chains (2026-12-14)
+
+On 2026-12-14 the relay's node went to a 0.1 sat/vB floor, and the
+mempool filled with chains of 6 to 25 links at 0.1 to 0.2 sat/vB.
+`/api/fee-estimates` then trapped past a query's 5B, and the typed query's
+`mempool_blocks` was null at its 4B, while `/api/mempool` answered in
+133M (15,324 transactions, 2.08 MvB, all of them within three blocks).
+What it was: each package taken keyed its members' descendants again,
+each one's ancestors walked again (`ancestorEntries`). For a chain of L
+links taken link by link, that is L³ in its length.
+
+Measured on Linux PocketIC (page charges as on mainnet) with a scratch
+canister on Mempool.mo. The mempool is chains of 25 links of 142 vB,
+each spending the link before and paying a 330-sat side output, all of
+them within three blocks. Fees are either random (15 to 29 sat, 1 in
+20 links 260 to 1,299) or falling (40 sat at the chain's head, one
+less a link: each link is taken alone, after its parent). The blocks
+and each transaction's block are the same as main's (ad8f4cd) in every
+row (the rounding's ties above aside, which none of these hit).
+
+| Mempool | Read | main | now |
+|---|---|---|---|
+| 800 chains, random fees (20,000) | projection (an update) | 20.0B | 2.26B |
+| | fee estimates (a query) | 19.3B | 2.13B |
+| 800 chains, falling fees (20,000) | projection (an update) | over 40B | 2.90B |
+| | fee estimates (a query) | | 2.78B |
+| 100 chains, falling fees (2,500) | projection (an update) | 12.0B | 0.31B |
+| 200 chains, falling fees (5,000) | projection (an update) | 24.8B | 0.64B |
+
+- **A package now** (`remaining`) is kept for each transaction it's
+  computed for, while none of its members is taken. One with one parent
+  not taken is that parent's with it: a chain's link costs a lookup,
+  not a walk to what's taken.
+- **Below the transaction picked,** the packages lose all of that one's,
+  whose rate was the highest, so their rates can only fall. Their keys
+  stay, and are put right when popped. Below the package's other members
+  their rates may rise, so those are keyed again at once, walked down
+  from those members (the walk stops at what's below the one picked).
+- **Parked:** a popped transaction whose one parent not taken keys at
+  least its own rate (or has an own rate at least its own, where that
+  parent is parked too) waits below it, until that parent is taken,
+  waits, or keys lower. A falling chain is then one park, one return and
+  one take a link. Without parking, a deep link was popped about log L
+  times, each time walking to what's taken: 4.87B for the 800 falling
+  chains.
+- **Asks of the budget** (a chain of n falling links,
+  test/MempoolView.test.mo), for n = 5, 10, 15, 20, 25: main 75, 450,
+  1,375, 3,100, 5,875; now 25, 60, 95, 130, 165 (7 a link).
+- **What's left** is about 0.11M a transaction (random) to 0.14M
+  (falling): the hash index's and the ranking maps' operations, about
+  thirty a link. That is no more than the projection cost a transaction
+  in 2e's bench. A mempool whose three blocks take 28,000 of the
+  smallest transactions comes to about 4B, which the routes and the
+  typed query stop at (above).
+- **The view's bench** (`bench/mempool-view.bench.mo`, PocketIC 15.0.0,
+  Mac), main against now: the projected blocks of 300, 35.2M to 25.6M;
+  with a block holding 100, 30.0M to 23.4M; the estimates, 36.2M to
+  26.5M; a transaction's place, 35.9M to 26.2M (each with the
+  projection). The other rows are unchanged.
 
 ### Calibration, step 2f (2026-12-11)
 
@@ -5696,6 +5931,71 @@ rounds tell the step's own heap delta, D = 75 MiB × (rounds ÷ steps − 1).
 - **The step:** 1.8B, `APPLY_LIMIT` kept as the step's budget. It takes
   the fewest rounds and the fewest instructions, needs no DTS, and
   delays no outside call.
+- **The step's budget, 20B (decided 2026-12-14):** DTS is fine, and a
+  block may take more. A mainnet block, 12–17B with the mempool's sync,
+  is applied in one step, a message over several rounds; the worst block
+  consensus allows, about 111K outputs of 9 bytes (34B at mainnet's 305K
+  an output, about 45B once a first read of a page is charged), takes
+  two or three, each within the message's 40B.
+  - **What it saves:** each message pays again for the pages its
+    operations share, 60M to 80M a step: about 0.5B of some nine 1.8B
+    steps a block.
+  - **What it doesn't:** rounds. A DTS slice is about 2B a round, as a
+    1.8B step was. A 20B step writes about 500 MiB (25 MiB per 1B),
+    within the message's 2 GiB, but over the heap-delta rate limit's 75
+    MiB a round: how the limit debits a message that runs over several
+    rounds isn't measured.
+  - **What it costs:** while a step runs, the canister's other updates
+    (`push_raw`, `push_mempool`, the headers, the verifier's replies)
+    wait, about ten rounds a block. Queries don't.
+  - **The mempool's settle** (once a block and once a step) runs after
+    the budget's last check, at most about 1.6B (Gate A's heaviest
+    block): within the room the 40B leaves.
+
+### Calibration, transactions from the mempool (2026-12-14)
+
+A scratch canister on Linux PocketIC (page charges as on mainnet; the
+side-session notes' `raw-held/`): zscale's world (the mempool's hash
+index, PR #121), the mempool grown to 20,000 and then 60,000 transactions
+of 181 bytes (1 input, 2 outputs, a 64-byte witness), and a committed
+block of 3,000 of them, every 6th in the order they were admitted, its
+wtxids in. Instructions per entry, the coinbase's chunk subtracted
+(medians of three):
+
+| `push_raw`'s inspect | 500 entries | 1,500 | 3,000 |
+|---|---:|---:|---:|
+| placeholders, mempool of 20,000 | 36.3K | 34.5K | 34.0K |
+| placeholders, mempool of 60,000 | 39.0K | 35.4K | 34.3K |
+| whole, mempool of 20,000 | 42.8K | 42.8K | 42.8K |
+
+- **Whole entries match the model:** 134 × 181 + 21K = 45.3K.
+- **The update** (`full`, storing): 1,000 placeholders 40.9M, 1,000 whole
+  146.9M (parsing, both digests, the stripped form's hash), so a
+  placeholder saves about 106K of the update's instructions, more for
+  larger transactions, besides its ingress.
+- **`raw_held` over the block:** 97–98M for 3,001 positions, 32K a
+  position, all 3,000 held.
+- **Why `COST_PER_HELD` is 120K, not 40K:** the scratch mempool's entries
+  were admitted in batches with little else on the heap, so a lookup
+  rarely touches a 64 KiB page another hasn't. On mainnet the mempool
+  shares a heap of about 400 MB with everything else; a placeholder is
+  priced at one page charge (80K) more. `raw_held`'s instructions on
+  mainnet show whether that holds.
+- **On mainnet** (2026-12-14 20:22 to 2026-12-15 04:58 UTC, blocks
+  980,184 to 980,236): the raw upload cost 3.50B cycles a block, against
+  6.25B in the 16 blocks before placeholders (14:41–17:16 on 2026-12-14,
+  of the same size, 1.63 MB): ingress 1.14B against 3.26B, instructions
+  1.33B against 2.12B, collections 1.01B against 0.85B. The mempool held
+  62.6% of the 254,535 transactions, and 43.8% came as placeholders.
+- **The decoder's limit:** the rest of those held, 48,047 transactions,
+  came whole, in 15 of the 53 blocks: a chunk of placeholders with no
+  whole transaction to speak of trapped in decoding, twice, and the rest
+  of the block went whole, 14.1 MB of the 30.3 MB uploaded. Reproduced on
+  PocketIC (moc 2.2.8) with `push_raw`'s types: an argument decodes while
+  two values an entry and three more (the hash, the position, the list)
+  are at most its bytes plus 1,024. 1,136 placeholders decode at position
+  0 and 1,137 don't; 1,246 do with one whole transaction of 110 bytes,
+  and not with one of 108. Hence `MAX_HELD`.
 
 ## Appendix B: access paths and page counts
 

@@ -63,6 +63,8 @@
 // block applied whole copies its records back (`displaced`): its
 // transactions wait as `Returning` for the re-entry (main.mo, through
 // `filter` and `admit` as an upload), or for a block of the new branch.
+// The mempool's children of one wait with it, and are evicted if it
+// doesn't come back (`orphaned`).
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -74,8 +76,10 @@ import Nat "mo:core/Nat";
 import Order "mo:core/Order";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
+import Nat8 "mo:core/Nat8";
 import Result "mo:core/Result";
 import Runtime "mo:core/Runtime";
+import VarArray "mo:core/VarArray";
 
 import Sha256 "mo:sha2/Sha256";
 
@@ -89,7 +93,9 @@ import BlockEngine "BlockEngine";
 import Chain "Chain";
 import Checks "Checks";
 import Esplora "Esplora";
+import HashIndex "HashIndex";
 import HeaderValue "HeaderValue";
+import OutputSet "OutputSet";
 import Policy "Policy";
 import RawBlocks "RawBlocks";
 import TxRecords "TxRecords";
@@ -118,6 +124,11 @@ module {
   // upload is rejected (MEMPOOL_FULL). Their descendants' walk is bounded
   // by GROUP_WALK each.
   public let ROOM_WALK : Nat = 200;
+  // `orphaned` stops its evictions at about this many, and the chain
+  // goes on with the rest (`reentryPending`): a parent was confirmed, so no
+  // limit bounds its children (a batch of mints has thousands), and a trap
+  // at a block's end would stop the chain for good.
+  public let ORPHAN_WALK : Nat = 1_000;
 
   // The ranking's fee rates (step 2e): a package's fee over its vsize,
   // times RATE_SCALE (sat/vB to six places). The reads answer sat/kvB
@@ -440,11 +451,17 @@ module {
     // at the next upgrade.
     log : Log;
     var logCap : Nat;
-    txs : Map.Map<Blob, Entry>;
+    // The store (and the indexes looked up by key below) are hash indexes
+    // (HashIndex.mo): a lookup touches one to four pages where mo:core's
+    // Map touched 14–26, and most of the mempool's lookups miss.
+    txs : HashIndex.HashIndex<Entry>;
     // Each outpoint's spenders: the store's, and the journal's, whose
     // outpoints stay reserved until the block in progress is applied
-    // whole or undone.
-    spentBy : Map.Map<Blob, [(Blob, Nat)]>;
+    // whole or undone. And by txid, the outputs `spentBy` holds, in
+    // outpoint key order: a hash index has no range to read a
+    // transaction's children from.
+    spentBy : HashIndex.HashIndex<[(Blob, Nat)]>;
+    spentOuts : HashIndex.HashIndex<OutputSet.OutputSet>;
     recent : List.List<Blob>;
     var bytes : Nat;
     var vsize : Nat;
@@ -454,6 +471,7 @@ module {
     var blockVsize : Nat; // BLOCK_VSIZE (`estimatesOf`); tests set a smaller one
     var frontWalk : Nat; // IN_FRONT_WALK (`inFront`); tests set a smaller one
     var roomWalk : Nat; // ROOM_WALK (`roomFor`); tests set a smaller one
+    var orphanWalk : Nat; // ORPHAN_WALK (`orphaned`); tests set a smaller one
     var estimateWalk : Nat; // ESTIMATE_WALK (`estimatesOf`); tests set a smaller one
     var maxMisses : Nat; // MAX_MISSES (`project`); tests set a smaller one
     var stopEvery : Nat; // STOP_EVERY (`viewer`); tests set a smaller one
@@ -461,7 +479,7 @@ module {
     var rejected : Nat;
     var removed : Nat; // applied by the raw upload
     var dropped : Nat; // lost: conflicting with an applied transaction, or its descendant
-    var evicted : Nat; // by the per-group cap, with their descendants
+    var evicted : Nat; // by the per-group cap, or their parent gone (`orphaned`), with their descendants
     var expired : Nat; // lost versions dropped after LOST_KEPT, or for room
     var calls : Nat; // verifier calls in flight
     // The txid of the transaction the block engine applies (`spent`), by
@@ -479,19 +497,19 @@ module {
     // (`Gone`): by txid, in the order they came (`n`), and by the
     // transaction they lost to; their bytes, which use only what the cap
     // leaves.
-    gone : Map.Map<Blob, Gone>;
+    gone : HashIndex.HashIndex<Gone>;
     goneOrder : Map.Map<Nat, Blob>;
-    lostTo : Map.Map<Blob, [Blob]>;
+    lostTo : HashIndex.HashIndex<[Blob]>;
     var goneBytes : Nat;
     var goneN : Nat;
     // Who replaced whom (`Entry.replaces`, reversed), each entry while
     // the replaced version is in the store, the journal or kept; and the
     // latest replacements, oldest first.
-    replacedBy : Map.Map<Blob, Blob>;
+    replacedBy : HashIndex.HashIndex<Blob>;
     replacements : List.List<Blob>;
     // The journal's transactions by txid: the limits count them as in the
     // mempool, since an undo puts them back (`linked`).
-    journaled : Map.Map<Blob, Entry>;
+    journaled : HashIndex.HashIndex<Entry>;
     // The page indexes (`page`), each key to its txid: by first-seen time,
     // by fee rate (`rateOf`) and by vsize, ties in admission order. 2e's
     // package rates can re-key the fee-rate index: a transaction's key is
@@ -522,13 +540,17 @@ module {
     // changed (their conflict groups).
     dirty : Map.Map<Blob, ()>;
     regroup : Map.Map<Blob, ()>;
+    // A block's spends leave their marks for `settle` at the block's end
+    // and at the end of each step (`applied`). True: `settle` after every
+    // spend, as before; the tests and benches set it, to compare.
+    var settleEachInput : Bool;
     // Evicted by the global cap, with their descendants (`roomFor`), and
     // those of the admission in progress (`admit`'s verdicts).
     var trimmed : Nat;
     trimmedNow : Map.Map<Blob, ()>;
     // The address index: each scripthash's transactions, by admission's
     // number.
-    byScript : Map.Map<Blob, Map.Map<Nat, Blob>>;
+    byScript : HashIndex.HashIndex<Map.Map<Nat, Blob>>;
     // Step 2f: the per-transaction records (main.mo's, stable), written as
     // the raw upload applies each transaction (`recordTx`). For the
     // transaction at `lastF`: the versions it beat (its outpoints'
@@ -551,10 +573,34 @@ module {
     untried : Map.Map<(Nat, Blob), ()>;
     var reentered : Nat;
     consumed : List.List<(Returning, Bool)>;
+    // The transactions of undone blocks, coinbases too, that the store's
+    // transactions spent from when the block was undone: until one is
+    // back, in the store or in a block applied whole, or nothing spends
+    // from it any more (`orphaned`). And whether ORPHAN_WALK stopped
+    // `orphaned`, which the re-entry then calls again.
+    awaited : Map.Map<Blob, ()>;
+    var orphansLeft : Bool;
   };
 
   // A mempool with a log and records of its own (tests, benches).
   public func new() : State = keeping(newLog(), TxRecords.new());
+
+  // The hash indexes' seed until `reseed`: the canister calls it with one
+  // from `raw_rand` at every start, so that keys can't be chosen to pile
+  // into one run of a table. Tests keep this one.
+  public let SEED : Nat64 = 0x6D65_6D70_6F6F_6C31;
+
+  // The hash indexes hashed again with `seed` (each key read once).
+  public func reseed(self : State, seed : Nat64) {
+    self.txs.reseed(seed);
+    self.spentBy.reseed(seed);
+    self.spentOuts.reseed(seed);
+    self.gone.reseed(seed);
+    self.lostTo.reseed(seed);
+    self.replacedBy.reseed(seed);
+    self.journaled.reseed(seed);
+    self.byScript.reseed(seed);
+  };
 
   // A mempool that keeps its double-spends in `log` and writes the
   // per-transaction records into `records`: main.mo's, which an upgrade
@@ -562,8 +608,9 @@ module {
   public func keeping(log : Log, records : TxRecords.State) : State = {
     log;
     var logCap = LOG_CAP_BYTES;
-    txs = Map.empty();
-    spentBy = Map.empty();
+    txs = HashIndex.empty(SEED);
+    spentBy = HashIndex.empty(SEED);
+    spentOuts = HashIndex.empty(SEED);
     recent = List.empty();
     var bytes = 0;
     var vsize = 0;
@@ -573,6 +620,7 @@ module {
     var blockVsize = BLOCK_VSIZE;
     var frontWalk = IN_FRONT_WALK;
     var roomWalk = ROOM_WALK;
+    var orphanWalk = ORPHAN_WALK;
     var estimateWalk = ESTIMATE_WALK;
     var maxMisses = MAX_MISSES;
     var stopEvery = STOP_EVERY;
@@ -588,14 +636,14 @@ module {
     var lastOutputs = null;
     journal = List.empty();
     var journalBytes = 0;
-    gone = Map.empty();
+    gone = HashIndex.empty(SEED);
     goneOrder = Map.empty();
-    lostTo = Map.empty();
+    lostTo = HashIndex.empty(SEED);
     var goneBytes = 0;
     var goneN = 0;
-    replacedBy = Map.empty();
+    replacedBy = HashIndex.empty(SEED);
     replacements = List.empty();
-    journaled = Map.empty();
+    journaled = HashIndex.empty(SEED);
     byTime = Map.empty();
     byRate = Map.empty();
     bySize = Map.empty();
@@ -611,9 +659,10 @@ module {
     rankVsize = Array.repeat<Nat>(0, BANDS.size()).toVarArray();
     dirty = Map.empty();
     regroup = Map.empty();
+    var settleEachInput = false;
     var trimmed = 0;
     trimmedNow = Map.empty();
-    byScript = Map.empty();
+    byScript = HashIndex.empty(SEED);
     records;
     beaten = List.empty();
     var beatDouble = false;
@@ -623,6 +672,8 @@ module {
     untried = Map.empty();
     var reentered = 0;
     consumed = List.empty();
+    awaited = Map.empty();
+    var orphansLeft = false;
   };
 
   public type Status = {
@@ -636,7 +687,8 @@ module {
     removed : Nat;
     dropped : Nat;
     calls : Nat;
-    // Step 2d: evicted by the per-group cap; lost versions (and the mined
+    // Step 2d: evicted by the per-group cap, or because an undo took an
+    // input of theirs for good (`orphaned`); lost versions (and the mined
     // ones they lost to) kept now, and their bytes; those dropped since.
     evicted : Nat;
     gone : Nat;
@@ -727,7 +779,7 @@ module {
       fees = self.fees;
       oldest = do ? {
         let (_, txid) = self.byTime.minEntry()!;
-        self.txs.get(Blob.compare, txid)!.time;
+        self.txs.get(txid)!.time;
       };
       bands = Array.tabulate<Band>(BANDS.size(), func b = { rate = BANDS[b]; count = self.bandCount[b]; vsize = self.bandVsize[b] });
       incoming = minutes.toArray();
@@ -756,7 +808,7 @@ module {
       var i = 0;
       label scan for ((_, txid) in it) {
         if (out.size() >= n) break scan;
-        if (i >= offset) switch (self.txs.get(Blob.compare, txid)) {
+        if (i >= offset) switch (self.txs.get(txid)) {
           case (?e) {
             var value = 0;
             for (o in e.outputs.values()) value += o.value.toNat();
@@ -933,6 +985,11 @@ module {
     case null [];
   };
 
+  func listedIn(m : HashIndex.HashIndex<[Blob]>, k : Blob) : [Blob] = switch (m.get(k)) {
+    case (?l) l;
+    case null [];
+  };
+
   func isIn(l : [Blob], x : Blob) : Bool = l.find(func(y : Blob) : Bool = y == x) != null;
 
   func union(a : [Blob], b : [Blob]) : [Blob] {
@@ -962,7 +1019,7 @@ module {
       case (?ok) return if (v < ok.tx.outputs.size()) ?{ output = ok.tx.outputs[v]; height = b.next; coinbase = false; parent = ?txid } else null;
       case null {};
     };
-    switch (self.txs.get(Blob.compare, txid)) {
+    switch (self.txs.get(txid)) {
       case (?e) return if (v < e.outputs.size()) ?{ output = e.outputs[v]; height = b.next; coinbase = false; parent = ?txid } else null;
       case null {};
     };
@@ -1049,50 +1106,36 @@ module {
   func parentsOf(self : State, e : Entry) : [Blob] {
     let out = List.empty<Blob>();
     for (p in e.prevTxids.values()) {
-      if (self.txs.containsKey(Blob.compare, p) and out.find(func(x : Blob) : Bool = x == p) == null) out.add(p);
+      if (self.txs.containsKey(p) and out.find(func(x : Blob) : Bool = x == p) == null) out.add(p);
     };
     out.toArray();
   };
 
   // The mempool's transactions that spend an output of `txid`, whether
   // or not `txid` is in the mempool (not the journal's, whose outpoints
-  // are only reserved). The spent-by map's keys for its outputs are
-  // contiguous (the txid, then the output's index), so this reads only
-  // the spent ones, however many outputs it has.
+  // are only reserved). `spentOuts` lists its spent outputs, so this reads
+  // only those, however many outputs it has.
   func childrenOf(self : State, txid : Blob) : [Blob] {
     let out = List.empty<Blob>();
-    // The txid sorts before each of its outpoints (it's their prefix).
-    label scan for ((key, l) in self.spentBy.entriesFrom(Blob.compare, txid)) {
-      if (not hasPrefix(key, txid)) break scan;
+    for (l in spentOf(self, txid)) {
       for ((c, _) in l.values()) {
-        if (self.txs.containsKey(Blob.compare, c) and out.find(func(x : Blob) : Bool = x == c) == null) out.add(c);
+        if (self.txs.containsKey(c) and out.find(func(x : Blob) : Bool = x == c) == null) out.add(c);
       };
     };
     out.toArray();
   };
 
-  func hasPrefix(key : Blob, txid : Blob) : Bool {
-    let n = txid.size();
-    if (key.size() < n) return false;
-    var i = 0;
-    while (i < n) {
-      if (key[i] != txid[i]) return false;
-      i += 1;
-    };
-    true;
-  };
-
   // The mempool's descendants of `txid`, whether or not `txid` is in the
   // mempool, up to `limit` + 1.
-  func descendantsIn(self : State, txid : Blob, limit : Nat) : [Blob] = walkDown(self, txid, limit, func c = self.txs.containsKey(Blob.compare, c), func _ = []);
+  func descendantsIn(self : State, txid : Blob, limit : Nat) : [Blob] = walkDown(self, txid, limit, func c = self.txs.containsKey(c), func _ = []);
 
   // A transaction the limits count as in the mempool: the store's, or the
   // journal's, which an undo of the block in progress puts back. While a
   // block is in progress, a family stays within the limits with what it
   // removed or dropped; applied whole, it releases them.
-  func linked(self : State, t : Blob) : ?Entry = switch (self.txs.get(Blob.compare, t)) {
+  func linked(self : State, t : Blob) : ?Entry = switch (self.txs.get(t)) {
     case (?e) ?e;
-    case null self.journaled.get(Blob.compare, t);
+    case null self.journaled.get(t);
   };
 
   // The descendants of `txid` the limits count, up to `limit` + 1: the
@@ -1102,7 +1145,7 @@ module {
     self,
     txid,
     limit,
-    func c = self.txs.containsKey(Blob.compare, c) or self.journaled.containsKey(Blob.compare, c),
+    func c = self.txs.containsKey(c) or self.journaled.containsKey(c),
     func t = switch batch { case (?bt) listed(bt.kids, t); case null [] },
   );
 
@@ -1116,9 +1159,7 @@ module {
     var i = 0;
     while (i < queue.size()) {
       let t = queue.at(i);
-      // The txid sorts before each of its outpoints (it's their prefix).
-      label scan for ((key, l) in self.spentBy.entriesFrom(Blob.compare, t)) {
-        if (not hasPrefix(key, t)) break scan;
+      for (l in spentOf(self, t)) {
         for ((c, _) in l.values()) {
           if (counts(c) and seen.find(func(x : Blob) : Bool = x == c) == null) {
             seen.add(c);
@@ -1243,7 +1284,7 @@ module {
   // #pass with its inputs' outpoints, built once: the duplicate check's,
   // and the keys of the batch's and the store's spends.
   func checkFront(self : State, b : Base, batch : Batch, tx : BitcoinTx.Tx, txid : Blob) : { #pass : [Blob]; #fail : Outcome } {
-    if (self.txs.containsKey(Blob.compare, txid)) return #fail(#known);
+    if (self.txs.containsKey(txid)) return #fail(#known);
     if (batch.passed.containsKey(Blob.compare, txid)) return #fail(#rejected "duplicate in the batch");
     if (b.chain.txIndexOf(txid) != null) return #fail(#rejected "txn-already-known: in a block");
     let prevouts = Policy.outpoints(tx);
@@ -1267,7 +1308,7 @@ module {
   func packageWith(self : State, batch : Batch, ancestors : [Blob], fee : Nat, vsize : Nat) : (Nat, Nat) {
     var f = fee;
     var v = vsize;
-    for (a in ancestors.values()) switch (self.txs.get(Blob.compare, a)) {
+    for (a in ancestors.values()) switch (self.txs.get(a)) {
       case (?e) { f += e.fee; v += e.vsize };
       case null switch (batch.passed.get(Blob.compare, a)) {
         case (?ok) { f += ok.fee; v += ok.vsize };
@@ -1309,7 +1350,7 @@ module {
   // The admission number a transaction not in the store yet will get: a
   // version back from the kept ones keeps its own; else `seq` and on,
   // by its place in the batch (the one being checked is next).
-  func batchSeq(self : State, batch : Batch, txid : Blob) : Nat = switch (self.gone.get(Blob.compare, txid)) {
+  func batchSeq(self : State, batch : Batch, txid : Blob) : Nat = switch (self.gone.get(txid)) {
     case (?g) g.entry.seq;
     case null self.seq + (switch (batch.order.get(Blob.compare, txid)) { case (?n) n; case null batch.passed.size() });
   };
@@ -1330,7 +1371,7 @@ module {
       if (not scanned.containsKey(Blob.compare, k)) {
         scanned.add(Blob.compare, k, ());
         for ((s, _) in spendersAt(self, k).values()) {
-          if (s != txid and not seen.containsKey(Blob.compare, s)) switch (self.txs.get(Blob.compare, s)) {
+          if (s != txid and not seen.containsKey(Blob.compare, s)) switch (self.txs.get(s)) {
             case (?e) {
               seen.add(Blob.compare, s, ());
               out.add(storedMember(self, batch, e));
@@ -1382,7 +1423,7 @@ module {
   // store's own, while the batch hasn't touched a group or a package of
   // the store's; one without conflicts (the journal's too) wins.
   func batchOwn(self : State, batch : Batch, t : Blob) : Bool {
-    let prevouts = switch (self.txs.get(Blob.compare, t)) {
+    let prevouts = switch (self.txs.get(t)) {
       case (?e) if (not batch.touched) return e.view.own else e.prevouts;
       case null switch (batch.passed.get(Blob.compare, t)) {
         case (?ok) if (ok.conflicts.size() == 0) return true else ok.prevouts;
@@ -1390,7 +1431,7 @@ module {
       };
     };
     switch (batch.own.get(Blob.compare, t)) { case (?o) return o; case null {} };
-    let me = switch (self.txs.get(Blob.compare, t), batch.passed.get(Blob.compare, t)) {
+    let me = switch (self.txs.get(t), batch.passed.get(Blob.compare, t)) {
       case (?e, _) storedMember(self, batch, e);
       case (null, ?ok) passedMember(self, batch, t, ok);
       case (null, null) return true;
@@ -1450,7 +1491,7 @@ module {
       if (covered.containsKey(Blob.compare, t) or taken.containsKey(Blob.compare, t) or isIn(protect, t)) continue scan;
       let sub = [t].concat(linkedDescendants(self, batch, t, GROUP_WALK));
       var bytes = 0;
-      for (d in sub.values()) switch (self.txs.get(Blob.compare, d)) {
+      for (d in sub.values()) switch (self.txs.get(d)) {
         case (?de) {
           if (isIn(protect, d) or taken.containsKey(Blob.compare, d) or admitted.containsKey(Blob.compare, d) or chain.indexedTxLocation(d) != null) continue scan;
           switch (de.view.key) {
@@ -1475,7 +1516,7 @@ module {
     let used = self.bytes + self.journalBytes;
     if (used <= self.cap) return;
     switch (roomFor(self, chain, null, Map.empty(), used - self.cap : Nat, (2, 0, 0), [])) {
-      case (?(roots, _, _)) for (r in roots.values()) if (self.txs.containsKey(Blob.compare, r)) ignore evict(self, r, null, true);
+      case (?(roots, _, _)) for (r in roots.values()) if (self.txs.containsKey(r)) ignore evict(self, r, null, true);
       case null {};
     };
   };
@@ -1540,10 +1581,47 @@ module {
   public let EVICTS_ANCESTOR = "txn-mempool-conflict: its conflict group's cap would evict one of its ancestors";
   public let EVICTED_IN_BATCH = "txn-mempool-conflict: its conflict group's cap evicted it for a later transaction of the batch";
 
+  // An outpoint key's txid and output index (`Policy.outpoint`: the txid,
+  // then the index in 4 bytes, little-endian).
+  func splitOutpoint(key : Blob) : (Blob, Nat32) {
+    if (key.size() != 36) Runtime.trap("not an outpoint key");
+    let txid = Array.tabulate<Nat8>(32, func i = key[i]).toBlob();
+    var vout : Nat32 = 0;
+    var i = 4;
+    while (i > 0) {
+      i -= 1;
+      vout := (vout << 8) | key[32 + i].toNat().toNat32();
+    };
+    (txid, vout);
+  };
+
+  // The spenders of each spent output of `txid`, in outpoint key order,
+  // each looked up as the walk comes to it: a walk that stops at a limit
+  // reads no more of a transaction with many. Nothing may change the
+  // mempool while it runs.
+  func spentOf(self : State, txid : Blob) : Iter.Iter<[(Blob, Nat)]> = switch (self.spentOuts.get(txid)) {
+    case (?s) s.values().map(func(v : Nat32) : [(Blob, Nat)] = spendersAt(self, Policy.outpoint(txid, v)));
+    case null Iter.empty();
+  };
+
   // The spenders of outpoint `key`: the store's and the journal's.
-  func spendersAt(self : State, key : Blob) : [(Blob, Nat)] = switch (self.spentBy.get(Blob.compare, key)) {
+  func spendersAt(self : State, key : Blob) : [(Blob, Nat)] = switch (self.spentBy.get(key)) {
     case (?l) l;
     case null [];
+  };
+
+  // `key`'s output into (it has no spender yet) or out of (it has none
+  // left) its transaction's spent outputs (OutputSet.mo).
+  func markSpent(self : State, key : Blob, spent : Bool) {
+    let (txid, vout) = splitOutpoint(key);
+    let ?s = self.spentOuts.get(txid) else {
+      if (spent) self.spentOuts.add(txid, OutputSet.singleton(vout));
+      return;
+    };
+    if (spent) s.add(vout) else {
+      s.delete(vout);
+      if (s.isEmpty()) self.spentOuts.remove(txid);
+    };
   };
 
   // The store's spenders of outpoint `key` (not the journal's).
@@ -1551,7 +1629,7 @@ module {
     let l = spendersAt(self, key);
     if (l.size() == 0) return [];
     let out = List.empty<Blob>();
-    for ((s, _) in l.values()) if (self.txs.containsKey(Blob.compare, s)) out.add(s);
+    for ((s, _) in l.values()) if (self.txs.containsKey(s)) out.add(s);
     out.toArray();
   };
 
@@ -1575,7 +1653,7 @@ module {
       if (not scanned.containsKey(Blob.compare, k)) {
         scanned.add(Blob.compare, k, ());
         for ((s, _) in spendersAt(self, k).values()) {
-          if (s != txid and not seen.containsKey(Blob.compare, s)) switch (self.txs.get(Blob.compare, s)) {
+          if (s != txid and not seen.containsKey(Blob.compare, s)) switch (self.txs.get(s)) {
             case (?e) {
               seen.add(Blob.compare, s, ());
               out.add(e);
@@ -1659,7 +1737,7 @@ module {
 
   // The admission number of `txid`: a kept version that comes again keeps
   // its own, so that it stays in its first-seen place (`byTime`).
-  func seqFor(self : State, txid : Blob) : Nat = switch (self.gone.get(Blob.compare, txid)) {
+  func seqFor(self : State, txid : Blob) : Nat = switch (self.gone.get(txid)) {
     case (?g) g.entry.seq;
     case null self.seq;
   };
@@ -1988,9 +2066,9 @@ module {
   // upload indexed a block that holds it or a version; the cap; the
   // ancestor and descendant limits.
   func recheck(self : State, b : Base, batch : Batch, raw : Blob, txid : Blob, ok : Ok) : Outcome {
-    if (self.txs.containsKey(Blob.compare, txid)) return #known;
+    if (self.txs.containsKey(txid)) return #known;
     if (b.chain.txIndexOf(txid) != null) return #rejected "txn-already-known: in a block";
-    for (p in ok.parents.values()) if (not self.txs.containsKey(Blob.compare, p)) return #rejected "bad-txns-inputs-missingorspent";
+    for (p in ok.parents.values()) if (not self.txs.containsKey(p)) return #rejected "bad-txns-inputs-missingorspent";
     let conflicts = List.empty<Blob>();
     for (k in ok.prevouts.values()) for (s in liveSpenders(self, k).values()) if (not isIn(conflicts.toArray(), s)) conflicts.add(s);
     switch (limits(self, batch, txid, ok.parents)) {
@@ -2052,7 +2130,7 @@ module {
         switch (it.outcome) {
           // Known when the filter ran; gone since, a block mined or
           // dropped it.
-          case (#known) if (self.txs.containsKey(Blob.compare, it.txid)) ({ txid = it.txid; outcome = #known }) else rejected(if (b.chain.txIndexOf(it.txid) != null) "txn-already-known: in a block" else "bad-txns-inputs-missingorspent");
+          case (#known) if (self.txs.containsKey(it.txid)) ({ txid = it.txid; outcome = #known }) else rejected(if (b.chain.txIndexOf(it.txid) != null) "txn-already-known: in a block" else "bad-txns-inputs-missingorspent");
           case (#rejected r) rejected r;
           case (#ok ok) {
             if (stop()) return rejected OVER_UPDATE;
@@ -2102,7 +2180,7 @@ module {
     // admitted (counted as admitted, then evicted).
     if (not evictedAny) return out;
     out.map<Verdict, Verdict>(func v = switch (v.outcome) {
-      case (#admitted or #known) if (self.txs.containsKey(Blob.compare, v.txid)) v else ({
+      case (#admitted or #known) if (self.txs.containsKey(v.txid)) v else ({
         txid = v.txid;
         outcome = #rejected(if (self.trimmedNow.containsKey(Blob.compare, v.txid)) TRIMMED_IN_BATCH else EVICTED_IN_BATCH);
       });
@@ -2123,23 +2201,23 @@ module {
     // descendants (`roomFor`: all ranked below it).
     var dropped = false;
     for (r in ok.room.values()) {
-      if (self.txs.containsKey(Blob.compare, r) and evict(self, r, ?txid, true)) dropped := true;
+      if (self.txs.containsKey(r) and evict(self, r, ?txid, true)) dropped := true;
     };
     // Then its descendants that can never be mined with it, with theirs
     // (`familyCheck`).
     for (t in ok.doomed.values()) {
-      if ((self.txs.containsKey(Blob.compare, t) or self.journaled.containsKey(Blob.compare, t)) and evict(self, t, ?txid, false)) dropped := true;
+      if ((self.txs.containsKey(t) or self.journaled.containsKey(t)) and evict(self, t, ?txid, false)) dropped := true;
     };
     settle(self);
     // Ranked by its package (step 2e): it and its ancestors in the store.
     var pkgFee = ok.fee;
     var pkgVsize = ok.vsize;
-    for (a in ok.ancestors.values()) switch (self.txs.get(Blob.compare, a)) {
+    for (a in ok.ancestors.values()) switch (self.txs.get(a)) {
       case (?ae) { pkgFee += ae.fee; pkgVsize += ae.vsize };
       case null {};
     };
     let me : Member = { txid; fee = pkgFee; vsize = pkgVsize; seq; prevouts; held = false };
-    let conflicts = if (dropped) ok.conflicts.filter(func(c : Blob) : Bool = self.txs.containsKey(Blob.compare, c)) else ok.conflicts;
+    let conflicts = if (dropped) ok.conflicts.filter(func(c : Blob) : Bool = self.txs.containsKey(c)) else ok.conflicts;
     var group : [Member] = [];
     var replaces : [Blob] = [];
     var refuses = false;
@@ -2149,7 +2227,7 @@ module {
       group := entries.map<Entry, Member>(func e = memberOf(chain, e)).sort(rankOrder);
       let before = counted(group);
       let displaced = List.empty<Entry>();
-      for (c in conflicts.values()) if (before.containsKey(Blob.compare, c)) switch (self.txs.get(Blob.compare, c)) {
+      for (c in conflicts.values()) if (before.containsKey(Blob.compare, c)) switch (self.txs.get(c)) {
         case (?e) displaced.add(e);
         case null {};
       };
@@ -2159,7 +2237,7 @@ module {
         if (not isIn(below.toArray(), t) and not displaced.any(func(x : Entry) : Bool = x.txid == t)) below.add(t);
       };
       var belowFees = 0;
-      for (t in below.values()) switch (self.txs.get(Blob.compare, t)) { case (?e) belowFees += e.fee; case null {} };
+      for (t in below.values()) switch (self.txs.get(t)) { case (?e) belowFees += e.fee; case null {} };
       refuses := coreRefuses(ok.fee, ok.vsize, displaced.toArray().map<Entry, (Nat, Nat)>(func e = (e.fee, e.vsize)), belowFees);
       let after = counted(group.concat([me]).sort(rankOrder));
       if (after.containsKey(Blob.compare, txid)) replaces := displaced.toArray().map<Entry, Blob>(func e = e.txid);
@@ -2167,11 +2245,11 @@ module {
     // A kept version that comes again keeps when it was first seen, its
     // admission's number (`seqFor`), and its history: what it replaced
     // and what replaced it, when it came.
-    let (seen, history, kept) = switch (self.gone.get(Blob.compare, txid)) {
+    let (seen, history, kept) = switch (self.gone.get(txid)) {
       case (?g) {
-        let by = self.replacedBy.get(Blob.compare, txid);
+        let by = self.replacedBy.get(txid);
         forget(self, txid);
-        switch by { case (?b) self.replacedBy.add(Blob.compare, txid, b); case null {} };
+        switch by { case (?b) self.replacedBy.add(txid, b); case null {} };
         (g.entry.time, g.entry.replaces, g.entry.carried);
       };
       case null (now, [], TxRecords.NO_HISTORY);
@@ -2218,7 +2296,7 @@ module {
     self.recent.add(txid);
     if (self.recent.size() > 2 * RECENT) trim(self.recent, RECENT);
     if (replaces.size() > 0) {
-      for (r in replaces.values()) self.replacedBy.add(Blob.compare, r, txid);
+      for (r in replaces.values()) self.replacedBy.add(r, txid);
       self.replacements.add(txid);
       if (self.replacements.size() > 2 * REPLACEMENTS) trim(self.replacements, REPLACEMENTS);
     };
@@ -2239,7 +2317,7 @@ module {
     var i = GROUP_LIMIT;
     while (i < ranked.size()) {
       let t = ranked[i].txid;
-      if (?t != keep and self.txs.containsKey(Blob.compare, t) and evict(self, t, keep, false)) evicted := true;
+      if (?t != keep and self.txs.containsKey(t) and evict(self, t, keep, false)) evicted := true;
       i += 1;
     };
     evicted;
@@ -2248,15 +2326,15 @@ module {
   // `root` evicted for good with its descendants: the store's, and the
   // journal's, which an undo would otherwise put back without their
   // parent. Not if `keep` is among them (`conflictCheck` and `roomFor`
-  // rule that out). Counted as evicted by a group's cap, or with `cap`,
-  // as trimmed by the global cap.
+  // rule that out). Counted as evicted (a group's cap, `orphaned`), or
+  // with `cap`, as trimmed by the global cap.
   func evict(self : State, root : Blob, keep : ?Blob, cap : Bool) : Bool {
-    let below = walkDown(self, root, GROUP_WALK, func c = self.txs.containsKey(Blob.compare, c) or self.journaled.containsKey(Blob.compare, c), func _ = []);
+    let below = walkDown(self, root, GROUP_WALK, func c = self.txs.containsKey(c) or self.journaled.containsKey(c), func _ = []);
     switch keep { case (?k) if (isIn(below, k)) return false; case null {} };
     for (t in [root].concat(below).values()) {
-      switch (self.txs.get(Blob.compare, t)) {
+      switch (self.txs.get(t)) {
         case (?e) dropEntry(self, e);
-        case null switch (self.journaled.get(Blob.compare, t)) {
+        case null switch (self.journaled.get(t)) {
           case (?e) unjournal(self, e);
           case null {};
         };
@@ -2281,10 +2359,10 @@ module {
       case (?#lost _) self.dropped -= Nat.min(1, self.dropped);
       case null {};
     };
-    self.journaled.remove(Blob.compare, e.txid);
+    self.journaled.remove(e.txid);
     self.journalBytes -= Nat.min(e.raw.size(), self.journalBytes);
     for (k in e.prevouts.values()) removeSpender(self, k, e.txid);
-    self.replacedBy.remove(Blob.compare, e.txid);
+    self.replacedBy.remove(e.txid);
   };
 
   // The newest `n` of `l`, oldest first.
@@ -2298,14 +2376,18 @@ module {
   func addSpender(self : State, key : Blob, txid : Blob, vin : Nat) {
     let l = spendersAt(self, key);
     if (l.any(func((s, _) : (Blob, Nat)) : Bool = s == txid)) return;
-    self.spentBy.add(Blob.compare, key, l.concat([(txid, vin)]));
+    self.spentBy.add(key, l.concat([(txid, vin)]));
+    if (l.size() == 0) markSpent(self, key, true);
   };
 
   func removeSpender(self : State, key : Blob, txid : Blob) {
     let l = spendersAt(self, key);
     let rest = l.filter(func((s, _) : (Blob, Nat)) : Bool = s != txid);
     if (rest.size() == l.size()) return;
-    if (rest.size() == 0) self.spentBy.remove(Blob.compare, key) else self.spentBy.add(Blob.compare, key, rest);
+    if (rest.size() == 0) {
+      self.spentBy.remove(key);
+      markSpent(self, key, false);
+    } else self.spentBy.add(key, rest);
   };
 
   // `e` out of the store for good, its outpoints released (the group's
@@ -2313,13 +2395,13 @@ module {
   func dropEntry(self : State, e : Entry) {
     for (k in e.prevouts.values()) removeSpender(self, k, e.txid);
     takeOut(self, e);
-    self.replacedBy.remove(Blob.compare, e.txid);
+    self.replacedBy.remove(e.txid);
   };
 
   // `e` out of the store and its counts, its outpoints left as they are.
   // Its children's packages and its group's ranking change (`settle`).
   func takeOut(self : State, e : Entry) {
-    self.txs.remove(Blob.compare, e.txid);
+    self.txs.remove(e.txid);
     self.bytes -= Nat.min(e.raw.size(), self.bytes);
     self.vsize -= Nat.min(e.vsize, self.vsize);
     self.fees -= Nat.min(e.fee, self.fees);
@@ -2327,10 +2409,10 @@ module {
     unplace(self, e);
     for (k in e.prevouts.values()) self.regroup.add(Blob.compare, k, ());
     for (c in childrenOf(self, e.txid).values()) self.dirty.add(Blob.compare, c, ());
-    for ((h, _) in e.scripts.values()) switch (self.byScript.get(Blob.compare, h)) {
+    for ((h, _) in e.scripts.values()) switch (self.byScript.get(h)) {
       case (?m) {
         m.remove(Nat.compare, e.seq);
-        if (m.size() == 0) self.byScript.remove(Blob.compare, h);
+        if (m.size() == 0) self.byScript.remove(h);
       };
       case null {};
     };
@@ -2339,7 +2421,7 @@ module {
   // `e` into the store. Its place in the ranking, and its descendants' (a
   // parent back after an undo), are `settle`'s.
   func add(self : State, e : Entry) {
-    self.txs.add(Blob.compare, e.txid, e);
+    self.txs.add(e.txid, e);
     for (k in e.prevouts.keys()) addSpender(self, e.prevouts[k], e.txid, k);
     self.bytes += e.raw.size();
     self.vsize += e.vsize;
@@ -2359,11 +2441,11 @@ module {
     self.dirty.add(Blob.compare, e.txid, ());
     for (k in e.prevouts.values()) self.regroup.add(Blob.compare, k, ());
     for ((h, _) in e.scripts.values()) {
-      let m = switch (self.byScript.get(Blob.compare, h)) {
+      let m = switch (self.byScript.get(h)) {
         case (?m) m;
         case null {
           let m = Map.empty<Nat, Blob>();
-          self.byScript.add(Blob.compare, h, m);
+          self.byScript.add(h, m);
           m;
         };
       };
@@ -2431,7 +2513,7 @@ module {
     queue.add(e);
     var i = 0;
     while (i < queue.size() and found.size() < GROUP_WALK) {
-      for (p in queue.at(i).prevTxids.values()) if (spent()) return found.toArray() else switch (self.txs.get(Blob.compare, p)) {
+      for (p in queue.at(i).prevTxids.values()) if (spent()) return found.toArray() else switch (self.txs.get(p)) {
         case (?pe) if (not seen.containsKey(Blob.compare, p)) {
           seen.add(Blob.compare, p, ());
           found.add(pe);
@@ -2447,9 +2529,9 @@ module {
   // `t`, in the store, and its descendants there, into `into`.
   func subtreeInto(self : State, into : Map.Map<Blob, Entry>, t : Blob) {
     if (into.containsKey(Blob.compare, t)) return;
-    let ?e = self.txs.get(Blob.compare, t) else return;
+    let ?e = self.txs.get(t) else return;
     into.add(Blob.compare, t, e);
-    for (d in descendantsIn(self, t, GROUP_WALK).values()) switch (self.txs.get(Blob.compare, d)) {
+    for (d in descendantsIn(self, t, GROUP_WALK).values()) switch (self.txs.get(d)) {
       case (?de) into.add(Blob.compare, d, de);
       case null {};
     };
@@ -2496,7 +2578,7 @@ module {
     self.regroup.clear();
     for ((t, e) in refresh.entries()) if (not e.view.own or hasConflict(self, e)) seeds.add(t);
     let ranked = Map.empty<Blob, ()>();
-    for (s in seeds.values()) if (not ranked.containsKey(Blob.compare, s)) switch (self.txs.get(Blob.compare, s)) {
+    for (s in seeds.values()) if (not ranked.containsKey(Blob.compare, s)) switch (self.txs.get(s)) {
       case (?e) {
         let members = if (not hasConflict(self, e)) [e] else switch (groupOf(self, s, e.prevouts, GROUP_WALK)) {
           case (?g) g.concat([e]);
@@ -2601,10 +2683,24 @@ module {
   //
   // Step 2f: each transaction applied gets its record (`recordTx`). The
   // records of the block in progress, undone, are dropped; a block applied
-  // whole, undone, copies its records back (`displaced`).
+  // whole, undone, copies its records back (`displaced`). Where a returning
+  // transaction may have been settled without coming back, its children go
+  // (`orphaned`): at the end of an undo and of a block applied whole, and
+  // in the re-entry (`reentryBatch`, `reentryTried`).
+  //
+  // The ranking (`settle`): a spend only takes transactions out, and
+  // leaves its marks; nothing reads the views till the block's end
+  // (`#finish`) or the step's (`#rest`), where `settle` runs once for
+  // every spend since. A chain the block confirms link by link is so
+  // ranked again once, not once a link. The step's end is where its
+  // message ends, so the reads between two steps of a block see the
+  // views of what's left, as after every spend. `#tx` reads no view, nor
+  // does a spend (a transaction taken out leaves the ranking at the key
+  // it has there, `unplace`); an undo settles in `restore`.
   public func applied(self : State, chain : Chain.State, raw : RawBlocks.State, a : BlockEngine.Apply, now : Int) {
     switch a {
       case (#spend(f, txid, vout)) spent(self, chain, raw, f, txid, vout);
+      case (#rest) settle(self);
       case (#tx t) recordTx(self, chain, raw, t, now);
       case (#undone u) switch (u.inProgress) {
         case (?first) {
@@ -2615,12 +2711,17 @@ module {
             if untried self.untried.add(compareUntried, untriedKey(r), ());
           };
           self.consumed.clear();
+          orphaned(self, chain);
         };
-        case null displaced(self, chain, u.hash, u.height, u.txCount, now);
+        case null {
+          displaced(self, chain, u.hash, u.height, u.txCount, now);
+          orphaned(self, chain);
+        };
       };
       case (#finish) {
+        settle(self);
         for ((e, fate) in self.journal.values()) {
-          if (not self.txs.containsKey(Blob.compare, e.txid)) release(self, e);
+          if (not self.txs.containsKey(e.txid)) release(self, e);
           switch fate {
             case (#lost l) {
               remember(self, e, #lost l, now);
@@ -2634,8 +2735,8 @@ module {
         // One that isn't is gone for good, and so is its link to what
         // replaced it.
         for ((e, fate) in self.journal.values()) switch fate {
-          case (#removed h) if (not self.txs.containsKey(Blob.compare, e.txid)) {
-            if (e.replaces.size() > 0 or self.lostTo.containsKey(Blob.compare, e.txid)) remember(self, e, #mined h, now) else self.replacedBy.remove(Blob.compare, e.txid);
+          case (#removed h) if (not self.txs.containsKey(e.txid)) {
+            if (e.replaces.size() > 0 or self.lostTo.containsKey(e.txid)) remember(self, e, #mined h, now) else self.replacedBy.remove(e.txid);
           };
           case (#lost _) {};
         };
@@ -2644,9 +2745,12 @@ module {
         self.journalBytes := 0;
         self.lastF := null;
         self.takenOut.clear();
+        // Back for good, their outputs the set's: nothing awaits them.
+        for ((r, _) in self.consumed.values()) self.awaited.remove(Blob.compare, r.txid);
         self.consumed.clear();
         expire(self, now);
         expireReturning(self, now);
+        orphaned(self, chain);
       };
       case (#undo) {
         restore(self, chain);
@@ -2667,7 +2771,7 @@ module {
   func restore(self : State, chain : Chain.State) {
     let back = List.empty<Entry>();
     for ((e, fate) in self.journal.values()) {
-      if (not self.txs.containsKey(Blob.compare, e.txid)) {
+      if (not self.txs.containsKey(e.txid)) {
         add(self, e);
         back.add(e);
         switch fate {
@@ -2680,7 +2784,7 @@ module {
     self.journaled.clear();
     self.journalBytes := 0;
     settle(self);
-    for (e in back.values()) if (self.txs.containsKey(Blob.compare, e.txid) and hasConflict(self, e)) {
+    for (e in back.values()) if (self.txs.containsKey(e.txid) and hasConflict(self, e)) {
       switch (groupOf(self, e.txid, e.prevouts, GROUP_WALK)) {
         case (?g) if (g.size() + 1 > GROUP_LIMIT) ignore capGroup(self, g.concat([e]).map<Entry, Member>(func x = memberOf(chain, x)).sort(rankOrder), null);
         case null {};
@@ -2709,7 +2813,7 @@ module {
     // it too, for its record.
     if mine for ((s, _) in spendersAt(self, key).values()) if (self.takenOut.containsKey(Blob.compare, s)) {
       self.beaten.add(s);
-      switch (self.journaled.get(Blob.compare, s)) {
+      switch (self.journaled.get(s)) {
         case (?e) if (do ? { relation(e.outputs, appliedOutputs(self, chain, raw, f)!) } != ? #fee_bump) self.beatDouble := true;
         case null {};
       };
@@ -2725,7 +2829,7 @@ module {
       self.takenOut.clear();
     };
     let height = switch (chain.txidAtIndex(f)) { case (?(_, h)) h; case null 0 };
-    for (s in spenders.values()) switch (self.txs.get(Blob.compare, s)) {
+    for (s in spenders.values()) switch (self.txs.get(s)) {
       case (?e) {
         if (s == self.lastTxid) {
           removeAll(self, [e], #removed height);
@@ -2745,16 +2849,17 @@ module {
       // Taken out by an earlier spender's subtree.
       case null {};
     };
-    settle(self);
+    // The block's end or the step's settles (`applied`).
+    if (self.settleEachInput) settle(self);
   };
 
   // The outputs of the transaction at F `f`, which the raw upload applies:
   // the mempool's copy, or its bytes in the raw buffer.
   func appliedOutputs(self : State, chain : Chain.State, raw : RawBlocks.State, f : Nat) : ?[BitcoinTx.Output] {
     switch (self.lastOutputs) { case (?o) return ?o; case null {} };
-    let outs = switch (self.txs.get(Blob.compare, self.lastTxid)) {
+    let outs = switch (self.txs.get(self.lastTxid)) {
       case (?w) ?w.outputs;
-      case null switch (self.journaled.get(Blob.compare, self.lastTxid)) {
+      case null switch (self.journaled.get(self.lastTxid)) {
         case (?w) ?w.outputs;
         case null do ? {
           let (_, height) = chain.txidAtIndex(f)!;
@@ -2795,11 +2900,11 @@ module {
 
   // A version, wherever the mempool has it: the store, the journal, or
   // kept.
-  func anyVersion(self : State, txid : Blob) : ?Entry = switch (self.txs.get(Blob.compare, txid)) {
+  func anyVersion(self : State, txid : Blob) : ?Entry = switch (self.txs.get(txid)) {
     case (?e) ?e;
-    case null switch (self.journaled.get(Blob.compare, txid)) {
+    case null switch (self.journaled.get(txid)) {
       case (?e) ?e;
-      case null switch (self.gone.get(Blob.compare, txid)) {
+      case null switch (self.gone.get(txid)) {
         case (?g) ?g.entry;
         case null null;
       };
@@ -2880,7 +2985,7 @@ module {
     if (t.pos == 0) return TxRecords.write(records, t.f, 0, t.height, TxRecords.notSeen(false));
     if (records.first == null) return;
     let mine = self.lastF == ?t.f;
-    let entry = if (mine) self.journaled.get(Blob.compare, self.lastTxid) else null;
+    let entry = if (mine) self.journaled.get(self.lastTxid) else null;
     let back : ?Returning = if (self.returning.size() == 0) null else do ? {
       let txid = if mine self.lastTxid else chain.txidAtIndex(t.f)!.0;
       returningOf(self, txid, now)!;
@@ -2967,16 +3072,20 @@ module {
   // but the coinbase return (`Returning`), each with its record's
   // first-seen time and history (one not seen before the block: the
   // block's first-seen time), or the undo's time and none where the Region
-  // doesn't cover the block. Then the Region is truncated to the block's
-  // first F, and emptied when that is at or below F₀ (TxRecords.truncate).
+  // doesn't cover the block. Those the store's transactions spend from,
+  // the coinbase too, are `awaited`. Then the Region is truncated to the
+  // block's first F, and emptied when that is at or below F₀
+  // (TxRecords.truncate).
   func displaced(self : State, chain : Chain.State, hash : Blob, height : Nat, txCount : Nat, now : Int) {
     let first = firstOf(self, chain, hash, txCount);
+    let txids = chain.blockTxids(hash, 0, txCount);
+    if (self.spentOuts.size() > 0) {
+      for (t in txids.values()) if (self.spentOuts.containsKey(t)) self.awaited.add(Blob.compare, t, ());
+    };
     if (txCount > 1) {
       let blockSeen = blockSeenOf(self, chain, hash);
-      let txids = chain.blockTxids(hash, 1, txCount - 1 : Nat);
-      for (k in txids.keys()) {
-        let pos = k + 1;
-        let txid = txids[k];
+      for (pos in txids.keys()) if (pos > 0) {
+        let txid = txids[pos];
         let (time, history) = switch (do ? { TxRecords.get(self.records, first! + pos)! }) {
           case (?r) (
             switch (TxRecords.timeOf(blockSeen, r.pending)) {
@@ -3002,6 +3111,64 @@ module {
     };
   };
 
+  // The children of what an undo displaced (`awaited`). While the parent
+  // is out, an input of theirs is in neither the set nor the store. Most
+  // parents come back, so the undo itself evicts nothing: a child stays
+  // while its parent is
+  //   - `untried`: the re-entry hasn't come to it, or is held;
+  //   - in a block whose txids the chain has: the re-entry rejects it as
+  //     known, and its outputs come back with that block.
+  // Otherwise the parent is settled without coming back: rejected (the new
+  // branch double-spent it before it was tried; a policy; the mempool
+  // full; over the descendant limit, as any parent with more than 24
+  // children), never tried (its bytes gone from the ring, LOST_KEPT past),
+  // or a coinbase. Its children in the store are evicted then with their
+  // descendants, as Core does (MaybeUpdateMempoolForReorg), ORPHAN_WALK to
+  // a message; the uploader sends again what the node still has, parents
+  // first.
+  // Not while the journal holds any (a re-entry held, then let go within a
+  // block): a child, or a child's descendant, that the block in progress
+  // double-spent is lost to it, for the log, and evicting it would take it
+  // out of the journal. The block's end runs this again, as does its undo,
+  // which first puts the journal's back into the store.
+  func orphaned(self : State, chain : Chain.State) {
+    self.orphansLeft := false;
+    if (self.awaited.size() == 0 or self.journal.size() > 0) return;
+    let before = self.evicted;
+    let done = List.empty<Blob>();
+    label parents for (p in self.awaited.keys()) {
+      let untried = switch (self.returning.get(Blob.compare, p)) {
+        case (?r) self.untried.containsKey(compareUntried, untriedKey(r));
+        case null false;
+      };
+      if untried continue parents;
+      let back = self.txs.containsKey(p);
+      if (not back and chain.txIndexOf(p) == null) {
+        let children = List.empty<Blob>();
+        label gather for (l in spentOf(self, p)) for ((c, _) in l.values()) {
+          if (children.size() >= self.orphanWalk) {
+            self.orphansLeft := true;
+            break gather;
+          };
+          if (self.txs.containsKey(c)) children.add(c);
+        };
+        // One may have gone already: it spends two outputs, or descends
+        // from another.
+        label going for (c in children.values()) if (self.txs.containsKey(c)) {
+          if (self.evicted - before >= self.orphanWalk) {
+            self.orphansLeft := true;
+            break going;
+          };
+          ignore evict(self, c, null, false);
+        };
+        if (self.orphansLeft) break parents;
+      };
+      if (back or not self.spentOuts.containsKey(p)) done.add(p);
+    };
+    for (p in done.values()) self.awaited.remove(Blob.compare, p);
+    if (self.evicted > before) settle(self);
+  };
+
   // Transaction `txid`'s returning entry, unless past LOST_KEPT (the
   // sweep, `expireReturning`, waits for a block's #finish).
   func returningOf(self : State, txid : Blob, now : Int) : ?Returning = do ? {
@@ -3021,8 +3188,9 @@ module {
   // tried, parents first, at most `max` of them and `maxBytes` of bytes
   // (at least one): each txid with its bytes from the raw buffer. One
   // whose bytes the ring dropped isn't tried: it waits for its next record
-  // only. Nor is one past LOST_KEPT (`now`).
-  public func reentryBatch(self : State, raw : RawBlocks.State, max : Nat, maxBytes : Nat, now : Int) : [(Blob, Blob)] {
+  // only. Nor is one past LOST_KEPT (`now`). The children of those go
+  // (`orphaned`).
+  public func reentryBatch(self : State, chain : Chain.State, raw : RawBlocks.State, max : Nat, maxBytes : Nat, now : Int) : [(Blob, Blob)] {
     let out = List.empty<(Blob, Blob)>();
     let dropped = List.empty<(Nat, Blob)>();
     var bytes = 0;
@@ -3042,33 +3210,37 @@ module {
       };
     };
     for (k in dropped.values()) self.untried.remove(compareUntried, k);
+    if (dropped.size() > 0 or self.orphansLeft) orphaned(self, chain);
     out.toArray();
   };
 
-  // The re-entry tried `txids`: admitted, known, or rejected.
-  public func reentryTried(self : State, txids : [Blob]) {
+  // The re-entry tried `txids`: admitted, known, or rejected. The children
+  // of the rejected go (`orphaned`).
+  public func reentryTried(self : State, chain : Chain.State, txids : [Blob]) {
     for (t in txids.values()) switch (self.returning.get(Blob.compare, t)) {
       case (?r) self.untried.remove(compareUntried, untriedKey(r));
       case null {};
     };
+    orphaned(self, chain);
   };
 
-  // Whether the re-entry has transactions to try.
-  public func reentryPending(self : State) : Bool = self.untried.size() > 0;
+  // Whether the re-entry has transactions to try, or children of some that
+  // didn't come back to evict still.
+  public func reentryPending(self : State) : Bool = self.untried.size() > 0 or self.orphansLeft;
 
   // `e` kept after its block, for LOST_KEPT: lost, or mined.
   func remember(self : State, e : Entry, fate : { #mined : Nat; #lost : Lost }, now : Int) {
-    if (self.gone.containsKey(Blob.compare, e.txid)) {
-      let by = self.replacedBy.get(Blob.compare, e.txid);
+    if (self.gone.containsKey(e.txid)) {
+      let by = self.replacedBy.get(e.txid);
       forget(self, e.txid);
-      switch by { case (?b) self.replacedBy.add(Blob.compare, e.txid, b); case null {} };
+      switch by { case (?b) self.replacedBy.add(e.txid, b); case null {} };
     };
-    self.gone.add(Blob.compare, e.txid, { entry = e; fate; at = now; n = self.goneN });
+    self.gone.add(e.txid, { entry = e; fate; at = now; n = self.goneN });
     self.goneOrder.add(Nat.compare, self.goneN, e.txid);
     self.goneN += 1;
     self.goneBytes += e.raw.size();
     switch fate {
-      case (#lost l) self.lostTo.add(Blob.compare, l.by, listed(self.lostTo, l.by).concat([e.txid]));
+      case (#lost l) self.lostTo.add(l.by, listedIn(self.lostTo, l.by).concat([e.txid]));
       case (#mined _) {};
     };
   };
@@ -3093,7 +3265,7 @@ module {
     };
     unlog(log, e.txid);
     let winner = do ? {
-      let w = self.journaled.get(Blob.compare, l.by)!;
+      let w = self.journaled.get(l.by)!;
       { first_seen = w.time; fee = w.fee; vsize = w.vsize; value = valueOf(w) };
     };
     let d : DoubleSpent = {
@@ -3105,7 +3277,7 @@ module {
       first_seen = e.time;
       core_refuses = e.coreRefuses;
       replaces = e.replaces;
-      replaced_by = self.replacedBy.get(Blob.compare, e.txid);
+      replaced_by = self.replacedBy.get(e.txid);
       by = l.by;
       height = l.height;
       at = now;
@@ -3151,22 +3323,22 @@ module {
 
   // A kept version, for the reads: within LOST_KEPT (`expire` drops it at
   // the next admission or block; a read before doesn't see it).
-  func kept(self : State, txid : Blob, now : Int) : ?Gone = switch (self.gone.get(Blob.compare, txid)) {
+  func kept(self : State, txid : Blob, now : Int) : ?Gone = switch (self.gone.get(txid)) {
     case (?g) if (g.at + LOST_KEPT > now) ?g else null;
     case null null;
   };
 
   // A kept version dropped.
   func forget(self : State, txid : Blob) {
-    let ?g = self.gone.get(Blob.compare, txid) else return;
-    self.gone.remove(Blob.compare, txid);
-    self.replacedBy.remove(Blob.compare, txid);
+    let ?g = self.gone.get(txid) else return;
+    self.gone.remove(txid);
+    self.replacedBy.remove(txid);
     self.goneOrder.remove(Nat.compare, g.n);
     self.goneBytes -= Nat.min(g.entry.raw.size(), self.goneBytes);
     switch (g.fate) {
       case (#lost l) {
-        let rest = listed(self.lostTo, l.by).filter(func(t : Blob) : Bool = t != txid);
-        if (rest.size() == 0) self.lostTo.remove(Blob.compare, l.by) else self.lostTo.add(Blob.compare, l.by, rest);
+        let rest = listedIn(self.lostTo, l.by).filter(func(t : Blob) : Bool = t != txid);
+        if (rest.size() == 0) self.lostTo.remove(l.by) else self.lostTo.add(l.by, rest);
       };
       case (#mined _) {};
     };
@@ -3177,7 +3349,7 @@ module {
   func expire(self : State, now : Int) {
     label sweep loop {
       let ?(_, t) = self.goneOrder.minEntry() else break sweep;
-      let ?g = self.gone.get(Blob.compare, t) else break sweep;
+      let ?g = self.gone.get(t) else break sweep;
       let room = self.bytes + self.journalBytes + self.goneBytes <= self.cap;
       if (room and g.at + LOST_KEPT > now) break sweep;
       forget(self, t);
@@ -3188,11 +3360,11 @@ module {
   // Transaction `txid` and its descendants in the mempool.
   func subtree(self : State, txid : Blob) : [Entry] {
     let out = List.empty<Entry>();
-    let ?root = self.txs.get(Blob.compare, txid) else return [];
+    let ?root = self.txs.get(txid) else return [];
     out.add(root);
     var i = 0;
     while (i < out.size()) {
-      for (c in childrenOf(self, out.at(i).txid).values()) switch (self.txs.get(Blob.compare, c)) {
+      for (c in childrenOf(self, out.at(i).txid).values()) switch (self.txs.get(c)) {
         case (?ce) if (not out.any(func(x : Entry) : Bool = x.txid == c)) out.add(ce);
         case null {};
       };
@@ -3208,7 +3380,7 @@ module {
   func removeAll(self : State, gone : [Entry], fate : Fate) {
     for (e in gone.values()) {
       self.journal.add((e, fate));
-      self.journaled.add(Blob.compare, e.txid, e);
+      self.journaled.add(e.txid, e);
       self.journalBytes += e.raw.size();
       takeOut(self, e);
     };
@@ -3218,7 +3390,15 @@ module {
   // Reads.
   // ------------------------------------------------------------------
 
-  public func get(self : State, txid : Blob) : ?Entry = self.txs.get(Blob.compare, txid);
+  public func get(self : State, txid : Blob) : ?Entry = self.txs.get(txid);
+
+  // Transaction `txid` as the raw upload's `#mempool` entry takes it
+  // (RawBlocks.Held): its bytes, its wtxid, its weight and its counts of
+  // inputs and outputs.
+  public func held(self : State, txid : Blob) : ?RawBlocks.Held = switch (self.txs.get(txid)) {
+    case (?e) ?{ wtxid = e.wtxid; raw = e.raw; weight = e.weight; inputs = e.prevouts.size(); outputs = e.outputs.size() };
+    case null null;
+  };
 
   // The mempool's spender of output `vout` of `txid`, and its input; not
   // a journaled transaction that only reserves it. Of several versions,
@@ -3227,7 +3407,7 @@ module {
   public func spender(self : State, chain : Chain.State, txid : Blob, vout : Nat) : ?(Blob, Nat) {
     if (vout >= 0x1_0000_0000) return null;
     var best : ?(Member, Nat) = null;
-    for ((s, vin) in spendersAt(self, Policy.outpoint(txid, vout.toNat32())).values()) switch (self.txs.get(Blob.compare, s)) {
+    for ((s, vin) in spendersAt(self, Policy.outpoint(txid, vout.toNat32())).values()) switch (self.txs.get(s)) {
       case (?e) {
         let m = memberOf(chain, e);
         best := switch best {
@@ -3282,12 +3462,12 @@ module {
       let ?n = chain.txCountOf(b) else return lookup;
       for (t in chain.blockTxidsOf(b, 0, n).values()) {
         if (spent()) return lookup;
-        if (self.txs.containsKey(Blob.compare, t)) held.add(Blob.compare, t, ());
+        if (self.txs.containsKey(t)) held.add(Blob.compare, t, ());
       };
       h += 1;
     };
     let kids = Map.empty<Blob, ()>();
-    for (t in held.keys()) switch (self.txs.get(Blob.compare, t)) {
+    for (t in held.keys()) switch (self.txs.get(t)) {
       case (?e) {
         for (k in e.prevouts.values()) for (s in liveSpenders(self, k).values()) {
           if (spent()) return lookup;
@@ -3313,7 +3493,13 @@ module {
 
   // The projected blocks (`project`), and the block each transaction they
   // take is in (1 for the next).
-  public type Projection = { blocks : [Esplora.ProjectedBlock]; at : Map.Map<Blob, Nat> };
+  public type Projection = { blocks : [Esplora.ProjectedBlock]; at : HashIndex.HashIndex<Nat> };
+
+  // A package (`project`): its fee and vsize, how many members, the
+  // members (the transaction first), and its roots: the members whose
+  // parents in the store are all taken.
+  type Package = { fee : Nat; vsize : Nat; size : Nat; members : Members; roots : [Blob] };
+  type Members = ?(Entry, Members);
 
   type Open = {
     var weight : Nat;
@@ -3345,18 +3531,26 @@ module {
   // took yet, by weight (4 times the vsize), up to `self.template`. A
   // package that doesn't fit waits for the next block, and smaller ones
   // after it fill the gap. Once a block took part of a transaction's
-  // ancestors, its package is what's left: its descendants move to their
-  // rate now (`modified`, as Core's mapModifiedTx). A block closes after
+  // ancestors, its package is what's left: it moves to its rate now
+  // (`modified`, as Core's mapModifiedTx), at once where that may have
+  // risen, else once it's next (a key above its package's rate is put
+  // right when it's popped, or the transaction parked below its parent
+  // till that one is). A block closes after
   // MAX_FAILURES packages in a row didn't fit while it's within 4,000 WU
   // of full (Core's rule), or once nothing is left to try; what waited
   // goes on in the next. Only counted transactions, and not what `held`
   // leaves out. The sigop limit isn't applied.
   func project(self : State, chain : Chain.State, h : Held, n : Nat, spent : () -> Bool) : Projection {
-    let at = Map.empty<Blob, Nat>();
+    let at = HashIndex.empty<Nat>(self.txs.seed);
     let blocks = List.empty<Esplora.ProjectedBlock>();
     let modified = Map.empty<Key, Blob>();
-    let modKey = Map.empty<Blob, Key>();
+    let modKey = HashIndex.empty<Key>(self.txs.seed);
     let deferred = List.empty<(Key, Blob)>();
+    let pkgs = HashIndex.empty<Package>(self.txs.seed);
+    // Parked (`parentOf`): each with the parent it's below, and each
+    // parent with what's parked below it (some since moved).
+    let parked = HashIndex.empty<Blob>(self.txs.seed);
+    let under = HashIndex.empty<List.List<Blob>>(self.txs.seed);
     let main = self.ranking.reverseEntries().map<(Key, Ranked), (Key, Blob)>(func((k, (t, _, _))) = (k, t));
     var next = main.next();
     var cur = opened();
@@ -3373,57 +3567,182 @@ module {
       cur := opened();
       // What waited goes on, at its package's rate now: the block may
       // have taken some of its ancestors after it was tried.
-      label waited for ((k, t) in deferred.values()) if (spent()) break waited else if (not at.containsKey(Blob.compare, t)) switch (self.txs.get(Blob.compare, t)) {
+      label waited for ((k, t) in deferred.values()) if (spent()) break waited else if (not at.containsKey(t)) switch (self.txs.get(t)) {
         case (?e) {
-          let (_, f, v) = remaining(e);
-          let r = rateKey(f, v);
+          let p = remaining(e);
+          let r = rateKey(p.fee, p.vsize);
           let k2 = if (r == k.1) k else (1, r, e.seq);
           modified.add(compareKey, k2, t);
-          modKey.add(Blob.compare, t, k2);
+          modKey.add(t, k2);
         };
         case null {};
       };
       deferred.clear();
     };
-    func taken(t : Blob) : Bool = at.containsKey(Blob.compare, t) or isHeld(chain, h, t);
+    func taken(t : Blob) : Bool = at.containsKey(t) or isHeld(chain, h, t);
     // Waiting for the next block (`deferred`): in `modKey` at a key that
     // isn't in `modified` (one moved is in both).
-    func waiting(t : Blob) : Bool = switch (modKey.get(Blob.compare, t)) {
+    func waiting(t : Blob) : Bool = switch (modKey.get(t)) {
       case (?mk) not modified.containsKey(compareKey, mk);
       case null false;
     };
-    // A package now: the transaction with its ancestors no block took yet.
-    func remaining(e : Entry) : ([Entry], Nat, Nat) {
-      if (e.view.vsize == e.vsize) return ([e], e.fee, e.vsize);
-      let out = List.empty<Entry>();
+    func one(e : Entry) : Package = { fee = e.fee; vsize = e.vsize; size = 1; members = ?(e, null); roots = [e.txid] };
+    // A package now: the transaction with its ancestors no block took
+    // yet. What's taken holds its ancestors, so an ancestor not taken is
+    // reached through such ones only. Kept for each transaction it's
+    // computed for (`pkgs`): it holds while none of its roots is taken,
+    // as a member taken would have one of them as an ancestor. With one
+    // parent not taken, it's the parent's and the transaction: a chain's
+    // links cost a lookup each, not a walk to what's taken. As
+    // `ancestorEntries`, `spent` is asked for each input read.
+    func remaining(e : Entry) : Package {
+      if (e.view.vsize == e.vsize) return one(e);
+      switch (pkgs.get(e.txid)) {
+        case (?p) if (p.roots.all(func(r : Blob) : Bool = not at.containsKey(r))) return p;
+        case null {};
+      };
+      // Its parents in the store not taken.
+      let up = List.empty<Entry>();
+      for (p in e.prevTxids.values()) if (spent()) return one(e) else switch (self.txs.get(p)) {
+        case (?pe) if (not up.any(func(x : Entry) : Bool = x.txid == p) and not taken(p)) up.add(pe);
+        case null {};
+      };
+      let p = switch (up.size()) {
+        case 0 one(e);
+        case 1 {
+          let q = remaining(up.at(0));
+          { fee = q.fee + e.fee; vsize = q.vsize + e.vsize; size = q.size + 1; members = ?(e, q.members); roots = q.roots };
+        };
+        case _ walked(e, null).0;
+      };
+      pkgs.add(e.txid, p);
+      p;
+    };
+    // The package of `e` walked: its ancestors not taken, breadth first,
+    // up to GROUP_WALK, each input looked up in the store first (as
+    // `ancestorEntries`); and whether `top` is one of the taken it
+    // reaches (it's a descendant of `top`).
+    func walked(e : Entry, top : ?Blob) : (Package, Bool) {
+      let found = List.empty<Entry>();
+      let roots = List.empty<Blob>();
+      var members : Members = ?(e, null);
       var f = e.fee;
       var v = e.vsize;
-      for (a in ancestorEntries(self, e, spent).values()) if (not taken(a.txid)) {
-        out.add(a);
-        f += a.fee;
-        v += a.vsize;
+      var below = false;
+      var x = e;
+      var i = 0;
+      label walk loop {
+        var root = true;
+        for (p in x.prevTxids.values()) if (spent()) break walk else switch (self.txs.get(p)) {
+          case (?pe) if (taken(p)) {
+            if (?p == top) below := true;
+          } else {
+            root := false;
+            if (not found.any(func(y : Entry) : Bool = y.txid == p)) {
+              found.add(pe);
+              members := ?(pe, members);
+              f += pe.fee;
+              v += pe.vsize;
+            };
+          };
+          case null {};
+        };
+        if (root) roots.add(x.txid);
+        if (i >= found.size() or found.size() >= GROUP_WALK) break walk;
+        x := found.at(i);
+        i += 1;
       };
-      out.add(e);
-      (out.toArray(), f, v);
+      // Cut at GROUP_WALK: those not walked count as roots.
+      while (i < found.size()) {
+        roots.add(found.at(i).txid);
+        i += 1;
+      };
+      ({ fee = f; vsize = v; size = found.size() + 1; members; roots = roots.toArray() }, below);
     };
     func rekey(t : Blob, k : Key) {
-      switch (modKey.get(Blob.compare, t)) {
+      switch (modKey.get(t)) {
         case (?old) modified.remove(compareKey, old);
         case null {};
       };
       modified.add(compareKey, k, t);
-      modKey.add(Blob.compare, t, k);
+      modKey.add(t, k);
+      parked.remove(t);
+      back(t, ?k.1);
+    };
+    // Parked: popped while its one parent not taken, admitted before it,
+    // keys at least its own rate (that parent's own rate, where it's
+    // parked too). Its package is that parent's with it, its rate at most
+    // the higher of the two: no higher than that parent's key, and below
+    // it on a tie. So it can't be next before that parent is taken,
+    // waits, or keys lower, and comes back then (`back`), at its rate
+    // now. A chain whose links pay less and less so costs each link a
+    // park, not a walk to what's taken at each take of one above it.
+    func parentOf(e : Entry) : ?Entry {
+      var one : ?Entry = null;
+      for (p in e.prevTxids.values()) if (spent()) return null else switch (self.txs.get(p)) {
+        case (?pe) if (not taken(p)) switch one {
+          case null one := ?pe;
+          case (?x) if (x.txid != p) return null;
+        };
+        case null {};
+      };
+      one;
+    };
+    // What a child parks below: its key, or its own rate if it's parked;
+    // none where it waits for the next block, is left out or isn't
+    // counted.
+    func bound(p : Entry) : ?Nat {
+      if (parked.containsKey(p.txid)) return ?rateKey(p.fee, p.vsize);
+      if (isOut(chain, h, p.txid)) return null;
+      switch (modKey.get(p.txid)) {
+        case (?mk) if (modified.containsKey(compareKey, mk)) ?mk.1 else null;
+        case null switch (p.view.key) {
+          case (?pk) if (pk.0 == 1) ?pk.1 else null;
+          case null null;
+        };
+      };
+    };
+    func park(e : Entry, p : Blob) {
+      parked.add(e.txid, p);
+      switch (under.get(p)) {
+        case (?l) l.add(e.txid);
+        case null under.add(p, List.singleton<Blob>(e.txid));
+      };
+      // What's parked below it parks below its own rate now.
+      back(e.txid, ?rateKey(e.fee, e.vsize));
+    };
+    // What's parked below `p`, once `p` keys at `k` (null: it's taken,
+    // or waits for the next block): what's above `k` comes back.
+    func back(p : Blob, k : ?Nat) {
+      let ?l = under.take(p) else return;
+      let keep = List.empty<Blob>();
+      label kids for (c in l.values()) {
+        if (spent()) break kids;
+        if (parked.get(c) == ?p and not at.containsKey(c)) switch (self.txs.get(c)) {
+          case (?ce) switch k {
+            case (?r) if (rateKey(ce.fee, ce.vsize) <= r) keep.add(c) else unpark(ce);
+            case _ unpark(ce);
+          };
+          case null {};
+        };
+      };
+      if (keep.size() > 0) under.add(p, keep);
+    };
+    func unpark(ce : Entry) {
+      parked.remove(ce.txid);
+      let q = remaining(ce);
+      rekey(ce.txid, (1, rateKey(q.fee, q.vsize), ce.seq));
     };
     // What a block holds is taken already: its counted descendants start
     // at the rate of what's left (not in lookup mode, which can't list
     // what's held). Moved, their stored keys are skipped (`modKey`).
     label kids for (c in h.kids.values()) {
       if (spent()) break kids;
-      if (not modKey.containsKey(Blob.compare, c) and not isOut(chain, h, c)) switch (self.txs.get(Blob.compare, c)) {
+      if (not modKey.containsKey(c) and not isOut(chain, h, c)) switch (self.txs.get(c)) {
         case (?ce) switch (ce.view.key) {
           case (?ck) if (ck.0 == 1) {
-            let (_, f, v) = remaining(ce);
-            let r = rateKey(f, v);
+            let p = remaining(ce);
+            let r = rateKey(p.fee, p.vsize);
             if (r != ck.1) rekey(c, (1, r, ce.seq));
           };
           case null {};
@@ -3441,7 +3760,7 @@ module {
               next := null;
               break skip;
             };
-            if (at.containsKey(Blob.compare, t) or modKey.containsKey(Blob.compare, t) or isOut(chain, h, t)) next := main.next() else break skip;
+            if (at.containsKey(t) or modKey.containsKey(t) or parked.containsKey(t) or isOut(chain, h, t)) next := main.next() else break skip;
           };
           case null break skip;
         };
@@ -3465,48 +3784,102 @@ module {
         };
       };
       // Popped from `modified`: not there any more, unless it waits again.
-      modKey.remove(Blob.compare, t);
-      if (at.containsKey(Blob.compare, t) or isOut(chain, h, t)) continue fill;
-      let ?e = self.txs.get(Blob.compare, t) else continue fill;
-      let (pkg, f, v) = remaining(e);
-      let r = rateKey(f, v);
+      modKey.remove(t);
+      if (at.containsKey(t) or isOut(chain, h, t)) continue fill;
+      let ?e = self.txs.get(t) else continue fill;
+      if (e.view.vsize != e.vsize) switch (parentOf(e)) {
+        case (?p) switch (bound(p)) {
+          case (?b) if (p.seq < e.seq and rateKey(e.fee, e.vsize) <= b) {
+            park(e, p.txid);
+            continue fill;
+          };
+          case _ {};
+        };
+        case null {};
+      };
+      let pkg = remaining(e);
+      let r = rateKey(pkg.fee, pkg.vsize);
       // Its package changed since it was keyed: in again at its rate now.
       if (r != k.1) {
         rekey(t, (1, r, e.seq));
         continue fill;
       };
-      if (cur.weight + 4 * v > self.template) {
+      if (cur.weight + 4 * pkg.vsize > self.template) {
         cur.dropped := ?(switch (cur.dropped) { case (?d) Nat.max(d, r); case null r });
         cur.failures += 1;
         cur.misses += 1;
         deferred.add((k, t));
-        modKey.add(Blob.compare, t, k);
+        modKey.add(t, k);
+        back(t, null);
         if ((cur.failures > MAX_FAILURES and cur.weight + 4_000 > self.template) or cur.misses >= self.maxMisses) close();
         continue fill;
       };
-      for (x in pkg.values()) {
-        at.add(Blob.compare, x.txid, blocks.size() + 1);
-        cur.count += 1;
-        cur.vsize += x.vsize;
-        cur.fees += x.fee;
+      var m = pkg.members;
+      label take loop switch m {
+        case (?(x, rest)) {
+          at.add(x.txid, blocks.size() + 1);
+          cur.count += 1;
+          cur.vsize += x.vsize;
+          cur.fees += x.fee;
+          m := rest;
+        };
+        case null break take;
       };
-      cur.weight += 4 * v;
+      cur.weight += 4 * pkg.vsize;
+      m := pkg.members;
+      label parents loop switch m {
+        case (?(x, rest)) {
+          back(x.txid, null);
+          m := rest;
+        };
+        case null break parents;
+      };
       cur.min := ?(switch (cur.min) { case (?m) Nat.min(m, r); case null r });
       cur.max := Nat.max(cur.max, r);
       cur.failures := 0;
-      // Their descendants' packages lose them: keyed again at what's left
-      // (one waiting for the next block is, when it's tried again).
-      let seen = Map.empty<Blob, ()>();
-      label kin for (x in pkg.values()) for (c in descendantsIn(self, x.txid, GROUP_WALK).values()) {
-        if (spent()) break kin;
-        if (not seen.containsKey(Blob.compare, c) and not at.containsKey(Blob.compare, c) and not isOut(chain, h, c)) {
-          seen.add(Blob.compare, c, ());
-          switch (self.txs.get(Blob.compare, c)) {
-            case (?ce) if (ce.view.counted and not waiting(c)) {
-              let (_, cf, cv) = remaining(ce);
-              rekey(c, (1, rateKey(cf, cv), ce.seq));
+      // Their descendants' packages lose them. Those of `t`'s lose all of
+      // it, whose rate was the highest: theirs can only fall, so they
+      // stay where they are and are put right once popped (a long chain's
+      // links, which would otherwise be keyed again at each take). Not
+      // quite, as a key is the rate rounded down: one keyed at `t`'s rate
+      // may have had a higher rate than `t`'s package (`t` went first, as
+      // admitted first), and its rate may rise past that key now; it then
+      // goes after others keyed alike that it would have gone before
+      // (the spec, "Projected blocks"). The others', below the package's other members only, lose part of it,
+      // and theirs may rise: keyed again at what's left now (one waiting
+      // for the next block is, when it's tried again). They're walked
+      // down from those members, up to GROUP_WALK for each, the walk
+      // ending at one below `t` (`walked`) and at what isn't counted (nor
+      // is anything below it).
+      if (pkg.size > 1) {
+        let seen = HashIndex.empty<()>(self.txs.seed);
+        let queue = List.empty<Blob>();
+        m := pkg.members;
+        label members loop switch m {
+          case (?(x, rest)) {
+            if (x.txid != t) for (c in childrenOf(self, x.txid).values()) queue.add(c);
+            m := rest;
+          };
+          case null break members;
+        };
+        var i = 0;
+        label kin while (i < queue.size() and seen.size() < GROUP_WALK * pkg.size) {
+          let c = queue.at(i);
+          i += 1;
+          if (spent()) break kin;
+          if (not seen.containsKey(c) and not at.containsKey(c)) {
+            seen.add(c, ());
+            switch (self.txs.get(c)) {
+              case (?ce) if (ce.view.counted) {
+                let (p, below) = walked(ce, ?t);
+                if (not below) {
+                  pkgs.add(c, p);
+                  if (not isOut(chain, h, c) and not waiting(c)) rekey(c, (1, rateKey(p.fee, p.vsize), ce.seq));
+                  for (g in childrenOf(self, c).values()) queue.add(g);
+                };
+              };
+              case null {};
             };
-            case null {};
           };
         };
       };
@@ -3521,7 +3894,7 @@ module {
 
   func aheadOf(self : State, h : Held) : Ahead {
     let l = List.empty<(Key, Nat)>();
-    for (m in [h.held, h.out].values()) for (t in m.keys()) switch (self.txs.get(Blob.compare, t)) {
+    for (m in [h.held, h.out].values()) for (t in m.keys()) switch (self.txs.get(t)) {
       case (?x) switch (x.view.key) {
         case (?xk) if (xk.0 == 1) l.add((xk, x.vsize));
         case null {};
@@ -3580,14 +3953,14 @@ module {
 
   // A mempool transaction's place (Esplora.TxView).
   func viewOf(self : State, chain : Chain.State, h : Held, a : Ahead, proj : () -> Projection, txid : Blob, spent : () -> Bool) : ?Esplora.TxView {
-    let ?e = self.txs.get(Blob.compare, txid) else return null;
+    let ?e = self.txs.get(txid) else return null;
     let counted = e.view.counted and not isOut(chain, h, txid);
     ?{
       package_fee = e.view.fee;
       package_vsize = e.view.vsize;
       counted;
       in_front = if (counted) inFront(self, chain, h, a, e, spent) else null;
-      projected = if (counted) proj().at.get(Blob.compare, txid) else null;
+      projected = if (counted) proj().at.get(txid) else null;
     };
   };
 
@@ -3794,8 +4167,8 @@ module {
     var spent_sum = 0;
     var tx_count = 0;
     let txids = List.empty<Blob>();
-    switch (self.byScript.get(Blob.compare, hash)) {
-      case (?m) label entries for ((_, t) in m.reverseEntries()) if (spent()) break entries else switch (self.txs.get(Blob.compare, t)) {
+    switch (self.byScript.get(hash)) {
+      case (?m) label entries for ((_, t) in m.reverseEntries()) if (spent()) break entries else switch (self.txs.get(t)) {
         case (?e) if (e.view.counted and not isOut(chain, h, t)) {
           tx_count += 1;
           if (txids.size() < SCRIPT_TXS) txids.add(t);
@@ -3819,7 +4192,7 @@ module {
   // ------------------------------------------------------------------
 
   // A version of the store or kept (`gone`).
-  func known(self : State, txid : Blob, now : Int) : ?Entry = switch (self.txs.get(Blob.compare, txid)) {
+  func known(self : State, txid : Blob, now : Int) : ?Entry = switch (self.txs.get(txid)) {
     case (?e) ?e;
     case null do ? { kept(self, txid, now)!.entry };
   };
@@ -3867,7 +4240,7 @@ module {
   // kept after its block, those lost to the same transaction. Null when
   // there's nothing to tell: in no group, no ancestor losing, no history.
   public func conflicts(self : State, chain : Chain.State, txid : Blob, now : Int) : ?Esplora.Conflicts {
-    switch (self.txs.get(Blob.compare, txid)) {
+    switch (self.txs.get(txid)) {
       case (?e) liveConflicts(self, chain, e);
       case null switch (kept(self, txid, now)) {
         case (?g) ?goneConflicts(self, chain, g, now);
@@ -3899,12 +4272,12 @@ module {
     var status : Esplora.ConflictStatus = #pending;
     switch st {
       case (?(ranked, taken, by)) {
-        for (m in ranked.values()) if (m.txid != e.txid) switch (self.txs.get(Blob.compare, m.txid)) {
+        for (m in ranked.values()) if (m.txid != e.txid) switch (self.txs.get(m.txid)) {
           case (?x) versions.add(versionOf(e, x, switch (chain.indexedTxLocation(m.txid)) { case (?l) #confirmed { height = l.height }; case null if (taken.containsKey(Blob.compare, m.txid)) #pending else #outranked }));
           case null {};
         };
         switch by {
-          case (?w) switch (self.txs.get(Blob.compare, w.txid)) {
+          case (?w) switch (self.txs.get(w.txid)) {
             case (?we) status := lossOf(?relation(e.outputs, we.outputs), { by = w.txid; height = do ? { chain.indexedTxLocation(w.txid)!.height }; via = null });
             case null {};
           };
@@ -3916,9 +4289,9 @@ module {
     // Counted in its own group, it still loses with an ancestor that
     // loses in its.
     if (status == #pending) label up for (a in (switch (storeAncestors(self, e.txid, MAX_ANCESTORS)) { case (?l) l; case null [] }).values()) {
-      let ?ae = self.txs.get(Blob.compare, a) else continue up;
+      let ?ae = self.txs.get(a) else continue up;
       switch (standing(self, chain, ae)) {
-        case (?(_, _, ?w)) switch (self.txs.get(Blob.compare, w.txid)) {
+        case (?(_, _, ?w)) switch (self.txs.get(w.txid)) {
           case (?we) {
             status := lossOf(?relation(ae.outputs, we.outputs), { by = w.txid; height = do ? { chain.indexedTxLocation(w.txid)!.height }; via = ?a });
             break up;
@@ -3932,7 +4305,7 @@ module {
       case (?l) status := #confirmed { height = l.height };
       case null {};
     };
-    let replacedBy = self.replacedBy.get(Blob.compare, e.txid);
+    let replacedBy = self.replacedBy.get(e.txid);
     let inGroup = switch st { case (?_) true; case null false };
     if (not inGroup and status == #pending and e.replaces.size() == 0 and replacedBy == null and not e.coreRefuses) return null;
     ?{
@@ -3957,7 +4330,7 @@ module {
     // The versions lost to `w`, not their descendants.
     func lostTo(w : Blob, except : Blob) : [Esplora.Version] {
       let out = List.empty<Esplora.Version>();
-      for (t in listed(self.lostTo, w).values()) if (t != except) switch (kept(self, t, now)) {
+      for (t in listedIn(self.lostTo, w).values()) if (t != except) switch (kept(self, t, now)) {
         case (?x) switch (x.fate) {
           case (#lost { via = null }) out.add(versionOf(e, x.entry, #lost));
           case _ {};
@@ -3976,7 +4349,7 @@ module {
             case (#mined _) [versionOf(e, w.entry, heldState(chain, l.by))];
             case (#lost _) [];
           };
-          case null switch (self.txs.get(Blob.compare, l.by)) {
+          case null switch (self.txs.get(l.by)) {
             case (?we) [versionOf(e, we, heldState(chain, l.by))];
             case null [];
           };
@@ -3988,7 +4361,7 @@ module {
       status;
       core_would_refuse = e.coreRefuses;
       replaces = e.replaces;
-      replaced_by = self.replacedBy.get(Blob.compare, e.txid);
+      replaced_by = self.replacedBy.get(e.txid);
       versions;
     };
   };
@@ -4005,7 +4378,7 @@ module {
     var root = e;
     var steps = 0;
     label climb while (steps < GROUP_WALK) {
-      let ?r = self.replacedBy.get(Blob.compare, root.txid) else break climb;
+      let ?r = self.replacedBy.get(root.txid) else break climb;
       let ?re = known(self, r, now) else break climb;
       root := re;
       steps += 1;
@@ -4061,7 +4434,7 @@ module {
   // A transaction's links: its parents and children in the mempool, and
   // its descendants, counted up to MAX_DESCENDANTS + 1.
   public func family(self : State, txid : Blob) : ?{ parents : [Blob]; children : [Blob]; descendants : Nat } {
-    let ?e = self.txs.get(Blob.compare, txid) else return null;
+    let ?e = self.txs.get(txid) else return null;
     ?{
       parents = parentsOf(self, e);
       children = childrenOf(self, txid);
@@ -4092,7 +4465,7 @@ module {
   };
 
   public func info(self : State, chain : Chain.State, raw : RawBlocks.State, txid : Blob, stop : () -> Bool) : ?Info {
-    let ?e = self.txs.get(Blob.compare, txid) else return null;
+    let ?e = self.txs.get(txid) else return null;
     let status = switch (witnessOf(self, chain, raw, txid)) {
       case (? #confirmed c) #confirmed { height = c.height; same_witness = c.same };
       case _ #pending;
@@ -4123,7 +4496,7 @@ module {
   // #confirmed with whether the block's wtxid is ours, or null while the
   // block's wtxids aren't complete.
   public func witnessOf(self : State, chain : Chain.State, raw : RawBlocks.State, txid : Blob) : ?{ #pending; #confirmed : { height : Nat; same : ?Bool } } {
-    let ?e = self.txs.get(Blob.compare, txid) else return null;
+    let ?e = self.txs.get(txid) else return null;
     let ?l = chain.indexedTxLocation(txid) else return ? #pending;
     let ?b = chain.canonicalAt(l.height) else return ? #pending;
     ? #confirmed {
@@ -4142,10 +4515,10 @@ module {
   // block whose txids are complete holds, and the kept ones (`gone`).
   // Each entry's prevouts are kept with it, so the set isn't read. The
   // mempool view (step 2e) is computed when first read, once.
-  // `stop`: the viewer's (the typed query's budget; never, for the routes).
+  // `stop`: the viewer's (the typed query's budget, or the routes').
   public func pool(self : State, chain : Chain.State, raw : RawBlocks.State, _set : ?BlockEngine.Engine, now : Int, stop : () -> Bool) : Esplora.Pool {
     let pending = func(txid : Blob) : ?Entry {
-      let ?e = self.txs.get(Blob.compare, txid) else return null;
+      let ?e = self.txs.get(txid) else return null;
       if (chain.indexedTxLocation(txid) != null) null else ?e;
     };
     let v = viewer(self, chain, raw, stop);
@@ -4174,7 +4547,8 @@ module {
         if (self.txs.size() > LIST_LIMIT) return null;
         let out = List.empty<Blob>();
         for (t in self.txs.keys()) if (chain.indexedTxLocation(t) == null) out.add(t);
-        ?out.toArray();
+        // In txid order, as the store's B-tree gave them.
+        ?out.toArray().sort(Blob.compare);
       };
       recent = func() : [Esplora.PoolRecent] {
         let out = List.empty<Esplora.PoolRecent>();
@@ -4248,19 +4622,51 @@ module {
     ?out.toArray();
   };
 
-  // The txids from `start` (or the first), in txid order, at most `max`,
-  // and where the next page starts.
+  // The txids from the cursor `start` (a previous page's `next`; null or
+  // anything else: from the first), at most `max`, and the cursor where
+  // the next page starts. In first-seen order (`byTime`): the store is a
+  // hash index, without an order to page by, and first-seen order stays
+  // put as transactions come and go. The cursor is the next one's key,
+  // its time and number, 8 bytes each, big-endian.
   public func txids(self : State, start : ?Blob, max : Nat) : { txids : [Blob]; next : ?Blob } {
     let out = List.empty<Blob>();
-    let iter = switch start {
-      case (?s) self.txs.entriesFrom(Blob.compare, s);
-      case null self.txs.entries();
+    let iter = switch (do ? { timeCursor(start!)! }) {
+      case (?k) self.byTime.entriesFrom(compareTime, k);
+      case null self.byTime.entries();
     };
-    for ((t, _) in iter) {
-      if (out.size() == max) return { txids = out.toArray(); next = ?t };
+    for ((k, t) in iter) {
+      if (out.size() == max) return { txids = out.toArray(); next = ?cursorOf(k) };
       out.add(t);
     };
     { txids = out.toArray(); next = null };
+  };
+
+  func cursorOf((time, n) : (Int, Nat)) : Blob {
+    let b = VarArray.repeat<Nat8>(0, 16);
+    var t = Int.abs(time);
+    var s = n;
+    var i = 8;
+    while (i > 0) {
+      i -= 1;
+      b[i] := (t % 256).toNat8();
+      b[8 + i] := (s % 256).toNat8();
+      t /= 256;
+      s /= 256;
+    };
+    b.toBlob();
+  };
+
+  func timeCursor(c : Blob) : ?(Int, Nat) {
+    if (c.size() != 16) return null;
+    var t = 0;
+    var s = 0;
+    var i = 0;
+    while (i < 8) {
+      t := t * 256 + c[i].toNat();
+      s := s * 256 + c[8 + i].toNat();
+      i += 1;
+    };
+    ?(t, s);
   };
 
 };

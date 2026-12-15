@@ -240,9 +240,13 @@ module {
   // A raw chunk as inspect and then the update see it. Parity: inspect
   // accepts what the update accepts and rejects what it rejects, except the
   // second checks, which only the update makes. Both only store.
-  public func pushBoth(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, hash : Blob, pos : Nat, entries : [RawBlocks.Entry]) : Result.Result<RawBlocks.RawOk, Text> {
-    let i = raw.pushRawSet(c, d, hash, pos, entries, false, ?e);
-    let u = raw.pushRawSet(c, d, hash, pos, entries, true, ?e);
+  public func pushBoth(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, hash : Blob, pos : Nat, entries : [RawBlocks.Entry]) : Result.Result<RawBlocks.RawOk, Text> = pushBothHeld(d, raw, c, e, hash, pos, entries, RawBlocks.noneHeld);
+
+  // `pushBoth` with `held`, the mempool's transactions for `#mempool`
+  // entries.
+  public func pushBothHeld(d : Sha256.Digest, raw : RawBlocks.State, c : Chain.State, e : BlockEngine.Engine, hash : Blob, pos : Nat, entries : [RawBlocks.Entry], held : Blob -> ?RawBlocks.Held) : Result.Result<RawBlocks.RawOk, Text> {
+    let i = raw.pushRawHeld(c, d, hash, pos, entries, false, ?e, held);
+    let u = raw.pushRawHeld(c, d, hash, pos, entries, true, ?e, held);
     switch (i, u) {
       case (#ok a, #ok b) assert a.height == b.height and a.pos == b.pos and a.piece == b.piece and a.complete == b.complete;
       case (#err a, #err b) if (a != b) Runtime.trap("inspect says " # a # ", the update " # b);

@@ -945,3 +945,149 @@ suite(
     );
   },
 );
+
+// --- Transactions from the mempool ----------------------------------------------
+
+// The mempool as `#mempool` entries see it: block `b`'s transactions at
+// `positions`, by txid, as admitted (their own wtxids and bytes).
+func heldFrom(b : Blk, positions : [Nat]) : Blob -> ?RawBlocks.Held {
+  heldOf(positions.map<Nat, (Blob, Blob, Blob)>(func(i) = (b.txids[i], b.wtxids[i], b.txs[i])));
+};
+
+// A mempool of (txid, wtxid, bytes).
+func heldOf(txs : [(Blob, Blob, Blob)]) : Blob -> ?RawBlocks.Held {
+  func(txid) {
+    for ((k, wtxid, full) in txs.values()) if (k == txid) {
+      let t = switch (Tx.parse(full)) { case (#ok t) t; case (#err e) Runtime.trap(e) };
+      return ?{ wtxid; raw = full; weight = t.weight; inputs = t.inputs.size(); outputs = t.outputs.size() };
+    };
+    null;
+  };
+};
+
+// As pushBoth, with `held`.
+func pushHeld(raw : RawBlocks.State, c : Chain.State, hash : Blob, pos : Nat, entries : [RawBlocks.Entry], held : Blob -> ?RawBlocks.Held) : Result.Result<RawBlocks.RawOk, Text> {
+  let i = raw.pushRawHeld(c, SHA, hash, pos, entries, false, null, held);
+  let u = raw.pushRawHeld(c, SHA, hash, pos, entries, true, null, held);
+  switch (i, u) {
+    case (#ok a, #ok b) assert a == b;
+    case (#err a, #err b) assert a == b;
+    case (#ok _, #err e) assert e.contains(#text "failed a check");
+    case (#err e, #ok _) Runtime.trap("inspect rejects what the update accepts: " # e);
+  };
+  u;
+};
+
+// As rejectBoth, with `held`.
+func rejectHeld(raw : RawBlocks.State, c : Chain.State, hash : Blob, pos : Nat, entries : [RawBlocks.Entry], held : Blob -> ?RawBlocks.Held) : Text {
+  let before = raw.status(c);
+  let r = pushHeld(raw, c, hash, pos, entries, held);
+  assert isErr(r);
+  assert raw.status(c) == before;
+  errText(r);
+};
+
+suite(
+  "RawBlocks: transactions from the mempool",
+  func() {
+    test(
+      "placeholders store the block byte for byte, with the same record",
+      func() {
+        let (c, g) = newChain();
+        let raw = RawBlocks.newState(0);
+        let b1 = mkBlock(g, 1, [legacy(21), segwit(22, 100), segwit(23, 70), legacy(24), segwit(25, 1)]);
+        add(c, b1);
+        let held = heldFrom(b1, [1, 2, 4, 5]);
+        // Not before the block's wtxids are in.
+        assert raw.heldBitmap(c, b1.hash, null, held) == null;
+        uploadWtxids(raw, c, b1, 3);
+        // Positions 1, 2, 4 and 5: 0b0011_0110.
+        assert raw.heldBitmap(c, b1.hash, null, held) == ?"\36";
+        assert raw.heldBitmap(c, b1.hash, null, RawBlocks.noneHeld) == ?"\00";
+        // Not for a block the raw upload doesn't expect: a fork's, or one
+        // above the next.
+        let fork = mkBlock(g, 9, [legacy(26)]);
+        add(c, fork);
+        let b2 = mkBlock(b1.hash, 2, [legacy(27)]);
+        add(c, b2);
+        uploadWtxids(raw, c, b2, 3);
+        assert raw.heldBitmap(c, fork.hash, null, heldFrom(fork, [1])) == null;
+        assert raw.heldBitmap(c, b2.hash, null, heldFrom(b2, [1])) == null;
+
+        let a = get(pushHeld(raw, c, b1.hash, 0, [#whole(b1.txs[0]), #mempool, #mempool], held));
+        assert a.pos == 3 and not a.complete;
+        let z = get(pushHeld(raw, c, b1.hash, 3, [#whole(b1.txs[3]), #mempool, #mempool], held));
+        assert z.pos == 6 and z.complete;
+
+        ignore checkRecord(raw, 1, b1, 0, 0);
+        assert raw.blockBytes(b1.hash) == ?serialized(b1);
+        for (i in b1.txs.keys()) assert raw.txBytes(b1.hash, i) == ?b1.txs[i];
+        // Stored: no bitmap; the next block's now.
+        assert raw.heldBitmap(c, b1.hash, null, held) == null;
+        assert raw.heldBitmap(c, b2.hash, null, heldFrom(b2, [1])) == ?"\02";
+      },
+    );
+
+    test(
+      "a block without a commitment: placeholders for transactions without a witness",
+      func() {
+        let (c, g) = newChain();
+        let raw = RawBlocks.newState(0);
+        let b1 = mkBlockWith(g, 1, [legacy(31), legacy(32), legacy(33)], false, null);
+        add(c, b1);
+        let held = heldFrom(b1, [1, 3]);
+        // No wtxid upload to wait for.
+        assert raw.heldBitmap(c, b1.hash, null, held) == ?"\0a";
+        // A mempool version with a witness can't be the block's.
+        let withWitness = heldOf([(b1.txids[2], fill(32, 77), b1.txs[2])]);
+        assert raw.heldBitmap(c, b1.hash, null, withWitness) == ?"\00";
+        ignore get(pushHeld(raw, c, b1.hash, 0, [#whole(b1.txs[0]), #mempool], held));
+        assert rejectHeld(raw, c, b1.hash, 2, [#mempool], withWitness) == "the mempool holds transaction 2 with another witness";
+        ignore get(pushHeld(raw, c, b1.hash, 2, [#whole(b1.txs[2]), #mempool], held));
+        ignore checkRecord(raw, 1, b1, 0, 0);
+        // Stored: no bitmap, though no wtxids were ever kept for it.
+        assert raw.heldBitmap(c, b1.hash, null, held) == null;
+        assert raw.blockBytes(b1.hash) == ?serialized(b1);
+      },
+    );
+
+    test(
+      "rejected, with nothing changed: the coinbase, a transaction the mempool lacks, another witness, a placeholder for a piece",
+      func() {
+        let (c, g) = newChain();
+        let raw = RawBlocks.newState(0);
+        let big : T = segwit(43, P + 1000);
+        let b1 = mkBlock(g, 1, [segwit(41, 60), legacy(42), big]);
+        add(c, b1);
+        uploadWtxids(raw, c, b1, 4);
+        // Transaction 1 with another witness: the same txid, another wtxid.
+        let other = segwit(41, 61);
+        assert dSha(other.stripped) == b1.txids[1] and dSha(other.full) != b1.wtxids[1];
+        let held = heldOf([(b1.txids[1], dSha(other.full), other.full), (b1.txids[3], b1.wtxids[3], b1.txs[3])]);
+        // Only the over-a-piece one matches, and it can't be a placeholder.
+        assert raw.heldBitmap(c, b1.hash, null, held) == ?"\00";
+
+        assert rejectHeld(raw, c, b1.hash, 0, [#mempool], held) == "the coinbase comes whole";
+        ignore get(pushHeld(raw, c, b1.hash, 0, [#whole(b1.txs[0])], held));
+        assert rejectHeld(raw, c, b1.hash, 1, [#mempool], held) == "the mempool holds transaction 1 with another witness";
+        assert rejectHeld(raw, c, b1.hash, 1, [#whole(b1.txs[1]), #mempool], held) == "the mempool doesn't hold transaction 2";
+        ignore get(pushHeld(raw, c, b1.hash, 1, [#whole(b1.txs[1]), #whole(b1.txs[2])], held));
+        assert rejectHeld(raw, c, b1.hash, 3, [#mempool], held) == "a transaction over " # P.toText() # " bytes comes in pieces";
+
+        // The big one in pieces; a placeholder where a piece is expected.
+        let n = (big.full.size() + P - 1 : Nat) / P;
+        let tailStart = (n - 1 : Nat) * P;
+        ignore get(pushHeld(raw, c, b1.hash, 3, [#tail { bytes = slice(big.full, tailStart, big.full.size() - tailStart : Nat); midstate = midstate(big.full, tailStart); length = big.full.size() }], held));
+        assert rejectHeld(raw, c, b1.hash, 3, [#mempool], held) == "transaction 3 expects piece " # (n - 2 : Nat).toText();
+      },
+    );
+
+    test(
+      "a placeholder's cost in the chunk estimate",
+      func() {
+        let w = fill(100, 1);
+        assert RawBlocks.chunkCost([#mempool, #mempool, #whole w]) == RawBlocks.chunkCost([#whole w]) + 2 * RawBlocks.COST_PER_HELD;
+      },
+    );
+  },
+);

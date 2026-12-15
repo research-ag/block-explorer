@@ -25,6 +25,7 @@ import Principal "mo:core/Principal";
 import Result "mo:core/Result";
 import Runtime "mo:core/Runtime";
 import Time "mo:core/Time";
+import Random "mo:core/Random";
 import Timer "mo:core/Timer";
 
 import Prim "mo:⛔";
@@ -469,9 +470,11 @@ actor BlockExplorer {
   // self-call: at most REENTRY_BATCH transactions, parents first
   // (Mempool.reentryBatch), the filter's prefix within Mempool.BATCH_LIMIT
   // (Mempool.affordable). Each transaction is tried once: admitted, known,
-  // or rejected; one whose bytes the ring dropped isn't tried. Ready while
-  // there's one to try and the set can be read (not while a block is
-  // undone). A verifier call that fails holds it (the batch isn't
+  // or rejected; one whose bytes the ring dropped isn't tried. The
+  // mempool's children of one that so doesn't come back are evicted
+  // (Mempool.orphaned), but not of one a block of the new branch holds.
+  // Ready while there's one to try and the set can be read (not while a
+  // block is undone). A verifier call that fails holds it (the batch isn't
   // tried), so that applying goes on; the next start of the chain lets it
   // go (`startChain`: the next push_raw, or `resume`).
   // ---------------------------------------------------------------------
@@ -496,7 +499,7 @@ actor BlockExplorer {
       case (#ok b) b;
       case (#err _) return cost.end(m);
     };
-    let batch = mempool.reentryBatch(raw, REENTRY_BATCH, MEMPOOL_ARG_LIMIT, Time.now());
+    let batch = mempool.reentryBatch(chain, raw, REENTRY_BATCH, MEMPOOL_ARG_LIMIT, Time.now());
     if (batch.size() == 0) return cost.end(m);
     let items = mempool.filter(b, sha, batch.map<(Blob, Blob), Blob>(func((_, t)) = t), true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
     let take = Mempool.affordable(items, Prim.performanceCounter(0).toNat());
@@ -517,7 +520,7 @@ actor BlockExplorer {
         return cost.end(m);
       };
     };
-    mempool.reentryTried(tried);
+    mempool.reentryTried(chain, tried);
     cost.end(m);
   };
 
@@ -562,8 +565,8 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("mempool_rejected", [], func() = mempool.rejected));
   renderer.addValue(PT.newValue("mempool_removed", [], func() = mempool.removed));
   renderer.addValue(PT.newValue("mempool_dropped", [], func() = mempool.dropped));
-  // Step 2d: evicted by the per-group cap; lost versions kept, and dropped
-  // since.
+  // Step 2d: evicted by the per-group cap, or orphaned by an undo
+  // (Mempool.orphaned); lost versions kept, and dropped since.
   renderer.addValue(PT.newValue("mempool_evicted", [], func() = mempool.evicted));
   renderer.addValue(PT.newValue("mempool_gone", [], func() = mempool.status().gone));
   renderer.addValue(PT.newValue("mempool_expired", [], func() = mempool.expired));
@@ -1124,8 +1127,9 @@ actor BlockExplorer {
   };
 
   // The next raw chunk of the block `expected_next` names in `raw`, from
-  // transaction `pos`: whole transactions, or the pieces of one over 1 MiB
-  // (see RawBlocks.Entry). A chunk is at most RawBlocks.INSPECT_LIMIT by
+  // transaction `pos`: whole transactions, or the pieces of one over 1 MiB,
+  // or placeholders for those the mempool holds (see RawBlocks.Entry; which
+  // ones: `raw_held`). A chunk is at most RawBlocks.INSPECT_LIMIT by
   // RawBlocks.chunkCost. The call only stores (with the UTXO set, up to
   // RawBlocks.RAW_AHEAD blocks above the newest applied one); at its end
   // it starts the chain that applies, if none runs.
@@ -1135,7 +1139,7 @@ actor BlockExplorer {
     entries : [RawBlocks.Entry],
   ) : async Result.Result<RawBlocks.RawOk, Text> {
     let part = cost.start(true);
-    let r = raw.pushRawSet(chain, sha, block_hash_internal, pos, entries, true, live());
+    let r = raw.pushRawHeld(chain, sha, block_hash_internal, pos, entries, true, live(), heldTx);
     switch engine { case (?_) pushRawInsns.update(Prim.performanceCounter(0).toNat()); case null {} };
     ignore await* startChain();
     var bytes = block_hash_internal.size();
@@ -1143,6 +1147,7 @@ actor BlockExplorer {
       case (#whole b or #head b) b.size();
       case (#tail t) t.bytes.size() + t.midstate.size();
       case (#middle m) m.bytes.size() + m.midstate.size();
+      case (#mempool) 0;
     };
     cost.stop(part, #raw, bytes);
     r;
@@ -1184,6 +1189,23 @@ actor BlockExplorer {
   };
 
   public query func expected_next() : async RawBlocks.Expected = raw.expectedSet(chain, live());
+
+  // The positions of block `block_hash_internal` whose transaction may come
+  // to `push_raw` as a `#mempool` placeholder: `held`, a bitmap, bit i
+  // (byte i / 8, from the low bit) for position i, set while the mempool
+  // holds the position's txid with the block's wtxid (RawBlocks.heldBitmap),
+  // and the instructions that took, page charges included: a lookup per
+  // position, as push_raw's inspect makes one per placeholder. Null unless
+  // the raw upload expects this block (`expected_next`'s `raw`) and its
+  // txids, coinbase and wtxids are in.
+  public query func raw_held(block_hash_internal : Blob) : async ?RawBlocks.HeldBitmap {
+    let c0 = Prim.performanceCounter(0);
+    let ?held = raw.heldBitmap(chain, block_hash_internal, live(), heldTx) else return null;
+    ?{ held; instructions = (Prim.performanceCounter(0) - c0).toNat() };
+  };
+
+  // The mempool's transaction `txid` as a `#mempool` raw entry takes it.
+  func heldTx(txid : Blob) : ?RawBlocks.Held = mempool.held(txid);
 
   // The newest stored block, the block in progress and its cursor, and
   // whether the uploads are halted or the raw upload stands before an
@@ -1345,9 +1367,10 @@ actor BlockExplorer {
   //                                    the update's own checks, the chunk
   //                                    verified against W; its writes are
   //                                    discarded.
-  //   push_raw                       — RawBlocks.pushRawSet without `full`:
-  //                                    one hash per transaction (or piece)
-  //                                    and the cost limit, no parse.
+  //   push_raw                       — RawBlocks.pushRawHeld without `full`:
+  //                                    one hash per transaction (or piece),
+  //                                    a mempool lookup per `#mempool`
+  //                                    entry, and the cost limit, no parse.
   //   resume                         — only when it would start the chain
   //                                    that applies: none runs and work is
   //                                    pending.
@@ -1399,6 +1422,7 @@ actor BlockExplorer {
       #push_headers : () -> (headers : [Blob]);
       #push_raw : () -> (block_hash_internal : Blob, pos : Nat, entries : [RawBlocks.Entry]);
       #push_wtxids : () -> (block_hash_internal : Blob, start : RawBlocks.WtxidStart, wtxids : [Blob], proof : [Blob]);
+      #raw_held : () -> (block_hash_internal : Blob);
       #resume : () -> ();
       #push_mempool : () -> (txs : [Blob]);
       #mempool_precheck : () -> (txs : [Blob]);
@@ -1458,7 +1482,7 @@ actor BlockExplorer {
       };
       case (#push_raw fetch) {
         let (hash, pos, entries) = fetch();
-        isOk(raw.pushRawSet(chain, sha, hash, pos, entries, false, live()));
+        isOk(raw.pushRawHeld(chain, sha, hash, pos, entries, false, live(), heldTx));
       };
       case (#resume _) chainStarted == null and (workPending() or mempool.reentryPending());
       case (#load_chunk _) true;
@@ -2025,9 +2049,10 @@ actor BlockExplorer {
     #ok(Mempool.verdicts(mempool.filter(b, sha, txs, true, func() = false)));
   };
 
-  // The mempool's txids (internal byte order) in txid order, from `start`
-  // or the first, at most `max` (up to 10,000), and where the next page
-  // starts.
+  // The mempool's txids (internal byte order), at most `max` (up to
+  // 10,000), from `start` (a previous page's `next`; null: the first), and
+  // the cursor where the next page starts. In first-seen order, not txid
+  // order (`Mempool.txids`): the cursor is opaque.
   public query func mempool_txids(start : ?Blob, max : Nat) : async { txids : [Blob]; next : ?Blob } {
     mempool.txids(start, Nat.min(max, 10_000));
   };
@@ -2062,7 +2087,11 @@ actor BlockExplorer {
     // update would store, so the routes that read the set (step 1f) and the
     // metrics see it. In a query: kept for this response only.
     let set = live();
-    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, raw, set, Time.now(), func() = false), sha, renderer.renderExposition, req);
+    // The mempool view's reads stop at the typed query's budget, and the
+    // route answers a 503, short of a query's limit (Esplora's "The
+    // mempool view").
+    let stop = func() : Bool = Prim.performanceCounter(0) >= Query.INSTRUCTIONS;
+    let r = Esplora.handleWith(chain, raw, set, ?mempool.pool(chain, raw, set, Time.now(), stop), sha, renderer.renderExposition, req);
     // With the instructions so far (`x-instructions`), and for a body over
     // a reply the callback below.
     Esplora.toHttp(r, BlockExplorer.http_request_streaming_callback, Prim.performanceCounter(0));
@@ -2077,6 +2106,11 @@ actor BlockExplorer {
       case (#err why) Runtime.trap(why);
     };
   };
+
+  // Every start: the mempool's hash indexes get a secret seed from
+  // `raw_rand`, so that nobody can choose txids that pile into one run of a
+  // table (Mempool.SEED until then; the mempool starts empty).
+  ignore Timer.setTimer<system>(#seconds 0, func() : async () { mempool.reseed(await Random.nat64()) });
 
   // Every start (the upgrade can't make calls itself): start the chain if
   // work is left. Last in the actor: the chain may start the re-entry

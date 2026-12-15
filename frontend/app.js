@@ -762,11 +762,22 @@ function fmtSats(sats) {
   return `${fmtNat(BigInt(sats))} sat`;
 }
 
-// A block's rate, in milli-sat/vB (Core's whole sat/vB times 1,000), as
-// sat/vB.
+// A rate in milli-sat/vB as sat/vB, exactly.
 function fmtRate(milli) {
   const n = Number(milli) / 1000;
   return Number.isInteger(n) ? `${n}` : n.toFixed(3).replace(/0+$/, "");
+}
+
+// A block's seven fee rates (milli-sat/vB) as sat/vB, to 0.1. A whole rate
+// is shown without a decimal, as it may be one of those block_explorer
+// rounded down before it kept decimals (a "2" that is 2 to 3, not 2.0):
+// all of an older block's, some of the block applied across the upgrade.
+function fmtBlockRates(fees) {
+  return fees.rates.map((r) => {
+    if (r % 1000n === 0n) return `${r / 1000n}`;
+    const tenths = (r + 50n) / 100n; // rounded in integers: 1.15 is 1.2, not toFixed's 1.1
+    return `${tenths / 10n}.${tenths % 10n}`;
+  });
 }
 
 function vsizeOf(weight) {
@@ -1370,14 +1381,11 @@ let recentOlderBusy = false;
 const recentLive = () =>
   shownKind === "home" && urlNamesShown() && !recentOlderBusy && $("recent-body").children.length <= RECENT_BLOCKS;
 
-function rateCell(fees) {
-  return fees ? fmtRate(fees.rates[3]) : "—";
-}
-
 function appendRecent(blocks) {
   const body = $("recent-body");
   for (const b of blocks) {
     const fees = opt(b.fees);
+    const rates = fees ? fmtBlockRates(fees) : null;
     const txCount = opt(b.tx_count);
     const size = opt(b.size);
     const weight = opt(b.weight);
@@ -1399,8 +1407,8 @@ function appendRecent(blocks) {
         el("td", {}, fees ? fmtBtc(fees.total) : "—"),
         el(
           "td",
-          { title: fees ? `${fmtRate(fees.rates[0])} – ${fmtRate(fees.rates[6])} sat/vB` : null },
-          fees ? `${rateCell(fees)} sat/vB` : "—",
+          { title: rates ? `${rates[0]} – ${rates[6]} sat/vB` : null },
+          rates ? `${rates[3]} sat/vB` : "—",
         ),
         el("td", {}, blockLink(b.hash, shortHex(hashToHex(b.hash)))),
       ),
@@ -2248,8 +2256,8 @@ function renderBlock(d, tip, txStart = 0) {
   if (fees) {
     setCell("bi-fees", `${fmtBtc(fees.total)} BTC`);
     setCell("bi-reward", `${fmtBtc(subsidy + fees.total)} BTC`, el("span", { class: "muted" }, " (subsidy + fees)"));
-    setCell("bi-median-rate", `${fmtRate(fees.rates[3])} sat/vB`);
-    const [mn, p10, p25, p50, p75, p90, mx] = fees.rates.map(fmtRate);
+    const [mn, p10, p25, p50, p75, p90, mx] = fmtBlockRates(fees);
+    setCell("bi-median-rate", `${p50} sat/vB`);
     $("bi-median-rate").title = `${mn} – ${mx} sat/vB; by weight: 10th ${p10}, 25th ${p25}, 75th ${p75}, 90th ${p90}`;
     setCell(
       "bi-fee-range",

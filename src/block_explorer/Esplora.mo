@@ -217,6 +217,9 @@
 //                                            script and spend of it
 //   GET /api/address/:address/txs/mempool -> json [tx, ...], the newest 50,
 //   GET /api/scripthash/:hash/txs/mempool    newest first
+// Each a 503 where its read of the view went over the instructions the
+// routes give it (main.mo: the typed query's, Query.INSTRUCTIONS), rather
+// than past a query's limit.
 //
 // Not implemented (would require full tx / address history):
 //   /tx/:txid and /block/:hash/txs below the undo log's window (but
@@ -449,7 +452,20 @@ module {
   // and the records follow the canonical chain through reorgs: those above
   // the fork point are dropped, and the block being undone hides its own
   // (RawBlocks.hideMarked).
+  //
+  // The rates are Core's, in whole sat/vB: the record's rounded down (see
+  // BlockEngine.feeRate). `exactBlockOf` has them as the record does, for
+  // the typed query (Query.summaryOf).
   public func blockOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock) : Types.Block {
+    let x = exactBlockOf(chain, raw, set, b);
+    let fees : ?Types.BlockFees = switch (x.fees) {
+      case (?f) ?{ f with feeRange = f.feeRange.map(func(r : Nat) : Nat = r / 1000 * 1000) };
+      case null null;
+    };
+    { x with fees };
+  };
+
+  public func exactBlockOf(chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, b : Chain.StoredBlock) : Types.Block {
     let v = b.value;
     let record = recordOf(raw, b);
     let fees : ?Types.BlockFees = switch (record, set) {
@@ -580,6 +596,9 @@ module {
   // A route that reads the set, while the set can't be read.
   func unavailable(why : Text) : Response = plain(503, "Unavailable: " # why);
 
+  // A route whose read of the mempool view stopped (Pool's `stopped`).
+  let VIEW_STOPPED = "the mempool view took more instructions than a query may here";
+
   // Why a read of the set, the undo log or the raw buffer failed, as the
   // helpers below say it: for the routes, which answer it (`answer`), and
   // for main.mo's typed query (Query.mo), which returns it. `#not_found`:
@@ -641,9 +660,9 @@ module {
     estimates : () -> [Estimate];
     view : (txid : Blob) -> ?TxView;
     script : (scripthash : Blob) -> ScriptMempool;
-    // A read of the view stopped where the typed query's budget ran out:
-    // what it and every read after it answer is incomplete (never, for
-    // the routes).
+    // A read of the view stopped where its budget ran out (the typed
+    // query's, or the routes'): what it and every read after it answer is
+    // incomplete.
     stopped : () -> Bool;
     doubleSpends : (lastSeen : ?Blob) -> ?[DoubleSpend];
     // Step 2f: the record of the transaction at F `f` (TxRecords), and
@@ -1241,7 +1260,9 @@ module {
     // The mempool's transactions (step 2e): the set isn't read.
     if (p.size() == 4) {
       let ?pl = pool else return notFound(HISTORY_NOT_KEPT # p[0] # "/:" # p[0] # "/txs/mempool is not served");
-      return mempoolTxs(pl, pl.script(hash).txids);
+      let m = pl.script(hash);
+      if (pl.stopped()) return unavailable(VIEW_STOPPED);
+      return mempoolTxs(pl, m.txids);
     };
     let en = switch (readySet(chain, raw, set)) {
       case (#ok en) en;
@@ -1253,7 +1274,14 @@ module {
     };
     if (p.size() == 2) {
       let key = if (byAddress) #address(p[1]) else #scripthash(p[1]);
-      let mp = switch pool { case (?pl) ?pl.script(hash); case null null };
+      let mp = switch pool {
+        case (?pl) {
+          let m = pl.script(hash);
+          if (pl.stopped()) return unavailable(VIEW_STOPPED);
+          ?m;
+        };
+        case null null;
+      };
       return json(200, Json.scriptSummary(summaryOf(key, r, mp)));
     };
     utxoPage(chain, en, r, url);
@@ -1701,7 +1729,9 @@ module {
     // /api/mempool, /api/fee-estimates (step 2e)
     if (p.size() == 1 and (p[0] == "mempool" or p[0] == "fee-estimates")) {
       let ?pl = pool else return notFound("not found");
-      return json(200, if (p[0] == "mempool") mempoolJson(pl.info()) else estimatesJson(pl.estimates()));
+      let body = if (p[0] == "mempool") mempoolJson(pl.info()) else estimatesJson(pl.estimates());
+      if (pl.stopped()) return unavailable(VIEW_STOPPED);
+      return json(200, body);
     };
 
     // /api/mempool/double-spends[/:last_seen_txid] (step 2d.1)
