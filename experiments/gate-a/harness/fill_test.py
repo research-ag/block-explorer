@@ -167,7 +167,8 @@ H = pic.field_hash
 class FakeNode:
     """A bitcoind for gate-feeder's seed: `getblockheader` over the ancestry
     of `tip_hash` at `height`, whose last 11 times are `times`; the blocks
-    below are made up, 6,000 s apart (a time lock's window in ~5,600)."""
+    below are made up, 6,000 s apart (a time lock's window in ~5,600), down
+    to the genesis block, which has no parent."""
 
     def __init__(self, height, tip_hash, times):
         base = height - len(times) + 1
@@ -184,10 +185,13 @@ class FakeNode:
                 if h is None:
                     body = {"result": None, "error": {"message": "no " + json.dumps(q["params"])}}
                 else:
-                    self.heights[name(h - 1)] = h - 1
+                    last = sorted(when(i) for i in range(max(0, h - 10), h + 1))
                     body = {"error": None, "result": {
                         "hash": name(h), "height": h, "confirmations": height - h + 1, "time": when(h),
-                        "mediantime": sorted(when(i) for i in range(h - 10, h + 1))[5], "previousblockhash": name(h - 1)}}
+                        "mediantime": last[len(last) // 2]}}
+                    if h > 0:
+                        self.heights[name(h - 1)] = h - 1
+                        body["result"]["previousblockhash"] = name(h - 1)
                 body = json.dumps(body).encode()
                 self.send_response(200)
                 self.send_header("content-length", str(len(body)))
@@ -254,6 +258,22 @@ def ask_get(g):
             "page": part("mempool_page"), "blocks": part("mempool_blocks"), "double_spends": part("double_spends")}
 
 
+def serves(g):
+    """Whether Gate's typed query answers."""
+    try:
+        ask_get(g)
+        return True
+    except pic.Rejected:
+        return False
+
+
+def stable_bytes(g):
+    """The canister's stable memory: what its Regions ever took."""
+    arg = pic.encode([("record", [("canister_id", "principal")])], [{"canister_id": g.c}])
+    (r,) = pic.decode(g.p.update(pic.MGMT, "canister_status", arg, effective=g.c))
+    return r[H("memory_metrics")][H("stable_memory_size")]
+
+
 def main():
     url, blocks_file, work = sys.argv[1:4]
     work = os.path.abspath(work)
@@ -289,6 +309,9 @@ def main():
         # OLD_GATE: install that wasm first (the one live on mainnet), and
         # upgrade to GATE once filled.
         old = os.environ.get("OLD_GATE")
+        # What the capture, or the environment, leaves untested: named at
+        # the end.
+        skipped = [] if old else ["the upgrade from another wasm (no OLD_GATE)"]
         install(p, c, open(old or GATE, "rb").read(), init)
         g = Gate(p, c)
 
@@ -372,6 +395,12 @@ def main():
         seed = lambda: node([os.path.join(TOOLS, "gate-feeder.js"), "seed", os.path.join(out_dir, "summary.json")], seed_env, fails=True)
         if "upload first" not in seed():
             raise SystemExit("the seed took an empty canister")
+        # Without a tip it doesn't serve: an empty mempool is no answer.
+        (on,) = g.query("is_serving", [], [])
+        (res,), _ = g.call("push_mempool", [("vec", "blob")], [[txs0[-1].raw]], "push before the seed")
+        if on or serves(g) or res[0] != H("err"):
+            raise SystemExit("it serves before its seed: serving %r, push %r" % (on, res))
+        print("before the seed: out of service", flush=True)
         if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
             raise SystemExit("the upload skipped calls the reinstalled canister lacks")
         fill("check", out_dir)
@@ -457,16 +486,34 @@ def main():
         _, tip_hash = g.query("tip", [], [])
         (r,), _ = g.call("undo_block", ["blob"], [tip_hash], "undo of the seed")
         (on,) = g.query("is_serving", [], [])
-        (res,), _ = g.call("push_mempool", [("vec", "blob")], [[txs0[1].raw]], "push out of service")
-        try:
-            ask_get(g)
-            answered = True
-        except pic.Rejected:
-            answered = False
-        if r[0] != H("exhausted") or on or res[0] != H("err") or answered:
-            raise SystemExit("the seed's block undone: %r, serving %r, push %r, get answered %r" % (r, on, res, answered))
+        (res,), _ = g.call("push_mempool", [("vec", "blob")], [[txs0[-1].raw]], "push out of service")
+        if r[0] != H("exhausted") or on or res[0] != H("err") or serves(g):
+            raise SystemExit("the seed's block undone: %r, serving %r, push %r, get answers %r" % (r, on, res, serves(g)))
         g.call("set_serving", ["bool"], [True], "setup")
         print("undo of the seed's block: exhausted, and out of service", flush=True)
+
+        # The same undo while a push waits for the verifier: both come in
+        # one round, so the undo runs before the verifier's answer. The
+        # push began in service, and must admit nothing after it. Which of
+        # the two runs first isn't ours to say: again until it's the push
+        # (it called the verifier).
+        part = [t.raw for t in txs0[1:21]]
+        if part:
+            calls = g.stats()["verifier_calls"]
+            for _ in range(30):
+                push = p.submit(c, "push_mempool", pic.encode([("vec", "blob")], [part]), effective=c)
+                undo = p.submit(c, "undo_block", pic.encode(["blob"], [tip_hash]), effective=c)
+                (r,), (res,) = pic.decode(p.wait(undo)), pic.decode(p.wait(push))
+                g.call("set_serving", ["bool"], [True], "setup")
+                if g.stats()["verifier_calls"] > calls:
+                    break
+            else:
+                raise SystemExit("the undo ran before the push 30 times: nothing was tested")
+            if r[0] != H("exhausted") or res[0] != H("err") or mempool_set(g):
+                raise SystemExit("a push under the undo of the seed: %r, %d in the mempool" % (res[0] == H("ok"), len(mempool_set(g))))
+            print("the same undo under a push: nothing admitted", flush=True)
+        else:
+            skipped.append("the undo under a push (the first block has only its coinbase)")
 
         # The first block's transactions as the mempool, then the typed
         # query's mempool parts.
@@ -481,7 +528,7 @@ def main():
         admitted = m["counts"]["admitted"]
         if (q["tip"] != first - 1 or q["mempool"][H("count")] != admitted or q["summary"][H("count")] != admitted
                 or page[H("total")] != admitted or len(page[H("rows")]) != min(25, admitted) or not blocks
-                or not blocks[H("blocks")]):
+                or (admitted and not blocks[H("blocks")])):
             raise SystemExit("get's mempool parts don't match the %d admitted" % admitted)
         if old:
             if blocks != old_blocks:
@@ -500,7 +547,9 @@ def main():
 
         for i in range(len(parsed) - 1):
             apply(i)
-        if len(parsed) >= 3:
+        if len(parsed) < 3:
+            skipped.append("the undos of blocks (a capture of 3 blocks or more)")
+        else:
             # The last block's transactions as the mempool; then the one
             # before it undone. Those spending its outputs lost an input,
             # and go with their descendants; the rest stay.
@@ -521,7 +570,7 @@ def main():
             if u["evicted"] != len(gone) or after != held - gone or u["height"] != B["blocks"][-3]["height"]:
                 raise SystemExit("the undo didn't evict exactly the spenders of the undone block's outputs")
             if not gone:
-                print("note: none of these transactions spends the undone block's outputs, so no eviction is tested", flush=True)
+                skipped.append("the evictions and their limit (none of the last block's transactions spends the undone block's outputs)")
             # Applied again, the block's outputs are back: so are they.
             apply(len(parsed) - 2, "redo")
             m = push_mempool(g, last, 100, "mempool (again)", lambda line: print(line, flush=True))
@@ -531,6 +580,7 @@ def main():
             if gone:
                 # Past the evictions' limit the undo still holds, and the
                 # whole mempool goes; it fills again like after an upgrade.
+                stable = stable_bytes(g)
                 g.call("set_evict_limit", ["nat64"], [0], "setup")
                 u, _ = g.undo("undo past the limit")
                 if u["evicted"] != len(held) or mempool_set(g) or u["height"] != B["blocks"][-3]["height"]:
@@ -540,15 +590,30 @@ def main():
                 push_mempool(g, last, 100, "mempool (refilled)", lambda line: print(line, flush=True))
                 if mempool_set(g) != held:
                     raise SystemExit("the mempool didn't fill again: %d of %d" % (len(mempool_set(g)), len(held)))
-                print("an undo past the evictions' limit: the tip undone, all %d out, and back after a refill" % len(held), flush=True)
+                # The new mempool writes its records where the old one did.
+                if stable_bytes(g) != stable:
+                    raise SystemExit("the mempool's replacement took stable memory: %d bytes, %d before" % (stable_bytes(g), stable))
+                print("an undo past the evictions' limit: the tip undone, all %d out, and back after a refill; stable memory the same" % len(held), flush=True)
         apply(len(parsed) - 1)
         q = ask_get(g)
         print("get after the blocks: tip %d, mempool %d" % (q["tip"], q["mempool"][H("count")]), flush=True)
         if q["tip"] != first - 1 + len(B["blocks"]) or q["mempool"][H("count")] != 0:
             raise SystemExit("get after the blocks: tip %d, mempool %d" % (q["tip"], q["mempool"][H("count")]))
+        # An upgrade keeps the records too: the last block undone and
+        # applied again after it takes no stable memory (measured after the
+        # upgrade, which saves the stable variables there).
+        install(p, c, open(GATE, "rb").read(), init, mode="upgrade")
+        stable = stable_bytes(g)
+        u, _ = g.undo("undo after an upgrade")
+        apply(len(parsed) - 1, "redo after an upgrade")
+        q = ask_get(g)
+        if u["height"] != first - 2 + len(B["blocks"]) or q["tip"] != first - 1 + len(B["blocks"]) or stable_bytes(g) != stable:
+            raise SystemExit("an undo after an upgrade: to %d, redone to %d, stable memory %d bytes, %d before"
+                             % (u["height"], q["tip"], stable_bytes(g), stable))
+        print("the last block undone and redone after an upgrade: stable memory the same", flush=True)
         if bad:
             raise SystemExit(1)
-        print("ok")
+        print("ok, but not tested: " + "; ".join(skipped) if skipped else "ok, all of it")
     finally:
         p.close()
 

@@ -36,7 +36,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import { H, MAX_BUCKETS, bucketOf, gateActor, keyOf, sipHash } from "./gate-b.js";
 import type { Key } from "./gate-b.js";
@@ -486,6 +486,9 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
   let empty = 0;
   for (let b = 0; b < buckets; b++) if (perBucket[b] === 0) empty++;
   const summary = {
+    // This conversion's own: two of the same dump are told apart
+    // (`converted`).
+    id: randomBytes(16).toString("hex"),
     base: Buffer.from(base).reverse().toString("hex"),
     coins: count,
     groups,
@@ -516,9 +519,10 @@ function convert(dump: string, saltFile: string, bucketsArg: string, out: string
 // call index, sample and payload, which must be as long as the index says.
 // All four are one conversion's, also with another one running: a
 // conversion removes the summary before it renames any file into place,
-// and writes it last, so the summary still there and the same after the
-// rest is read means nothing was replaced before that. The payload is the
-// file opened here (`fd`): a rename later leaves it as it is.
+// and writes it last, each with an id of its own, so the summary still
+// there and the same after the rest is read means nothing was replaced
+// before that. The payload is the file opened here (`fd`): a rename
+// later leaves it as it is.
 function converted(dir: string) {
   const read = (name: string) => fs.readFileSync(path.join(dir, name), "utf8");
   const whole = () => {

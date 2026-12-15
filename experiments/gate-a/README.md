@@ -19,7 +19,7 @@ step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
 | `harness/report.py` | the replay's figures against the go criteria |
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
 | `harness/table_test.py` | runs TableTest.mo |
-| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind, `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit). Run it with few buckets (8) and with many (4000: some are empty) |
+| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind, `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit). Run it with few buckets (8) and with many (4000: some are empty). The upgrade needs `OLD_GATE` set (that wasm's path); the undos of blocks need a capture of at least 3 blocks; the evictions and their limit also need a transaction of the last block, admitted to the mempool, that spends an output of the block before it. The last line is `ok, all of it`, or `ok, but not tested:` and what was left out |
 
 The edits to Mempool.mo:
 - its `Base` reads coins through a function (the table), not UtxoSet;

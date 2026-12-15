@@ -42,6 +42,7 @@ import Chain "mempool/Chain";
 import Checks "mempool/Checks";
 import Mempool "mempool/Mempool";
 import RawBlocks "mempool/RawBlocks";
+import TxRecords "mempool/TxRecords";
 import BlockEngine "mempool/BlockEngine";
 import Esplora "mempool/Esplora";
 
@@ -82,7 +83,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   transient let zero32 : Blob = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00";
   transient let sha = Sha256.new(#sha256);
   transient let raw = RawBlocks.new();
-  transient var mempool = Mempool.newIn(prof);
+  // The per-transaction records (step 2f), stable as block_explorer's:
+  // they outlive the mempool, at an upgrade and where `undo_block` drops
+  // it whole. New ones would each leave a Region that nothing reclaims.
+  let records = TxRecords.newIn(prof);
+  transient var mempool = Mempool.keeping(Mempool.newLog(), records);
   transient let verifier = actor (Principal.toText(init.verifier)) : actor {
     verify_paid : [Checks.Check] -> async [Bool];
   };
@@ -114,16 +119,21 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // Whether Gate serves (`get`, the mempool's uploads): `undo_block` turns
   // it off when Gate can't follow the chain any more (the snapshot's own
   // block left it), as Gate's set and mempool are then another branch's;
-  // a reinstall, for a new fill and seed, brings it back.
+  // a reinstall, for a new fill and seed, brings it back. Until that seed
+  // (`set_tip`) there is no tip, and Gate doesn't serve either: its empty
+  // mempool is no answer.
   var serving = true;
 
-  func inService() {
-    if (not serving) Runtime.trap("Gate is out of service: its tip left the active chain, and nothing can undo it");
+  // Why Gate doesn't serve; null when it does.
+  func outOfService() : ?Text {
+    if (not serving) return ?"Gate is out of service: its tip left the active chain, and nothing can undo it";
+    if (tipHash == "") return ?"Gate is out of service: it has no tip yet (to be filled and seeded)";
+    null;
   };
 
   public shared ({ caller }) func set_serving(b : Bool) : async () { admin(caller); serving := b };
 
-  public query func is_serving() : async Bool { serving };
+  public query func is_serving() : async Bool { outOfService() == null };
 
   // The tip: its height and hash ("" before `set_tip`).
   public query func tip() : async (Nat, Blob) { (tipHeight, tipHash) };
@@ -515,7 +525,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       // fills it again.
       case null {
         let settleEachInput = mempool.settleEachInput;
-        mempool := Mempool.newIn(prof);
+        mempool := Mempool.keeping(Mempool.newLog(), records);
         mempool.settleEachInput := settleEachInput;
         held;
       };
@@ -543,7 +553,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // ------------------------------------------------------------------
 
   public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
-    if (not serving) return #err("Gate is out of service: its tip left the active chain");
+    switch (outOfService()) { case (?e) return #err e; case null {} };
     seeGc();
     Prof.begin(prof);
     if (txs.size() > Mempool.MAX_BATCH) { Prof.abort(prof); return #err("over " # Mempool.MAX_BATCH.toText() # " transactions") };
@@ -578,6 +588,9 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     };
     // Without a verifier call, the admission runs in the first message.
     if (calls.size() > 0) Prof.begin(prof) else Prof.resume(prof);
+    // Again: an undo may have ended the service while the verifier ran,
+    // and nothing may be admitted to a mempool that's given up.
+    switch (outOfService()) { case (?e) { Prof.abort(prof); return #err e }; case null {} };
     let b2 = switch (base()) { case (#ok b) b; case (#err e) { Prof.abort(prof); return #err e } };
     Prof.enter(prof, Prof.MEMPOOL);
     let out = Mempool.admit(mempool, b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64());
@@ -599,7 +612,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   public query func mempool_precheck(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
-    if (not serving) return #err("Gate is out of service: its tip left the active chain");
+    switch (outOfService()) { case (?e) return #err e; case null {} };
     let b = switch (base()) { case (#ok b) b; case (#err e) return #err e };
     #ok(Mempool.verdicts(Mempool.filter(mempool, b, sha, txs, true, func() = false)));
   };
@@ -910,7 +923,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   transient let QUERY_INSTRUCTIONS : Nat64 = 4_000_000_000;
 
   public query func get(req : QueryRequest) : async QueryResponse {
-    inService();
+    switch (outOfService()) { case (?e) Runtime.trap(e); case null {} };
     let now = Time.now();
     let pool = Mempool.pool(mempool, chain, raw, now, func() = Prim.performanceCounter(0) >= QUERY_INSTRUCTIONS);
     let mempoolPart = do ? {

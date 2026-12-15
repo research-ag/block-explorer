@@ -440,11 +440,13 @@ def main():
         # restored, in one message each (free first reads, see README).
         sample = [k for k, _ in random.Random(4).sample(sorted(coins.items()), min(500, len(coins)))]
         try:
-            r, _ = g.call("bench_table", [("vec", KEY)], [sample], "bench")
-            n = len(sample)
-            out["bench_table"] = {"n": n, "hash": r[0] / n, "get": r[1] / n, "spend_restore": r[2] / n}
-            log("table bench, a coin: hash %.1fK, lookup %.1fK, spend and restore %.1fK instructions"
-                % (r[0] / n / 1e3, r[1] / n / 1e3, r[2] / n / 1e3))
+            # A capture of coinbases alone, with an empty mempool, has no coins.
+            if sample:
+                r, _ = g.call("bench_table", [("vec", KEY)], [sample], "bench")
+                n = len(sample)
+                out["bench_table"] = {"n": n, "hash": r[0] / n, "get": r[1] / n, "spend_restore": r[2] / n}
+                log("table bench, a coin: hash %.1fK, lookup %.1fK, spend and restore %.1fK instructions"
+                    % (r[0] / n / 1e3, r[1] / n / 1e3, r[2] / n / 1e3))
         except pic.Rejected as e:
             log("no table bench: %s" % e.message[:100])
 
