@@ -46,8 +46,13 @@
  * Rejections: one for a failing script is final for the process's life
  * (sending it again would cost the verification again). Any other (inputs
  * missing, a conflict, the cap, non-final, a refusal in inspect) is stale
- * after RETRY_AFTER seconds: the transaction is asked about again, by the
- * free precheck first. Each rejection is logged, one line a transaction:
+ * once the canister has applied another block, or after RETRY_AFTER
+ * seconds: the transaction is asked about again, by the free precheck
+ * first. Between passes the canister's `status` is read every
+ * APPLIED_POLL_MS for the newest block it has applied, and a new one starts
+ * the next pass at once (mempool-rejections.ts). A canister without that
+ * method leaves the timer alone. Each rejection is logged, one line a
+ * transaction:
  * `rejected (update|precheck|inspect) <txid>: <reason>`. Only "update"
  * ones reached the canister's state; it counts them in `mempool_rejected`,
  * but for one a later transaction of its batch evicted (trimmed or
@@ -80,7 +85,8 @@
  *   PASS_INTERVAL=60                      # seconds between passes (10
  *                                         # without the stream)
  *   RETRY_AFTER=600                       # seconds before a stale rejection
- *                                         # is asked about again
+ *                                         # is asked about again with no
+ *                                         # block applied since
  *   DELAY_SECONDS=300                     # how long --delay watches
  *
  * Flags:
@@ -100,6 +106,7 @@ import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 import { idlFactory } from "../block_explorer.did.js";
 import { Stream, parseTx, passTodo } from "./mempool-stream.js";
 import { Tally, displayHex, newStats, push } from "./mempool-push.js";
+import { AppliedBlock, Rejections } from "./mempool-rejections.js";
 import { ZmqSub } from "./zmq-sub.js";
 // ---------------------------------------------------------------------------
 // Config
@@ -317,19 +324,21 @@ async function canisterTxids(actor) {
 // ---------------------------------------------------------------------------
 // Rejections
 // ---------------------------------------------------------------------------
-// A failing script: final. Anything else: asked about again after
-// RETRY_AFTER.
-function final(reason) {
-    return reason.includes("script-verify-flag") || reason.includes("signature check failed");
+const rejections = new Rejections(RETRY_AFTER_S * 1000);
+// How often the canister's newest applied block is read between passes.
+const APPLIED_POLL_MS = 5_000;
+async function newestApplied(actor) {
+    const [newest] = (await actor.status()).newest;
+    return newest ? displayHex(newest.hash) : null;
 }
-const finalRejections = new Map();
-const staleAt = new Map();
-function reject(txid, reason, where) {
-    log(`rejected (${where}) ${txid}: ${reason}`);
-    if (final(reason))
-        finalRejections.set(txid, reason);
-    else
-        staleAt.set(txid, { at: Date.now() + RETRY_AFTER_S * 1000, reason });
+// For the calls made from now on: a rejection, with the block the canister
+// had applied last when they went out.
+function rejecter() {
+    const judgedAt = rejections.applied;
+    return (txid, reason, where) => {
+        log(`rejected (${where}) ${txid}: ${reason}`);
+        rejections.add(txid, reason, judgedAt);
+    };
 }
 // ---------------------------------------------------------------------------
 // One pass
@@ -359,7 +368,7 @@ function pushDeps(actor) {
     return {
         push: (raws) => actor.push_mempool(raws),
         precheck: (raws) => actor.mempool_precheck(raws),
-        reject,
+        reject: rejecter(),
         sleep,
         retryMs: RETRY_MS,
     };
@@ -370,13 +379,7 @@ async function pass(actor, stream) {
     for (const t of rawCache.keys())
         if (!(t in entries))
             rawCache.delete(t);
-    const now = Date.now();
-    for (const [t, s] of staleAt)
-        if (s.at <= now || !(t in entries))
-            staleAt.delete(t);
-    for (const t of finalRejections.keys())
-        if (!(t in entries))
-            finalRejections.delete(t);
+    rejections.prune((t) => t in entries);
     // What the stream has in the canister since the read began, or queued,
     // or out, is the stream's. What it has only arrived or is asking about
     // is the pass's to take (the stream then drops it).
@@ -387,7 +390,7 @@ async function pass(actor, stream) {
         inCanister = stream.inCanister;
         busy = stream.busy();
     }
-    const todo = passTodo(order, (t) => entries[t]?.depends ?? [], inCanister, busy, (t) => finalRejections.has(t) || staleAt.has(t));
+    const todo = passTodo(order, (t) => entries[t]?.depends ?? [], inCanister, busy, (t) => rejections.waits(t));
     // The stream's children of these wait for them.
     stream?.track(todo);
     stream?.go();
@@ -411,6 +414,7 @@ async function send(actor, todo, stream, nodeCount, canisterCount) {
             bytes += txs[i].raw.length;
             i++;
         }
+        const reject = rejecter();
         const pre = await actor.mempool_precheck(batch.map((t) => t.raw));
         if ("err" in pre)
             throw new Error(`mempool_precheck: ${pre.err}`);
@@ -449,13 +453,12 @@ async function send(actor, todo, stream, nodeCount, canisterCount) {
         `${DRY_RUN ? "would send" : "sent"} ${stats.sent} in ${stats.calls} calls, admitted ${stats.admitted}, known ${stats.known}, ` +
         `refused in inspect ${stats.refused}, rejected ${[...stats.rejected.counts.values()].reduce((a, b) => a + b, 0)}` +
         (stats.rejected.counts.size > 0 ? ` (${stats.rejected})` : "") +
-        `; waiting: ${staleAt.size} stale, ${finalRejections.size} final`);
+        `; waiting: ${rejections.stale} stale, ${rejections.finalCount} final`);
 }
 // ---------------------------------------------------------------------------
 // The stream and its sources
 // ---------------------------------------------------------------------------
 function makeStream(actor) {
-    const deps = pushDeps(actor);
     return new Stream({
         // getmempoolentry's `depends` are its parents in the mempool, and
         // its wtxid says which bytes the node holds.
@@ -469,7 +472,7 @@ function makeStream(actor) {
             const stats = newStats();
             const outcomes = new Map();
             try {
-                await push(deps, batch, stats, outcomes);
+                await push(pushDeps(actor), batch, stats, outcomes);
             }
             catch (e) {
                 logErr(`stream: ${errText(e)}`);
@@ -682,7 +685,7 @@ async function main() {
     log(`  bitcoind = ${BTC_RPC_HOST}:${BTC_RPC_PORT}`);
     log(`  canister = ${CANISTER_ID} via ${IC_URL}`);
     const streaming = MAX_IN_FLIGHT > 0 && !DRY_RUN && !ONCE;
-    log(`  batches of ${BATCH_SIZE}, a pass every ${PASS_INTERVAL_S}s, stale rejections again after ${RETRY_AFTER_S}s; ` +
+    log(`  batches of ${BATCH_SIZE}, a pass every ${PASS_INTERVAL_S}s, stale rejections again once a block is applied or after ${RETRY_AFTER_S}s; ` +
         (streaming
             ? `the stream: ${MAX_IN_FLIGHT} calls out at most, a send every ${SEND_INTERVAL_MS} ms, a full batch sooner, from ${ZMQ_URL || ZMQ_URL_CMD ? `ZMQ (${ZMQ_URL || ZMQ_URL_CMD}), else ` : ""}a poll every ${FAST_POLL_MS} ms`
             : "no stream"));
@@ -705,6 +708,8 @@ async function main() {
         onShutdown.push(() => { stream.stop(); zmq?.stop(); });
         void pollWhileNoZmq(stream, zmq);
     }
+    const applied = new AppliedBlock(() => newestApplied(actor), rejections, log, errText);
+    await applied.changed();
     while (!shuttingDown) {
         try {
             await pass(actor, stream);
@@ -718,7 +723,9 @@ async function main() {
             log(stream.summary());
         if (ONCE)
             return 0;
-        await sleep(PASS_INTERVAL_S * 1000);
+        if (await applied.wait(PASS_INTERVAL_S * 1000, APPLIED_POLL_MS, sleep, Date.now, () => shuttingDown)) {
+            log(`block ${rejections.applied} applied: a pass now, with the ${rejections.stale} stale`);
+        }
     }
     if (stream) {
         // The pass is done; the stream's calls out get DRAIN_MS. One still out

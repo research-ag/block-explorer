@@ -3963,7 +3963,18 @@ word.
     1.8B, its estimate plus its filter's instructions (which `inspect`
     doesn't count), at once.
   - **Rejections:** one for a failing script is final. Any other is
-    asked about again after 10 minutes.
+    asked about again once the canister has applied another block, or
+    after 10 minutes. Between passes the uploader reads `status` every 5
+    s for the newest applied block, and a new one starts the next pass at
+    once. A rejection holds only while the block that was the newest when
+    its call went out still is.
+    - **Why at a block:** while a block is applied, its outputs can't be
+      spent (`coinOf`), and the transactions applied so far have left the
+      mempool. So what spends them is rejected for missing inputs, and
+      its descendants with it. Blocks 980,369 and 980,370 (2026-12-16)
+      were applied by 04:54:31 UTC. The passes at 04:54:04, 04:55:09 and
+      04:56:14 rejected 2,908 transactions for missing inputs, and each
+      waited its own 10 minutes.
   - **Checks:** `--compare` is the check against `getrawmempool`.
     `--delay` times a transaction from the node's ZMQ to the canister's
     first seen and to a query's answer.
