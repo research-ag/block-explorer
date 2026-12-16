@@ -219,7 +219,7 @@ Caveats:
   lock back (`gate-feeder seed`), then each block's.
 - **On the node** (`~/gate-b/`, apart from block_explorer's uploaders):
   `gate-b.sh` (`scripts/body-uploader/gate-b.sh`: `convert`, `fill-start`,
-  `check`, `seed`, `start` the block feeder, `serve` to turn a stopped
+  `check`, `seed`, `start` the block feeder, then `serve` to turn a stopped
   service on again) and `mempool/gate-mempool.sh`,
   a copy of the mempool uploader that sends to Gate.
 - **`get`:** block_explorer's typed query for the mempool's parts, in its
@@ -239,7 +239,11 @@ Caveats:
   every start.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
-  the feeder's key only), whose bitcoind validated the block. The undo
+  the feeder's key only), whose bitcoind validated the block. Gate's
+  verifier is block_explorer's build, so its free `verify` is open to
+  anyone here too, called as an update at the verifier's own cost
+  (`verifier/README.md`; kept open by decision). Out of cycles, it would
+  fail every push that needs a signature checked: watch its balance. The undo
   records aren't capped yet (~0.45 MB a block). An upgrade empties the
   mempool, and the uploader's next pass fills it again.
 

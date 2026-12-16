@@ -557,16 +557,11 @@ function converted(dir: string) {
   return { summary, idx, sample, fd };
 }
 
-// The buckets call `i` fills: each bucket's header (bucket u32, groups
-// u32, bytes u32), then its bytes.
-function bucketsOf(fd: number, [at, len]: [number, number, number, number]): number[] {
+// The buckets a call fills: each bucket's header (bucket u32, groups u32,
+// bytes u32), then its bytes.
+function bucketsOf(data: Buffer): number[] {
   const out: number[] = [];
-  const h = Buffer.allocUnsafe(12);
-  for (let p = 0; p < len; ) {
-    if (fs.readSync(fd, h, 0, 12, at + p) !== 12) throw new Error(`fill.bin ends inside a bucket header at ${at + p}`);
-    out.push(h.readUInt32LE(0));
-    p += 12 + h.readUInt32LE(8);
-  }
+  for (let p = 0; p < data.length; p += 12 + data.readUInt32LE(p + 8)) out.push(data.readUInt32LE(p));
   return out;
 }
 
@@ -580,8 +575,9 @@ function readCall(fd: number, i: number, [at, len]: [number, number, number, num
 
 const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 
-// Each call's sha256, of a payload whose whole sha256 is the summary's.
-function checkedCalls(fd: number, idx: [number, number, number, number][], summary: Summary): string[] {
+// Each call's sha256 and buckets, of a payload whose whole sha256 is the
+// summary's.
+function checkedCalls(fd: number, idx: [number, number, number, number][], summary: Summary): { sha: string; buckets: number[] }[] {
   const whole = createHash("sha256");
   let end = 0;
   const calls = idx.map((call, i) => {
@@ -589,7 +585,7 @@ function checkedCalls(fd: number, idx: [number, number, number, number][], summa
     end += call[1];
     const data = readCall(fd, i, call);
     whole.update(data);
-    return sha256(data);
+    return { sha: sha256(data), buckets: bucketsOf(data) };
   });
   const has = whole.digest("hex");
   if (has !== summary.sha256) throw new Error(`fill.bin isn't what was converted (sha256 ${has}, not ${summary.sha256}): convert again`);
@@ -607,7 +603,7 @@ async function upload(dir: string): Promise<void> {
   const missing = async () => {
     const bitmap = await gate.fill_begin(fill);
     const has = (b: number) => (bitmap[b >> 3] & (1 << (b & 7))) !== 0;
-    return idx.map((_, i) => i).filter((i) => !bucketsOf(fd, idx[i]).every(has));
+    return idx.map((_, i) => i).filter((i) => !checked[i].buckets.every(has));
   };
   const todo = await missing();
   log(`${idx.length} calls, ${idx.length - todo.length} in the canister already, ${todo.length} to send`);
@@ -622,7 +618,7 @@ async function upload(dir: string): Promise<void> {
       const i = todo[next++];
       const [, , b0, b1] = idx[i];
       const data = readCall(fd, i, idx[i]);
-      if (sha256(data) !== checked[i]) throw new Error(`fill.bin changed during the upload (call ${i}): convert again`);
+      if (sha256(data) !== checked[i].sha) throw new Error(`fill.bin changed during the upload (call ${i}): convert again`);
       let ok = false;
       for (let attempt = 1; attempt <= 5 && !ok; attempt++) {
         try {

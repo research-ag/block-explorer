@@ -727,7 +727,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   var fixtures = false;
 
   func fixture() {
-    if (fill != null) Runtime.trap("a conversion fills this table: no made-up groups or single coins in it");
+    if (converted()) Runtime.trap("a conversion fills this table: no made-up groups or single coins in it");
     fixtures := true;
   };
 
@@ -780,6 +780,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   func openFill() {
     if (tipHash != "") Runtime.trap("the fill is closed, Gate is seeded: reinstall it for another fill");
   };
+
+  // Whether the table holds a conversion, or takes one: also one from
+  // before conversions had names (its canister upgraded since).
+  func converted() : Bool = fill != null or fillBuckets > 0;
 
   // Whether a call is of the conversion that fills the table, which is
   // still open.
@@ -876,7 +880,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
         if (fillBuckets != f.filled) Runtime.trap("the fill isn't whole: " # fillBuckets.toText() # " of " # f.filled.toText() # " buckets");
         awaitingFeeder := true;
       };
-      case null {};
+      case null if (converted()) Runtime.trap(if (tipHash != "") "Gate is seeded already" else "the table holds buckets of an unnamed conversion: reinstall Gate");
     };
     tipHeight := height;
     tipHash := hash;
@@ -893,7 +897,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // in. The bench, without a fill, sends "".
   public shared ({ caller }) func set_headers(sha256 : Blob, hs : [(Nat, Blob, Nat32)]) : async () {
     admin(caller);
-    if (fill != null or sha256 != "") ofFill(sha256);
+    if (converted() or sha256 != "") ofFill(sha256);
     for ((h, hash, mtp) in hs.values()) storeHeader(h, hash, mtp, mtp, 0);
   };
 

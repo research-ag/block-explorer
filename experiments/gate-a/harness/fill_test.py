@@ -388,6 +388,10 @@ def main():
             ((off,),) = g.query("out_of_service", [], [])
             return {"tip": off[H("tip")], "stop": off[H("stop")][0]}
 
+        # What only a table without a conversion takes, and the headers.
+        add_coin = lambda to: to.call("add_coins", [("vec", COIN)], [[(b"\x04" * 32, 0, 1, b"\x51", 1, False)]], "setup")
+        synthetic = lambda to: to.call("fill_synthetic", [("vec", KEY), "nat", "nat64"], [[(b"\x04" * 32, 0)], 1, 7], "setup")
+        set_headers = lambda sha: g.call("set_headers", ["blob", HEADERS], [sha, [(first - 2, b"\x02" * 32, 1)]], "setup")
         turn_on = lambda off: g.call("set_serving", [("opt", ("record", [("tip", "blob"), ("stop", "int")]))], [[off]], "setup")
         parsed = [parse_block(bytes.fromhex(blk["raw"])) for blk in B["blocks"]]
         txs0 = parsed[0][1]
@@ -431,6 +435,12 @@ def main():
             if not blocks or (m["counts"]["admitted"] and not blocks[H("blocks")]) or blocks != old_blocks:
                 raise SystemExit("the same mempool projects other blocks after the upgrade")
             print("projected blocks: the same as the old wasm's", flush=True)
+            # The set is as closed as a new seed's, also where the old wasm
+            # kept no name of its conversion.
+            refused("a conversion fills this table", lambda: add_coin(g))
+            refused("a conversion fills this table", lambda: synthetic(g))
+            refused("the fill is closed", lambda: set_headers(b""))
+            refused("Gate is seeded already", lambda: set_tip(b"\x01" * 32))
             p.post("/auto_progress", {"artificial_delay_ms": None})
             install(p, c, open(GATE, "rb").read(), init, mode="reinstall")
             name_feeder()
@@ -444,7 +454,6 @@ def main():
         refused("no fill has begun", lambda: g.call("fill_groups", ["blob", "blob"], [b"", b""], "setup"))
         # Nor the headers of its seed, or a block of its feeder.
         sha_of = lambda: fill_record(out_dir)["sha256"]
-        set_headers = lambda sha: g.call("set_headers", ["blob", HEADERS], [sha, [(first - 2, b"\x02" * 32, 1)]], "setup")
         refused("no fill has begun", lambda: set_headers(sha_of()))
         push_first = lambda: g.call("push_block", ["blob", ("vec", "blob")], [parsed[0][0], [t.stripped for t in txs0]], "setup")
         refused("Gate has no tip", push_first)
@@ -472,8 +481,6 @@ def main():
         refused("another conversion fills this table", lambda: set_headers(b"\x03" * 32))
         refused("another conversion fills this table", lambda: set_headers(b""))
         # Nor the bench's made-up groups and coins.
-        add_coin = lambda to: to.call("add_coins", [("vec", COIN)], [[(b"\x04" * 32, 0, 1, b"\x51", 1, False)]], "setup")
-        synthetic = lambda to: to.call("fill_synthetic", [("vec", KEY), "nat", "nat64"], [[(b"\x04" * 32, 0)], 1, 7], "setup")
         refused("a conversion fills this table", lambda: add_coin(g))
         refused("a conversion fills this table", lambda: synthetic(g))
         # And no conversion into a table that holds them.

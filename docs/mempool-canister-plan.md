@@ -1173,6 +1173,10 @@ feeder and are applied from the snapshot's height + 1 on.
   (`gate-feeder serve` reads both, then looks the tip up in bitcoind).
   Gate refuses if its tip is another by then, or if it was stopped again:
   such an undo leaves the tip as it is.
+- **To bring it back:** start the feeder, then `gate-b.sh serve`, which
+  refuses without a running feeder. The other way round, a feeder that
+  doesn't start would leave Gate serving with nobody to see the next
+  reorg. The feeder runs on a stopped Gate too.
 - **`gate-feeder serve` doesn't stand in for the first block.** It ends a
   stop, and a Gate that was only seeded isn't stopped. If the seed's block
   left and came back before any block went in, `serve` ends the stop, and

@@ -27,17 +27,20 @@
  *     nothing can undo it: the canister stops serving (`get` and the
  *     mempool's uploads then fail, rather than answer for another branch)
  *     and this stops (exit 3), for a reinstall, a new dump and a fill. If
- *     the block comes back instead, `serve`, then start this again: no
- *     block turns the service on by itself, as one sent before the undo
- *     may come after it. While the canister is out of service and the feed
+ *     the block comes back instead, start this again, then `serve`: so
+ *     that something follows the chain once the service is on. No block
+ *     turns the service on by itself, as one sent before the undo may
+ *     come after it. While the canister is out of service and the feed
  *     goes on (that undo's reply was lost, say), this logs why, again at
  *     each block.
  *
  *   node dist/gate-feeder.js serve
  *     Ends a stop of the service, if bitcoind has the canister's tip on
  *     its active chain. The canister refuses if its tip is another block
- *     by then, or if it was stopped again. A canister that was only seeded
- *     isn't stopped: its service starts with `run`'s first block.
+ *     by then, or if it was stopped again. Only with `run` running, which
+ *     gate-b.sh checks: nothing else would notice the next reorg. A
+ *     canister that was only seeded isn't stopped: its service starts
+ *     with `run`'s first block.
  *
  * Env: CANISTER_ID, IDENTITY_JSON (a feeder or controller), IC_URL
  * (https://icp0.io), BTC_RPC_HOST/PORT/USER/PASSWORD.
@@ -169,7 +172,7 @@ async function run(): Promise<void> {
           log(`  not undone: the canister's tip is ${r.moved.height} ${displayHex(r.moved.hash)} by now`);
           known = Number(r.moved.height);
         } else {
-          log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Gate stopped serving: reinstall it, dump and fill again (or, if the block comes back, gate-feeder serve and start this again).`);
+          log(`the snapshot's block ${height} ${hash} left the active chain: nothing can undo it. Gate stopped serving: reinstall it, dump and fill again (or, if the block comes back, start this again, then gate-feeder serve).`);
           process.exit(3);
         }
         knownAt = Date.now();
