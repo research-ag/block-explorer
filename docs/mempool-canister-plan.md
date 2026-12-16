@@ -316,7 +316,9 @@ Its behaviour stays:
   GROUP_LIMIT 25 versions a group (`CONFLICT_N` 24). RBF trees are
   recorded.
 - **Ancestors and descendants:** MAX_ANCESTORS and MAX_DESCENDANTS 25;
-  ranking by package fee rate.
+  ranking by package fee rate. block_explorer's code on main has Core's
+  cluster limits instead since PR #139 (64 linked transactions, 101,000
+  vB). Gate's copy doesn't yet, so the two can differ on long chains.
 - **Eviction:** at CAP_BYTES (100 MB), by the ranking.
 - **Lost versions:** a version a block beat is kept 24 h (LOST_KEPT).
   Double-spent ones are kept longer, across upgrades (step 2d.1): in
@@ -1224,6 +1226,9 @@ running uploaders, which stay unchanged. It follows bitcoind:
   log files, and the same `SEND_INTERVAL_MS=10000`.
 - `push_mempool`, `mempool_precheck` and `mempool_txids` keep their Candid
   exactly, so it needs no code change.
+- **Rejections:** since PR #139 the uploader asks about them again as soon
+  as block_explorer's `status` names another applied block. Gate has no
+  `status`, so there they wait for the timer (`RETRY_AFTER`, 10 minutes).
 - **The cost:** a second stream of bitcoind RPC reads.
 
 ### Upgrades under legacy persistence

@@ -225,7 +225,7 @@ Caveats:
 - **`get`:** block_explorer's typed query for the mempool's parts, in its
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
   block_explorer for the rest. The projected blocks are PR #127's (linear
-  time on chains), as block_explorer's on main.
+  time on chains).
 - **The live version** is commit 0d0875f (module `0x17bef89e…`), since
   2026-12-15 20:51 UTC. The one before, 3f40eb3, isn't a way back as it
   is: moc's compatibility check refuses to drop the new stable variables.
@@ -237,6 +237,10 @@ Caveats:
   that were checked (`gate-feeder serve`), a wrong or missing verifier
   reply admits nothing, and the mempool's hash indexes get a secret seed at
   every start.
+- **Behind main:** Gate's mempool still has the limits of 25 ancestors and
+  25 descendants. block_explorer's code has Core's cluster limits since
+  PR #139 (64 linked transactions, 101,000 vB), so Gate refuses the 26th
+  transaction of a chain that the other takes.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
   the feeder's key only), whose bitcoind validated the block. Gate's
