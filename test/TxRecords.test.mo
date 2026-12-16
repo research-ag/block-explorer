@@ -631,20 +631,20 @@ suite(
   "the children of a displaced transaction",
   func() {
     test(
-      "a parent over the descendant limit: rejected, its children evicted; then it comes back, 24 of them with it",
+      "a parent over the cluster limit: rejected, its children evicted; then it comes back, 63 of them with it",
       func() {
         let s = setup(2);
-        // P pays 25 outputs, each spent by a child: confirmed, it has no
+        // P pays 64 outputs, each spent by a child: confirmed, it has no
         // limit. L is the first child's child; Z has nothing to do with it.
-        // The evictions stop after 10 a message, and the re-entry goes on.
-        s.pool.orphanWalk := 10;
-        let outs = Array.repeat<B.Out>((39_000, SCRIPT), 25);
+        // The evictions stop after 30 a message, and the re-entry goes on.
+        s.pool.orphanWalk := 30;
+        let outs = Array.repeat<B.Out>((15_000, SCRIPT), 64);
         let p = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], outs);
         let m = s.w.mark();
-        ignore s.w.upload(s.w.blockOf([(p, outs, AMOUNT - 25 * 39_000 : Nat)], W.p2wpkh(90), true), 10, 10_000_000);
+        ignore s.w.upload(s.w.blockOf([(p, outs, AMOUNT - 64 * 15_000 : Nat)], W.p2wpkh(90), true), 10, 10_000_000);
         s.w.notHalted();
-        let kids = Array.tabulate<B.Tx>(25, func i = pay([(p.txid, i, 39_000)], 1_000));
-        let l = pay([out0(kids[0], 38_000)], 1_000);
+        let kids = Array.tabulate<B.Tx>(64, func i = pay([(p.txid, i, 15_000)], 1_000));
+        let l = pay([out0(kids[0], 14_000)], 1_000);
         let z = pay([inOf(s.coins[1])], 1_000);
         for (v in uploadAt(s, kids.concat([l, z]).map<B.Tx, Blob>(func t = t.full), 0).values()) assert v.outcome == #admitted;
         s.w.back(m);
@@ -652,28 +652,28 @@ suite(
         ignore s.w.blockOf([], W.p2wpkh(92), false);
         ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
         // They wait: P hasn't been tried.
-        assert s.pool.status().count == 27;
-        expectOutcomes(reenter(s, 0), ["too-long-mempool-chain: too many descendants"]);
+        assert s.pool.status().count == 66;
+        expectOutcomes(reenter(s, 0), ["too-large-cluster"]);
         assert s.pool.status().returning_untried == 0 and s.pool.reentryPending();
-        assert s.pool.status().evicted == 10;
+        assert s.pool.status().evicted == 30;
         expectOutcomes(reenter(s, 0), []);
-        assert s.pool.status().evicted == 20 and s.pool.reentryPending();
+        assert s.pool.status().evicted == 60 and s.pool.reentryPending();
         expectOutcomes(reenter(s, 0), []);
         assert not s.pool.reentryPending();
         // None is left without its input.
         for (k in kids.values()) assert not has(s, k.txid);
         assert not has(s, l.txid) and has(s, z.txid);
         let st = s.pool.status();
-        assert st.count == 1 and st.bytes == z.full.size() and st.evicted == 26;
+        assert st.count == 1 and st.bytes == z.full.size() and st.evicted == 65;
         for (i in kids.keys()) assert s.pool.spender(s.w.chain, p.txid, i) == null;
         let sum = s.pool.summary(0);
         assert sum.count == 1 and sum.vsize == entryOf(s, z.txid).vsize;
         // The uploader sends what the node still has, parents first: P
-        // fits the limit now, with 24 of them.
-        let again = [p].concat(kids.sliceToArray(0, 24)).map<B.Tx, Blob>(func t = t.full);
+        // fits the limit now, with 63 of them.
+        let again = [p].concat(kids.sliceToArray(0, 63)).map<B.Tx, Blob>(func t = t.full);
         for (v in uploadAt(s, again, 0).values()) assert v.outcome == #admitted;
         switch (s.pool.family(p.txid)) {
-          case (?f) assert f.descendants == 24;
+          case (?f) assert f.descendants == 63;
           case null assert false;
         };
       },

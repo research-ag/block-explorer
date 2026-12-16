@@ -1793,7 +1793,8 @@ instructions a conflict against the filter's 0.5M a transaction, so
   rate plus up to N more with the next-highest. A new conflicting
   transaction that would rank below all of them in a full group is
   rejected. N is 24 (decided 2026-12-10): a group keeps 25 versions, as
-  many as Core's ancestor and descendant limits count. mempool.space's
+  many as Core's ancestor and descendant limits counted until v31.0
+  ("Chains of unconfirmed transactions", step 2d). mempool.space's
   25 latest replacement trees were 2 to 4 versions deep (2026-12-10).
 - **What counts in the ranking:** only what a miner could take. Within a
   group, take the transaction with the highest package fee rate, drop
@@ -3715,19 +3716,21 @@ word.
   limit; the fee over the min relay fee
   (100 sat/kvB, v31.3's default of 0.1 sat/vB, on the sigop-adjusted
   vsize; the DAppNode's Core 26.2 relays from 1 sat/vB); a version 3
-  (TRUC) transaction's 10,000 vB; BIP68; Core's ancestor and descendant
-  limits (25, by count, a returning parent's descendants in the mempool
-  included); the global cap. Core v31.3's policy, as far as it doesn't
+  (TRUC) transaction's 10,000 vB; BIP68; Core's cluster limits (64
+  transactions and 101,000 vB since 2026-12-16, "Chains of unconfirmed
+  transactions" in step 2d; its ancestor and descendant limits of 25
+  before), a returning parent's descendants in the mempool included; the
+  global cap. Core v31.3's policy, as far as it doesn't
   need the mempool's package rules (nor TRUC's topology: one
   unconfirmed parent and child, a child of 1,000 vB).
 - **The filter's work** is bounded per batch: the mempool's ancestors
-  and descendant counts are looked up once per transaction they're
-  asked for (many children of one transaction don't each walk its
-  family). A transaction's children are read from the spent-by map's
-  range for its txid, not by its outputs, and the walk stops once it
-  has more descendants than the limit. Not looked up once: a parent
-  back after an undo walks each of its ancestors' descendants, to count
-  those they share once.
+  are looked up once per transaction they're asked for, and a cluster is
+  walked once, for all in the batch that join it (many children of one
+  transaction, or a chain's links, don't each walk the family). A
+  transaction's children are read from the spent-by map's range for its
+  txid, not by its outputs, and the walk stops past the limit. Walked
+  again: the cluster of one that replaces another, of a parent back
+  after an undo, and of a descendant of a version that loses.
 - **The stops are checkpoints, not caps.** The update's filter checks
   its 900M before each transaction and each input. Past it, the rest
   are rejected ("send a smaller batch"), and its instructions count in
@@ -3747,7 +3750,7 @@ word.
   since the filter (its counts of inputs and outputs applied, and the
   undo log's), only what the mempool decides is checked again: known,
   in a block the txid upload indexed meanwhile, first seen, the parents
-  still there, the cap, the ancestor limits.
+  still there, the cap, the cluster limits.
   Otherwise each transaction gets the whole filter again. One the
   filter found in the mempool and a block mined or dropped since is
   rejected (`txn-already-known: in a block`, or
@@ -3807,9 +3810,9 @@ word.
     back only through the uploader, once the node takes it back. A
     mempool child of it waits for it, its input in neither the set nor
     the mempool until then, and is its child again when it comes, if
-    the family that makes stays within the ancestor and descendant
-    limits (otherwise it's rejected). The limits count its descendants
-    in the mempool and in the batch, each once.
+    the family that makes stays within the cluster limits (otherwise
+    it's rejected). The limits count its descendants in the mempool and
+    in the batch, each once.
   - **Until 2f, such a child can wait for good:** if the new branch
     spends its parent's input otherwise, the parent can't come back,
     and the child stays pending, its outputs available to uploads. The
@@ -3985,7 +3988,7 @@ word.
   coins are spent by transactions signed for real (test/support/Sign.mo,
   test/support/MempoolHarness.mo): admission, first seen, a bad
   signature and its child, the fee and policy reasons, the cap, the
-  ancestor limit, `inspect`, the sync, the routes, and the Mempool
+  cluster limits, `inspect`, the sync, the routes, and the Mempool
   page's summary and pages, as admission, an applied block and an undo
   leave them. The uploader's stream: `mempool-stream.selftest.ts`,
   offline (the parser, ZMTP against a publisher in the process, the
@@ -4105,10 +4108,47 @@ frontend's sync and the mainnet check wait for the user's word.
     released: those in the store, and those in the journal of a block
     in progress, which an undo would otherwise put back without their
     parent. One of the batch that a later one of it evicted isn't
-    admitted (`txn-mempool-conflict: its conflict group's cap evicted it
-    for a later transaction of the batch`).
-  - **The ancestor and descendant limits** count every stored version,
-    counted or not, as in 2c.
+    admitted (`txn-mempool-conflict: the cap of its conflict group or of
+    its family evicted it for a later transaction of the batch`).
+  - **The cluster limits** count only what Core's mempool would hold
+    ("Chains of unconfirmed transactions", below). Until 2026-12-16 the
+    ancestor and descendant limits counted every stored version, so a
+    fee bump of the last of a full chain was refused.
+  - **Chains of unconfirmed transactions** (2026-12-16). Core v31.0
+    replaced its limits of 25 ancestors and 25 descendants with cluster
+    limits: the transactions linked to one another, directly or through
+    others, are at most 64 and at most 101,000 vB together (checked as
+    weight, with the sigops). Ours are the same (`CLUSTER_LIMIT`,
+    `CLUSTER_WEIGHT`; `too-large-cluster`). With 25, a node on Core 32.1
+    held chains of up to 64 that we refused from the 26th on: about 2,500
+    of its 56,000 transactions on 2026-12-16, nearly all of them.
+    - **What counts** is Core's mempool with the newcomer in: its
+      ancestors, and of the transactions linked to them, those the
+      ranking counts, without what the newcomer replaces and what
+      descends from that. So a fee bump takes the place of the version
+      it replaces, and the 64th of a chain can be bumped again and
+      again. An ancestor that doesn't count itself is taken as if it had
+      won, in place of what it conflicts with.
+    - **A version that loses** stays stored and shown, but uses none of
+      the 64. If it wins later (the one above it dropped out), its
+      cluster can pass 64 by what joined meanwhile; nothing more joins
+      it then.
+    - **The versions that lose are bounded** by the family: at most 100
+      descendants of one transaction in the store, every version counted
+      (`FAMILY_LIMIT`, as far as a walk goes, so that an eviction takes
+      them all). Over it, the versions that lose go, the lowest package
+      rates first, each with its descendants. A newcomer that loses
+      itself pushes out only what ranks below it, else it is refused
+      (`txn-mempool-conflict: an ancestor has 100 descendants, with the
+      versions that lose`).
+    - **During a block in progress** what it applied still counts among
+      the ancestors and for the family's 100, since an undo puts it
+      back, but doesn't link clusters. So an undo, too, can leave a
+      cluster over 64.
+    - **Still not Core's:** a parent below the min relay fee, or with a
+      dust output, that its child pays for. Core takes the two together
+      as a package; here each transaction stands alone (19 such refusals
+      in three hours, 03:00 to 06:00 UTC on 2026-12-16).
   - **The label** (`Mempool.coreRefuses`): Core v31.3 would refuse it
     if it paid less than the counted versions it displaces and their
     descendants (rule 3), or not more by 100 sat/kvB on its own vsize
@@ -4201,8 +4241,17 @@ frontend's sync and the mainnet check wait for the user's word.
   descendants, directly or through another ancestor), the
   four routes and the typed query, and `relation` and `coreRefuses` on
   their own.
+- **Tests of the cluster limits** (test/MempoolCluster.test.mo): the
+  64th and the 65th; a fee bump of a full chain's last and of one further
+  up; what loses, and what builds on it; clusters joined, one at a time
+  and in a batch; the size; an ancestor with 100 descendants, also one
+  that a block in progress applied; a parent back after an undo. And
+  test/MempoolClusterRandom.test.mo: random trees, joins and
+  replacements, alone and in batches, against the limits and the
+  packages worked out from their definitions.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
-  2d".
+  2d"; of the chains (`bench/mempool-chains.bench.mo`): "Calibration,
+  chains at the cluster limit".
 - **Limits:**
   - **The heuristic:** a batched payment that pays one payee less
     passes for a fee bump, and a fee bump that adds a payee for a
@@ -4563,8 +4612,8 @@ the mainnet check ran:
   within 4,000 WU of full (Core's rule), after 2,000 misses in all
   however full (`MAX_MISSES`, ours, so that a read is bounded: a
   package misses only where it's larger than the room left; admission
-  limits a package's count, 25, not its size, so such a block can close
-  less full than Core's would), or once nothing is left to try. The sigop limit isn't applied. Each block has its vsize, count,
+  limits a package to 64 transactions and 101,000 vB, so such a block
+  can close less full than Core's would), or once nothing is left to try. The sigop limit isn't applied. Each block has its vsize, count,
   fees, lowest and highest package rate, and the highest rate it left
   out.
 - **The estimates** (`estimatesOf`), for 4 and up: the depth is read
@@ -4751,10 +4800,10 @@ record".
         its undo evicts the rest.
       - **Why a parent is rejected:** the new branch double-spent it
         while the re-entry was held; a policy it no longer meets; the
-        mempool full, which Core bypasses on a reorg; or more than 24
-        children in the mempool. The last needs no bad luck: a confirmed
-        payout's outputs have no descendant limit, unconfirmed they do,
-        and the parent could never come back while its children stayed.
+        mempool full, which Core bypasses on a reorg; or more than 63
+        transactions linked below it in the mempool. The last needs no
+        bad luck: a confirmed payout's outputs have no cluster limit,
+        unconfirmed they do, and the parent could never come back while its children stayed.
       - **A parent a block of the new branch holds** is rejected too
         ("in a block"). Its children stay: its outputs come back with
         that block. If the block leaves the chain before it's applied,
@@ -4811,7 +4860,7 @@ record".
   block in progress that took a returning transaction, undone, and
   LOST_KEPT before a sweep; a reorg below F₀; the block in progress
   undone; the children of a parent that doesn't come back (over the
-  descendant limit, double-spent before it was tried, its bytes gone,
+  cluster limits, double-spent before it was tried, its bytes gone,
   LOST_KEPT past, a coinbase), of one the new branch holds, and a child
   or a child's child in the journal meanwhile; the typed query.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
@@ -5569,7 +5618,8 @@ checks take about 104M.
   review): the batch of 300 takes 159.9M to filter and 586.9M to admit,
   6% and 3% more, for the range read of each transaction's children.
   200 children of one mempool transaction with 2,000 outputs, each
-  spending one of them (24 pass the descendant limit): the filter
+  spending one of them (24 passed the descendant limit then, 63 pass the
+  cluster limit now): the filter
   45.6M, 0.23M a child, as for any transaction, and admission 150.2M;
   the parent's family is looked up once, its 2,000 outputs not at all.
   Before, each child looked up the spender of each of the parent's
@@ -5836,6 +5886,52 @@ row (the rounding's ties above aside, which none of these hit).
   with a block holding 100, 30.0M to 23.4M; the estimates, 36.2M to
   26.5M; a transaction's place, 35.9M to 26.2M (each with the
   projection). The other rows are unchanged.
+
+### Calibration, chains at the cluster limit (2026-12-16)
+
+`bench/mempool-chains.bench.mo` (PocketIC 15.0.0, Mac; the work only, no
+page charges), on the code with the limits of 25 and with Core's cluster
+limits: chains of 24 transactions, the 25th coming, and of 63, the 64th
+coming. The transactions are Taproot key-path spends.
+
+| Row | 24, before | 24, now | 63, now |
+|---|---|---|---|
+| filter, one after the last | 7.30M | 2.03M | 4.97M |
+| admission only, one after the last | 7.73M | 2.14M | 5.10M |
+| filter, a fee bump of the last | 7.28M | 2.05M | 5.03M |
+| admission only, a fee bump of the last | 7.87M | 2.34M | 5.33M |
+| filter, the chain in one batch | 12.8M | 5.25M | 15.1M |
+| `inspect`, the chain in one batch | 12.8M | 5.21M | 15.0M |
+| admission only, the chain in one batch | 19.7M | 9.78M | 38.6M |
+| filter, a fee bump, 100 descendants | | | 9.72M |
+| admission only, the same, the lowest evicted | | | 10.5M |
+| projected blocks, 20 chains, random fees | 43.8M | 43.8M | 108.5M |
+| projected blocks, 20 chains, falling fees | 45.8M | 45.8M | 127.5M |
+| a block confirming the first of 20 chains | 120.8M | 70.8M | 171.5M |
+| the same block, no mempool | 10.8M | 10.8M | 10.8M |
+
+- **A link in one batch** costs about the same at both lengths (0.22M to
+  0.24M in the filter): its ancestors' list and package are its parent's
+  with it, and the cluster is walked once for the batch (`clusterAt`),
+  each link then joining it (`accepted`). Walked again for each link, a
+  chain of 63 took 147M in the filter and as much in `inspect`, near its
+  200M.
+- **A link alone** pays for the walk of its cluster: about 80K a
+  transaction in it.
+- **The projection** costs 86K to 101K a transaction in chains of 63,
+  against 91K to 95K in chains of 24. So the figures above for 20,000
+  transactions hold for longer chains, within about a tenth.
+- **A block that confirms the first of a chain** gives the rest their
+  packages again (`settle`), a step a link instead of a walk to the
+  chain's head: 0.13M a transaction left, at both lengths. Each link
+  walking, it was 0.48M in chains of 63.
+- **The other benches,** before against now: a batch of 300 without
+  chains, 119.4M to 119.0M (filter) and 586.4M to 588.8M (admission with
+  its checks); 100 replacements, 45.0M to 44.7M and 66.8M to 67.9M; with
+  the cap full, 63.3M to 65.0M. 200 children of one parent, 63 of them
+  admitted instead of 24: 34.0M to 38.1M, 150.0M to 188.2M. 50 chains of
+  24, 20 links of each confirmed in one step: 598.6M to 594.4M, and in
+  100 steps 768.3M to 692.6M.
 
 ### Calibration, step 2f (2026-12-11)
 

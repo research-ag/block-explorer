@@ -151,7 +151,7 @@ function setup(blocks: [number, string][], answer?: (n: number) => string | null
   check("stopped: no read, no sleep", !(await wait(60_000, () => true)) && s.reads === 1 && s.t === 0);
 }
 
-check("what's final", final("input 1: signature check failed") && !final(MISSING) && !final("too-long-mempool-chain: too many unconfirmed ancestors"));
+check("what's final", final("input 1: signature check failed") && !final(MISSING) && !final("too-large-cluster: over 64 transactions linked in the mempool"));
 
 if (failures > 0) {
   console.error(`mempool-rejections selftest: ${failures} failed, ${passed} passed`);
