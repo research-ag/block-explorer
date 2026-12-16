@@ -4241,12 +4241,13 @@ frontend's sync and the mainnet check wait for the user's word.
   descendants, directly or through another ancestor), the
   four routes and the typed query, and `relation` and `coreRefuses` on
   their own.
-- **Tests of the cluster limits** (test/MempoolCluster.test.mo): the
+- **Tests of the cluster limits** (test/MempoolCluster.test.mo, and Bumps,
+  Batch, Family and Rebuilt after it, apart for their memory): the
   64th and the 65th; a fee bump of a full chain's last and of one further
   up; what loses, and what builds on it; clusters joined, one at a time
   and in a batch; the size; an ancestor with 100 descendants, also one
   that a block in progress applied; a parent back after an undo. And
-  test/MempoolClusterRandom.test.mo: random trees, joins and
+  test/MempoolClusterRandom.test.mo and Random2: random trees, joins and
   replacements, alone and in batches, against the limits and the
   packages worked out from their definitions.
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step

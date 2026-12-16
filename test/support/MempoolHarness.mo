@@ -1,15 +1,18 @@
-// The harness shared by the mempool's tests (Mempool, MempoolCluster,
-// MempoolSync, MempoolConflicts, MempoolView and MempoolSettle.test.mo): a world with
-// coins and a mempool, transactions signed for real, the update's and the
-// routes' paths, the typed query's reads.
+// The harness shared by the mempool's tests (Mempool, MempoolCluster and
+// the files after it, MempoolSync, MempoolConflicts, MempoolView and
+// MempoolSettle.test.mo): a world with coins and a mempool, transactions
+// signed for real, the update's and the routes' paths, the typed query's
+// reads.
 //
-// Why six files: under wasi a test file runs as one program, so its heap
-// is never collected, and each World reserves about 126 MB of stable
+// Why so many files: under wasi a test file runs as one program, so its
+// heap is never collected, and each World reserves about 126 MB of stable
 // memory (15 regions, each a block of 128 pages at least) that's never
 // freed. Past 4 GiB wasmtime moves a memory, and the copy makes every
 // reserved page resident: one file of all 77 tests (some 79 worlds, 9.9
 // GB of stable memory and 5.4 GB of heap) peaked at 21.6 GB, past CI's
-// 16 GB runner. Keep each file under some 25 worlds (3.2 GB).
+// 16 GB runner. Keep each file under some 25 worlds (3.2 GB), fewer where
+// it admits hundreds of transactions: MempoolCluster's tests, 22 worlds in
+// one file, peaked at 8.5 GB.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
