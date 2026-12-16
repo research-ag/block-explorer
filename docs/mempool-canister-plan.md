@@ -5,7 +5,7 @@ Status: a plan, 2026-12-13, with two experiments built from it
 - **Gate A** is measured on Linux PocketIC ("Gate A: measured").
 - **Gate B runs on mainnet** since 2026-12-14, as a canister of its own
   (`zq5ia-…`) with its own verifier and uploaders. It has the code of
-  commit 4046466 since 2026-12-16 10:35 UTC (module `0x09e27528…`); its
+  commit 277d459 since 2026-12-16 11:16 UTC (module `0x84fb737e…`); its
   feeder and fill tools on the node are commit 0d0875f's.
 - **The live frontend** has the choice between the two backends, as of
   commit e5f7522 since 2026-12-16 04:38 UTC.

@@ -232,10 +232,10 @@ Caveats:
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
   block_explorer for the rest. The projected blocks are PR #127's (linear
   time on chains).
-- **The live version** is commit 4046466 (module `0x09e27528…`), since
-  2026-12-16 10:35 UTC. The one before, 0d0875f, is a way back: its
-  interface and stable variables are the same. 3f40eb3 isn't: moc's
-  compatibility check refuses to drop the newer stable variables. The
+- **The live version** is commit 277d459 (module `0x84fb737e…`), since
+  2026-12-16 11:16 UTC. The ones before, 4046466 and 0d0875f, are ways
+  back: their interface and stable variables are the same. 3f40eb3 isn't:
+  moc's compatibility check refuses to drop the newer stable variables. The
   feeder and its tools on the node are still 0d0875f's.
 - **After 2026-12-15's reviews,** live since 0d0875f: the fill and the
   seed's headers are bound to one conversion and closed by the seed, no
@@ -245,21 +245,20 @@ Caveats:
   that were checked (`gate-feeder serve`), a wrong or missing verifier
   reply admits nothing, and the mempool's hash indexes get a secret seed at
   every start.
-- **Core's cluster limits,** live with 4046466: 64 linked transactions and
-  101,000 vB, and at most 100 stored descendants of a transaction, ported
-  from PR #139. Before, 25 ancestors and 25 descendants.
-- **Not live yet:** `inspect`. Gate pays for every ingress call, some 2,000
-  cycles a byte, whatever comes of it, and the live one takes any call in.
-  The new one refuses at no cost, from strangers, a push in which any
-  transaction fails the filter, as block_explorer's `inspect` does, and
-  what only a controller or a feeder may call. Pushes stay open
-  to anyone. The uploader on the node pushes as a stranger (it has no
-  identity), and handles the refusals as it does block_explorer's. The
-  update also checks a push's bytes (1,900,000), for canisters' calls. The
-  instructions `inspect` takes for a full batch (200M at most on the IC)
-  aren't measured on mainnet. The interface and the stable variables are
-  the same. A query called as an update still costs Gate, as it does
-  block_explorer.
+- **Core's cluster limits,** live since 4046466 (10:35 UTC that day): 64
+  linked transactions and 101,000 vB, and at most 100 stored descendants of
+  a transaction, ported from PR #139. Before, 25 ancestors and 25
+  descendants.
+- **`inspect`,** live with 277d459. Gate pays for every ingress call, some
+  2,000 cycles a byte, whatever comes of it. It refuses at no cost, from
+  strangers, a push in which any transaction fails the filter, as
+  block_explorer's `inspect` does, and what only a controller or a feeder
+  may call. Pushes stay open to anyone. The uploader on the node pushes as a
+  stranger (it has no identity), and handles the refusals as it does
+  block_explorer's. The update also checks a push's bytes (1,900,000), for
+  canisters' calls. The instructions `inspect` takes for a full batch (200M
+  at most on the IC) aren't measured. A query called as an update still
+  costs Gate, as it does block_explorer.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
   the feeder's key only), whose bitcoind validated the block. Gate's
