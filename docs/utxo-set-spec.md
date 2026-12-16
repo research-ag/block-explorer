@@ -4246,7 +4246,8 @@ frontend's sync and the mainnet check wait for the user's word.
   64th and the 65th; a fee bump of a full chain's last and of one further
   up; what loses, and what builds on it; clusters joined, one at a time
   and in a batch; the size; an ancestor with 100 descendants, also one
-  that a block in progress applied; a parent back after an undo. And
+  that a block in progress applied; a parent back after an undo; many
+  families at once (test/MempoolClusterWide.test.mo). And
   test/MempoolClusterRandom.test.mo and Random2: random trees, joins and
   replacements, alone and in batches, against the limits and the
   packages worked out from their definitions.
@@ -5904,8 +5905,8 @@ coming. The transactions are Taproot key-path spends.
 | filter, the chain in one batch | 12.8M | 5.25M | 15.1M |
 | `inspect`, the chain in one batch | 12.8M | 5.21M | 15.0M |
 | admission only, the chain in one batch | 19.7M | 9.78M | 38.6M |
-| filter, a fee bump, 100 descendants | | | 9.72M |
-| admission only, the same, the lowest evicted | | | 10.5M |
+| filter, a fee bump, 100 descendants | | | 9.51M |
+| admission only, the same, the lowest evicted | | | 10.2M |
 | projected blocks, 20 chains, random fees | 43.8M | 43.8M | 108.5M |
 | projected blocks, 20 chains, falling fees | 45.8M | 45.8M | 127.5M |
 | a block confirming the first of 20 chains | 120.8M | 70.8M | 171.5M |

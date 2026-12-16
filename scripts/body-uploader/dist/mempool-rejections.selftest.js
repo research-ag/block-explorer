@@ -136,6 +136,35 @@ function setup(blocks, answer) {
     check("the wait outlasts failures", (await wait()) && r.applied === "B" && s.reads === 6, `${s.reads} reads`);
     check("each run of failures is said once", s.log.length === 2, s.log.join(" | "));
 }
+// --- The first reads fail, or say no block: what was rejected meanwhile ---
+for (const none of [() => { throw new Error("fetch failed"); }, () => null]) {
+    const { s, rejections: r, applied, wait } = setup([], (n) => (n < 3 ? none() : "A"));
+    check("no answer isn't a change", !(await applied.changed()) && r.applied === "");
+    r.add("x", MISSING, r.applied);
+    check("the first answer after it is", (await wait()) && r.applied === "A" && s.t === 5_000, `at ${s.t}`);
+    r.prune(all);
+    check("and it's asked about again", !r.waits("x"));
+}
+// --- A read that hangs: given up, and dropped when it answers after all ---
+{
+    const r = new Rejections(RETRY, () => 0);
+    const log = [];
+    let reads = 0;
+    let answerLate = () => { };
+    const read = () => {
+        reads++;
+        return reads === 2 ? new Promise((resolve) => { answerLate = resolve; }) : Promise.resolve(reads === 1 ? "A" : "C");
+    };
+    const applied = new AppliedBlock(read, r, (m) => log.push(m), (e) => e.message, 20);
+    await applied.changed();
+    const started = Date.now();
+    check("no change", !(await applied.changed()) && r.applied === "A");
+    check("in time", Date.now() - started < 5_000 && log.length === 1 && log[0].includes("no answer within 20 ms"), log.join(" | "));
+    check("the next read counts", (await applied.changed()) && r.applied === "C");
+    answerLate("B");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    check("not the late answer", r.applied === "C" && reads === 3);
+}
 // --- No block applied yet, and a stop ---
 {
     const { s, rejections: r, applied, wait } = setup([], () => null);

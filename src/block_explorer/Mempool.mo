@@ -1979,6 +1979,16 @@ module {
     };
   };
 
+  // Whether `t` has a parent the limits count, in the batch or not
+  // (`linked`): then one of its ancestors is above it.
+  func hasParent(self : State, batch : Batch, t : Blob) : Bool = switch (batch.passed.get(Blob.compare, t)) {
+    case (?ok) ok.parents.size() > 0;
+    case null switch (linked(self, t)) {
+      case (?e) e.prevTxids.any(func(p : Blob) : Bool = isLinked(self, p) or batch.passed.containsKey(Blob.compare, p));
+      case null false;
+    };
+  };
+
   func childrenWith(self : State, batch : Batch, t : Blob) : [Blob] = childrenOf(self, t).concat(listed(batch.kids, t));
 
   // A transaction's weight as Core's cluster limit counts it, with the
@@ -2137,20 +2147,23 @@ module {
   // first, each with its descendants. Null if they don't free enough: none
   // that a block holds, or that `n` descends from or has below it, and, if
   // `n` loses itself, none above it. Nothing, nearly always: one walk from
-  // all its ancestors tells.
+  // all its ancestors tells. Past that, each of them counts for itself.
   func surplusOf(self : State, chain : Chain.State, batch : Batch, n : Newcomer, fee : Nat, vsize : Nat, ancestors : [Blob], below : [Blob]) : ?[Blob] {
     if (ancestors.size() == 0) return ?[];
-    let most = 4 * FAMILY_LIMIT;
-    let all = linkedBelow(self, ?batch, ancestors, most);
+    let all = linkedBelow(self, ?batch, ancestors, FAMILY_LIMIT);
     if (all.size() + below.size() + 1 <= FAMILY_LIMIT) return ?[];
-    if (all.size() > most) return null;
+    // What the batch adds to a family of 100 comes on top of it: what goes
+    // for it is still there.
+    let most = 4 * FAMILY_LIMIT;
     let key = newcomerKey(self, batch, n, fee, vsize);
     let wins = key.0 == 1;
     let roots = List.empty<Blob>();
     let gone = HashIndex.empty<()>(self.txs.seed);
     // An ancestor's descendants are those of the topmost one above it too.
-    for (top in ancestors.values()) if (not isIn(all, top)) {
-      let down = union(linkedDescendants(self, ?batch, top, most), below);
+    for (top in ancestors.values()) if (not hasParent(self, batch, top)) {
+      let under = linkedDescendants(self, ?batch, top, most);
+      if (under.size() > most) return null;
+      let down = union(under, below);
       func left() : Nat {
         var k = 1;
         for (d in down.values()) if (not gone.containsKey(d)) k += 1;
@@ -2544,9 +2557,11 @@ module {
         case (?e) displaced.add(e);
         case null {};
       };
-      // Their descendants, each once, which Core evicts with them.
+      // Their descendants that count, each once, which Core evicts with
+      // them: at most FAMILY_LIMIT of each.
       var belowFees = 0;
-      let below = walkDownAll(self, displaced.toArray().map<Entry, Blob>(func e = e.txid), GROUP_WALK, func c = self.txs.containsKey(c), func _ = []);
+      let counts = func(c : Blob) : Bool = switch (self.txs.get(c)) { case (?e) e.view.counted; case null false };
+      let below = walkDownAll(self, displaced.toArray().map<Entry, Blob>(func e = e.txid), FAMILY_LIMIT * displaced.size(), counts, func _ = []);
       for (t in below.values()) if (not displaced.any(func(x : Entry) : Bool = x.txid == t)) switch (self.txs.get(t)) { case (?e) belowFees += e.fee; case null {} };
       refuses := coreRefuses(ok.fee, ok.vsize, displaced.toArray().map<Entry, (Nat, Nat)>(func e = (e.fee, e.vsize)), belowFees);
       let after = counted(group.concat([me]).sort(rankOrder));

@@ -64,6 +64,10 @@ function noMethod(e: unknown): boolean {
   return /IC0536|has no (query|update) method/.test(e instanceof Error ? e.message : String(e));
 }
 
+// How long a read of the canister's newest applied block may take. The
+// passes wait for it, and it's only there to bring one forward.
+export const READ_TIMEOUT_MS = 10_000;
+
 // The canister's newest applied block, read into `rejections.applied`.
 export class AppliedBlock {
   private off = false;
@@ -74,17 +78,34 @@ export class AppliedBlock {
     private rejections: Rejections,
     private log: (msg: string) => void,
     private errText: (e: unknown) => string,
+    private timeoutMs = READ_TIMEOUT_MS,
   ) {}
 
-  // Whether it's another one than at the last read. The first read isn't a
-  // change, and neither is one that fails: the last answer stands. Failures
-  // are logged once in a row. Where the method is missing, it isn't asked
-  // again, and only the timer is left.
+  // The read, or an error once `timeoutMs` is up. What it answers after
+  // that is dropped, so it can't replace a newer read's.
+  private async readInTime(): Promise<string | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`no answer within ${this.timeoutMs} ms`)), this.timeoutMs);
+    });
+    try {
+      return await Promise.race([this.read(), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Whether it's another one than at the last read. The first answer isn't
+  // a change, unless transactions were rejected before it came (the reads
+  // until then failed, or no block was applied yet). Neither is a read that
+  // fails or takes too long: the last answer stands. Failures are logged
+  // once in a row. Where the method is missing, it isn't asked again, and
+  // only the timer is left.
   async changed(): Promise<boolean> {
     if (this.off) return false;
     let hash: string | null;
     try {
-      hash = await this.read();
+      hash = await this.readInTime();
     } catch (e) {
       if (noMethod(e)) {
         this.off = true;
@@ -99,7 +120,7 @@ export class AppliedBlock {
     if (hash === null || hash === this.rejections.applied) return false;
     const first = this.rejections.applied === "";
     this.rejections.applied = hash;
-    return !first;
+    return !first || this.rejections.stale > 0;
   }
 
   // Between passes: up to `ms`, or until the canister has applied another
