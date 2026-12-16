@@ -183,7 +183,7 @@ suite(
           let s = setup(2);
           let chain = List.empty<B.Tx>();
           var prev = inOf(s.coins[0]);
-          for (i in Nat.range(0, 25)) {
+          for (i in Nat.range(0, 64)) {
             let t = pay([prev], 1_000);
             chain.add(t);
             prev := out0(t, prev.2 - 1_000);
@@ -202,17 +202,17 @@ suite(
             case null Runtime.trap("nothing in progress");
           };
           assert not has(s, a.txid);
-          // Y, a child of the last descendant, would have 25 ancestors with
+          // Y, a child of the last descendant, would have 64 ancestors with
           // A, which an undo puts back.
           let y = pay([prev], 1_000);
-          expectOutcomes(upload(s, [y.full]), ["too many unconfirmed ancestors"]);
+          expectOutcomes(upload(s, [y.full]), ["too-large-cluster"]);
           if (finish) {
-            // Applied whole: A is confirmed, and Y has 24.
+            // Applied whole: A is confirmed, and Y has 63.
             ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
             assert BlockEngine.status(s.w.eng()).in_progress == null;
             expectOutcomes(upload(s, [y.full]), ["admitted"]);
           } else {
-            // Undone: A is back, with its 24 descendants.
+            // Undone: A is back, with its 63 descendants.
             var h = parent.0;
             for (i in Nat.range(0, 2)) {
               let hd = B.mkBlock(SHA, h, parent.1 + 1 + i, [(1 + i, W.p2wpkh(910 + i))], [], false);
@@ -222,9 +222,9 @@ suite(
             };
             ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
             assert BlockEngine.status(s.w.eng()).in_progress == null;
-            assert has(s, a.txid) and s.pool.status().count == 25;
+            assert has(s, a.txid) and s.pool.status().count == 64;
             switch (s.pool.family(a.txid)) {
-              case (?f) assert f.descendants == 24;
+              case (?f) assert f.descendants == 63;
               case null assert false;
             };
           };
@@ -302,12 +302,12 @@ suite(
       },
     );
     test(
-      "a parent back after an undo, at the limits: a chain of 25 again",
+      "a parent back after an undo, at the limit: a chain of 64 again",
       func() {
         let s = setup(1);
         let chain = List.empty<B.Tx>();
         var prev = inOf(s.coins[0]);
-        for (i in Nat.range(0, 25)) {
+        for (i in Nat.range(0, 64)) {
           let t = pay([prev], 1_000);
           chain.add(t);
           prev := out0(t, prev.2 - 1_000);
@@ -325,17 +325,17 @@ suite(
         ignore s.w.upload(e2, 10, 10_000_000);
         s.w.notHalted();
         // The filter, as the precheck: with A back first in the batch, a
-        // child of the last descendant would have 25 ancestors.
+        // child of the last descendant would have 64 ancestors.
         let y = pay([prev], 1_000);
         let items = s.pool.filter(base(s.w), SHA, [a.full, y.full], true, func() = false);
-        assert (switch (items[0].outcome, items[1].outcome) { case (#ok _, #rejected r) r.contains(#text "too many unconfirmed ancestors"); case _ false });
-        // And with Y first: A would have Y as its 25th descendant.
+        assert (switch (items[0].outcome, items[1].outcome) { case (#ok _, #rejected r) r.contains(#text "too-large-cluster"); case _ false });
+        // And with Y first: A would have Y as its 64th descendant.
         let items2 = s.pool.filter(base(s.w), SHA, [y.full, a.full], true, func() = false);
-        assert (switch (items2[0].outcome, items2[1].outcome) { case (#ok _, #rejected r) r.contains(#text "too many descendants"); case _ false });
-        // A back: 24 descendants, the last with 24 ancestors.
+        assert (switch (items2[0].outcome, items2[1].outcome) { case (#ok _, #rejected r) r.contains(#text "too-large-cluster"); case _ false });
+        // A back: 63 descendants, the last with 63 ancestors.
         expectOutcomes(upload(s, [a.full]), ["admitted"]);
         switch (s.pool.family(a.txid)) {
-          case (?f) assert f.descendants == 24;
+          case (?f) assert f.descendants == 63;
           case null assert false;
         };
       },
@@ -480,12 +480,12 @@ suite(
       "a parent back after an undo has the batch's earlier descendants",
       func() {
         let s = setup(1);
-        // R pays two outputs; 23 in a chain after its first.
+        // R pays two outputs; 62 in a chain after its first.
         let half = AMOUNT / 2;
         let r = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], [(half, SCRIPT), (half - 1_000 : Nat, SCRIPT)]);
         let chain = List.empty<B.Tx>();
         var prev = (r.txid, 0, half);
-        for (i in Nat.range(0, 23)) {
+        for (i in Nat.range(0, 62)) {
           let t = pay([prev], 1_000);
           chain.add(t);
           prev := out0(t, prev.2 - 1_000);
@@ -502,20 +502,20 @@ suite(
         ignore s.w.upload(e2, 10, 10_000_000);
         s.w.notHalted();
         // Y extends the chain, R comes back, X spends R's other output:
-        // R's 23, Y and X are 25 descendants, one too many.
+        // R, its 62, Y and X are 65, one too many.
         let y = pay([prev], 1_000);
         let x = pay([(r.txid, 1, half - 1_000 : Nat)], 1_000);
         let items = s.pool.filter(base(s.w), SHA, [y.full, r.full, x.full], true, func() = false);
-        assert (switch (items[0].outcome, items[1].outcome, items[2].outcome) { case (#ok _, #ok _, #rejected t) t.contains(#text "too many descendants of an ancestor"); case _ false });
-        expectOutcomes(upload(s, [y.full, r.full, x.full]), ["admitted", "admitted", "too many descendants of an ancestor"]);
+        assert (switch (items[0].outcome, items[1].outcome, items[2].outcome) { case (#ok _, #ok _, #rejected t) t.contains(#text "too-large-cluster"); case _ false });
+        expectOutcomes(upload(s, [y.full, r.full, x.full]), ["admitted", "admitted", "too-large-cluster"]);
       },
     );
     test(
       "parents back after an undo, after a batch descendant: counted once",
       func() {
         let s = setup(1);
-        // R pays D0 and A; D1 spends D0's and A's outputs; D2 to D21 after
-        // it. R's family is 24.
+        // R pays D0 and A; D1 spends D0's and A's outputs; D2 to D60 after
+        // it. R's family is 63.
         let half = AMOUNT / 2;
         let r = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], [(half, SCRIPT), (half - 1_000 : Nat, SCRIPT)]);
         let d0 = pay([(r.txid, 0, half)], 1_000);
@@ -523,7 +523,7 @@ suite(
         let d1 = pay([out0(d0, half - 1_000 : Nat), out0(a, half - 2_000 : Nat)], 1_000);
         let chain = List.empty<B.Tx>();
         var prev = out0(d1, 2 * half - 4_000 : Nat);
-        for (i in Nat.range(0, 20)) {
+        for (i in Nat.range(0, 59)) {
           let t = pay([prev], 1_000);
           chain.add(t);
           prev := out0(t, prev.2 - 1_000);
@@ -531,7 +531,7 @@ suite(
         let all = [r.full, d0.full, a.full, d1.full].concat(chain.toArray().map<B.Tx, Blob>(func t = t.full));
         for (v in upload(s, all).values()) assert v.outcome == #admitted;
         // A block mines R and A; undone, they come back after Y, which
-        // extends D21.
+        // extends D60.
         let m = s.w.mark();
         ignore s.w.upload(s.w.blockOf([(r, [(half, SCRIPT), (half - 1_000 : Nat, SCRIPT)], 1_000), (a, [(half - 2_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(76), true), 10, 10_000_000);
         s.w.notHalted();
@@ -542,14 +542,14 @@ suite(
         ignore s.w.upload(e1, 10, 10_000_000);
         ignore s.w.upload(e2, 10, 10_000_000);
         s.w.notHalted();
-        // R's family with Y and A is 25: Y, R's through R's return, isn't
+        // R's family with Y and A is 64: Y, R's through R's return, isn't
         // counted again for A.
         let y = pay([prev], 1_000);
         let items = s.pool.filter(base(s.w), SHA, [y.full, r.full, a.full], true, func() = false);
         for (it in items.values()) assert (switch (it.outcome) { case (#ok _) true; case _ false });
         expectOutcomes(upload(s, [y.full, r.full, a.full]), ["admitted", "admitted", "admitted"]);
         switch (s.pool.family(r.txid)) {
-          case (?f) assert f.descendants == 24;
+          case (?f) assert f.descendants == 63;
           case null assert false;
         };
       },
@@ -557,7 +557,7 @@ suite(
     test(
       "a parent back after two undos reaches the mempool through the batch",
       func() {
-        for (n in [21, 20].values()) {
+        for (n in [60, 59].values()) {
           let s = setup(1);
           // A pays P and X; P, R, C and n after C in a chain.
           let half = AMOUNT / 2;
@@ -601,20 +601,20 @@ suite(
           // X, A's family is n + 5.
           let x = pay([(a.txid, 1, half - 1_000 : Nat)], 1_000);
           let items = s.pool.filter(base(s.w), SHA, [r.full, a.full, x.full], true, func() = false);
-          let expected = if (n == 21) ["admitted", "admitted", "too many descendants of an ancestor"] else ["admitted", "admitted", "admitted"];
-          assert (switch (items[0].outcome, items[1].outcome, items[2].outcome) { case (#ok _, #ok _, #rejected t) n == 21 and t.contains(#text "too many descendants of an ancestor"); case (#ok _, #ok _, #ok _) n == 20; case _ false });
+          let expected = if (n == 60) ["admitted", "admitted", "too-large-cluster"] else ["admitted", "admitted", "admitted"];
+          assert (switch (items[0].outcome, items[1].outcome, items[2].outcome) { case (#ok _, #ok _, #rejected t) n == 60 and t.contains(#text "too-large-cluster"); case (#ok _, #ok _, #ok _) n == 59; case _ false });
           expectOutcomes(upload(s, [r.full, a.full, x.full]), expected);
         };
       },
     );
     test(
-      "a parent back after an undo, over the descendant limit",
+      "a parent back after an undo, over the cluster limit",
       func() {
         let s = setup(1);
-        // A and 24 descendants: the limit.
+        // A and 63 descendants: the limit.
         let chain = List.empty<B.Tx>();
         var prev = inOf(s.coins[0]);
-        for (i in Nat.range(0, 25)) {
+        for (i in Nat.range(0, 64)) {
           let t = pay([prev], 1_000);
           chain.add(t);
           prev := out0(t, prev.2 - 1_000);
@@ -633,9 +633,9 @@ suite(
         ignore s.w.upload(e1, 10, 10_000_000);
         ignore s.w.upload(e2, 10, 10_000_000);
         s.w.notHalted();
-        // A back would have 25 descendants.
-        expectOutcomes(upload(s, [a.full]), ["too-long-mempool-chain: too many descendants"]);
-        assert not has(s, a.txid) and s.pool.status().count == 25;
+        // A back would have 64 descendants.
+        expectOutcomes(upload(s, [a.full]), ["too-large-cluster"]);
+        assert not has(s, a.txid) and s.pool.status().count == 64;
       },
     );
     test(

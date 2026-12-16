@@ -1,15 +1,18 @@
-// The harness shared by the mempool's tests (Mempool, MempoolSync,
-// MempoolConflicts, MempoolView and MempoolSettle.test.mo): a world with
-// coins and a mempool, transactions signed for real, the update's and the
-// routes' paths, the typed query's reads.
+// The harness shared by the mempool's tests (Mempool, MempoolCluster and
+// the files after it, MempoolSync, MempoolConflicts, MempoolView and
+// MempoolSettle.test.mo): a world with coins and a mempool, transactions
+// signed for real, the update's and the routes' paths, the typed query's
+// reads.
 //
-// Why five files: under wasi a test file runs as one program, so its heap
-// is never collected, and each World reserves about 126 MB of stable
+// Why so many files: under wasi a test file runs as one program, so its
+// heap is never collected, and each World reserves about 126 MB of stable
 // memory (15 regions, each a block of 128 pages at least) that's never
 // freed. Past 4 GiB wasmtime moves a memory, and the copy makes every
 // reserved page resident: one file of all 77 tests (some 79 worlds, 9.9
 // GB of stable memory and 5.4 GB of heap) peaked at 21.6 GB, past CI's
-// 16 GB runner. Keep each file under some 25 worlds (3.2 GB).
+// 16 GB runner. Keep each file under some 25 worlds (3.2 GB), fewer where
+// it admits hundreds of transactions: MempoolCluster's tests, 22 worlds in
+// one file, peaked at 8.5 GB.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -25,6 +28,7 @@ import Header "mo:bitcoin-primitives/Header";
 import BitcoinTx "mo:bitcoin-primitives/Tx";
 import BlockEngine "../../src/block_explorer/BlockEngine";
 import Esplora "../../src/block_explorer/Esplora";
+import HashIndex "../../src/block_explorer/HashIndex";
 import RawBlocks "../../src/block_explorer/RawBlocks";
 import Mempool "../../src/block_explorer/Mempool";
 import Query "../../src/block_explorer/Query";
@@ -35,6 +39,27 @@ import W "World";
 module {
   // `clock`: the time the block engine's applies are reported at (ns).
   public type Setup = { w : W.World; pool : Mempool.State; coins : [W.Coin]; clock : { var ns : Int } };
+
+  // Whether each transaction's package is itself and its ancestors in the
+  // store, each once, and none counts on a parent that doesn't.
+  public func packaged(m : Mempool.State) : Bool {
+    for (e in m.txs.values()) {
+      let up = Map.empty<Blob, ()>();
+      var fee = 0;
+      var vsize = 0;
+      func climb(x : Mempool.Entry) = if (not up.containsKey(Blob.compare, x.txid)) {
+        up.add(Blob.compare, x.txid, ());
+        fee += x.fee;
+        vsize += x.vsize;
+        for (p in x.prevTxids.values()) switch (m.get(p)) { case (?pe) climb(pe); case null {} };
+      };
+      climb(e);
+      if (e.view.fee != fee or e.view.vsize != vsize) return false;
+      let parents = e.prevTxids.all(func(p : Blob) : Bool = switch (m.get(p)) { case (?pe) pe.view.counted; case null true });
+      if (e.view.counted != (e.view.own and parents)) return false;
+    };
+    true;
+  };
 
   public class Harness() {
     public let SHA = Sha256.new(#sha256);

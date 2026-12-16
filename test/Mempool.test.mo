@@ -5,8 +5,8 @@
 // interpreter collects pass or fail as a verifier would say (Check.verify,
 // the Motoko verification, stands in for the verifier canister):
 //   - admission: parents first, first seen, known, a bad signature and its
-//     child, the policy's and the fee's reasons, the cap, the ancestor
-//     limit;
+//     child, the policy's and the fee's reasons, the cap, the cluster
+//     limit (the rest of it in MempoolCluster.test.mo);
 //   - inspect: a good batch passes, and so do bad signatures (the update
 //     rejects them) and known transactions beside a new one; a missing
 //     input, a batch of only known transactions, don't;
@@ -16,9 +16,9 @@
 //     fee-rate bands, the admissions per minute) and the sorted pages, as
 //     admission, a block applied and an undo leave them..
 //
-// The mempool's tests are five files (Mempool, MempoolSync, MempoolConflicts,
-// MempoolView, MempoolSettle.test.mo) sharing support/MempoolHarness, so that no one
-// wasmtime process holds them all: see the harness for why.
+// The mempool's tests are six files (Mempool, MempoolCluster, MempoolSync,
+// MempoolConflicts, MempoolView, MempoolSettle.test.mo) sharing
+// support/MempoolHarness, so that no one wasmtime process holds them all: see the harness for why.
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
@@ -149,18 +149,18 @@ suite(
       },
     );
     test(
-      "the descendant limit: 24 children of one parent, in a batch and after",
+      "the cluster limit: 63 children of one parent, in a batch and after",
       func() {
         let s = setup(1);
-        let share = AMOUNT / 40;
-        let p = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], Array.tabulate<B.Out>(30, func(_) = (share, SCRIPT)));
+        let share = AMOUNT / 80;
+        let p = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[0])], Array.tabulate<B.Out>(70, func(_) = (share, SCRIPT)));
         expectOutcomes(upload(s, [p.full]), ["admitted"]);
-        let kids = Array.tabulate<Blob>(26, func(i) = pay([(p.txid, i, share)], 1_000).full);
+        let kids = Array.tabulate<Blob>(65, func(i) = pay([(p.txid, i, share)], 1_000).full);
         let vs = upload(s, kids);
-        for (i in vs.keys()) assert (if (i < 24) vs[i].outcome == #admitted else vs[i].outcome == #rejected "too-long-mempool-chain: too many descendants of an ancestor");
-        expectOutcomes(upload(s, [pay([(p.txid, 29, share)], 1_000).full]), ["too many descendants of an ancestor"]);
+        for (i in vs.keys()) assert (if (i < 63) vs[i].outcome == #admitted else vs[i].outcome == #rejected(Mempool.CLUSTER_COUNT));
+        expectOutcomes(upload(s, [pay([(p.txid, 69, share)], 1_000).full]), ["too-large-cluster"]);
         switch (s.pool.family(p.txid)) {
-          case (?f) assert f.children.size() == 24 and f.descendants == 24;
+          case (?f) assert f.children.size() == 63 and f.descendants == 63;
           case null assert false;
         };
       },
@@ -182,22 +182,22 @@ suite(
       },
     );
     test(
-      "the ancestor limit: a chain of 25, not 26",
+      "the cluster limit: a chain of 64, not 65",
       func() {
         let s = setup(1);
         let chain = List.empty<B.Tx>();
         var prev = inOf(s.coins[0]);
-        for (i in Nat.range(0, 26)) {
+        for (i in Nat.range(0, 65)) {
           let t = pay([prev], 1_000);
           chain.add(t);
           prev := out0(t, prev.2 - 1_000);
         };
         let raws = chain.toArray().map<B.Tx, Blob>(func t = t.full);
-        let vs = upload(s, raws.sliceToArray(0, 25));
+        let vs = upload(s, raws.sliceToArray(0, 64));
         for (v in vs.values()) assert v.outcome == #admitted;
-        expectOutcomes(upload(s, [raws[25]]), ["too-long-mempool-chain"]);
+        expectOutcomes(upload(s, [raws[64]]), ["too-large-cluster"]);
         switch (s.pool.family(chain.at(0).txid)) {
-          case (?f) assert f.descendants == 24;
+          case (?f) assert f.descendants == 63;
           case null assert false;
         };
       },

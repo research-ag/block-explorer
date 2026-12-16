@@ -13,7 +13,7 @@
 //     checked again and stored.
 // And a single transaction's `inspect`, and the filter and admission of
 // 200 children of one mempool transaction with 2,000 outputs (each child
-// spends one; 24 pass the descendant limit): the work that grew with
+// spends one; 63 pass the cluster limit): the work that grew with
 // children times outputs before the family lookups were kept per batch.
 // And step 2d's conflicts kept: 100 replacements (fee bumps) of 100
 // mempool transactions, filtered, inspected and admitted (admission

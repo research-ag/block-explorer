@@ -123,10 +123,10 @@ suite(
         for (kind in ["re-entered", "refused", "held"].values()) {
           let s = setup(1);
           let ins = [inOf(s.coins[0])];
-          // P pays 25 outputs, each spent in the mempool where it's to be
+          // P pays 64 outputs, each spent in the mempool where it's to be
           // refused: more children than one in the mempool may have.
-          let outs = Array.repeat<B.Out>((39_000, SCRIPT), 25);
-          let fee = AMOUNT - 25 * 39_000 : Nat;
+          let outs = Array.repeat<B.Out>((15_000, SCRIPT), 64);
+          let fee = AMOUNT - 64 * 15_000 : Nat;
           let p = Sign.spendP2wpkh(SHA, KEY, ins, outs);
           s.clock.ns := 1_000 * SEC;
           expectOutcomes(uploadAt(s, [p.full], 900 * SEC), ["admitted"]);
@@ -134,7 +134,7 @@ suite(
           // The block that has P was first seen after P was.
           let x1 = s.w.blockOf([(p, outs, fee)], W.p2wpkh(90), true);
           mine(s, x1);
-          let kids = if (kind == "refused") Array.tabulate<B.Tx>(25, func i = pay([(p.txid, i, 39_000)], 1_000)) else [];
+          let kids = if (kind == "refused") Array.tabulate<B.Tx>(64, func i = pay([(p.txid, i, 15_000)], 1_000)) else [];
           for (v in uploadAt(s, kids.map<B.Tx, Blob>(func t = t.full), 1_000 * SEC).values()) assert v.outcome == #admitted;
           s.w.back(m);
           let p2 = payOther(ins, 5_000);
@@ -143,7 +143,7 @@ suite(
           undo(s);
           switch kind {
             case "re-entered" expectOutcomes(reenter(s, 1_000 * SEC), ["admitted"]);
-            case "refused" expectOutcomes(reenter(s, 1_000 * SEC), ["too many descendants"]);
+            case "refused" expectOutcomes(reenter(s, 1_000 * SEC), ["too-large-cluster"]);
             case _ {};
           };
           assert has(s, p.txid) == (kind == "re-entered");
@@ -152,7 +152,7 @@ suite(
           if (kind == "held") expectOutcomes(reenter(s, 1_000 * SEC), ["bad-txns-inputs-missingorspent"]);
           // In the log, with the block that had held it.
           let d = logOf(s, p.txid);
-          assert d.by == p2.txid and d.height == y1.height and d.raw == p.full and d.fee == fee and d.value == 25 * 39_000;
+          assert d.by == p2.txid and d.height == y1.height and d.raw == p.full and d.fee == fee and d.value == 64 * 15_000;
           assert d.prevouts == [{ value = AMOUNT; script = SCRIPT }];
           assert s.pool.status().double_spends == 1 and s.pool.status().double_spends_reorged == 1;
           records := records.concat([{ d with first_seen = 0 }]);
