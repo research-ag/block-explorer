@@ -448,8 +448,12 @@ def main():
         # Anyone but the feeder and the controllers is refused.
         stranger = hashlib.sha256(b"stranger").digest()[:28] + b"\x02"
         as_stranger = lambda method, types, values: p.wait(p.submit(c, method, pic.encode(types, values), effective=c, sender=stranger))
-        refused("only a controller or a feeder", lambda: as_stranger("fill_groups", ["blob", "blob"], [b"", b""]))
-        refused("only a controller or a feeder", lambda: as_stranger("fill_begin", [FILL], [fill_record(out_dir)]))
+        # (by `inspect`, so at no cost to Gate.)
+        NOT_TAKEN = "canister_inspect_message explicitly refused"
+        refused(NOT_TAKEN, lambda: as_stranger("fill_groups", ["blob", "blob"], [b"", b""]))
+        refused(NOT_TAKEN, lambda: as_stranger("fill_begin", [FILL], [fill_record(out_dir)]))
+        refused(NOT_TAKEN, lambda: as_stranger("push_block", ["blob", ("vec", "blob")], [b"", []]))
+        as_stranger("is_serving", [], [])
         # A call of an upload that began before a reinstall.
         refused("no fill has begun", lambda: g.call("fill_groups", ["blob", "blob"], [b"", b""], "setup"))
         # Nor the headers of its seed, or a block of its feeder.
@@ -470,6 +474,7 @@ def main():
             (res,), _ = g.call("push_mempool", [("vec", "blob")], [[txs0[-1].raw]], "push " + when)
             if on or serves(g) or res[0] != H("err"):
                 raise SystemExit("it serves %s: serving %r, push %r" % (when, on, res))
+            refused(NOT_TAKEN, lambda: as_stranger("push_mempool", [("vec", "blob")], [[txs0[-1].raw]]))
             print("%s: out of service" % when, flush=True)
 
         # Without a tip it doesn't serve: an empty mempool is no answer.
@@ -769,6 +774,33 @@ def main():
         else:
             skipped.append("the undo under a push, and a verifier that fails (none of the first block's transactions that the filter passes calls the verifier)")
 
+        # A stranger's push: what the filter passes is taken, what it
+        # rejects isn't, nor a batch with any such, nor one with nothing
+        # new. The bytes are the update's to check, for a canister's call.
+        def stranger_push(raws):
+            before = p.cycles(c)
+            try:
+                return pic.decode(as_stranger("push_mempool", [("vec", "blob")], [raws]))[0]
+            finally:
+                spent.append(before - p.cycles(c))
+        spent = []
+        (pre,) = g.query("mempool_precheck", [("vec", "blob")], [[t.raw for t in txs0[1:101]]])
+        passed = [t.raw for t, v in zip(txs0[1:101], pre[1]) if OUTCOMES[v[H("outcome")][0]] == "ok"]
+        if not passed:
+            raise SystemExit("the filter passes none of the first 100")
+        for bad in ([b"\x00" * 100], [passed[0], txs0[0].raw], []):
+            refused(NOT_TAKEN, lambda: stranger_push(bad))
+        if max(spent) > 0:
+            raise SystemExit("a refused push cost Gate %r cycles" % spent)
+        res = stranger_push(passed[:1])
+        if res[0] != H("ok") or OUTCOMES[res[1][0][H("outcome")][0]] != "admitted":
+            raise SystemExit("a stranger's push: %r" % (res,))
+        refused(NOT_TAKEN, lambda: stranger_push(passed[:1]))
+        (res,), _ = g.call("push_mempool", [("vec", "blob")], [[b"\x00" * 950_001] * 2], "push of too many bytes")
+        if res[0] != H("err") or "over 1900000 bytes" not in res[1]:
+            raise SystemExit("a push of 1,900,002 bytes: %r" % (res,))
+        print("a stranger's push: admitted; refused at no cost: one that can't be read, one with a coinbase, an empty one, one known already", flush=True)
+
         # The first block's transactions as the mempool, then the typed
         # query's mempool parts.
         m = push_mempool(g, txs0[1:], 100, "mempool", lambda line: print(line, flush=True))
@@ -779,7 +811,7 @@ def main():
                  q["summary"][H("vsize")], len(page[H("rows")]), page[H("total")],
                  len(blocks[H("blocks")]) if blocks else "no", len(blocks[H("estimates")]) if blocks else "no",
                  q["double_spends"]), flush=True)
-        admitted = m["counts"]["admitted"]
+        admitted = m["counts"]["admitted"] + m["counts"]["known"]  # known: the stranger's
         if (q["tip"] != first - 1 or q["mempool"][H("count")] != admitted or q["summary"][H("count")] != admitted
                 or page[H("total")] != admitted or len(page[H("rows")]) != min(25, admitted) or not blocks
                 or (admitted and not blocks[H("blocks")])):

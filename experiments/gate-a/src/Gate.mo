@@ -114,10 +114,14 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   var feeders : [Principal] = [];
 
+  func trusted(caller : Principal) : Bool {
+    if (Prim.isController(caller)) return true;
+    for (p in feeders.values()) if (p == caller) return true;
+    false;
+  };
+
   func admin(caller : Principal) {
-    if (Prim.isController(caller)) return;
-    for (p in feeders.values()) if (p == caller) return;
-    Runtime.trap("only a controller or a feeder may call this");
+    if (not trusted(caller)) Runtime.trap("only a controller or a feeder may call this");
   };
 
   public shared ({ caller }) func set_feeders(ps : [Principal]) : async () {
@@ -639,11 +643,19 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // The mempool, as block_explorer's push_mempool and checkAndAdmit.
   // ------------------------------------------------------------------
 
+  // An upload's argument, at most, as block_explorer's MEMPOOL_ARG_LIMIT.
+  transient let MEMPOOL_ARG_LIMIT : Nat = 1_900_000;
+
+  // A call from a canister has no `inspect`: its count and bytes are
+  // checked here, before the filter's work.
   public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
     switch (outOfService()) { case (?e) return #err e; case null {} };
     seeGc();
     Prof.begin(prof);
     if (txs.size() > Mempool.MAX_BATCH) { Prof.abort(prof); return #err("over " # Mempool.MAX_BATCH.toText() # " transactions") };
+    var bytes = 0;
+    for (t in txs.values()) bytes += t.size();
+    if (bytes > MEMPOOL_ARG_LIMIT) { Prof.abort(prof); return #err("over " # MEMPOOL_ARG_LIMIT.toText() # " bytes") };
     let b = switch (base()) { case (#ok b) b; case (#err e) { Prof.abort(prof); return #err e } };
     Prof.enter(prof, Prof.MEMPOOL);
     let items = Mempool.filter(mempool, b, sha, txs, true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
@@ -705,6 +717,69 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     lastSource := #callback;
     Prof.endInto(prof, Prof.CALLBACK);
     #ok out;
+  };
+
+  // Gate pays for an ingress call whatever comes of it, some 2,000 cycles a
+  // byte. What `inspect` refuses costs it nothing. From strangers, that is:
+  // - `push_mempool`, as block_explorer's `inspect` has it (Mempool.inspect):
+  //   a batch over its limit, or in which any transaction fails the filter
+  //   or none is new; `mempool_precheck` says which. No signature is
+  //   verified. A batch that takes more than the IC's 200M instructions
+  //   for `inspect` is refused too: send a smaller one.
+  // - What only the controllers and the feeders may call. Their own calls all
+  //   pass: a push of theirs gets the update's verdict on each transaction,
+  //   as the harness's measurements need.
+  // Queries pass, called as updates, as block_explorer's do.
+  system func inspect({
+    caller : Principal;
+    arg : Blob;
+    msg : {
+      #add_coins : Any;
+      #bench_table : Any;
+      #coin : Any;
+      #fill_begin : Any;
+      #fill_groups : Any;
+      #fill_state : Any;
+      #fill_synthetic : Any;
+      #get : Any;
+      #get_feeders : Any;
+      #is_serving : Any;
+      #last_block : Any;
+      #mempool_digest : Any;
+      #mempool_precheck : Any;
+      #mempool_txids : Any;
+      #noop : Any;
+      #out_of_service : Any;
+      #page_bench : Any;
+      #page_use : Any;
+      #prof_sums : Any;
+      #push_block : Any;
+      #push_mempool : () -> (txs : [Blob]);
+      #reset_counts : Any;
+      #set_evict_limit : Any;
+      #set_feeders : Any;
+      #set_headers : Any;
+      #set_profile : Any;
+      #set_serving : Any;
+      #set_settle_each_input : Any;
+      #set_tip : Any;
+      #stats : Any;
+      #tip : Any;
+      #undo_block : Any;
+    };
+  }) : Bool {
+    if (trusted(caller)) return true;
+    switch msg {
+      case (#push_mempool txs) {
+        if (arg.size() > MEMPOOL_ARG_LIMIT or outOfService() != null) return false;
+        switch (base()) {
+          case (#ok b) Mempool.inspect(mempool, b, sha, txs());
+          case (#err _) false;
+        };
+      };
+      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #noop _ or #push_block _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_profile _ or #set_serving _ or #set_settle_each_input _ or #set_tip _ or #undo_block _) false;
+      case _ true;
+    };
   };
 
   public query func mempool_precheck(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {

@@ -21,7 +21,7 @@ step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
 | `harness/table_test.py` | runs TableTest.mo |
 | `harness/cluster_test.py` | runs ClusterTest.mo, each case on a PocketIC instance of its own: under 0.6 GB of memory, server included |
-| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, conversions the table must refuse (another dump's, for another salt or bucket count), an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind and the service from the first block after it, a verifier that answers wrong or not at all, `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit). Run it with few buckets (8) and with many, so that some are empty. Mainnet's blocks 525140-525142 with 8 and with 1000 buckets stay under 0.9 GB of memory, server included; full recent blocks, or 4000 buckets, pass 1 GB. The upgrade needs `OLD_GATE` set (that wasm's path), and the reinstall after this wasm's own whole fill needs it unset, so a full test is two runs, one each way; the last line names what a run left out; the undos of blocks need a capture of at least 3 blocks; the evictions and their limit also need a transaction of the last block, admitted to the mempool, that spends an output of the block before it. The last line is `ok, all of it`, or `ok, but not tested:` and what was left out |
+| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, conversions the table must refuse (another dump's, for another salt or bucket count), an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind and the service from the first block after it, a verifier that answers wrong or not at all, a stranger's pushes (`inspect`), `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit). Run it with few buckets (8) and with many, so that some are empty. Mainnet's blocks 525140-525142 with 8 and with 1000 buckets stay under 0.9 GB of memory, server included; full recent blocks, or 4000 buckets, pass 1 GB. The upgrade needs `OLD_GATE` set (that wasm's path), and the reinstall after this wasm's own whole fill needs it unset, so a full test is two runs, one each way; the last line names what a run left out; the undos of blocks need a capture of at least 3 blocks; the evictions and their limit also need a transaction of the last block, admitted to the mempool, that spends an output of the block before it. The last line is `ok, all of it`, or `ok, but not tested:` and what was left out |
 
 The edits to Mempool.mo:
 - its `Base` reads coins through a function (the table), not UtxoSet;
@@ -232,10 +232,12 @@ Caveats:
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
   block_explorer for the rest. The projected blocks are PR #127's (linear
   time on chains).
-- **The live version** is commit 0d0875f (module `0x17bef89e…`), since
-  2026-12-15 20:51 UTC. The one before, 3f40eb3, isn't a way back as it
-  is: moc's compatibility check refuses to drop the new stable variables.
-- **After 2026-12-15's reviews,** live with that version: the fill and the
+- **The live version** is commit 4046466 (module `0x09e27528…`), since
+  2026-12-16 10:35 UTC. The one before, 0d0875f, is a way back: its
+  interface and stable variables are the same. 3f40eb3 isn't: moc's
+  compatibility check refuses to drop the newer stable variables. The
+  feeder and its tools on the node are still 0d0875f's.
+- **After 2026-12-15's reviews,** live since 0d0875f: the fill and the
   seed's headers are bound to one conversion and closed by the seed, no
   block goes in before it, the bench's made-up groups and a conversion
   can't share a table, Gate serves from the feeder's first block after
@@ -243,11 +245,21 @@ Caveats:
   that were checked (`gate-feeder serve`), a wrong or missing verifier
   reply admits nothing, and the mempool's hash indexes get a secret seed at
   every start.
-- **Not live yet:** Core's cluster limits (64 linked transactions, 101,000
-  vB, and at most 100 stored descendants of a transaction), ported from
-  PR #139 with its ranking. The live Gate still has 25 ancestors and 25
-  descendants, so it refuses the 26th transaction of a chain, until an
-  upgrade (the interface and the stable variables are the same).
+- **Core's cluster limits,** live with 4046466: 64 linked transactions and
+  101,000 vB, and at most 100 stored descendants of a transaction, ported
+  from PR #139. Before, 25 ancestors and 25 descendants.
+- **Not live yet:** `inspect`. Gate pays for every ingress call, some 2,000
+  cycles a byte, whatever comes of it, and the live one takes any call in.
+  The new one refuses at no cost, from strangers, a push in which any
+  transaction fails the filter, as block_explorer's `inspect` does, and
+  what only a controller or a feeder may call. Pushes stay open
+  to anyone. The uploader on the node pushes as a stranger (it has no
+  identity), and handles the refusals as it does block_explorer's. The
+  update also checks a push's bytes (1,900,000), for canisters' calls. The
+  instructions `inspect` takes for a full batch (200M at most on the IC)
+  aren't measured on mainnet. The interface and the stable variables are
+  the same. A query called as an update still costs Gate, as it does
+  block_explorer.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
   the feeder's key only), whose bitcoind validated the block. Gate's

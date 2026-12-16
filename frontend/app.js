@@ -563,26 +563,31 @@ const mempoolOrderOf = (r) => gateOrder.get(r) ?? orderOf(r);
 async function ask(parts) {
   const seq = ++askSeq;
   const gen = backendGen;
+  // The badge, in the order of the parts it stands for: an older reply
+  // (a poll's that fails after a view's answered) leaves it.
+  const seeGate = (r, time) => {
+    const order = { time, seq, gen };
+    gateOrder.set(r, order);
+    if (gen !== backendGen || isOlder(order, gateSeenOrder)) return;
+    gateSeen = r.gate_seen;
+    gateSeenOrder = order;
+    renderBackend();
+  };
   const { r, time } = await askFresh(
     () => askGet(parts),
     (r) => opt(r.state_time) ?? 0n,
     () => newestState,
     (r) => r.gate_state_time === undefined || r.gate_state_time >= newestGate,
-  );
+  ).catch((e) => {
+    if (e.gateReply) seeGate(e.gateReply, 0n);
+    throw e;
+  });
   if (time > newestState) newestState = time;
   askOrder.set(r, { time, seq, gen });
   if (r.gate_state_time !== undefined) {
     if (r.gate_state_time > newestGate) newestGate = r.gate_state_time;
-    gateOrder.set(r, { time: r.gate_state_time, seq, gen });
-  } else if (r.gate_failed) gateOrder.set(r, { time: 0n, seq, gen });
-  // The badge, in the order of the parts it stands for: an older reply
-  // (a poll's that fails after a view's answered) leaves it.
-  const order = gateOrder.get(r);
-  if (order && gen === backendGen && !isOlder(order, gateSeenOrder)) {
-    gateSeen = r.gate_seen;
-    gateSeenOrder = order;
-    renderBackend();
-  }
+    seeGate(r, r.gate_state_time);
+  } else if (r.gate_failed) seeGate(r, 0n);
   return r;
 }
 function askGet(parts) {
@@ -598,14 +603,19 @@ function askGet(parts) {
 // them. So too where it hasn't answered in GATE_WAIT_MS: the rest of the
 // reply, and the poll's next turn, don't wait for it any longer. For the
 // badge (`gate_seen`), the two tips compared: Gate behind, or at the same
-// height with another hash (another branch).
+// height with another hash (another branch). Where block_explorer fails,
+// so does the request; if Gate did too, the error says so (`gateReply`),
+// for the mempool's views and the badge.
 async function askSplit(req) {
   const none = Object.fromEntries(GATE_PARTS.map((k) => [k, []]));
-  const [r, g] = await Promise.all([
-    actor.get({ ...req, ...none }),
+  const [be, g] = await Promise.all([
+    actor.get({ ...req, ...none }).then((r) => ({ r }), (e) => ({ failed: e })),
     within(GATE_WAIT_MS, gateActor.get(Object.fromEntries(GATE_PARTS.map((k) => [k, req[k]])))).catch((e) => ({ failed: e })),
   ]);
-  if (g.failed) return { ...r, ...none, gate_failed: true, gate_seen: { error: String(g.failed.message || g.failed) } };
+  const gateReply = g.failed && { ...none, gate_failed: true, gate_seen: { error: String(g.failed.message || g.failed) } };
+  if (be.failed) throw Object.assign(be.failed, { gateReply });
+  const r = be.r;
+  if (gateReply) return { ...r, ...gateReply };
   const gate_seen = {
     height: g.tip.height,
     behind: r.tip.height > g.tip.height ? r.tip.height - g.tip.height : 0n,
@@ -3596,6 +3606,16 @@ async function poll() {
   }
   const listKey = shownKind === "mempool" && !mp.paused ? mpKey() : null;
   if (listKey !== null) parts.mempool_page = mpPart();
+  // Only a reply that asked for it: one sent before home was shown has no
+  // mempool part, which would clear the rows.
+  const renderMempoolParts = (r) => {
+    if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), mempoolOrderOf(r));
+    if (parts.mempool_summary && shownKind === "mempool") {
+      renderMempoolSummary(opt(r.mempool_summary), r, mempoolOrderOf(r));
+      renderNextBlock(opt(r.mempool_blocks), mempoolOrderOf(r));
+      if (listKey !== null && !mp.paused) renderMempoolList(opt(r.mempool_page), listKey, mempoolOrderOf(r));
+    }
+  };
   let failed = false;
   try {
     const r = await ask(parts);
@@ -3613,16 +3633,12 @@ async function poll() {
     }
     // The mempool's parts have an order of their own, Gate's where it
     // answers them: fresh ones may come with an older block_explorer reply.
-    // Only a reply that asked for it: one sent before home was shown has
-    // no mempool part, which would clear the rows.
-    if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), mempoolOrderOf(r));
-    if (parts.mempool_summary && shownKind === "mempool") {
-      renderMempoolSummary(opt(r.mempool_summary), r, mempoolOrderOf(r));
-      renderNextBlock(opt(r.mempool_blocks), mempoolOrderOf(r));
-      if (listKey !== null && !mp.paused) renderMempoolList(opt(r.mempool_page), listKey, mempoolOrderOf(r));
-    }
+    renderMempoolParts(r);
   } catch (e) {
     failed = true;
+    // Both canisters failed: the mempool's parts say so of Gate, as they do
+    // when block_explorer answers.
+    if (e.gateReply) renderMempoolParts(e.gateReply);
     const note = $("strip-note");
     note.textContent = `update failed: ${e.message || e}`;
     note.className = "warn";

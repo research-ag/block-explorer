@@ -694,7 +694,7 @@ persistent actor {
   // coins past the limits (test/support/ClusterRandom.mo). Each goes to two
   // mempools, alone in one and in a batch in the other, and what each says
   // is compared with the other and with the limits worked out the slow way
-  // (`coreFits`). Every few rounds a block takes some of them (Gate's own).
+  // (`coreFits`). No block comes: `blocks` and `blockTakesLoser` have those.
   // ------------------------------------------------------------------
 
   type New = { t : Tx; spends : [Out]; outs : [Out] };

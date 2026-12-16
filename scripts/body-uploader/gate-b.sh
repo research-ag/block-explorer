@@ -12,9 +12,11 @@
 #                                             (start the feeder first: it must follow the chain from then on)
 set -euo pipefail
 
-# Absolute before anything changes directory, so that every command (and
-# each job's pid match) names the same files.
-abspath() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
+# Absolute before anything changes directory, and one spelling a path (no
+# `..`, double or trailing slash, symlink), so that every command names the
+# same files and finds the job an earlier one started: each job's pid match
+# is by path.
+abspath() { realpath -m -- "$1"; }
 APP_DIR="$(abspath "${APP_DIR:-$HOME/gate-b}")"
 NODE="${NODE:-$HOME/.nvm/versions/node/v24.16.0/bin/node}"
 FEEDER="$APP_DIR/dist/gate-feeder.js"
