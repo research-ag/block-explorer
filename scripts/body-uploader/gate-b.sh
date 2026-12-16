@@ -51,11 +51,12 @@ live_pid() {
   printf '%s\n' "$pid"
 }
 
-# One start or stop of a job at a time: the liveness check, the launch and
-# the pidfile under the job's lock (fd 9, which the job doesn't inherit).
+# One start, stop or serve of a job at a time: the liveness check, the
+# launch and the pidfile under the job's lock (fd 9, which the job doesn't
+# inherit).
 lock() {
   exec 9>"$APP_DIR/$1.lock"
-  flock -w 30 9 || { echo "$1: another start or stop holds $APP_DIR/$1.lock"; exit 1; }
+  flock -w 30 9 || { echo "$1: another start, stop or serve holds $APP_DIR/$1.lock"; exit 1; }
 }
 
 # The fill's directory is an argument, so the one that runs may be another
@@ -131,6 +132,9 @@ case "${1:-status}" in
   check) need_canister; exec "$NODE" "$FILL" check "$OUT" ;;
   seed) need_canister; exec "$NODE" "$FEEDER" seed "$OUT/summary.json" ;;
   serve) need_canister
+    # Held to serve's end (its node inherits fd 9): no stop takes the feeder
+    # away between this check and the service coming on.
+    lock feeder
     pid=$(live_pid feeder "$FEEDER_CMD") || { echo "The feeder isn't running: start it first, so that it follows the chain once the service is on"; exit 1; }
     same_target feeder "$pid"
     exec "$NODE" "$FEEDER" serve ;;

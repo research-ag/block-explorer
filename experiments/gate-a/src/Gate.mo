@@ -725,11 +725,15 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   //   a batch over its limit, or in which any transaction fails the filter
   //   or none is new; `mempool_precheck` says which. No signature is
   //   verified. A batch that takes more than the IC's 200M instructions
-  //   for `inspect` is refused too: send a smaller one.
+  //   for `inspect` is refused too: send a smaller one. A transaction of
+  //   more than INSPECT_INPUTS inputs that comes alone is only sampled: the
+  //   checks that read no coin, and that its first INSPECT_INPUTS inputs'
+  //   coins are there. The rest, its fee too, is the update's, at Gate's
+  //   cost.
   // - What only the controllers and the feeders may call. Their own calls all
   //   pass: a push of theirs gets the update's verdict on each transaction,
   //   as the harness's measurements need.
-  // Queries pass, called as updates, as block_explorer's do.
+  // Other queries pass, called as updates, as block_explorer's do.
   system func inspect({
     caller : Principal;
     arg : Blob;
@@ -777,7 +781,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
           case (#err _) false;
         };
       };
-      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #noop _ or #push_block _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_profile _ or #set_serving _ or #set_settle_each_input _ or #set_tip _ or #undo_block _) false;
+      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_profile _ or #set_serving _ or #set_settle_each_input _ or #set_tip _ or #undo_block _) false;
       case _ true;
     };
   };
@@ -1012,8 +1016,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public shared ({ caller }) func set_settle_each_input(b : Bool) : async () { admin(caller); mempool.settleEachInput := b };
 
   // A digest of the mempool's ranking (keys and txids, in order), to
-  // compare two runs.
-  public query func mempool_digest() : async (Nat, Blob) {
+  // compare two runs. It reads the whole mempool, as `page_bench` can: for
+  // the bench only, so not for strangers.
+  public shared query ({ caller }) func mempool_digest() : async (Nat, Blob) {
+    admin(caller);
     let d = Sha256.new(#sha256);
     var n = 0;
     for ((k, r) in mempool.ranking.entries()) {
@@ -1028,7 +1034,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // the order maps (`scan` false: Mempool.page) or from one scan of the
   // entries (`scan` true: Mempool.pageScan): its instructions and txids.
   // One query each, so neither finds pages the other touched.
-  public query func page_bench(scan : Bool, sort : Nat, descending : Bool, offset : Nat, limit : Nat) : async (Nat64, [Blob]) {
+  public shared query ({ caller }) func page_bench(scan : Bool, sort : Nat, descending : Bool, offset : Nat, limit : Nat) : async (Nat64, [Blob]) {
+    admin(caller);
     let s : Mempool.Sort = if (sort == 1) #fee_rate else if (sort == 2) #vsize else #first_seen;
     let c0 = Prim.performanceCounter(0);
     let p = if scan Mempool.pageScan(mempool, chain, s, descending, offset, limit) else Mempool.page(mempool, chain, s, descending, offset, limit);

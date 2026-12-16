@@ -380,9 +380,9 @@ class PocketIC:
     def update(self, canister, method, arg, effective=None):
         return self.wait(self.submit(canister, method, arg, effective if effective is not None else canister))
 
-    def query(self, canister, method, arg):
+    def query(self, canister, method, arg, sender=ANONYMOUS):
         res = self.post("/read/query", {
-            "sender": b64(ANONYMOUS), "canister_id": b64(canister),
+            "sender": b64(sender), "canister_id": b64(canister),
             "effective_principal": {"CanisterId": b64(canister)}, "method": method, "payload": b64(arg),
         })
         if "Ok" in res:

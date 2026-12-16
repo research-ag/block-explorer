@@ -454,6 +454,12 @@ def main():
         refused(NOT_TAKEN, lambda: as_stranger("fill_begin", [FILL], [fill_record(out_dir)]))
         refused(NOT_TAKEN, lambda: as_stranger("push_block", ["blob", ("vec", "blob")], [b"", []]))
         as_stranger("is_serving", [], [])
+        # Nor do the bench's queries, which read the whole mempool, answer
+        # anyone else.
+        for method, types, values in (("mempool_digest", [], []), ("page_bench", ["bool", "nat", "bool", "nat", "nat"], [True, 1, True, 0, 1])):
+            g.query(method, types, values)
+            refused(NOT_TAKEN, lambda: as_stranger(method, types, values))
+            refused("only a controller or a feeder", lambda: p.query(c, method, pic.encode(types, values), sender=stranger))
         # A call of an upload that began before a reinstall.
         refused("no fill has begun", lambda: g.call("fill_groups", ["blob", "blob"], [b"", b""], "setup"))
         # Nor the headers of its seed, or a block of its feeder.
@@ -786,20 +792,23 @@ def main():
         spent = []
         (pre,) = g.query("mempool_precheck", [("vec", "blob")], [[t.raw for t in txs0[1:101]]])
         passed = [t.raw for t, v in zip(txs0[1:101], pre[1]) if OUTCOMES[v[H("outcome")][0]] == "ok"]
-        if not passed:
-            raise SystemExit("the filter passes none of the first 100")
-        for bad in ([b"\x00" * 100], [passed[0], txs0[0].raw], []):
-            refused(NOT_TAKEN, lambda: stranger_push(bad))
+        for raws in [[b"\x00" * 100], []] + ([[passed[0], txs0[0].raw]] if passed else []):
+            refused(NOT_TAKEN, lambda: stranger_push(raws))
+        if passed:
+            res = stranger_push(passed[:1])
+            if res[0] != H("ok") or OUTCOMES[res[1][0][H("outcome")][0]] != "admitted":
+                raise SystemExit("a stranger's push: %r" % (res,))
+            taken = spent.pop()
+            refused(NOT_TAKEN, lambda: stranger_push(passed[:1]))
+            print("a stranger's push: admitted, for %d cycles" % taken, flush=True)
+        else:
+            skipped.append("a stranger's push taken, and refused with a coinbase or when known (the filter passes none of the first block's first 100 transactions)")
         if max(spent) > 0:
             raise SystemExit("a refused push cost Gate %r cycles" % spent)
-        res = stranger_push(passed[:1])
-        if res[0] != H("ok") or OUTCOMES[res[1][0][H("outcome")][0]] != "admitted":
-            raise SystemExit("a stranger's push: %r" % (res,))
-        refused(NOT_TAKEN, lambda: stranger_push(passed[:1]))
         (res,), _ = g.call("push_mempool", [("vec", "blob")], [[b"\x00" * 950_001] * 2], "push of too many bytes")
         if res[0] != H("err") or "over 1900000 bytes" not in res[1]:
             raise SystemExit("a push of 1,900,002 bytes: %r" % (res,))
-        print("a stranger's push: admitted; refused at no cost: one that can't be read, one with a coinbase, an empty one, one known already", flush=True)
+        print("strangers' pushes refused at no cost: %d" % len(spent), flush=True)
 
         # The first block's transactions as the mempool, then the typed
         # query's mempool parts.

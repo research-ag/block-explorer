@@ -255,10 +255,17 @@ Caveats:
   block_explorer's `inspect` does, and what only a controller or a feeder
   may call. Pushes stay open to anyone. The uploader on the node pushes as a
   stranger (it has no identity), and handles the refusals as it does
-  block_explorer's. The update also checks a push's bytes (1,900,000), for
-  canisters' calls. The instructions `inspect` takes for a full batch (200M
+  block_explorer's. A transaction of more than 100 inputs
+  (`INSPECT_INPUTS`) that comes alone is only sampled, as block_explorer's
+  is: the checks that read no coin, and that its first 100 inputs' coins
+  are there. The rest, its fee too, is the update's, so such a one can pass
+  and fail at Gate's cost. The update also checks a push's bytes
+  (1,900,000), for canisters' calls. The instructions `inspect` takes for a full batch (200M
   at most on the IC) aren't measured. A query called as an update still
   costs Gate, as it does block_explorer.
+- **Not live yet:** the bench's queries that read the whole mempool
+  (`mempool_digest`, `page_bench`) answer only the controllers and the
+  feeders.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
   the feeder's key only), whose bitcoind validated the block. Gate's
