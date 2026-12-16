@@ -8,7 +8,7 @@ Status: a plan, 2026-12-13, with two experiments built from it
   commit 277d459 since 2026-12-16 11:16 UTC (module `0x84fb737e…`); its
   feeder and fill tools on the node are commit 0d0875f's.
 - **The live frontend** has the choice between the two backends, as of
-  commit e5f7522 since 2026-12-16 04:38 UTC.
+  commit 277d459 since 2026-12-16 11:53 UTC.
 
 block_explorer (`5alk6-…`, wasm64, EOP) stays as it is; anything deployed
 from this plan goes to a **new** canister.
