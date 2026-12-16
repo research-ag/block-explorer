@@ -56,8 +56,12 @@ every deploy (the git history of this directory is the deploy log).
 >   of them at 11:13, and the canister held all 350. At 11:30:44 the node had
 >   103 clusters of more than 25 transactions, up to 64, 4,742 transactions
 >   in all, and the canister held every one. What the node had and the
->   canister didn't was 87 transactions, each under 60 s old. Nothing has
->   been refused for its cluster or its family since the upgrade.
+>   canister didn't was 87 transactions, each under 60 s old. Nothing had
+>   been refused for its cluster or its family by then. From then to 14:27,
+>   ten were, at 13:11:08 and 13:19:51 to 13:19:56: the node had block
+>   980,414 or 980,415 already, which shortened their clusters, and the
+>   canister was still to apply it. The pass after the block sent them,
+>   and all ten are confirmed.
 > - **Cycles:** 212,628,459,668,325 just before the upgrade,
 >   212,619,159,869,440 right after it. Memory and the idle burn are as
 >   before: 165.2 GB with the snapshot, 4.22T a day.
