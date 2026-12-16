@@ -66,10 +66,23 @@ same_args() { # what pid args
   exit 1
 }
 
+# The canister a job runs for, from its own environment: canister.env may
+# name another one by now. (The environment holds the RPC password too.)
+target_of() { tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n 's/^CANISTER_ID=//p' || true; }
+
+# A job for another canister doesn't count as this one's: exit 1.
+same_target() { # what pid
+  local target
+  target=$(target_of "$2")
+  [ "$target" = "$CANISTER_ID" ] && return 0
+  echo "$1 (pid $2) runs for another canister, ${target:-unknown}, not for $CANISTER_ID: stop it first, or give this one its own APP_DIR"
+  exit 1
+}
+
 start_bg() { # what pattern args...
   local what="$1" pattern="$2" pid; shift 2
   lock "$what"
-  if pid=$(live_pid "$what" "$pattern"); then same_args "$what" "$pid" "$*"; echo "Already running (pid $pid)"; exit 0; fi
+  if pid=$(live_pid "$what" "$pattern"); then same_target "$what" "$pid"; same_args "$what" "$pid" "$*"; echo "Already running (pid $pid)"; exit 0; fi
   cd "$APP_DIR"
   nohup "$NODE" "$@" >>"$APP_DIR/$what.log" 2>&1 </dev/null 9>&- &
   pid=$!
@@ -87,15 +100,17 @@ start_bg() { # what pattern args...
 }
 
 stop_bg() { # what pattern args
-  local pid
+  local pid target
   lock "$1"
-  if pid=$(live_pid "$1" "$2"); then same_args "$1" "$pid" "$3"; kill "$pid"; rm -f "$APP_DIR/$1.pid"; echo "Stopped $1 (pid $pid)";
+  if pid=$(live_pid "$1" "$2"); then
+    same_args "$1" "$pid" "$3"; target=$(target_of "$pid")
+    kill "$pid"; rm -f "$APP_DIR/$1.pid"; echo "Stopped $1 (pid $pid, canister ${target:-unknown})"
   else echo "$1 not running"; rm -f "$APP_DIR/$1.pid"; fi
 }
 
 status_bg() {
   local pid
-  if pid=$(live_pid "$1" "$2"); then echo "$1 running (pid $pid): $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"; else echo "$1 not running"; fi
+  if pid=$(live_pid "$1" "$2"); then echo "$1 running (pid $pid, canister $(target_of "$pid")): $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"; else echo "$1 not running"; fi
 }
 
 FEEDER_CMD="$FEEDER run"
@@ -114,7 +129,8 @@ case "${1:-status}" in
   check) need_canister; exec "$NODE" "$FILL" check "$OUT" ;;
   seed) need_canister; exec "$NODE" "$FEEDER" seed "$OUT/summary.json" ;;
   serve) need_canister
-    live_pid feeder "$FEEDER_CMD" >/dev/null || { echo "The feeder isn't running: start it first, so that it follows the chain once the service is on"; exit 1; }
+    pid=$(live_pid feeder "$FEEDER_CMD") || { echo "The feeder isn't running: start it first, so that it follows the chain once the service is on"; exit 1; }
+    same_target feeder "$pid"
     exec "$NODE" "$FEEDER" serve ;;
   *) echo "Usage: $0 start|stop|status|convert DUMP|fill-start|fill-stop|fill-status|check|seed|serve"; exit 2 ;;
 esac
