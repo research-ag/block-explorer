@@ -28,7 +28,7 @@
 // What Core does that isn't here: ephemeral dust, which needs package
 // relay, and TRUC's topology (one unconfirmed parent and one child, a
 // child of 1,000 virtual bytes, no mixing with other versions); the
-// ancestor and descendant limits are Mempool.mo's.
+// cluster limits are Mempool.mo's.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";

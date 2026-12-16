@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Core's cluster limits in Gate's mempool (src/ClusterTest.mo) on a
+PocketIC server: the named cases, random transactions against the limits
+worked out from the definition, and what chains cost.
+
+  python3 cluster_test.py URL [SEEDS]
+
+SEEDS: how many random seeds, from 1 on (10).
+"""
+import os, sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
+import pic  # noqa: E402
+
+OUT = os.path.join(HERE, "..", "out")
+# wasm-opt's build if there is one (build.sh makes it when wasm-opt is on the PATH).
+WASM = next(w for w in (os.path.join(OUT, "clustertest.opt.wasm"), os.path.join(OUT, "clustertest.wasm")) if os.path.exists(w))
+URL = sys.argv[1]
+SEEDS = int(sys.argv[2]) if len(sys.argv) > 2 else 10
+# Of 10 seeds, at least this many admitted, over the cluster limit, over the
+# family's 100, and evicted: else they don't try the limits. (Seeds 1 to 10
+# give 2,014, 58, 31 and 1,141.)
+LEAST = {0: 1500, 1: 50, 2: 15, 5: 400}
+
+failed = 0
+
+
+def fresh(do):
+    """`do(p, c)` on an instance and a canister of its own, closed after it:
+    a heap never shrinks, and each canister keeps a process."""
+    p = pic.PocketIC(url=URL)
+    try:
+        c = p.create_canister()
+        p.install(c, open(WASM, "rb").read())
+        return do(p, c)
+    finally:
+        p.close()
+
+
+def call(what, *args):
+    global failed
+
+    def do(p, c):
+        r = pic.decode(p.update(c, *args))
+        return r, pic.decode(p.query(c, "memory", pic.encode([], [])))
+
+    try:
+        r, (size, allocated) = fresh(do)
+        print("%s: ok%s (%d MB of memory, %d MB allocated)" % (what, " %s" % (r[0],) if r else "", size, allocated), flush=True)
+        return r[0] if r else None
+    except pic.Rejected as e:
+        failed += 1
+        print("%s: FAILED: %s" % (what, e.message), flush=True)
+
+
+(names,) = fresh(lambda p, c: pic.decode(p.query(c, "tests", pic.encode([], []))))
+assert len(names) >= 15, names
+for name in names:
+    call(name, "run", pic.encode(["text"], [name]))
+tally = [0] * 7
+for seed in range(1, SEEDS + 1):
+    t = call("random, seed %d" % seed, "random", pic.encode(["nat"], [seed]))
+    tally = [a + b for a, b in zip(tally, t or [0] * 7)]
+print("random, in all: %d admitted, %d over the cluster limit, %d over a family's 100, %d refused otherwise, %d left, %d evicted, %d ended early" % tuple(tally), flush=True)
+for k, n in LEAST.items():
+    if tally[k] * 10 < n * SEEDS:
+        failed += 1
+        print("FAILED: too few of tally %d" % k)
+for n in (24, 63):
+    call("a chain of %d in one batch, then 8 fee bumps of its last" % n, "cost", pic.encode(["nat"], [n]))
+print("%d failed" % failed if failed else "ok, all passed")
+sys.exit(1 if failed else 0)

@@ -315,10 +315,10 @@ Its behaviour stays:
 - **Conflicts:** a conflicting version is kept beside the others, up to
   GROUP_LIMIT 25 versions a group (`CONFLICT_N` 24). RBF trees are
   recorded.
-- **Ancestors and descendants:** MAX_ANCESTORS and MAX_DESCENDANTS 25;
-  ranking by package fee rate. block_explorer's code on main has Core's
-  cluster limits instead since PR #139 (64 linked transactions, 101,000
-  vB). Gate's copy doesn't yet, so the two can differ on long chains.
+- **Linked transactions:** Core's cluster limits (v31.0 on), 64 linked
+  transactions and 101,000 vB, counted without the versions that lose, and
+  at most 100 stored descendants of a transaction (PR #139, ported to
+  Gate); ranking by package fee rate.
 - **Eviction:** at CAP_BYTES (100 MB), by the ranking.
 - **Lost versions:** a version a block beat is kept 24 h (LOST_KEPT).
   Double-spent ones are kept longer, across upgrades (step 2d.1): in

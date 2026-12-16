@@ -27,10 +27,11 @@ rm -f "$here"/out/*.opt.wasm
 "$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/Gate.mo" -o "$here/out/gate.wasm"
 "$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/VerifierStub.mo" -o "$here/out/stub.wasm"
 "$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/TableTest.mo" -o "$here/out/tabletest.wasm"
+"$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/ClusterTest.mo" -o "$here/out/clustertest.wasm"
 # For the heap's size only: a collection after every update message.
 "$MOC" "${flags[@]}" --force-gc "${pkgs[@]}" -c "$here/src/Gate.mo" -o "$here/out/gate-forcegc.wasm"
 if command -v wasm-opt >/dev/null; then
-  for w in gate stub tabletest gate-forcegc; do
+  for w in gate stub tabletest clustertest gate-forcegc; do
     wasm-opt -O3 --enable-bulk-memory --enable-multivalue --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int \
       "$here/out/$w.wasm" -o "$here/out/$w.opt.wasm"
   done
