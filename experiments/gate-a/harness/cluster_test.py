@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Core's cluster limits in Gate's mempool (src/ClusterTest.mo) on a
-PocketIC server: the named cases, random transactions against the limits
-worked out from the definition, and what chains cost.
+"""Core's cluster limits, and the parent its child pays for, in Gate's
+mempool (src/ClusterTest.mo) on a PocketIC server: the named cases, random
+transactions against the limits worked out from the definition, random
+batches of such pairs, and what chains cost.
 
   python3 cluster_test.py URL [SEEDS]
 
-SEEDS: how many random seeds, from 1 on (10).
+SEEDS: how many random seeds of each, from 1 on (10).
 """
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,7 +38,7 @@ def fresh(do):
         p.close()
 
 
-def call(what, *args):
+def call(what, *args, whole=False):
     global failed
 
     def do(p, c):
@@ -46,15 +47,15 @@ def call(what, *args):
 
     try:
         r, (size, allocated) = fresh(do)
-        print("%s: ok%s (%d MB of memory, %d MB allocated)" % (what, " %s" % (r[0],) if r else "", size, allocated), flush=True)
-        return r[0] if r else None
+        print("%s: ok%s (%d MB of memory, %d MB allocated)" % (what, " %s" % (r if whole else r[0],) if r else "", size, allocated), flush=True)
+        return r if whole else r[0] if r else None
     except pic.Rejected as e:
         failed += 1
         print("%s: FAILED: %s" % (what, e.message), flush=True)
 
 
 (names,) = fresh(lambda p, c: pic.decode(p.query(c, "tests", pic.encode([], []))))
-assert len(names) >= 15, names
+assert len(names) >= 28, names
 for name in names:
     call(name, "run", pic.encode(["text"], [name]))
 tally = [0] * 7
@@ -66,6 +67,14 @@ for k, n in LEAST.items():
     if tally[k] * 10 < n * SEEDS:
         failed += 1
         print("FAILED: too few of tally %d" % k)
+both = [0, 0]
+for seed in range(1, SEEDS + 1):
+    t = call("random pairs, seed %d" % seed, "randomPairs", pic.encode(["nat"], [seed]), whole=True)
+    both = [a + b for a, b in zip(both, t or (0, 0))]
+print("random pairs, in all: %d that could come in, %d that couldn't" % tuple(both), flush=True)
+if min(both) < 10 * SEEDS:
+    failed += 1
+    print("FAILED: too few of them")
 for n in (24, 63):
     call("a chain of %d in one batch, then 8 fee bumps of its last" % n, "cost", pic.encode(["nat"], [n]))
 print("%d failed" % failed if failed else "ok, all passed")

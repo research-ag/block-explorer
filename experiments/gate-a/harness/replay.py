@@ -296,9 +296,16 @@ def push_mempool(g, txs, batch, label, log):
                 todo += [part[len(part) // 2:], part[:len(part) // 2]]
                 continue
             raise SystemExit("push_mempool: %r" % (res,))
+        verdicts = res[1]
+        # A parent whose child is to pay for it, cut off from it: again, with
+        # the next part, which begins with that child.
+        last = verdicts[-1][H("outcome")]
+        if todo and PARTS_IN is None and OUTCOMES[last[0]] == "rejected" and "must come right after it" in last[1]:
+            todo.append([part.pop()] + todo.pop())
+            verdicts = verdicts[:-1]
         PARTS_OUT[label].append(len(part))
         n = {"ok": 0, "admitted": 0, "known": 0, "rejected": 0}
-        for v in res[1]:
+        for v in verdicts:
             o = OUTCOMES[v[H("outcome")][0]]
             n[o] += 1
             if o == "rejected":
