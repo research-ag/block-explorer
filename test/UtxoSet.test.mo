@@ -208,7 +208,8 @@ suite(
         switch (set.get(7, 16_777_215)) { case (?c) assert c.amount == UtxoSet.MAX_SMALL_AMOUNT + 1; case null assert false };
         M.expectClean(set.check(D));
         switch (set.spend(7, 0)) { case (?sp) assert sp.amount == big; case null assert false };
-        assert set.stats().large == 1;
+        // A spent entry leaves the counts (the metric `set_utxos` is this one).
+        assert set.stats().utxos == 2 and set.stats().high == 2 and set.stats().large == 1;
         M.expectClean(set.check(D));
       },
     );

@@ -555,7 +555,10 @@ actor BlockExplorer {
     case null 0;
   };
   renderer.addValue(PT.newValue("set_chunks_loaded", [], engineValue(func(e) = e.loaded)));
-  renderer.addValue(PT.newValue("set_utxos", [], engineValue(func(e) = e.set.utxos.size() + e.set.utxosHigh.size())));
+  // By the set's own stats: on a map of the set, `.size()` here would be
+  // stable-trie's Enumeration.size (the module main.mo imports; Map has the
+  // same type), which counts freed leaves too.
+  renderer.addValue(PT.newValue("set_utxos", [], engineValue(func(e) = e.set.stats().utxos)));
   renderer.addValue(PT.newValue("set_blocks_applied", [], engineValue(func(e) = e.blocks)));
   renderer.addValue(PT.newValue("set_halted", [], engineValue(func(e) = if (e.halted == null) 0 else 1)));
   // The chain that applies (storing apart from applying): whether one
