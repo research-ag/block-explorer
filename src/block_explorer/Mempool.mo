@@ -1429,11 +1429,20 @@ module {
   // group's cap, its family and the global cap.
   type Place = { ancestors : [Blob]; below : [Blob]; doomed : [Blob]; evicts : [Blob]; room : [Blob]; surplus : [Blob]; package : (Nat, Nat) };
 
-  func placeOf(self : State, chain : Chain.State, batch : Batch, n : Newcomer) : Result.Result<Place, Text> {
-    let (ancestors, below) = switch (limits(self, batch, n.txid, n.parents)) {
+  func placeOf(self : State, chain : Chain.State, sofar : Batch, n : Newcomer) : Result.Result<Place, Text> {
+    let (ancestors, below) = switch (limits(self, sofar, n.txid, n.parents)) {
       case (#ok l) l;
       case (#err e) return #err e;
     };
+    // What can't be mined with a parent back after an undo goes before it's
+    // in (`insert`): the rest is checked without it. `limits`, whose walk
+    // finds it, counts it still.
+    let doomed = if (below.size() == 0) [] else switch (familyCheck(self, sofar, n.txid, n.prevouts, ancestors, below)) {
+      case (#ok d) d;
+      case (#err e) return #err e;
+    };
+    let batch = if (doomed.size() == 0) sofar else without(self, sofar, n.txid, doomed);
+    let stay = if (doomed.size() == 0) below else below.filter(func(t : Blob) : Bool = not batch.leaving.containsKey(Blob.compare, t));
     // Its ancestors all count, as those of nearly every newcomer do: none
     // of them conflicts with another. One that the block in progress applied
     // is in the journal only: the long way then.
@@ -1441,7 +1450,7 @@ module {
     let down = if (counted and n.conflicts.size() == 0) switch (joinCheck(self, batch, n)) {
       case (#ok k) k;
       case (#err e) return #err e;
-    } else switch (clusterCheck(self, batch, n, ancestors, below)) {
+    } else switch (clusterCheck(self, batch, n, ancestors, stay)) {
       case (?e) return #err e;
       case null FAMILY_LIMIT + 1; // not known
     };
@@ -1452,27 +1461,57 @@ module {
       case (#ok e) e;
       case (#err e) return #err e;
     };
-    let doomed = if counted {
+    if counted {
       if (n.conflicts.any(func(c : Blob) : Bool = isIn(ancestors, c))) return #err SPENDS_CONFLICTING;
-      [];
-    } else switch (familyCheck(self, batch, n.txid, n.prevouts, ancestors, below)) {
-      case (#ok d) d;
+    } else if (below.size() == 0) switch (familyCheck(self, batch, n.txid, n.prevouts, ancestors, below)) {
+      case (#ok _) {};
       case (#err e) return #err e;
     };
     // An evicted version takes its descendants: one of them would be an
     // ancestor (the store's ancestors are closed upward).
     if (evicts.any(func(e : Blob) : Bool = isIn(ancestors, e))) return #err EVICTS_ANCESTOR;
-    let surplus = if (down <= FAMILY_LIMIT) [] else switch (surplusOf(self, chain, batch, n, pkgFee, pkgVsize, ancestors, below)) {
+    let surplus = if (down <= FAMILY_LIMIT) [] else switch (surplusOf(self, chain, batch, n, pkgFee, pkgVsize, ancestors, stay)) {
       case (?r) r;
       case null return #err FAMILY_FULL;
     };
     // The global cap, last: it plans what the batch evicts. The child of one
     // that waits for it makes the room for both, by the rank of the two.
-    let room = if (n.waits) [] else switch (roomCheck(self, chain, batch, n, pkgFee, pkgVsize, ancestors, below)) {
+    let freed = batch.freed;
+    let room = if (n.waits) [] else switch (roomCheck(self, chain, batch, n, pkgFee, pkgVsize, ancestors, stay)) {
       case (#ok r) r;
       case (#err e) return #err e;
     };
+    if (doomed.size() > 0) sofar.freed += batch.freed - freed;
     #ok { ancestors; below; doomed; evicts; room; surplus; package };
+  };
+
+  // `batch` without `doomed`, which goes for `txid`, and its descendants, for
+  // `txid`'s own checks: who counts and who wins a group is asked again. What
+  // the global cap evicts (`victims`) is the batch's still.
+  func without(self : State, batch : Batch, txid : Blob, doomed : [Blob]) : Batch {
+    let b : Batch = {
+      batch with
+      var bytes = batch.bytes;
+      var freed = batch.freed;
+      own = Map.empty<Blob, Bool>();
+      var touched = true;
+      counts = HashIndex.empty<Bool>(self.txs.seed);
+      clusters = HashIndex.empty<Cluster>(self.txs.seed);
+      var walked = 0;
+      leaving = batch.leaving.clone();
+    };
+    markLeaving(self, b, txid, doomed);
+    b;
+  };
+
+  // `doomed` goes for `txid`, with its descendants.
+  func markLeaving(self : State, batch : Batch, txid : Blob, doomed : [Blob]) {
+    for (t in doomed.values()) for (l in [t].concat(linkedDescendants(self, ?batch, t, GROUP_WALK)).values()) {
+      if (not batch.leaving.containsKey(Blob.compare, l)) {
+        batch.leaving.add(Blob.compare, l, txid);
+        batch.freed += bytesLeft(self, batch, l);
+      };
+    };
   };
 
   // A transaction's checks that read no coin: not in the mempool, the
@@ -2337,12 +2376,7 @@ module {
 
   // `txid` passed: it's one of the batch, for the batch's later ones.
   func join(self : State, batch : Batch, raw : Blob, txid : Blob, ok : Ok) {
-    for (t in ok.doomed.values()) for (l in [t].concat(linkedDescendants(self, ?batch, t, GROUP_WALK)).values()) {
-      if (not batch.leaving.containsKey(Blob.compare, l)) {
-        batch.leaving.add(Blob.compare, l, txid);
-        batch.freed += bytesLeft(self, batch, l);
-      };
-    };
+    markLeaving(self, batch, txid, ok.doomed);
     batch.order.add(Blob.compare, txid, batch.passed.size());
     batch.passed.add(Blob.compare, txid, ok);
     for (k in ok.prevouts.values()) batch.spends.add(Blob.compare, k, txid);

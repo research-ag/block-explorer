@@ -9,6 +9,8 @@
 //   - a parent back after an undo, above transactions that waited for it:
 //     what can't be mined with it goes first, the look at the child counts
 //     it as gone, and a pair that is refused takes none of the family.
+//   - such a parent's own check, also without a child: it counts that as
+//     gone too.
 //
 // A file of its own for the memory it takes (see support/MempoolHarness).
 
@@ -552,6 +554,119 @@ suite(
           };
         };
         assert both > 20 and took > 10 and doomed > 10 and refused > 40;
+      },
+    );
+  },
+);
+
+// What can't be mined with it goes before it's in. Its own check, with a
+// child to pay for it or alone, is as if that were gone.
+suite(
+  "a parent back after an undo, its own check",
+  func() {
+    // P, of `ins`, in a block with `above`, undone: B, which spends its second
+    // output, waits for it; `above` is back.
+    func back(s : H.Setup, above : [(B.Tx, [Nat], Nat)], ins : [C.Out], fee : Nat) : (B.Tx, B.Tx) {
+      let amounts = [sum ins - 500_000 - fee, 500_000] : [Nat];
+      let p = unsigned(ins, amounts);
+      let b = unsigned([(p.txid, 1, 500_000)], Array.repeat<Nat>(22_000, 22));
+      undone(s, above.map<(B.Tx, [Nat], Nat), W.Paid>(func((t, a, f)) = (t, sats a, f)).concat([(p, sats amounts, fee)]), func() = admits(s, [b]));
+      admits(s, above.map<(B.Tx, [Nat], Nat), B.Tx>(func((t, _, _)) = t));
+      (p, b);
+    };
+    test(
+      "its conflict group is without what goes",
+      func() {
+        let s = setup(8);
+        for ((k, fee, others) in [(0, 0, 24), (2, 0, 25), (4, 1_000, 24), (6, 1_000, 25)].values()) {
+          let (a, y) = (inOf(s.coins[k]), inOf(s.coins[k + 1]));
+          let (p, b) = back(s, [], [a, y], fee);
+          let ts = if (fee > 0) [p] else [p, unsigned([(p.txid, 0, 1_500_000)], [1_497_000])];
+          // D spends Y, as P does, and an output of B. The others spend Y too.
+          // All of them rank above P.
+          let d = unsigned([(b.txid, 0, 22_000), y], [AMOUNT - 30_000]);
+          admits(s, [d]);
+          admits(s, Array.tabulate<B.Tx>(24, func i = unsigned([y], [AMOUNT - 2_500 - 10 * i])));
+          let items = passing(s, ts);
+          // And one that spends P's other coin: with P in, they're one group.
+          if (others == 25) admits(s, [unsigned([a], [AMOUNT - 2_500])]);
+          let before = standing(s);
+          if (others == 25) for (same in [true, false].values()) {
+            // 25 without D: P has no place.
+            expectOutcomes(admitted(s, items, same, Mempool.CAP_BYTES), if (fee > 0) [Mempool.GROUP_FULL] else [Mempool.GROUP_FULL, "bad-txns-inputs-missingorspent"]);
+            assert standing(s) == before;
+          } else {
+            expectOutcomes(admitted(s, items, fee > 0, Mempool.CAP_BYTES), ts.map<B.Tx, Text>(func _ = "admitted"));
+            assert has(s, b.txid) and not has(s, d.txid) and stored(s).size() == (before.0.size() + ts.size() - 1 : Nat);
+          };
+          if (not H.packaged(s.pool)) Runtime.trap("a package that isn't its ancestors'");
+        };
+      },
+    );
+    test(
+      "what goes leaves it its room, and the place of an ancestor it outranked",
+      func() {
+        let s = setup(8);
+        func low(from : C.Out) : B.Tx = unsigned([from], Array.repeat<Nat>((AMOUNT - 1_000) / 30, 30));
+        do {
+          // D spends the coin of A, which P descends from, and ranks above it.
+          let (q, y, w) = (inOf(s.coins[0]), inOf(s.coins[1]), inOf(s.coins[2]));
+          let amounts = [AMOUNT - 1_000] : [Nat];
+          let a = unsigned([q], amounts);
+          let (p, b) = back(s, [(a, amounts, 1_000)], [(a.txid, 0, AMOUNT - 1_000), y], 1_000);
+          let d = unsigned([(b.txid, 0, 22_000), q], [AMOUNT - 30_000]);
+          let x = low w;
+          admits(s, [d, x]);
+          assert not counted(s, a);
+          // X has to go as well: A counts without D, so P ranks above X.
+          let exact = s.pool.bytes + p.full.size() - d.full.size() - x.full.size() : Nat;
+          let items = passing(s, [p]);
+          let before = standing(s);
+          expectOutcomes(admitted(s, items, true, exact - 1), [Mempool.MEMPOOL_FULL]);
+          assert standing(s) == before;
+          expectOutcomes(admitted(s, items, true, exact), ["admitted"]);
+          assert has(s, p.txid) and not has(s, d.txid) and not has(s, x.txid) and counted(s, a) and counted(s, p) and s.pool.bytes == exact;
+          check(s);
+        };
+        do {
+          let (a, y, w) = (inOf(s.coins[3]), inOf(s.coins[4]), inOf(s.coins[5]));
+          let (p, b) = back(s, [], [a, y], 1_000);
+          let d = unsigned([(b.txid, 0, 22_000), y], Array.repeat<Nat>((AMOUNT - 30_000) / 20, 20));
+          let x = low w;
+          admits(s, [d, x]);
+          // With room for Z too once D and X went, Z passes after P: what P
+          // evicts counts for the batch.
+          let z = unsigned([inOf(s.coins[6])], [AMOUNT - 1_500]);
+          let exact = s.pool.bytes + p.full.size() - d.full.size() : Nat;
+          s.pool.cap := exact + z.full.size() - x.full.size();
+          ignore passing(s, [p, z]);
+          s.pool.cap := Mempool.CAP_BYTES;
+          // D leaves enough for P: X stays.
+          expectOutcomes(admitted(s, passing(s, [p]), true, exact), ["admitted"]);
+          assert has(s, p.txid) and not has(s, d.txid) and has(s, x.txid) and s.pool.bytes == exact;
+          check(s);
+        };
+      },
+    );
+    test(
+      "an ancestor's family is without what goes",
+      func() {
+        let s = setup(2);
+        let (q, y) = (inOf(s.coins[0]), inOf(s.coins[1]));
+        let amounts = [500_000].concat(Array.repeat<Nat>(10_000, 38)) : [Nat];
+        let a = unsigned([q], amounts);
+        let (p, b) = back(s, [(a, amounts, AMOUNT - 880_000)], [(a.txid, 0, 500_000), y], 1_000);
+        // A with 38 children, P, and B with 20: 60 below A. D and its 40
+        // children, which go, would make 101. D ranks above P.
+        admits(s, Array.tabulate<B.Tx>(38, func i = unsigned([(a.txid, i + 1, 10_000)], [9_000])));
+        admits(s, Array.tabulate<B.Tx>(20, func i = unsigned([(b.txid, i + 1, 22_000)], [21_000])));
+        let d = unsigned([(b.txid, 0, 22_000), y], Array.repeat<Nat>(10_000, 40));
+        admits(s, [d]);
+        admits(s, Array.tabulate<B.Tx>(40, func i = unsigned([(d.txid, i, 10_000)], [9_000])));
+        assert stored(s).size() == 101;
+        expectOutcomes(admitted(s, passing(s, [p]), true, Mempool.CAP_BYTES), ["admitted"]);
+        assert has(s, p.txid) and not has(s, d.txid) and stored(s).size() == 61;
+        check(s);
       },
     );
   },

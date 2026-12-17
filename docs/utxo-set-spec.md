@@ -4007,8 +4007,9 @@ word.
   cluster limits, `inspect`, the sync, the routes, and the Mempool
   page's summary and pages, as admission, an applied block and an undo
   leave them. test/MempoolPairs.test.mo: the parent its child pays for;
-  test/MempoolPairsEvict.test.mo: what the two take the place of, and
-  that a refused pair leaves the mempool as it was.
+  test/MempoolPairsEvict.test.mo: what the two take the place of, that
+  a refused pair leaves the mempool as it was, and what goes for a
+  parent back after an undo.
   The uploader's stream: `mempool-stream.selftest.ts`,
   offline (the parser, ZMTP against a publisher in the process, the
   stream's rules against a fake node and canister).
@@ -4252,7 +4253,10 @@ frontend's sync and the mainnet check wait for the user's word.
   - **A parent back after an undo** evicts a waiting descendant whose
     own ancestry (it and its other ancestors) spends an outpoint the
     parent or an ancestor spends: the two can never be mined together,
-    and the network's mempool has the parent.
+    and the network's mempool has the parent. They go first, so the
+    parent's own check is without them: its conflict group, its
+    ancestors' families, who counts, and the room under the global cap.
+    Only its own 100 descendants still include them.
   - **A block in progress undone** puts back what its spends took. An
     upload that spends a journaled version's outpoint meanwhile is
     admitted (2c rejected it), and the undo puts the journaled version
