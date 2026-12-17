@@ -31,12 +31,6 @@
 // in its conflict group's cap; the global cap. The scripts run under
 // FLAGS.
 //
-// One exception to each transaction standing on its own: a parent that
-// pays less than the min relay fee, if the transaction right after it in
-// the batch spends it and the two together pay the fee (Core's package of
-// one parent and one child). Both come in or neither does, also when the
-// child's signature fails (`Ok.waits`, `filter`, `admit`).
-//
 // The store (step 2d, "Conflicts are kept"): each transaction with its
 // outputs, available to its children, and a spent-by map, outpoint -> the
 // set of its spenders (txid, vin), usually one. Transactions linked by
@@ -128,15 +122,6 @@ module {
 
   // The min relay fee, sat/kvB: Core's since v29.1 (100). Before, 1,000.
   public let MIN_RELAY_FEE : Nat = 100;
-
-  // Why a parent below it, or the child to pay for it, isn't taken
-  // (`checkOne`, `filter`, `admit`).
-  public let NEEDS_CHILD = "min relay fee not met: the child that pays for it must come right after it";
-  public let WITHOUT_CHILD = "min relay fee not met: the child that pays for it, right after it, didn't come in";
-  public let PAIR_UNDERPAYS = "min relay fee not met: with its parent, right before it, that it must pay for";
-  public let CHILD_OF_EVICTED = "bad-txns-inputs-missingorspent: its other parent makes way for the one it pays for";
-  // Core's: a dust output must be spent by whatever spends its transaction.
-  public let LEAVES_DUST = "missing-ephemeral-spends: it spends its parent but not the parent's dust output";
 
   // The global cap: the transactions' bytes, as uploaded (decided
   // 2026-12-10: 100 MB). Full, an upload evicts the lowest package fee
@@ -978,15 +963,8 @@ module {
     // The versions that lose and go, each with its descendants, so that
     // its ancestors keep within FAMILY_LIMIT (`surplusOf`).
     surplus : [Blob];
-    // The versions its conflict group's cap evicts for it (`conflictCheck`).
-    evicts : [Blob];
     // Its package: its fee and vsize with its ancestors'.
     package : (Nat, Nat);
-    // It pays less than the min relay fee: it passed for the transaction
-    // right after it in the batch, its child, to pay for both. It comes in
-    // with that one or not at all, and that one makes the room for both
-    // under the global cap (its own `room` is empty).
-    waits : Bool;
   };
 
   // A transaction's outcome, as the precheck query and the update answer
@@ -1098,27 +1076,26 @@ module {
   };
 
   // The coin an input spends: its output, and its height and whether it
-  // is a coinbase's (the next block's height for a mempool coin). A mempool
-  // coin's `parent`, and whether that one pays no fee (`free`).
-  type Coin = { output : BitcoinTx.Output; height : Nat; coinbase : Bool; parent : ?Blob; free : Bool };
+  // is a coinbase's (the next block's height for a mempool coin).
+  type Coin = { output : BitcoinTx.Output; height : Nat; coinbase : Bool; parent : ?Blob };
 
   // Without `full`, a coin of the set isn't looked at for being a
   // coinbase's (a header read).
   func coinOf(self : State, b : Base, batch : Batch, txid : Blob, vout : Nat32, full : Bool) : ?Coin {
     let v = vout.toNat();
     switch (batch.passed.get(Blob.compare, txid)) {
-      case (?ok) return if (v < ok.tx.outputs.size()) ?{ output = ok.tx.outputs[v]; height = b.next; coinbase = false; parent = ?txid; free = ok.fee == 0 } else null;
+      case (?ok) return if (v < ok.tx.outputs.size()) ?{ output = ok.tx.outputs[v]; height = b.next; coinbase = false; parent = ?txid } else null;
       case null {};
     };
     switch (self.txs.get(txid)) {
-      case (?e) return if (v < e.outputs.size()) ?{ output = e.outputs[v]; height = b.next; coinbase = false; parent = ?txid; free = e.fee == 0 } else null;
+      case (?e) return if (v < e.outputs.size()) ?{ output = e.outputs[v]; height = b.next; coinbase = false; parent = ?txid } else null;
       case null {};
     };
     // Gate A: one read of the table (one page), which holds the height
     // and the coinbase flag with the output.
     ignore full;
     let ?c = b.coin(txid, vout) else return null;
-    ?{ output = { value = c.value; script = c.script }; height = c.height; coinbase = c.coinbase; parent = null; free = false };
+    ?{ output = { value = c.value; script = c.script }; height = c.height; coinbase = c.coinbase; parent = null };
   };
 
   // The ancestors of the mempool's or the batch's transaction `txid`,
@@ -1270,32 +1247,12 @@ module {
     c;
   };
 
-  // A transaction's neighbours in the batch, as far as the min relay fee
-  // goes: the one right before it, if that one waits for this one to pay
-  // for it (`Ok.waits`); the one right after it, if it's one to look at.
-  type Beside = { parent : ?Ok; next : () -> ?BitcoinTx.Tx };
-
-  // Whether `p`, the mempool's or the batch's, has a dust output that isn't
-  // among `prevouts`.
-  func leavesDust(self : State, batch : Batch, p : Blob, prevouts : [Blob]) : Bool {
-    let outputs = switch (batch.passed.get(Blob.compare, p), self.txs.get(p)) {
-      case (?ok, _) ok.tx.outputs;
-      case (null, ?e) e.outputs;
-      case (null, null) [];
-    };
-    for (v in outputs.keys()) {
-      let o = outputs[v];
-      if (Policy.isDust(o.value.toNat(), o.script) and not isIn(prevouts, Policy.outpoint(p, v.toNat32()))) return true;
-    };
-    false;
-  };
-
   // One transaction's checks against the mempool and the batch so far.
   // Without `full` (inspect), the two that read headers are left to the
   // update: a coinbase's maturity and BIP68. `stop()` ends the update's
   // checks at FILTER_LIMIT.
-  func checkOne(self : State, b : Base, batch : Batch, raw : Blob, tx : BitcoinTx.Tx, txid : Blob, beside : Beside, full : Bool, stop : () -> Bool) : Outcome {
-    let (prevouts, dust) = switch (checkFront(self, b, batch, tx, txid)) {
+  func checkOne(self : State, b : Base, batch : Batch, raw : Blob, tx : BitcoinTx.Tx, txid : Blob, full : Bool, stop : () -> Bool) : Outcome {
+    let prevouts = switch (checkFront(self, b, batch, tx, txid)) {
       case (#pass p) p;
       case (#fail o) return o;
     };
@@ -1326,11 +1283,7 @@ module {
       };
       coins.add((c.height, mtp));
       switch (c.parent) {
-        case (?p) if (parents.find(func(x : Blob) : Bool = x == p) == null) {
-          parents.add(p);
-          // One with a dust output pays no fee.
-          if (c.free and leavesDust(self, batch, p, prevouts)) return #rejected LEAVES_DUST;
-        };
+        case (?p) if (parents.find(func(x : Blob) : Bool = x == p) == null) parents.add(p);
         case null {};
       };
     };
@@ -1345,20 +1298,9 @@ module {
     if (sigops > Policy.MAX_STANDARD_TX_SIGOPS_COST) return #rejected "bad-txns-too-many-sigops";
     let vsize = Policy.sigopVsize(tx.weight, sigops);
     switch (Policy.trucSize(tx.version, vsize)) { case (?e) return #rejected e; case null {} };
-    // Core's PreCheckEphemeralTx: no one is to mine it without its child.
-    if (dust and fee > 0) return #rejected "dust";
-    // The min relay fee: its own, or with the parent it pays for (then its
-    // own too, since that one's is below), or the next one's to pay.
-    let waits = switch (beside.parent) {
-      case (?p) if (p.fee + fee < Policy.feeAt(MIN_RELAY_FEE, p.vsize + vsize)) return #rejected PAIR_UNDERPAYS else false;
-      case null fee < Policy.feeAt(MIN_RELAY_FEE, vsize);
-    };
-    if waits switch (beside.next()) {
-      case (?child) if (not child.inputs.any(func(i : BitcoinTx.Input) : Bool = i.prevTxid == txid)) return #rejected NEEDS_CHILD;
-      case null return #rejected NEEDS_CHILD;
-    };
+    if (fee < Policy.feeAt(MIN_RELAY_FEE, vsize)) return #rejected "min relay fee not met";
     if (full and not Policy.sequenceLocks(tx, coins.toArray(), b.next, b.mtp)) return #rejected "non-BIP68-final";
-    let new = { txid; size = raw.size(); weight = tx.weight; fee; vsize; prevouts; parents = parents.toArray(); conflicts = conflicts.toArray(); waits };
+    let new = { txid; size = raw.size(); weight = tx.weight; fee; vsize; prevouts; parents = parents.toArray(); conflicts = conflicts.toArray() };
     switch (placeOf(self, b.chain, batch, new)) {
       case (#ok place) #ok {
         place with
@@ -1371,7 +1313,6 @@ module {
         cost = costOf(tx, spentArr);
         conflicts = new.conflicts;
         prevouts;
-        waits;
       };
       case (#err e) #rejected e;
     };
@@ -1379,12 +1320,12 @@ module {
 
   // A transaction that isn't in the store, as the checks against the
   // mempool's others need it (`Ok`, `Entry`).
-  type Newcomer = { txid : Blob; size : Nat; weight : Nat; fee : Nat; vsize : Nat; prevouts : [Blob]; parents : [Blob]; conflicts : [Blob]; waits : Bool };
+  type Newcomer = { txid : Blob; size : Nat; weight : Nat; fee : Nat; vsize : Nat; prevouts : [Blob]; parents : [Blob]; conflicts : [Blob] };
 
   // Its place among the mempool's transactions and the batch so far (`Ok`'s
   // fields), or why it has none: Core's cluster limits, its conflict
   // group's cap, its family and the global cap.
-  type Place = { ancestors : [Blob]; below : [Blob]; doomed : [Blob]; evicts : [Blob]; room : [Blob]; surplus : [Blob]; package : (Nat, Nat) };
+  type Place = { ancestors : [Blob]; below : [Blob]; doomed : [Blob]; room : [Blob]; surplus : [Blob]; package : (Nat, Nat) };
 
   func placeOf(self : State, chain : Chain.State, batch : Batch, n : Newcomer) : Result.Result<Place, Text> {
     let (ancestors, below) = switch (limits(self, batch, n.txid, n.parents)) {
@@ -1423,21 +1364,19 @@ module {
       case (?r) r;
       case null return #err FAMILY_FULL;
     };
-    // The global cap, last: it plans what the batch evicts. The child of one
-    // that waits for it makes the room for both, by the rank of the two.
-    let room = if (n.waits) [] else switch (roomCheck(self, chain, batch, n, pkgFee, pkgVsize, ancestors, below)) {
+    // The global cap, last: it plans what the batch evicts.
+    let room = switch (roomCheck(self, chain, batch, n, pkgFee, pkgVsize, ancestors, below)) {
       case (#ok r) r;
       case (#err e) return #err e;
     };
-    #ok { ancestors; below; doomed; evicts; room; surplus; package };
+    #ok { ancestors; below; doomed; room; surplus; package };
   };
 
   // A transaction's checks that read no coin: not in the mempool, the
   // batch or a block; Core's CheckTransaction and IsStandardTx; final.
   // #pass with its inputs' outpoints, built once: the duplicate check's,
-  // and the keys of the batch's and the store's spends; and whether it has
-  // a dust output.
-  func checkFront(self : State, b : Base, batch : Batch, tx : BitcoinTx.Tx, txid : Blob) : { #pass : ([Blob], Bool); #fail : Outcome } {
+  // and the keys of the batch's and the store's spends.
+  func checkFront(self : State, b : Base, batch : Batch, tx : BitcoinTx.Tx, txid : Blob) : { #pass : [Blob]; #fail : Outcome } {
     if (self.txs.containsKey(txid)) return #fail(#known);
     if (batch.passed.containsKey(Blob.compare, txid)) return #fail(#rejected "duplicate in the batch");
     // Gate A: whether a block has the transaction is asked only when an
@@ -1445,9 +1384,9 @@ module {
     // unspent can't be in a block, and the test costs a page.
     let prevouts = Policy.outpoints(tx);
     switch (Policy.checkTxWith(tx, prevouts)) { case (?e) return #fail(#rejected e); case null {} };
-    let dust = switch (Policy.standardTx(tx)) { case (#ok d) d; case (#err e) return #fail(#rejected e) };
+    switch (Policy.standardTx(tx)) { case (?e) return #fail(#rejected e); case null {} };
     if (not Policy.final(tx, b.next, b.mtp)) return #fail(#rejected "non-final");
-    #pass(prevouts, dust);
+    #pass prevouts;
   };
 
   // ------------------------------------------------------------------
@@ -2230,90 +2169,46 @@ module {
 
   // The batch's transactions, each checked against the mempool and the
   // transactions before it that passed, in order. `full` and `stop`: see
-  // `checkOne`. A parent that waits for the one right after it to pay for
-  // it (`Ok.waits`) passes with that one or not at all.
+  // `checkOne`.
   public func filter(self : State, b : Base, d : Sha256.Digest, raws : [Blob], full : Bool, stop : () -> Bool) : [Item] {
     let batch = emptyBatch(self.txs.seed);
-    let items = List.empty<Item>();
-    for (i in raws.keys()) {
-      let raw = raws[i];
-      let parent = if (i == 0) null else waiting(items.at(i - 1 : Nat));
-      let next = func() : ?BitcoinTx.Tx = if (i + 1 >= raws.size()) null else switch (BitcoinTx.parse(raws[i + 1])) {
-        case (#ok t) ?t;
-        case (#err _) null;
-      };
-      let item = filterOne(self, b, d, batch, raw, { parent; next }, full, stop);
-      switch (parent, item.outcome) {
-        case (null, _) {};
-        case (_, #ok _) {};
-        case (?p, why) {
-          let before = items.at(i - 1 : Nat);
-          withdraw(batch, before.raw, before.txid, p);
-          items.put(i - 1 : Nat, { before with outcome = #rejected(if (why == #rejected OVER_UPDATE) OVER_UPDATE else WITHOUT_CHILD) });
+    raws.map<Blob, Item>(
+      func raw {
+        if (stop()) return { raw; txid = ""; outcome = #rejected OVER_UPDATE };
+        Prof.enter(self.prof, Prof.PARSE);
+        let parsed = BitcoinTx.parse(raw);
+        let txid0 : Blob = switch parsed { case (#ok t) BitcoinTx.txid(d, raw, t); case (#err _) "" };
+        Prof.leave(self.prof);
+        let tx = switch parsed {
+          case (#ok t) t;
+          case (#err e) return { raw; txid = ""; outcome = #rejected("TX decode failed: " # e) };
         };
-      };
-      items.add(item);
-    };
-    items.toArray();
-  };
-
-  // What an item that waits for the one after it passed with.
-  func waiting(it : Item) : ?Ok = switch (it.outcome) {
-    case (#ok ok) if (ok.waits) ?ok else null;
-    case _ null;
-  };
-
-  // `filter`'s, of one transaction, which joins the batch if it passes.
-  func filterOne(self : State, b : Base, d : Sha256.Digest, batch : Batch, raw : Blob, beside : Beside, full : Bool, stop : () -> Bool) : Item {
-    if (stop()) return { raw; txid = ""; outcome = #rejected OVER_UPDATE };
-    Prof.enter(self.prof, Prof.PARSE);
-    let parsed = BitcoinTx.parse(raw);
-    let txid0 : Blob = switch parsed { case (#ok t) BitcoinTx.txid(d, raw, t); case (#err _) "" };
-    Prof.leave(self.prof);
-    let tx = switch parsed {
-      case (#ok t) t;
-      case (#err e) return { raw; txid = ""; outcome = #rejected("TX decode failed: " # e) };
-    };
-    let txid = txid0;
-    let outcome = checkOne(self, b, batch, raw, tx, txid, beside, full, stop);
-    switch outcome { case (#ok ok) join(self, batch, raw, txid, ok); case _ {} };
-    { raw; txid; outcome };
-  };
-
-  // `txid` passed: it's one of the batch, for the batch's later ones.
-  func join(self : State, batch : Batch, raw : Blob, txid : Blob, ok : Ok) {
-    batch.order.add(Blob.compare, txid, batch.passed.size());
-    batch.passed.add(Blob.compare, txid, ok);
-    for (k in ok.prevouts.values()) batch.spends.add(Blob.compare, k, txid);
-    // One that conflicts with a stored version joins its group
-    // (`groupWithBatch`), and a parent back after an undo gives
-    // its descendants ancestors (`credit`): who wins a group may
-    // change, so what's memoized (`batchOwn`) is asked again. One
-    // that does neither changes no group and no package.
-    if (ok.conflicts.size() > 0 or ok.below.size() > 0) {
-      batch.own.clear();
-      batch.touched := true;
-    };
-    accepted(self, batch, txid, ok);
-    credit(batch, txid, ok);
-    for (p in ok.parents.values()) batch.kids.add(Blob.compare, p, union(listed(batch.kids, p), [txid]));
-    batch.bytes += raw.size();
-  };
-
-  // `txid`, the last that passed, out of the batch again: the child it
-  // waited for didn't pass. It planned no eviction (`Ok.waits`); what's
-  // memoized is asked again.
-  func withdraw(batch : Batch, raw : Blob, txid : Blob, ok : Ok) {
-    batch.order.remove(Blob.compare, txid);
-    batch.passed.remove(Blob.compare, txid);
-    for (k in ok.prevouts.values()) batch.spends.remove(Blob.compare, k);
-    let others = func(l : [Blob]) : [Blob] = l.filter(func(t : Blob) : Bool = t != txid);
-    for (p in ok.parents.values()) batch.kids.add(Blob.compare, p, others(listed(batch.kids, p)));
-    for (c in ok.below.values()) batch.inherited.add(Blob.compare, c, others(listed(batch.inherited, c)));
-    batch.bytes -= raw.size();
-    batch.own.clear();
-    batch.counts.clear();
-    batch.clusters.clear();
+        let txid = txid0;
+        let outcome = checkOne(self, b, batch, raw, tx, txid, full, stop);
+        switch outcome {
+          case (#ok ok) {
+            batch.order.add(Blob.compare, txid, batch.passed.size());
+            batch.passed.add(Blob.compare, txid, ok);
+            for (k in ok.prevouts.values()) batch.spends.add(Blob.compare, k, txid);
+            // One that conflicts with a stored version joins its group
+            // (`groupWithBatch`), and a parent back after an undo gives
+            // its descendants ancestors (`credit`): who wins a group may
+            // change, so what's memoized (`batchOwn`) is asked again. One
+            // that does neither changes no group and no package.
+            if (ok.conflicts.size() > 0 or ok.below.size() > 0) {
+              batch.own.clear();
+              batch.touched := true;
+            };
+            accepted(self, batch, txid, ok);
+            credit(batch, txid, ok);
+            for (p in ok.parents.values()) batch.kids.add(Blob.compare, p, union(listed(batch.kids, p), [txid]));
+            batch.bytes += raw.size();
+          };
+          case _ {};
+        };
+        { raw; txid; outcome };
+      }
+    );
   };
 
   // The batch's estimated cost, and how many of its transactions are new
@@ -2331,7 +2226,6 @@ module {
   // Step 2f, the re-entry's batch: the longest prefix of `items` before
   // the first the filter stopped at (OVER_UPDATE), whose estimate with
   // `spent` (the filter's) fits BATCH_LIMIT, the first whatever it costs.
-  // One that waits for the next (`Ok.waits`) counts as one with it.
   public func affordable(items : [Item], spent : Nat) : [Item] {
     var cost = spent;
     var n = 0;
@@ -2339,11 +2233,7 @@ module {
       switch (items[n].outcome) {
         case (#rejected r) if (r == OVER_UPDATE) break scan;
         case (#ok ok) {
-          let paid = n > 0 and waiting(items[n - 1 : Nat]) != null;
-          if (n > (if paid 1 else 0) and cost + ok.cost > BATCH_LIMIT) {
-            if paid n -= 1;
-            break scan;
-          };
+          if (n > 0 and cost + ok.cost > BATCH_LIMIT) break scan;
           cost += ok.cost;
         };
         case (#known) {};
@@ -2514,12 +2404,12 @@ module {
     // Gate A: no "in a block" check here. The txid index is the set, so
     // while the set stays the same no block can have taken the
     // transaction (and a probe would touch a page per transaction).
-    for (p in ok.parents.values()) if (not self.txs.containsKey(p) and not batch.passed.containsKey(Blob.compare, p)) return #rejected "bad-txns-inputs-missingorspent";
+    for (p in ok.parents.values()) if (not self.txs.containsKey(p)) return #rejected "bad-txns-inputs-missingorspent";
     let conflicts = List.empty<Blob>();
     for (k in ok.prevouts.values()) for (s in liveSpenders(self, k).values()) if (not isIn(conflicts.toArray(), s)) conflicts.add(s);
-    let new = { txid; size = raw.size(); weight = ok.tx.weight; fee = ok.fee; vsize = ok.vsize; prevouts = ok.prevouts; parents = ok.parents; conflicts = conflicts.toArray(); waits = ok.waits };
+    let new = { txid; size = raw.size(); weight = ok.tx.weight; fee = ok.fee; vsize = ok.vsize; prevouts = ok.prevouts; parents = ok.parents; conflicts = conflicts.toArray() };
     switch (placeOf(self, b.chain, batch, new)) {
-      case (#ok { ancestors; below; doomed; evicts; room; surplus; package }) #ok { ok with ancestors; below; conflicts = new.conflicts; doomed; evicts; room; surplus; package };
+      case (#ok { ancestors; below; doomed; room; surplus; package }) #ok { ok with ancestors; below; conflicts = new.conflicts; doomed; room; surplus; package };
       case (#err e) #rejected e;
     };
   };
@@ -2532,11 +2422,7 @@ module {
   // of `col`, in order. Each new transaction, in batch order, whose checks
   // all pass is checked again against the mempool as it is now (with the
   // transactions admitted before it) and admitted; any other is rejected,
-  // and so is a child of a rejected one, whose input is then missing. A
-  // parent that waits for the one after it to pay for it (`Ok.waits`) is
-  // admitted only if that one passes everything too, looked at first with
-  // the parent as one of the batch: what the parent's admission changes,
-  // and evicts, wouldn't come back.
+  // and so is a child of a rejected one, whose input is then missing.
   //
   // `before` is the filter's base, `b` the callback's. While the set
   // stayed the same (`version`), its coins did, and so did the mempool's
@@ -2554,117 +2440,61 @@ module {
     settle(self);
     self.trimmedNow.clear();
     var evictedAny = false;
-    func rejected(i : Nat, r : Text) : Verdict {
-      self.rejected += 1;
-      { txid = items[i].txid; outcome = #rejected r };
-    };
-    // Why transaction `i` fails its checks, if it does.
-    func failure(i : Nat) : ?Text {
-      switch (col.failed[i]) { case (?w) return ?w; case null {} };
-      let ?(from, to) = col.ranges[i] else return ?"no checks collected";
-      var k = from;
-      while (k < to) {
-        if (not verdicts[k]) return ?"mandatory-script-verify-flag-failed (a signature check failed)";
-        k += 1;
-      };
-      null;
-    };
-    // The one before, just admitted, if it waits for this one; and those
-    // that went again without theirs.
-    var parent : ?(Blob, Ok) = null;
-    let alone = Map.empty<Blob, ()>();
-    // Why the next isn't taken, found when the one before it was looked at.
-    var refusal : ?Text = null;
-    // Checked again, against the mempool as it is now and `batch`.
-    func again(i : Nat, batch : Batch, ok : Ok, beside : Beside) : Outcome {
-      let it = items[i];
-      if (same) recheck(self, b, batch, it.raw, it.txid, ok) else checkOne(self, b, batch, it.raw, ok.tx, it.txid, beside, true, func() = false);
-    };
-    // Why transaction `i`, the child that is to pay for the one before it,
-    // which passes with `p`, wouldn't come in after that one.
-    func childFails(i : Nat, p : Ok) : ?Text {
-      let #ok ok = items[i].outcome else return ?"bad-txns-inputs-missingorspent";
-      let trial = emptyBatch(self.txs.seed);
-      for (t in memo.admitted.keys()) trial.admitted.add(Blob.compare, t, ());
-      join(self, trial, items[i - 1 : Nat].raw, items[i - 1 : Nat].txid, p);
-      switch (again(i, trial, ok, { parent = ?p; next = func() = null })) {
-        case (#ok c) if (c.ancestors.any(func(a : Blob) : Bool = isIn(p.evicts, a) or isIn(p.doomed, a) or isIn(p.surplus, a))) ?CHILD_OF_EVICTED else null;
-        case (#rejected r) ?r;
-        case (#known) ?"bad-txns-inputs-missingorspent";
-      };
-    };
-    func one(i : Nat, before : ?Ok) : Verdict {
-      let it = items[i];
-      let ok = switch (it.outcome) {
-        // Known when the filter ran; gone since, a block mined or
-        // dropped it.
-        case (#known) return if (self.txs.containsKey(it.txid)) ({ txid = it.txid; outcome = #known }) else rejected(i, if (b.chain.txIndexOf(it.txid) != null) "txn-already-known: in a block" else "bad-txns-inputs-missingorspent");
-        case (#rejected r) return rejected(i, r);
-        case (#ok ok) ok;
-      };
-      switch refusal { case (?w) { refusal := null; return rejected(i, w) }; case null {} };
-      // Not between a parent and the child that pays for it.
-      if (before == null and stop()) return rejected(i, OVER_UPDATE);
-      switch (failure i) { case (?w) return rejected(i, w); case null {} };
-      if (ok.waits and (i + 1 >= items.size() or failure(i + 1) != null)) return rejected(i, WITHOUT_CHILD);
-      let next = func() : ?BitcoinTx.Tx = if (i + 1 >= items.size()) null else switch (items[i + 1].outcome) {
-        case (#ok child) ?child.tx;
-        case _ null;
-      };
-      switch (again(i, memo, ok, { parent = before; next })) {
-        case (#known) ({ txid = it.txid; outcome = #known });
-        case (#rejected r) rejected(i, r);
-        case (#ok now_) {
-          if (now_.waits) {
-            refusal := childFails(i + 1, now_);
-            if (refusal != null) return rejected(i, WITHOUT_CHILD);
-          };
-          let evicted = insert(self, b.chain, d, it.raw, it.txid, now_, now);
-          memo.admitted.add(Blob.compare, it.txid, ());
-          // What the global cap evicted for it is out of the store
-          // now: the next transaction's room is planned afresh.
-          memo.victims.clear();
-          memo.freed := 0;
-          // A returning parent gives its descendants new ancestors;
-          // what a cap evicted leaves the families looked up.
-          if (evicted) evictedAny := true;
-          if (evicted or now_.below.size() > 0) memo.ups.clear();
-          if evicted memo.clusters.clear() else accepted(self, memo, it.txid, now_);
-          if (now_.waits) parent := ?(it.txid, now_);
-          { txid = it.txid; outcome = #admitted };
-        };
-      };
-    };
     let out = Array.tabulate<Verdict>(
       items.size(),
       func i {
-        let before = parent;
-        parent := null;
-        let v = one(i, do ? { before!.1 });
-        switch (before, v.outcome) {
-          // Not expected (`childFails`): the parent goes again.
-          case (?(p, _), #rejected _) {
-            ignore evict(self, p, null, false);
-            settle(self);
-            memo.admitted.remove(Blob.compare, p);
-            memo.ups.clear();
-            memo.clusters.clear();
-            alone.add(Blob.compare, p, ());
-            evictedAny := true;
-          };
-          case _ {};
+        let it = items[i];
+        let rejected = func(r : Text) : Verdict {
+          self.rejected += 1;
+          { txid = it.txid; outcome = #rejected r };
         };
-        v;
+        switch (it.outcome) {
+          // Known when the filter ran; gone since, a block mined or
+          // dropped it.
+          case (#known) if (self.txs.containsKey(it.txid)) ({ txid = it.txid; outcome = #known }) else rejected(if (b.chain.txIndexOf(it.txid) != null) "txn-already-known: in a block" else "bad-txns-inputs-missingorspent");
+          case (#rejected r) rejected r;
+          case (#ok ok) {
+            if (stop()) return rejected OVER_UPDATE;
+            switch (col.failed[i]) { case (?w) return rejected w; case null {} };
+            switch (col.ranges[i]) {
+              case (?(from, to)) {
+                var k = from;
+                while (k < to) {
+                  if (not verdicts[k]) return rejected "mandatory-script-verify-flag-failed (a signature check failed)";
+                  k += 1;
+                };
+              };
+              case null return rejected "no checks collected";
+            };
+            switch (if (same) recheck(self, b, memo, it.raw, it.txid, ok) else checkOne(self, b, memo, it.raw, ok.tx, it.txid, true, func() = false)) {
+              case (#known) ({ txid = it.txid; outcome = #known });
+              case (#rejected r) rejected r;
+              case (#ok now_) {
+                let evicted = insert(self, b.chain, d, it.raw, it.txid, now_, now);
+                memo.admitted.add(Blob.compare, it.txid, ());
+                // What the global cap evicted for it is out of the store
+                // now: the next transaction's room is planned afresh.
+                memo.victims.clear();
+                memo.freed := 0;
+                // A returning parent gives its descendants new ancestors;
+                // what a cap evicted leaves the families looked up.
+                if (evicted) evictedAny := true;
+                if (evicted or now_.below.size() > 0) memo.ups.clear();
+                if evicted memo.clusters.clear() else accepted(self, memo, it.txid, now_);
+                { txid = it.txid; outcome = #admitted };
+              };
+            };
+          };
+        };
       },
     );
-    // One a cap evicted for a later one of the batch isn't there, nor one
-    // without the child that was to pay for it: not admitted (counted as
-    // admitted, then evicted).
+    // One a cap evicted for a later one of the batch isn't there: not
+    // admitted (counted as admitted, then evicted).
     if (not evictedAny) return out;
     out.map<Verdict, Verdict>(func v = switch (v.outcome) {
       case (#admitted or #known) if (self.txs.containsKey(v.txid)) v else ({
         txid = v.txid;
-        outcome = #rejected(if (alone.containsKey(Blob.compare, v.txid)) WITHOUT_CHILD else if (self.trimmedNow.containsKey(Blob.compare, v.txid)) TRIMMED_IN_BATCH else EVICTED_IN_BATCH);
+        outcome = #rejected(if (self.trimmedNow.containsKey(Blob.compare, v.txid)) TRIMMED_IN_BATCH else EVICTED_IN_BATCH);
       });
       case _ v;
     });

@@ -12,25 +12,23 @@
 //   - `standardTx`: IsStandardTx (version 1 to 3, weight at most 400,000,
 //     scriptSigs push-only and at most 1,650 bytes, standard outputs, bare
 //     multisig of at most 3 keys, OP_RETURN outputs of at most 100,000
-//     bytes together, at most one dust output) and the non-witness size of
-//     at least 65 bytes;
+//     bytes together, no dust) and the non-witness size of at least 65
+//     bytes;
 //   - `standardInputs`: AreInputsStandard (spent outputs of a known type,
 //     not a witness program Core doesn't define; at most 15 sigops in a
 //     P2SH redeem script) and IsWitnessStandard (no witness on a non-witness
 //     spend or a pay-to-anchor; a P2WSH witness of at most 100 items of 80
 //     bytes and a script of 3,600; tapscript items of 80 bytes; no annex);
 //   - `sigopCost`: GetTransactionSigOpCost, at most 16,000;
-//   - `isDust`: IsDust at Core's dust relay fee, 3,000 sat/kvB. A
-//     transaction with a dust output must pay no fee, and a child must
-//     spend that output (Core's ephemeral dust): Mempool.mo's;
+//   - `dust`: IsDust at Core's dust relay fee, 3,000 sat/kvB;
 //   - `final` and `sequenceLocks`: IsFinalTx and BIP68 at the next block.
 //
 //   - `trucSize`: a version 3 (TRUC) transaction's 10,000 virtual bytes.
 //
-// What Core does that isn't here: TRUC's topology (one unconfirmed parent
-// and one child, a child of 1,000 virtual bytes, no mixing with other
-// versions). The cluster limits, and the parent that its child pays for,
-// are Mempool.mo's.
+// What Core does that isn't here: ephemeral dust, which needs package
+// relay, and TRUC's topology (one unconfirmed parent and one child, a
+// child of 1,000 virtual bytes, no mixing with other versions); the
+// cluster limits are Mempool.mo's.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -58,7 +56,6 @@ module {
   public let MIN_STANDARD_TX_NONWITNESS_SIZE : Nat = 65;
   public let MAX_STANDARD_SCRIPTSIG_SIZE : Nat = 1_650;
   public let MAX_OP_RETURN_RELAY : Nat = 100_000; // v30: the whole transaction
-  public let MAX_DUST_OUTPUTS_PER_TX : Nat = 1; // v29: ephemeral dust
   public let MAX_P2SH_SIGOPS : Nat = 15;
   public let MAX_STANDARD_TX_SIGOPS_COST : Nat = 16_000;
   public let MAX_TX_LEGACY_SIGOPS : Nat = 2_500; // BIP54, v30
@@ -383,34 +380,29 @@ module {
   public func outpoints(tx : BitcoinTx.Tx) : [Blob] = tx.inputs.map<BitcoinTx.Input, Blob>(func(i) = outpoint(i.prevTxid, i.prevVout));
 
   // IsStandardTx, and the non-witness size of at least 65 bytes
-  // ("tx-size-small"). #ok: whether it has a dust output, which Core allows
-  // only to one that pays no fee. Core's reasons.
-  public func standardTx(tx : BitcoinTx.Tx) : { #ok : Bool; #err : Text } {
-    if (tx.version < MIN_STANDARD_VERSION or tx.version > MAX_STANDARD_VERSION) return #err "version";
-    if (tx.weight > MAX_STANDARD_TX_WEIGHT) return #err "tx-size";
+  // ("tx-size-small"). Core's reasons.
+  public func standardTx(tx : BitcoinTx.Tx) : ?Text {
+    if (tx.version < MIN_STANDARD_VERSION or tx.version > MAX_STANDARD_VERSION) return ?"version";
+    if (tx.weight > MAX_STANDARD_TX_WEIGHT) return ?"tx-size";
     for (i in tx.inputs.values()) {
-      if (i.scriptSig.size() > MAX_STANDARD_SCRIPTSIG_SIZE) return #err "scriptsig-size";
-      if (not Interpreter.isPushOnly(i.scriptSig)) return #err "scriptsig-not-pushonly";
+      if (i.scriptSig.size() > MAX_STANDARD_SCRIPTSIG_SIZE) return ?"scriptsig-size";
+      if (not Interpreter.isPushOnly(i.scriptSig)) return ?"scriptsig-not-pushonly";
     };
     var dataLeft = MAX_OP_RETURN_RELAY;
-    var dust = 0;
     for (o in tx.outputs.values()) {
       switch (outputType(o.script)) {
-        case (#nonstandard) return #err "scriptpubkey";
-        case (#multisig(m, n)) if (n < 1 or n > 3 or m < 1 or m > n) return #err "scriptpubkey";
+        case (#nonstandard) return ?"scriptpubkey";
+        case (#multisig(m, n)) if (n < 1 or n > 3 or m < 1 or m > n) return ?"scriptpubkey";
         case (#nullData) {
-          if (o.script.size() > dataLeft) return #err "datacarrier";
+          if (o.script.size() > dataLeft) return ?"datacarrier";
           dataLeft -= o.script.size();
         };
         case _ {};
       };
-      if (isDust(o.value.toNat(), o.script)) {
-        dust += 1;
-        if (dust > MAX_DUST_OUTPUTS_PER_TX) return #err "dust";
-      };
+      if (isDust(o.value.toNat(), o.script)) return ?"dust";
     };
-    if (tx.strippedSize < MIN_STANDARD_TX_NONWITNESS_SIZE) return #err "tx-size-small";
-    #ok(dust > 0);
+    if (tx.strippedSize < MIN_STANDARD_TX_NONWITNESS_SIZE) return ?"tx-size-small";
+    null;
   };
 
   // AreInputsStandard and IsWitnessStandard, `prevs` the scripts the

@@ -311,9 +311,7 @@ Port today's `Mempool.mo` with PR #121's hash indexes nearly as it is.
 Its behaviour stays:
 
 - **Admission:** first-seen, with Core's standard script flags
-  (`Interpreter.STANDARD`), MIN_RELAY_FEE 100, and TRUC and size policy. A
-  parent below that fee comes in with the child right after it that pays
-  for both, or not at all (PR #143, ported to Gate).
+  (`Interpreter.STANDARD`), MIN_RELAY_FEE 100, and TRUC and size policy.
 - **Conflicts:** a conflicting version is kept beside the others, up to
   GROUP_LIMIT 25 versions a group (`CONFLICT_N` 24). RBF trees are
   recorded.
