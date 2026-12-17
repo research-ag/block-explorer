@@ -232,11 +232,13 @@ Caveats:
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
   block_explorer for the rest. The projected blocks are PR #127's (linear
   time on chains).
-- **The live version** is commit 277d459 (module `0x84fb737e…`), since
-  2026-12-16 11:16 UTC. The ones before, 4046466 and 0d0875f, are ways
-  back: their interface and stable variables are the same. 3f40eb3 isn't:
-  moc's compatibility check refuses to drop the newer stable variables. The
-  feeder and its tools on the node are still 0d0875f's.
+- **The live version** is commit 7c8c7ea (module `0x18dd2371…`), since
+  2026-12-17 15:02 UTC. The ones before, 277d459, 4046466 and 0d0875f, are
+  ways back: their interface and stable variables are the same. 3f40eb3
+  isn't: moc's compatibility check refuses to drop the newer stable
+  variables. The feeder and its tools on the node are still 0d0875f's; the
+  mempool uploader there is 7c8c7ea's (as `main`'s since #143), since 15:57
+  UTC that day.
 - **After 2026-12-15's reviews,** live since 0d0875f: the fill and the
   seed's headers are bound to one conversion and closed by the seed, no
   block goes in before it, the bench's made-up groups and a conversion
@@ -263,11 +265,11 @@ Caveats:
   (1,900,000), for canisters' calls. The instructions `inspect` takes for a full batch (200M
   at most on the IC) aren't measured. A query called as an update still
   costs Gate, as it does block_explorer.
-- **Not live yet:** the bench's queries that read the whole mempool
-  (`mempool_digest`, `page_bench`) answer only the controllers and the
-  feeders.
-- **Not live yet: a parent its child pays for,** ported from PR #143 (the
-  rule is in `docs/utxo-set-spec.md`). A transaction below the min relay
+- **The bench's queries** that read the whole mempool (`mempool_digest`,
+  `page_bench`) answer only the controllers and the feeders, live since
+  7c8c7ea.
+- **A parent its child pays for,** live since 7c8c7ea, ported from PR #143
+  (the rule is in `docs/utxo-set-spec.md`). A transaction below the min relay
   fee comes in only with the child right after it in the same push, if the
   two together pay the fee; both come in or neither does. One dust output
   passes if its transaction pays no fee and the child spends it. The stable
@@ -289,9 +291,8 @@ Caveats:
     a pair takes 0.37M, the child being checked twice, in a batch of 500
     pairs as of 50; a link of that chain takes 0.21M.
   - **The uploader** must send the two side by side: `mempool-uploader`
-    does since PR #143. The one on the node (`~/gate-b/mempool`) is older
-    and doesn't. It works with the new Gate, which goes on refusing such a
-    parent until the uploader is replaced too.
+    does since PR #143, and so does the one on the node
+    (`~/gate-b/mempool`).
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
   the feeder's key only), whose bitcoind validated the block. Gate's
@@ -300,7 +301,8 @@ Caveats:
   (`verifier/README.md`; kept open by decision). Out of cycles, it would
   fail every push that needs a signature checked: watch its balance. The undo
   records aren't capped yet (~0.45 MB a block). An upgrade empties the
-  mempool, and the uploader's next pass fills it again.
+  mempool, and the uploader's next pass fills it again (97,000 transactions
+  in 52 minutes on 2026-12-17).
 
 ## Caveats
 
