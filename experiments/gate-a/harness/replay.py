@@ -267,6 +267,21 @@ def chunks(xs, n):
 # replayed with --parts-in, so that two runs send the same messages.
 PARTS_OUT, PARTS_IN = {}, None
 
+# The most transactions Gate takes in a call, and the most bytes of them
+# (Mempool.MAX_BATCH, Gate's MEMPOOL_ARG_LIMIT).
+MAX_BATCH, MAX_BYTES = 1000, 1_900_000
+
+
+def fitting(part):
+    """How many of `part`, from its first on, Gate takes in a call (at least one)."""
+    n = size = 0
+    for t in part[:MAX_BATCH]:
+        size += len(t.raw)
+        if n and size > MAX_BYTES:
+            break
+        n += 1
+    return n
+
 
 def push_mempool(g, txs, batch, label, log):
     counts = {"ok": 0, "admitted": 0, "known": 0, "rejected": 0}
@@ -283,8 +298,13 @@ def push_mempool(g, txs, batch, label, log):
         todo = list(chunks(txs, batch))[::-1]
     PARTS_OUT[label] = []
     splits = 0
+    carried = None  # the parent last put before its child (below)
     while todo:
         part = todo.pop()
+        n = fitting(part)
+        if n < len(part) and PARTS_IN is None:
+            todo.append(part[n:])
+            part = part[:n]
         s0 = g.stats()
         (res,), rec = g.call("push_mempool", [("vec", "blob")], [[t.raw for t in part]], label)
         if res[0] != H("ok"):
@@ -293,12 +313,26 @@ def push_mempool(g, txs, batch, label, log):
             if "batch limit" in res[1] and len(part) > 1 and PARTS_IN is None:
                 rec["split"] = True
                 splits += 1
-                todo += [part[len(part) // 2:], part[:len(part) // 2]]
+                # (Not between that parent and its child, unless there's no
+                # more: the two can't go then.)
+                cut = max(len(part) // 2, 2 if part[0] is carried and len(part) > 2 else 1)
+                todo += [part[cut:], part[:cut]]
                 continue
             raise SystemExit("push_mempool: %r" % (res,))
-        PARTS_OUT[label].append(len(part))
+        verdicts = res[1]
+        # A parent whose child is to pay for it, cut off from it: again, with
+        # the next part, which begins with that child.
+        last = verdicts[-1][H("outcome")]
+        if todo and PARTS_IN is None and part[-1] is not carried and OUTCOMES[last[0]] == "rejected" and "must come right after it" in last[1]:
+            carried = part.pop()
+            todo.append([carried] + todo.pop())
+            verdicts = verdicts[:-1]
+        # (Cut off from its child it may have been alone, in a batch of one:
+        # no part then, an empty batch is refused.)
+        if part:
+            PARTS_OUT[label].append(len(part))
         n = {"ok": 0, "admitted": 0, "known": 0, "rejected": 0}
-        for v in res[1]:
+        for v in verdicts:
             o = OUTCOMES[v[H("outcome")][0]]
             n[o] += 1
             if o == "rejected":

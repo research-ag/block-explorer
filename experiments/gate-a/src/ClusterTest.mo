@@ -1,13 +1,15 @@
-// Gate A: Core's cluster limits in Gate's copy of the mempool
-// (mempool/Mempool.mo, ported from PR #139). The cases are those of
-// block_explorer's tests (test/MempoolCluster*.test.mo), which build on its
-// own chain and engine, over the prototype's shims; then Gate's own: a
+// Gate A: Core's cluster limits (ported from PR #139) and the parent its
+// child pays for (PR #143) in Gate's copy of the mempool
+// (mempool/Mempool.mo). The cases are those of block_explorer's tests
+// (test/MempoolCluster*.test.mo, test/MempoolPairs.test.mo), which build on
+// its own chain and engine, over the prototype's shims; then Gate's own: a
 // block settled once at its end, and an undo that evicts what spent the
 // block's outputs. harness/cluster_test.py runs them, each in messages of
 // its own (`tick`), so that the heap is collected in between.
 //
 // The transactions are Taproot key-path spends with a 64-byte witness item
-// that isn't a signature: every check is taken to pass.
+// that isn't a signature: a check is taken to pass, unless the case says it
+// fails (`uploadBad`).
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import List "mo:core/List";
@@ -17,12 +19,14 @@ import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 import VarArray "mo:core/VarArray";
 
+import BitcoinTx "mo:bitcoin-primitives/Tx";
 import Sha256 "mo:sha2/Sha256";
 import Prim "mo:⛔";
 
 import Chain "mempool/Chain";
 import HashIndex "mempool/HashIndex";
 import Mempool "mempool/Mempool";
+import Policy "mempool/Policy";
 import RawBlocks "mempool/RawBlocks";
 import TxRecords "mempool/TxRecords";
 
@@ -58,7 +62,14 @@ persistent actor {
   };
   transient let SCRIPT : Blob = join(["\51\20", fill(32, 7)]);
 
-  func make(ins : [Out], outs : [(Nat, Blob)]) : Tx {
+  func make(ins : [Out], outs : [(Nat, Blob)]) : Tx = makeWith(ins, outs, false);
+
+  // A pay-to-anchor output's script, which anyone can spend, without a
+  // witness.
+  transient let ANCHOR : Blob = "\51\02\4e\73";
+
+  // `anchor`: the first of `ins` is such an output.
+  func makeWith(ins : [Out], outs : [(Nat, Blob)], anchor : Bool) : Tx {
     let parts = List.empty<Blob>();
     parts.add(cs(ins.size()));
     for ((t, v, _) in ins.values()) parts.add(join([t, le(v, 4), "\00", le(0xffff_ffff, 4)]));
@@ -66,7 +77,8 @@ persistent actor {
     for ((a, s) in outs.values()) parts.add(join([le(a, 8), cs(s.size()), s]));
     let body = join(parts.toArray());
     let stripped = join([le(2, 4), body, le(0, 4)]);
-    let witness = join(Array.repeat<Blob>(join(["\01\40", fill(64, 9)]), ins.size()));
+    let signed = join(["\01\40", fill(64, 9)]);
+    let witness = join(Array.tabulate<Blob>(ins.size(), func i = if (anchor and i == 0) "\00" else signed));
     { full = join([le(2, 4), "\00\01", body, witness, le(0, 4)]); stripped; txid = dsha(stripped); ins; outs };
   };
 
@@ -226,16 +238,25 @@ persistent actor {
     m.admit(b, b, sha, items, col, Array.repeat(true, col.checks.size()), 0, never);
   };
   func upload(w : World, ts : [Tx]) : [Mempool.Verdict] = uploadTo(w, w.pool, ts);
+  // As `upload`, the signatures of those at `bad` failing.
+  func uploadBad(w : World, ts : [Tx], bad : [Nat]) : [Mempool.Verdict] {
+    let b = w.base();
+    let items = filtered(w, ts);
+    let col = Mempool.collect(items);
+    func fails(k : Nat) : Bool = bad.any(func(i : Nat) : Bool = switch (col.ranges[i]) { case (?(from, to)) k >= from and k < to; case null false });
+    w.pool.admit(b, b, sha, items, col, Array.tabulate<Bool>(col.checks.size(), func k = not fails(k)), 0, never);
+  };
   func filtered(w : World, ts : [Tx]) : [Mempool.Item] = w.pool.filter(w.base(), sha, raws(ts), true, never);
   func passes(it : Mempool.Item) : Bool = switch (it.outcome) { case (#ok _) true; case _ false };
 
-  // `expected`: "admitted", or the reason of the rejection.
-  func expect(w : World, ts : [Tx], expected : [Text]) {
-    let vs = upload(w, ts);
+  // `expected`: "admitted" (the filter's #ok too), "known", or the reason of
+  // the rejection.
+  func expect(w : World, ts : [Tx], expected : [Text]) = expectOf(upload(w, ts), expected);
+  func expectOf(vs : [Mempool.Verdict], expected : [Text]) {
     for (i in vs.keys()) switch (vs[i].outcome) {
-      case (#admitted) if (expected[i] != "admitted") Runtime.trap(i.toText() # " admitted, not " # expected[i]);
+      case (#admitted or #ok _) if (expected[i] != "admitted") Runtime.trap(i.toText() # " admitted, not " # expected[i]);
       case (#rejected r) if (r != expected[i]) Runtime.trap(i.toText() # " rejected: " # r # ", not " # expected[i]);
-      case _ Runtime.trap(i.toText() # " known");
+      case (#known) if (expected[i] != "known") Runtime.trap(i.toText() # " known, not " # expected[i]);
     };
     assert vs.size() == expected.size();
   };
@@ -690,6 +711,489 @@ persistent actor {
   };
 
   // ------------------------------------------------------------------
+  // A parent that pays less than the min relay fee, and the child right
+  // after it that pays for both (`Ok.waits`): both come in or neither does.
+  // ------------------------------------------------------------------
+
+  transient let MISSING = "bad-txns-inputs-missingorspent";
+  transient let BAD_SIGNATURE = "mandatory-script-verify-flag-failed (a signature check failed)";
+
+  func vsizeOf(t : Tx) : Nat = switch (BitcoinTx.parse(t.full)) {
+    case (#ok tx) Policy.sigopVsize(tx.weight, 0);
+    case (#err e) Runtime.trap e;
+  };
+  // What `mempool_precheck` answers, and `inspect`.
+  func precheck(w : World, ts : [Tx]) : [Mempool.Verdict] = Mempool.verdicts(filtered(w, ts));
+  func inspects(w : World, ts : [Tx]) : Bool = w.pool.inspect(w.base(), sha, raws(ts));
+
+  // Refused by the update as `expected` says, by `inspect`, and by the
+  // precheck, and nothing of it is left.
+  func refused(w : World, ts : [Tx], expected : [Text]) {
+    let (n, bytes) = (count(w), w.pool.bytes);
+    assert not inspects(w, ts);
+    expectOf(precheck(w, ts), expected);
+    expect(w, ts, expected);
+    if (expected.all(func(e : Text) : Bool = e != "admitted")) assert count(w) == n and w.pool.bytes == bytes;
+    check(w.pool, w.chain);
+  };
+
+  // A parent of `c` that pays nothing, with a second output of `extra`, and
+  // the child that spends the first output, or both, paying `fee`.
+  func parentOf(c : Out, extra : Nat) : Tx = split(c, [c.2 - extra : Nat, extra]);
+  func childOf(p : Tx, both : Bool, fee : Nat) : Tx = pay(if both [out(p, 0), out(p, 1)] else [out(p, 0)], fee);
+
+  // It comes in with the child right after it, ranked as a package.
+  func pairIn() : async* () {
+    let w = World(2);
+    let x = pay([w.coin(1)], 2_000);
+    let p = parentOf(w.coin(0), 10_000);
+    let c = childOf(p, false, 5_000);
+    assert inspects(w, [x, p, c]);
+    expectOf(precheck(w, [x, p, c]), ["admitted", "admitted", "admitted"]);
+    put(w, [x, p, c]);
+    assert counted(w, p) and counted(w, c);
+    let (pe, ce) = (entry(w.pool, p), entry(w.pool, c));
+    assert pe.fee == 0 and ce.view.fee == 5_000 and ce.view.vsize == pe.vsize + ce.vsize;
+    // Projected together, before X by the rate of the two.
+    w.pool.template := 4 * (pe.vsize + ce.vsize) + 100;
+    let pool = w.pool.pool(w.chain, w.raw, 0, never);
+    for ((t, n) in [(p, 1), (c, 1), (x, 2)].values()) switch (pool.view(t.txid)) {
+      case (?v) assert v.counted and v.projected == ?n;
+      case null assert false;
+    };
+    // By every order, a transaction without a fee too.
+    for (sort in [#first_seen, #fee_rate, #vsize].values()) {
+      let (byMaps, byScan) = (w.pool.page(w.chain, sort, true, 0, 10), w.pool.pageScan(w.chain, sort, true, 0, 10));
+      assert byMaps.rows.size() == 3 and byScan.rows.map<Mempool.Row, Blob>(func r = r.txid) == byMaps.rows.map<Mempool.Row, Blob>(func r = r.txid);
+    };
+    // There, it has children like any other: a fee bump of its child alone,
+    // and the pair again.
+    let bump = childOf(p, false, 9_000);
+    put(w, [bump]);
+    assert counted(w, bump) and not counted(w, c);
+    expect(w, [p, c], ["known", "known"]);
+  };
+
+  // Alone, apart from its child, after it, or before another's: refused.
+  func pairApart() : async* () {
+    let w = World(2);
+    let p = parentOf(w.coin(0), 10_000);
+    let c = childOf(p, false, 5_000);
+    let x = pay([w.coin(1)], 2_000);
+    refused(w, [p], [Mempool.NEEDS_CHILD]);
+    refused(w, [c, p], [MISSING, Mempool.NEEDS_CHILD]);
+    let junk = filtered(w, [p, { p with full = "\00" : Blob }, c]).map<Mempool.Item, Bool>(passes);
+    assert junk == [false, false, false];
+    refused(w, [p, x, c], [Mempool.NEEDS_CHILD, "admitted", MISSING]);
+    // A chain: the child is to pay itself, not the one after it.
+    let low = childOf(p, false, 5);
+    refused(w, [p, low, pay([out(low, 0)], 5_000)], [Mempool.WITHOUT_CHILD, Mempool.PAIR_UNDERPAYS, MISSING]);
+    assert count(w) == 1;
+    // Twice: the one right before the child.
+    refused(w, [p, p, c], [Mempool.NEEDS_CHILD, "admitted", "admitted"]);
+  };
+
+  // The fee the two must pay together, to the sat.
+  func pairFee() : async* () {
+    let w = World(2);
+    for ((i, own) in [(0, 0), (1, 7)].values()) {
+      let p = pay([w.coin(i)], own);
+      let child = func(fee : Nat) : Tx = pay([out(p, 0)], fee);
+      let least = Policy.feeAt(Mempool.MIN_RELAY_FEE, vsizeOf(p) + vsizeOf(child 100)) - own : Nat;
+      assert least > Policy.feeAt(Mempool.MIN_RELAY_FEE, vsizeOf(child least));
+      refused(w, [p, child(least - 1)], [Mempool.WITHOUT_CHILD, Mempool.PAIR_UNDERPAYS]);
+      put(w, [p, child least]);
+    };
+  };
+
+  // Its child pushed out of a full conflict group later: the parent stays,
+  // in one call as in two.
+  func pairChildLeaves() : async* () {
+    for (together in [true, false].values()) {
+      let w = World(3);
+      // 23 versions spend X; the bridge B spends X and Y: 24, and the pair's
+      // child, spending X too, is the 25th, ranked last.
+      for (i in Nat.range(0, 23)) { put(w, [pay([w.coin(0)], 10_000 + 1_000 * i)]); await tick() };
+      put(w, [pay([w.coin(0), w.coin(1)], 60_000)]);
+      let p = pay([w.coin(2)], 0);
+      let c = pay([out(p, 0), w.coin(0)], 1_000);
+      // D spends Y: in the group through B, and no conflict of C's.
+      let d = pay([w.coin(1)], 50_000);
+      if together expect(w, [p, c, d], ["admitted", Mempool.EVICTED_IN_BATCH, "admitted"]) else {
+        put(w, [p, c]);
+        put(w, [d]);
+      };
+      check(w.pool, w.chain);
+      assert has(w, p) and not has(w, c) and has(w, d);
+      // Another child pays for it, alone in its call.
+      let again = pay([out(p, 0)], 3_000);
+      put(w, [again]);
+      assert counted(w, p) and counted(w, again);
+      await tick();
+    };
+  };
+
+  // A signature of the child or of the parent fails: neither comes in.
+  func pairSignatures() : async* () {
+    let w = World(3);
+    let p = parentOf(w.coin(0), 10_000);
+    let batch = [p, childOf(p, false, 10_000), pay([out(p, 1)], 1_000), pay([w.coin(1)], 2_000)];
+    expectOf(uploadBad(w, batch, [1]), [Mempool.WITHOUT_CHILD, BAD_SIGNATURE, MISSING, "admitted"]);
+    check(w.pool, w.chain);
+    assert count(w) == 1 and evicted(w) == 0 and not has(w, p);
+    let q = pay([w.coin(2)], 0);
+    expectOf(uploadBad(w, [q, pay([out(q, 0)], 1_000)], [0]), [BAD_SIGNATURE, MISSING]);
+    assert count(w) == 1;
+    // The coins are free.
+    put(w, [pay([w.coin(0)], 1_000), q, pay([out(q, 0)], 1_000)]);
+    assert count(w) == 4;
+  };
+
+  // The filter refuses the child: the parent leaves nothing in the batch.
+  func pairRefused() : async* () {
+    let w = World(2);
+    let p = parentOf(w.coin(0), 10_000);
+    // It spends a coin that isn't there too.
+    let c = pay([out(p, 0), (w.coin(0).0, 99, 1_000)], 3_000);
+    // Another spending the parent's coin, which would be a conflict in the
+    // batch.
+    let y = pay([w.coin(0), w.coin(1)], 1_000);
+    refused(w, [p, c, y], [Mempool.WITHOUT_CHILD, MISSING, "admitted"]);
+    assert has(w, y) and not has(w, p);
+    let g = pay([out(y, 0)], 0);
+    let h = pay([out(g, 0)], 2);
+    let z = pay([out(y, 0)], 1_000);
+    refused(w, [g, h, z], [Mempool.WITHOUT_CHILD, Mempool.PAIR_UNDERPAYS, "admitted"]);
+  };
+
+  // Nor in what the filter counts: the cap's bytes, who wins a group, the
+  // cluster.
+  func pairCounts() : async* () {
+    let w = World(5);
+    let a = pay([w.coin(0)], 1_000);
+    // Q, which a later version of it would outrank, with D, which pays for
+    // it and spends a coin of its own.
+    let q = pay([w.coin(1)], 0);
+    let d = pay([out(q, 0), w.coin(2)], 9_000);
+    put(w, [a, q, d]);
+    // Room for one more: the two don't take it.
+    let p = pay([w.coin(3)], 0);
+    let x = pay([w.coin(4)], 500);
+    w.pool.cap := w.pool.bytes + x.full.size();
+    expectOf(precheck(w, [p, pay([out(p, 0)], 5), x]), [Mempool.WITHOUT_CHILD, Mempool.PAIR_UNDERPAYS, "admitted"]);
+    // P outranks Q till its child, D's conflict, finds no room: then D
+    // counts again, and its child has A's room.
+    w.pool.cap := w.pool.bytes + 10;
+    let p2 = pay([w.coin(1)], 4);
+    let c2 = pay([out(p2, 0), w.coin(2)], 500);
+    let e = pay([out(d, 0)], 20_000);
+    assert counted(w, d);
+    refused(w, [p2, c2, e], [Mempool.WITHOUT_CHILD, Mempool.MEMPOOL_FULL, "admitted"]);
+    assert counted(w, e) and not has(w, a);
+    w.pool.cap := Mempool.CAP_BYTES;
+    await tick();
+    // A cluster of 63: the 64th comes in after a pair that doesn't.
+    let fan70 = split(w.coin(0), Array.repeat<Nat>(AMOUNT / 80, 70));
+    put(w, [fan70]);
+    put(w, Array.tabulate<Tx>(62, func i = pay([out(fan70, i)], 1_000)));
+    let r = pay([out(fan70, 62)], 0);
+    let batch = [r, pay([out(r, 0)], 5), pay([out(fan70, 63)], 1_000), pay([out(fan70, 64)], 1_000)];
+    expectOf(precheck(w, batch), [Mempool.WITHOUT_CHILD, Mempool.PAIR_UNDERPAYS, "admitted", Mempool.CLUSTER_COUNT]);
+    // A pair whose child is one too many: neither.
+    refused(w, [r, pay([out(r, 0)], 1_000)], [Mempool.WITHOUT_CHILD, Mempool.CLUSTER_COUNT]);
+  };
+
+  // What `admit` says of `ts`, filtered with room for all and admitted with
+  // `cap`: over the set as it was (`same`), or over another.
+  func admitAt(w : World, ts : [Tx], same : Bool, cap : Nat) : [Mempool.Verdict] {
+    let b = w.base();
+    let items = filtered(w, ts);
+    assert items.all(passes);
+    let col = Mempool.collect(items);
+    w.pool.cap := cap;
+    let vs = w.pool.admit(if same b else ({ b with next = b.next + 1 }), b, sha, items, col, Array.repeat(true, col.checks.size()), 0, never);
+    w.pool.cap := Mempool.CAP_BYTES;
+    check(w.pool, w.chain);
+    vs;
+  };
+
+  // Refused since the filter ran: neither comes in.
+  func pairCallback() : async* () {
+    let w = World(3);
+    let p = parentOf(w.coin(0), 10_000);
+    let c = childOf(p, false, 5_000);
+    let both = p.full.size() + c.full.size();
+    // The room for both is gone meanwhile: the parent doesn't ask.
+    for (same in [true, false].values()) {
+      expectOf(admitAt(w, [p, c], same, both - 1), [Mempool.WITHOUT_CHILD, Mempool.MEMPOOL_FULL]);
+      assert count(w) == 0 and w.pool.bytes == 0 and w.pool.ranking.size() == 0 and w.pool.spentBy.size() == 0;
+    };
+    assert w.pool.admitted == 0 and w.pool.evicted == 0;
+    // Room only in place of one of the same batch, which stays.
+    let ts = [pay([w.coin(1)], 100), p, c, pay([w.coin(2)], 100)];
+    expectOf(admitAt(w, ts, true, both + 10), ["admitted", Mempool.WITHOUT_CHILD, Mempool.MEMPOOL_FULL, "admitted"]);
+    assert w.pool.admitted == 2 and w.pool.evicted == 0 and count(w) == 2;
+    // The same with the room still there: both.
+    expectOf(admitAt(w, [p, c], false, Mempool.CAP_BYTES), ["admitted", "admitted"]);
+  };
+
+  // And what the parent would have evicted stays.
+  func pairEvictsNothing() : async* () {
+    // 25 versions of one group: 24 that spend both coins, and X, which
+    // spends the first and pays nothing (XC pays for it). P spends the
+    // second, and ranks above X by its own rate: in, it takes X's place.
+    let w = World(2);
+    let (a, b) = (w.coin(0), w.coin(1));
+    let x = parentOf(a, 10_000);
+    let xc = childOf(x, false, 5_000);
+    put(w, [x, xc]);
+    for (i in Nat.range(0, 24)) { put(w, [pay([a, b], 2_000 + 10 * i)]); await tick() };
+    let p = split(b, [AMOUNT - 10_005, 5_000, 5_000]);
+    let c = pay([out(p, 0)], 60);
+    // As it was: the store, and what `status` counts.
+    func now_() : [Nat] = [count(w), w.pool.bytes, w.pool.admitted, w.pool.evicted, w.pool.recent.size()];
+    let before = now_();
+    func stays(child : Tx, expected : [Text], cap : Nat) = for (same in [true, false].values()) {
+      expectOf(admitAt(w, [p, child], same, cap), expected);
+      assert has(w, x) and has(w, xc) and not has(w, p) and not has(w, child) and now_() == before;
+    };
+    stays(c, [Mempool.WITHOUT_CHILD, Mempool.MEMPOOL_FULL], w.pool.bytes);
+    await tick();
+    // A child of X too, which P's coming in would take.
+    stays(pay([out(p, 0), out(x, 1)], 5_000), [Mempool.WITHOUT_CHILD, Mempool.CHILD_OF_EVICTED], Mempool.CAP_BYTES);
+    // With room: in, and X goes.
+    put(w, [p, c]);
+    assert has(w, p) and has(w, c) and not has(w, x) and not has(w, xc);
+  };
+
+  // The child in the conflict group of what its parent conflicts with.
+  func pairOneGroup() : async* () {
+    // As above, the versions spending a third coin too, which C spends.
+    for (versions in [24, 23, 2].values()) {
+      let w = World(3);
+      let coins = [w.coin(0), w.coin(1), w.coin(2)];
+      let x = parentOf(coins[0], 10_000);
+      let xc = childOf(x, false, 5_000);
+      put(w, [x, xc]);
+      for (i in Nat.range(0, versions)) { put(w, [pay(coins, 2_000 + 10 * i)]); await tick() };
+      let p = split(coins[1], [AMOUNT - 10_005, 5_000, 5_000]);
+      let c = pay([out(p, 0), coins[2]], 5_000);
+      let before = (count(w), w.pool.bytes, w.pool.admitted, w.pool.evicted);
+      if (versions == 24) {
+        // P takes X's place, the last of 25, and C would take P's: neither,
+        // and X stays.
+        for (same in [true, false].values()) {
+          expectOf(admitAt(w, [p, c], same, Mempool.CAP_BYTES), [Mempool.WITHOUT_CHILD, Mempool.EVICTS_ANCESTOR]);
+          assert has(w, x) and has(w, xc) and (count(w), w.pool.bytes, w.pool.admitted, w.pool.evicted) == before;
+        };
+      } else {
+        // P is the 25th, and C takes X's place; or there is room for all.
+        expectOf(admitAt(w, [p, c], true, Mempool.CAP_BYTES), ["admitted", "admitted"]);
+        assert has(w, p) and has(w, c) and has(w, x) == (versions == 2) and has(w, xc) == (versions == 2);
+      };
+      await tick();
+    };
+  };
+
+  // What a block's spends took is kept for a day, as far as the cap leaves
+  // room: the room both leave once they're in, not the parent alone.
+  func pairKeepsLost() : async* () {
+    for (same in [true, false].values()) {
+      let w = World(3);
+      let lost = pay([w.coin(0)], 1_000);
+      put(w, [lost]);
+      w.mine([pay([w.coin(0)], 2_000)]);
+      let kept = Mempool.status(w.pool).gone_bytes;
+      assert count(w) == 0 and kept == lost.full.size();
+      let old = big(w.coin(1), 5_000, 1_000);
+      put(w, [old]);
+      let p = parentOf(w.coin(2), 10_000);
+      let c = childOf(p, false, 5_000);
+      assert p.full.size() + c.full.size() > kept + 10;
+      expectOf(admitAt(w, [p, c], same, w.pool.bytes + kept + 10), ["admitted", "admitted"]);
+      assert count(w) == 2 and not has(w, old) and Mempool.status(w.pool).gone_bytes == kept;
+      await tick();
+    };
+    // Nor before what the parent takes the place of went: X, a large one,
+    // the last of 25 versions. Till then there's room for the two, but not
+    // for the kept one too.
+    for (same in [true, false].values()) {
+      let w = World(3);
+      put(w, [pay([w.coin(0)], 1_000)]);
+      w.mine([pay([w.coin(0)], 2_000)]);
+      let kept = Mempool.status(w.pool).gone_bytes;
+      let (a, b) = (w.coin(1), w.coin(2));
+      let x = big(a, 5_000, 0);
+      put(w, [x, childOf(x, false, 5_000)]);
+      for (i in Nat.range(0, 24)) { put(w, [pay([a, b], 2_000 + 10 * i)]); await tick() };
+      let p = split(b, [AMOUNT - 10_014, 10_000]);
+      let c = childOf(p, false, 5_000);
+      expectOf(admitAt(w, [p, c], same, w.pool.bytes + p.full.size() + c.full.size() + 10), ["admitted", "admitted"]);
+      assert has(w, p) and has(w, c) and not has(w, x) and Mempool.status(w.pool).gone_bytes == kept;
+      await tick();
+    };
+  };
+
+  // The global cap: the room for both, by the rank of the two.
+  func pairCap() : async* () {
+    let w = World(5);
+    let old = Array.tabulate<Tx>(3, func i = pay([w.coin(i)], 1_000 + 100 * i));
+    put(w, old);
+    // All about one size: room for three.
+    w.pool.cap := w.pool.bytes + 10;
+    let p = pay([w.coin(3)], 0);
+    // Below all of them together, though the child alone isn't.
+    refused(w, [p, pay([out(p, 0)], 1_500)], [Mempool.WITHOUT_CHILD, Mempool.MEMPOOL_FULL]);
+    // Above: the lowest two go for the two.
+    let high = pay([out(p, 0)], 9_000);
+    assert inspects(w, [p, high]);
+    put(w, [p, high]);
+    assert has(w, p) and has(w, high) and not has(w, old[0]) and not has(w, old[1]) and has(w, old[2]);
+    assert w.pool.bytes <= w.pool.cap;
+    // The parent, the lowest by its own rate, stays as long as its child
+    // ranks above what comes.
+    put(w, [pay([w.coin(4)], 2_000)]);
+    assert has(w, p) and has(w, high) and not has(w, old[2]);
+  };
+
+  // The stops don't come between the two.
+  func pairStops() : async* () {
+    let w = World(2);
+    let p = parentOf(w.coin(0), 10_000);
+    let ts = [pay([w.coin(1)], 2_000), p, childOf(p, false, 5_000)];
+    // The filter's, at the child: the parent too is to come again.
+    for (n in Nat.range(1, 8)) {
+      var calls = 0;
+      let items = w.pool.filter(w.base(), sha, raws(ts), true, func() { calls += 1; calls > n });
+      let over = items.map<Mempool.Item, Bool>(func it = it.outcome == #rejected(Mempool.OVER_UPDATE));
+      assert over[1] == over[2] or (n < 3 and over[1]);
+      if (not over[1]) assert n >= 6;
+    };
+    // The callback's: asked before the parent, not before the child.
+    let b = w.base();
+    let items = filtered(w, ts);
+    let col = Mempool.collect(items);
+    var calls = 0;
+    let vs = w.pool.admit(b, b, sha, items, col, Array.repeat(true, col.checks.size()), 0, func() { calls += 1; calls > 2 });
+    expectOf(vs, ["admitted", "admitted", "admitted"]);
+    assert calls == 2;
+  };
+
+  // A dust output: its transaction pays no fee, and what spends it spends
+  // that output too.
+  func pairDust() : async* () {
+    let w = World(4);
+    let p = parentOf(w.coin(0), 1);
+    let c = childOf(p, true, 5_000);
+    refused(w, [p], [Mempool.NEEDS_CHILD]);
+    refused(w, [p, childOf(p, false, 5_000)], [Mempool.WITHOUT_CHILD, Mempool.LEAVES_DUST]);
+    // With a fee, or two of them: dust, whatever comes after.
+    let paying = split(w.coin(0), [AMOUNT - 1_000, 1]);
+    refused(w, [paying, childOf(paying, true, 1_000)], ["dust", MISSING]);
+    let two = split(w.coin(0), [AMOUNT - 2, 1, 1]);
+    refused(w, [two, childOf(two, true, 1_000)], ["dust", MISSING]);
+    assert inspects(w, [p, c]);
+    put(w, [p, c]);
+    // Its later children too must spend it.
+    refused(w, [childOf(p, false, 9_000)], [Mempool.LEAVES_DUST]);
+    let bump = childOf(p, true, 9_000);
+    put(w, [bump]);
+    assert counted(w, p) and counted(w, bump) and not counted(w, c);
+    // A pay-to-anchor output of 0 sats, the child's fee from a coin of its
+    // own.
+    let q = make([w.coin(2)], [(0, ANCHOR), (AMOUNT, SCRIPT)]);
+    let cpfp = makeWith([out(q, 0), w.coin(3)], [(AMOUNT - 5_000, SCRIPT)], true);
+    refused(w, [q], [Mempool.NEEDS_CHILD]);
+    assert inspects(w, [q, cpfp]);
+    put(w, [q, cpfp]);
+    assert entry(w.pool, cpfp).view.fee == 5_000 and counted(w, q) and counted(w, cpfp);
+  };
+
+  // Gate's own: a block takes both, or the parent alone; undone, what spent
+  // its outputs goes, and the pair comes in again as it did.
+  func pairBlocks() : async* () {
+    for (alone in [false, true].values()) {
+      let w = World(2);
+      let p = parentOf(w.coin(0), 1);
+      let c = childOf(p, true, 5_000);
+      let x = pay([w.coin(1)], 2_000);
+      put(w, [x, p, c]);
+      w.mine(if alone [p] else [p, c]);
+      check(w.pool, w.chain);
+      assert count(w) == (if alone 2 else 1) and has(w, c) == alone;
+      if alone assert entry(w.pool, c).view.vsize == vsizeOf(c);
+      let next = pay([out(c, 0)], 1_000);
+      put(w, [next]);
+      assert w.undo(never) == ?(if alone 2 else 1) and count(w) == 1 and has(w, x);
+      refused(w, [c], [MISSING]);
+      put(w, [p, c, next]);
+      assert count(w) == 4 and counted(w, next);
+      await tick();
+    };
+  };
+
+  // Random batches: pairs that can't come in leave no trace in what the
+  // filter makes of the others, and admission agrees with the filter. How
+  // many pairs could, and couldn't.
+  public func randomPairs(seed : Nat) : async (Nat, Nat) {
+    let w = World(40);
+    var r = seed * 1_000_003 + 17;
+    func rand(n : Nat) : Nat {
+      r := (r * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) % 0x1_0000_0000_0000_0000;
+      (r / 0x1_0000_0000) % n;
+    };
+    var pairs = 0;
+    var failed = 0;
+    let outs = List.empty<Out>();
+    for (i in Nat.range(0, 40)) outs.add(w.coin(i));
+    for (_ in Nat.range(0, 12)) {
+      await tick();
+      let ts = List.empty<Tx>();
+      // Which of them belong to a pair that can't come in.
+      let doomed = List.empty<Bool>();
+      func push(t : Tx, bad : Bool) { ts.add(t); doomed.add(bad); if (not bad) outs.add(out(t, 0)) };
+      for (_ in Nat.range(0, 6)) {
+        let from = outs.at(rand(outs.size()));
+        if (from.2 > 20_000) {
+          let p = pay([from], rand 5);
+          switch (rand 4) {
+            case 0 push(pay([from], 500 + rand 4_000), false);
+            case 1 {
+              push(p, false);
+              push(pay([out(p, 0)], 500 + rand 4_000), false);
+              pairs += 1;
+            };
+            // Paying too little, or with an input that isn't there.
+            case k {
+              push(p, true);
+              push(if (k == 2) pay([out(p, 0)], rand 10) else pay([out(p, 0), (p.txid, 7, 5_000)], 2_000), true);
+              failed += 1;
+            };
+          };
+        };
+      };
+      let all = precheck(w, ts.toArray());
+      let kept = List.empty<Tx>();
+      let seen = List.empty<Mempool.Verdict>();
+      for (i in all.keys()) if (doomed.at(i)) switch (all[i].outcome) {
+        // Known: the same parent came in with another child before.
+        case (#rejected _ or #known) {};
+        case _ Runtime.trap("passed, though it can't pay: seed " # seed.toText());
+      } else { kept.add(ts.at(i)); seen.add(all[i]) };
+      assert precheck(w, kept.toArray()) == seen.toArray();
+      let vs = upload(w, ts.toArray());
+      for (i in vs.keys()) switch (all[i].outcome, vs[i].outcome) {
+        case (#ok _, #admitted) {};
+        case (#known, #known) {};
+        case (#rejected x, #rejected y) if (x != y) Runtime.trap(x # " / " # y);
+        case (x, y) Runtime.trap(debug_show (x, y));
+      };
+      check(w.pool, w.chain);
+    };
+    (pairs, failed);
+  };
+
+  // ------------------------------------------------------------------
   // Random transactions: trees, joins and replacements grown from a few
   // coins past the limits (test/support/ClusterRandom.mo). Each goes to two
   // mempools, alone in one and in a batch in the other, and what each says
@@ -846,6 +1350,65 @@ persistent actor {
     done();
   };
 
+  // Random pairs among the versions of a few coins, so that the conflict
+  // groups are full and linked: one that is refused leaves the store as it
+  // was. How many came in, came in for others, and didn't; and how many of
+  // these the look at the child didn't foresee.
+  public func randomGroups(seed : Nat) : async (Nat, Nat, Nat, Nat) {
+    let w = World(5);
+    var r = seed * 1_000_003 + 29;
+    func rand(n : Nat) : Nat {
+      r := (r * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) % 0x1_0000_0000_0000_0000;
+      (r / 0x1_0000_0000) % n;
+    };
+    func some() : [Out] = Array.tabulate<Nat>(5, func i = i).filter(func _ = rand 5 < 2).map<Nat, Out>(w.coin);
+    func txids() : [Blob] {
+      let l = List.empty<Blob>();
+      for (e in w.pool.txs.values()) l.add(e.txid);
+      l.toArray().sort(Blob.compare);
+    };
+    var both = 0;
+    var took = 0;
+    var refused = 0;
+    var late = 0;
+    // The parents of the pairs so far: more children of theirs.
+    let ps = List.empty<Tx>();
+    for (_ in Nat.range(0, 120)) {
+      await tick();
+      let ins = some();
+      if (ins.size() > 0) if (rand 3 == 0) ignore upload(w, [pay(ins, 100 + rand 3_000)]) else {
+        var sum = 0;
+        for ((_, _, a) in ins.values()) sum += a;
+        let p = make(ins, [(sum - 20_000 - rand 12 : Nat, SCRIPT), (10_000, SCRIPT), (10_000, SCRIPT)]);
+        // The child: of the parent, of another, and of coins of its own.
+        let other : [Out] = if (ps.size() > 0 and rand 3 == 0) [out(ps.at(rand(ps.size())), 1 + rand 2)] else [];
+        let c = pay([out(p, 0)].concat(other).concat(if (rand 2 == 0) some() else []), 60 + rand 3_000);
+        let before = txids();
+        let evicted = w.pool.evicted;
+        let passed = precheck(w, [p, c]).all(func(v : Mempool.Verdict) : Bool = switch (v.outcome) { case (#ok _) true; case _ false });
+        let vs = upload(w, [p, c]);
+        switch (vs[0].outcome, vs[1].outcome) {
+          case (#admitted, #admitted) {
+            assert passed and has(w, p) and has(w, c);
+            both += 1;
+            if (w.pool.evicted > evicted) took += 1;
+            ps.add(p);
+          };
+          case (#rejected _, #rejected _) {
+            if (txids() != before) Runtime.trap("a refused pair changed the store: seed " # seed.toText() # ": " # debug_show (vs[0].outcome, vs[1].outcome));
+            refused += 1;
+            if (w.pool.evicted != evicted) late += 1;
+          };
+          // The same parent came in before.
+          case (#known, _) {};
+          case (x, y) Runtime.trap("not both or neither: " # debug_show (x, y));
+        };
+      };
+      check(w.pool, w.chain);
+    };
+    (both, took, refused, late);
+  };
+
   // ------------------------------------------------------------------
   // What a chain costs: `n` links in one batch, then each of 8 fee bumps
   // of the last: the filter's and the admission's instructions.
@@ -869,11 +1432,37 @@ persistent actor {
     { filter = c1 - c0; admit = c2 - c1; bumps = Prim.performanceCounter(0) - c3 };
   };
 
+  // And what `n` parents cost with the children that pay for them, in one
+  // batch of 2n: the admission's instructions over the set as it was
+  // (`same`), or over another, next to the batch's estimate for all of the
+  // update (`batchCost`).
+  public func costPairs(n : Nat, same : Bool) : async { filter : Nat64; admit : Nat64; estimate : Nat } {
+    let w = World(n);
+    let ts = List.empty<Tx>();
+    for (i in Nat.range(0, n)) {
+      let p = parentOf(w.coin(i), 10_000);
+      ts.add(p);
+      ts.add(childOf(p, false, 5_000));
+    };
+    let pairs = ts.toArray();
+    await tick();
+    let b = w.base();
+    let c0 = Prim.performanceCounter(0);
+    let items = filtered(w, pairs);
+    let c1 = Prim.performanceCounter(0);
+    let col = Mempool.collect(items);
+    let c2 = Prim.performanceCounter(0);
+    let vs = w.pool.admit(if same b else ({ b with next = b.next + 1 }), b, sha, items, col, Array.repeat(true, col.checks.size()), 0, never);
+    let c3 = Prim.performanceCounter(0);
+    assert vs.all(func(v : Mempool.Verdict) : Bool = v.outcome == #admitted);
+    { filter = c1 - c0; admit = c3 - c2; estimate = Mempool.batchCost(items).0 };
+  };
+
   // The memory it has grown to, and all it has allocated, in MB.
   public query func memory() : async (Nat, Nat) = async (Prim.rts_memory_size() / 1_000_000, Prim.rts_total_allocation() / 1_000_000);
 
   public query func tests() : async [Text] {
-    ["bumpLast", "bumpMiddle", "losers", "joins", "size", "batchJoins", "batchSizes", "between", "family", "familyInBatch", "rebuilt", "wide", "blocks", "blockTakesLoser", "undoStops"];
+    ["bumpLast", "bumpMiddle", "losers", "joins", "size", "batchJoins", "batchSizes", "between", "family", "familyInBatch", "rebuilt", "wide", "blocks", "blockTakesLoser", "undoStops"].concat(["pairIn", "pairApart", "pairFee", "pairChildLeaves", "pairSignatures", "pairRefused", "pairCounts", "pairCallback", "pairEvictsNothing", "pairOneGroup", "pairKeepsLost", "pairCap", "pairStops", "pairDust", "pairBlocks"]);
   };
 
   public func run(name : Text) : async () {
@@ -893,6 +1482,21 @@ persistent actor {
       case "blocks" await* blocks();
       case "blockTakesLoser" await* blockTakesLoser();
       case "undoStops" await* undoStops();
+      case "pairIn" await* pairIn();
+      case "pairApart" await* pairApart();
+      case "pairFee" await* pairFee();
+      case "pairChildLeaves" await* pairChildLeaves();
+      case "pairSignatures" await* pairSignatures();
+      case "pairRefused" await* pairRefused();
+      case "pairCounts" await* pairCounts();
+      case "pairCallback" await* pairCallback();
+      case "pairEvictsNothing" await* pairEvictsNothing();
+      case "pairOneGroup" await* pairOneGroup();
+      case "pairKeepsLost" await* pairKeepsLost();
+      case "pairCap" await* pairCap();
+      case "pairStops" await* pairStops();
+      case "pairDust" await* pairDust();
+      case "pairBlocks" await* pairBlocks();
       case _ Runtime.trap("no such test: " # name);
     };
   };

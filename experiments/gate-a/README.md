@@ -10,18 +10,18 @@ step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
 |---|---|
 | `src/UtxoPages.mo` | the UTXO set: a salted SipHash-1-3-128 table of 64 KiB slotted pages in a Region, groups of up to 64 outputs of a transaction, compressed amounts and scripts, an arena for long scripts, overflow pages, lazy compaction; lookup, spend, create, restore, delete, and the bench's synthetic page fill |
 | `src/Gate.mo` | the actor (moc 1.16.x, `--legacy-persistence --incremental-gc`): `push_block` (a stripped block, checked against the tip and the merkle root, applied whole: spends, creations, an undo record, the mempool's events), `undo_block`, `push_mempool` / `mempool_precheck` / `mempool_txids` as block_explorer has them, the bench's setup methods, `stats`, `bench_table` (a coin's hash, lookup and spend) and `mempool_digest` (the ranking, for comparing runs) |
-| `src/mempool/` | block_explorer's Mempool.mo and its modules, from the hash-index branch (PR #121) with main's projected blocks (PR #127) and cluster limits (PR #139) since, with small edits marked "Gate A"; `Chain.mo`, `RawBlocks.mo`, `BlockEngine.mo` and `Esplora.mo` are shims with the names Mempool.mo uses |
+| `src/mempool/` | block_explorer's Mempool.mo and its modules, from the hash-index branch (PR #121) with main's projected blocks (PR #127), cluster limits (PR #139) and the parent its child pays for (PR #143) since, with small edits marked "Gate A"; `Chain.mo`, `RawBlocks.mo`, `BlockEngine.mo` and `Esplora.mo` are shims with the names Mempool.mo uses |
 | `src/Prof.mo`, `src/PR.mo` | the profiler: instructions by structure ("bucket"), and Region pages touched and written per message; `PR.mo` routes Region accesses through it |
-| `src/VerifierStub.mo` | a verifier that says yes, with the verifier's Candid (`set_mode`: a verdict too few or too many, or no answer) |
+| `src/VerifierStub.mo` | a verifier that says yes, with the verifier's Candid (`set_mode`: a no to the last check, a verdict too few or too many, or no answer) |
 | `src/TableTest.mo` | UtxoPages against a reference map, random operations on a few buckets (overflow, compaction, the arena); `table_test.py` runs 6 seeds, 3,000–20,000 operations on 1–64 buckets |
-| `src/ClusterTest.mo` | the cluster limits in Gate's copy of the mempool: block_explorer's cases (`test/MempoolCluster*.test.mo`), Gate's own (a block settled once, one that takes a version that lost, an undo that evicts, stopped at each step), and random transactions against the limits worked out from the definition |
+| `src/ClusterTest.mo` | the cluster limits, and the parent its child pays for, in Gate's copy of the mempool: block_explorer's cases (`test/MempoolCluster*.test.mo`, `test/MempoolPairs.test.mo`), Gate's own (a block settled once, one that takes a version that lost, an undo that evicts, stopped at each step; a block that takes such a pair or its parent alone, and its undo), random transactions against the limits worked out from the definition, and random batches of such pairs |
 | `harness/capture.py` | reads the replay data from bitcoind's JSON-RPC (read-only), run over ssh on the node |
 | `harness/replay.py` | the replay on a PocketIC server, with its checks (coins after each block, an undo and redo of the last block, two blocks undone and applied again with each one's median time past, a push after the upgrade); `--heap --page-bench` times a sorted page of the mempool from the order maps and from one scan of the entries (`Gate.page_bench`, `Mempool.pageScan`) as the mempool grows |
 | `harness/report.py` | the replay's figures against the go criteria |
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
 | `harness/table_test.py` | runs TableTest.mo |
 | `harness/cluster_test.py` | runs ClusterTest.mo, each case on a PocketIC instance of its own: under 0.6 GB of memory, server included |
-| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, conversions the table must refuse (another dump's, for another salt or bucket count), an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind and the service from the first block after it, a verifier that answers wrong or not at all, a stranger's pushes (`inspect`), `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit). Run it with few buckets (8) and with many, so that some are empty. Mainnet's blocks 525140-525142 with 8 and with 1000 buckets stay under 0.9 GB of memory, server included; full recent blocks, or 4000 buckets, pass 1 GB. The upgrade needs `OLD_GATE` set (that wasm's path), and the reinstall after this wasm's own whole fill needs it unset, so a full test is two runs, one each way; the last line names what a run left out; the undos of blocks need a capture of at least 3 blocks; the evictions and their limit also need a transaction of the last block, admitted to the mempool, that spends an output of the block before it. The last line is `ok, all of it`, or `ok, but not tested:` and what was left out |
+| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, conversions the table must refuse (another dump's, for another salt or bucket count), an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind and the service from the first block after it, a verifier that answers wrong or not at all, a stranger's pushes (`inspect`), `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit), and last a parent without a fee, alone and with the child that pays for it. Run it with few buckets (8) and with many, so that some are empty. Mainnet's blocks 525140-525142 with 8 and with 1000 buckets stay under 0.9 GB of memory, server included; full recent blocks, or 4000 buckets, pass 1 GB. The upgrade needs `OLD_GATE` set (that wasm's path), and the reinstall after this wasm's own whole fill needs it unset, so a full test is two runs, one each way; the last line names what a run left out; the undos of blocks need a capture of at least 3 blocks; the evictions and their limit also need a transaction of the last block, admitted to the mempool, that spends an output of the block before it. The last line is `ok, all of it`, or `ok, but not tested:` and what was left out |
 
 The edits to Mempool.mo:
 - its `Base` reads coins through a function (the table), not UtxoSet;
@@ -266,6 +266,32 @@ Caveats:
 - **Not live yet:** the bench's queries that read the whole mempool
   (`mempool_digest`, `page_bench`) answer only the controllers and the
   feeders.
+- **Not live yet: a parent its child pays for,** ported from PR #143 (the
+  rule is in `docs/utxo-set-spec.md`). A transaction below the min relay
+  fee comes in only with the child right after it in the same push, if the
+  two together pay the fee; both come in or neither does. One dust output
+  passes if its transaction pays no fee and the child spends it. The stable
+  variables and the interface stay as they are.
+  - **Unlike block_explorer:** an undo evicts whatever spent the undone
+    block's outputs, and Gate has no re-entry. So the child of a parent
+    that a block took goes with the block's undo, and the uploader sends
+    the two again, together. The case where block_explorer's re-entry batch
+    ends between the two doesn't exist here.
+  - **Not in block_explorer's copy yet** (from CodeRabbit's reviews of PR
+    #145): what the parent takes the place of goes once the child is in
+    too, so a pair that is refused then has evicted nothing; the first look
+    at the child counts the versions that the parent conflicts with in its
+    conflict group; the kept versions (`gone`) go for the room both leave,
+    not for the parent's alone; and that look doesn't copy the batch's
+    admitted transactions.
+  - **Cost:** about 3,500 instructions more a transaction (0.4% of what a
+    link of a chain of 24 takes in `cluster_test.py`). Admitting one of such
+    a pair takes 0.37M, the child being checked twice, in a batch of 500
+    pairs as of 50; a link of that chain takes 0.21M.
+  - **The uploader** must send the two side by side: `mempool-uploader`
+    does since PR #143. The one on the node (`~/gate-b/mempool`) is older
+    and doesn't. It works with the new Gate, which goes on refusing such a
+    parent until the uploader is replaced too.
 - **Gaps:** `push_block` checks the parent and the merkle root, not proof
   of work or the heaviest branch: it trusts its one feeder (controllers and
   the feeder's key only), whose bitcoind validated the block. Gate's
