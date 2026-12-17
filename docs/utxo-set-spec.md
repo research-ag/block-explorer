@@ -4173,7 +4173,10 @@ frontend's sync and the mainnet check wait for the user's word.
       nothing is remembered from one call to the next. As in Core 32.1,
       the version doesn't matter.
     - **Both or neither:** if the child fails a check, in the filter or
-      in the callback (a signature), the parent isn't admitted either.
+      in the callback (a signature, or what changed in the mempool
+      meanwhile), the parent isn't admitted either. The callback looks at
+      the child before it stores the parent, so a refused pair evicts
+      nothing and leaves the mempool as it was.
       `min relay fee not met: the child that pays for it must come right
       after it`, or `…, right after it, didn't come in`. The stops and
       the re-entry's prefix don't come between the two.
@@ -4185,8 +4188,8 @@ frontend's sync and the mainnet check wait for the user's word.
       (`missing-ephemeral-spends`). So a dust output never stays behind
       unspent. Core's ephemeral dust.
     - **Cost:** about 2,000 instructions more per transaction. On the
-      bench the filter of 100 takes 37.90M instead of 37.71M, their
-      admission 193.29M instead of 193.06M.
+      bench the filter of 100 takes 37.91M instead of 37.71M, their
+      admission 193.33M instead of 193.06M.
     - **Still not Core's:** one child paying for several such parents
       (Core takes them by `submitpackage`; from its peers only one
       parent with one child, as here); two versions of such a parent,

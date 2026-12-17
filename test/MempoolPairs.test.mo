@@ -260,9 +260,9 @@ suite(
   "in the callback, and at the limits",
   func() {
     test(
-      "refused since the filter ran: the parent goes again",
+      "refused since the filter ran: neither comes in",
       func() {
-        let s = setup(2);
+        let s = setup(3);
         let p = parentOf(s.coins[0], 10_000);
         let c = childOf(p, s.coins[0], 10_000, false, 5_000);
         let b = base(s.w);
@@ -277,11 +277,65 @@ suite(
           assert s.pool.status().count == 0 and s.pool.bytes == 0 and s.pool.ranking.size() == 0 and s.pool.spentBy.size() == 0;
           s.pool.cap := Mempool.CAP_BYTES;
         };
+        assert s.pool.admitted == 0 and s.pool.evicted == 0;
+        // Room only in place of one of the same batch, which stays.
+        do {
+          let x = pay([inOf(s.coins[1])], 100);
+          let y = pay([inOf(s.coins[2])], 100);
+          let items = s.pool.filter(b, SHA, [x.full, p.full, c.full, y.full], true, NONE);
+          let col = Mempool.collect(items);
+          let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
+          s.pool.cap := p.full.size() + c.full.size() + 10;
+          expectOutcomes(s.pool.admit(b, b, SHA, items, col, verdicts, 0, NONE), ["admitted", WITHOUT, "mempool full", "admitted"]);
+          assert s.pool.admitted == 2 and s.pool.evicted == 0 and s.pool.status().count == 2;
+          s.pool.cap := Mempool.CAP_BYTES;
+        };
         // The same with the room still there: both, by either way.
         let items = s.pool.filter(b, SHA, [p.full, c.full], true, NONE);
         let col = Mempool.collect(items);
         let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
         expectOutcomes(s.pool.admit({ b with next = b.next + 1 }, b, SHA, items, col, verdicts, 0, NONE), ["admitted", "admitted"]);
+        check(s);
+      },
+    );
+    test(
+      "refused since the filter ran: what the parent would have evicted stays",
+      func() {
+        // 25 versions of one group: 24 that spend both coins, and X, which
+        // spends the first and pays nothing (XC pays for it). P spends the
+        // second, and ranks above X by its own rate: in, it takes X's place.
+        let s = setup(2);
+        let (a, b) = (s.coins[0], s.coins[1]);
+        let x = parentOf(a, 10_000);
+        let xc = childOf(x, a, 10_000, false, 5_000);
+        expectOutcomes(upload(s, [x.full, xc.full]), ["admitted", "admitted"]);
+        for (i in Nat.range(0, 24)) expectOutcomes(upload(s, [pay([inOf a, inOf b], 2_000 + 10 * i).full]), ["admitted"]);
+        let p = Sign.spendP2wpkhV3(SHA, KEY, [inOf b], [(b.amount - 10_005 : Nat, SCRIPT), (5_000, SCRIPT), (5_000, SCRIPT)]);
+        let c = Sign.spendP2wpkhV3(SHA, KEY, [(p.txid, 0, b.amount - 10_005 : Nat)], [(b.amount - 10_065 : Nat, SCRIPT)]);
+        // As it was: the store, and what `status` and the metrics count.
+        let before = (s.pool.status().count, s.pool.bytes, s.pool.admitted, s.pool.evicted, s.pool.recent.size());
+        let try_ = func(child : B.Tx, expected : [Text], cap : Nat) {
+          let base_ = base(s.w);
+          for (was in [base_, { base_ with next = base_.next + 1 }].values()) {
+            let items = s.pool.filter(base_, SHA, [p.full, child.full], true, NONE);
+            for (it in items.values()) switch (it.outcome) { case (#ok _) {}; case (#rejected r) Runtime.trap r; case (#known) assert false };
+            let col = Mempool.collect(items);
+            let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
+            s.pool.cap := cap;
+            expectOutcomes(s.pool.admit(was, base_, SHA, items, col, verdicts, 0, NONE), expected);
+            s.pool.cap := Mempool.CAP_BYTES;
+            assert has(s, x.txid) and has(s, xc.txid) and not has(s, p.txid) and not has(s, child.txid);
+            assert (s.pool.status().count, s.pool.bytes, s.pool.admitted, s.pool.evicted, s.pool.recent.size()) == before;
+            check(s);
+          };
+        };
+        try_(c, [WITHOUT, "mempool full"], s.pool.bytes);
+        // A child of X too, which P's coming in would take.
+        let both = Sign.spendP2wpkhV3(SHA, KEY, [(p.txid, 0, b.amount - 10_005 : Nat), (x.txid, 1, 10_000)], [(b.amount - 5_005 : Nat, SCRIPT)]);
+        try_(both, [WITHOUT, Mempool.CHILD_OF_EVICTED], Mempool.CAP_BYTES);
+        // With room: in, and X goes.
+        expectOutcomes(upload(s, [p.full, c.full]), ["admitted", "admitted"]);
+        assert has(s, p.txid) and has(s, c.txid) and not has(s, x.txid) and not has(s, xc.txid);
         check(s);
       },
     );
