@@ -966,6 +966,56 @@ persistent actor {
     assert has(w, p) and has(w, c) and not has(w, x) and not has(w, xc);
   };
 
+  // The child in the conflict group of what its parent conflicts with.
+  func pairOneGroup() : async* () {
+    // As above, the versions spending a third coin too, which C spends.
+    for (versions in [24, 23, 2].values()) {
+      let w = World(3);
+      let coins = [w.coin(0), w.coin(1), w.coin(2)];
+      let x = parentOf(coins[0], 10_000);
+      let xc = childOf(x, false, 5_000);
+      put(w, [x, xc]);
+      for (i in Nat.range(0, versions)) { put(w, [pay(coins, 2_000 + 10 * i)]); await tick() };
+      let p = split(coins[1], [AMOUNT - 10_005, 5_000, 5_000]);
+      let c = pay([out(p, 0), coins[2]], 5_000);
+      let before = (count(w), w.pool.bytes, w.pool.admitted, w.pool.evicted);
+      if (versions == 24) {
+        // P takes X's place, the last of 25, and C would take P's: neither,
+        // and X stays.
+        for (same in [true, false].values()) {
+          expectOf(admitAt(w, [p, c], same, Mempool.CAP_BYTES), [Mempool.WITHOUT_CHILD, Mempool.EVICTS_ANCESTOR]);
+          assert has(w, x) and has(w, xc) and (count(w), w.pool.bytes, w.pool.admitted, w.pool.evicted) == before;
+        };
+      } else {
+        // P is the 25th, and C takes X's place; or there is room for all.
+        expectOf(admitAt(w, [p, c], true, Mempool.CAP_BYTES), ["admitted", "admitted"]);
+        assert has(w, p) and has(w, c) and has(w, x) == (versions == 2) and has(w, xc) == (versions == 2);
+      };
+      await tick();
+    };
+  };
+
+  // What a block's spends took is kept for a day, as far as the cap leaves
+  // room: the room both leave once they're in, not the parent alone.
+  func pairKeepsLost() : async* () {
+    for (same in [true, false].values()) {
+      let w = World(3);
+      let lost = pay([w.coin(0)], 1_000);
+      put(w, [lost]);
+      w.mine([pay([w.coin(0)], 2_000)]);
+      let kept = Mempool.status(w.pool).gone_bytes;
+      assert count(w) == 0 and kept == lost.full.size();
+      let old = big(w.coin(1), 5_000, 1_000);
+      put(w, [old]);
+      let p = parentOf(w.coin(2), 10_000);
+      let c = childOf(p, false, 5_000);
+      assert p.full.size() + c.full.size() > kept + 10;
+      expectOf(admitAt(w, [p, c], same, w.pool.bytes + kept + 10), ["admitted", "admitted"]);
+      assert count(w) == 2 and not has(w, old) and Mempool.status(w.pool).gone_bytes == kept;
+      await tick();
+    };
+  };
+
   // The global cap: the room for both, by the rank of the two.
   func pairCap() : async* () {
     let w = World(5);
@@ -1282,6 +1332,65 @@ persistent actor {
     done();
   };
 
+  // Random pairs among the versions of a few coins, so that the conflict
+  // groups are full and linked: one that is refused leaves the store as it
+  // was. How many came in, came in for others, and didn't; and how many of
+  // these the look at the child didn't foresee.
+  public func randomGroups(seed : Nat) : async (Nat, Nat, Nat, Nat) {
+    let w = World(5);
+    var r = seed * 1_000_003 + 29;
+    func rand(n : Nat) : Nat {
+      r := (r * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) % 0x1_0000_0000_0000_0000;
+      (r / 0x1_0000_0000) % n;
+    };
+    func some() : [Out] = Array.tabulate<Nat>(5, func i = i).filter(func _ = rand 5 < 2).map<Nat, Out>(w.coin);
+    func txids() : [Blob] {
+      let l = List.empty<Blob>();
+      for (e in w.pool.txs.values()) l.add(e.txid);
+      l.toArray().sort(Blob.compare);
+    };
+    var both = 0;
+    var took = 0;
+    var refused = 0;
+    var late = 0;
+    // The parents of the pairs so far: more children of theirs.
+    let ps = List.empty<Tx>();
+    for (_ in Nat.range(0, 120)) {
+      await tick();
+      let ins = some();
+      if (ins.size() > 0) if (rand 3 == 0) ignore upload(w, [pay(ins, 100 + rand 3_000)]) else {
+        var sum = 0;
+        for ((_, _, a) in ins.values()) sum += a;
+        let p = make(ins, [(sum - 20_000 - rand 12 : Nat, SCRIPT), (10_000, SCRIPT), (10_000, SCRIPT)]);
+        // The child: of the parent, of another, and of coins of its own.
+        let other : [Out] = if (ps.size() > 0 and rand 3 == 0) [out(ps.at(rand(ps.size())), 1 + rand 2)] else [];
+        let c = pay([out(p, 0)].concat(other).concat(if (rand 2 == 0) some() else []), 60 + rand 3_000);
+        let before = txids();
+        let evicted = w.pool.evicted;
+        let passed = precheck(w, [p, c]).all(func(v : Mempool.Verdict) : Bool = switch (v.outcome) { case (#ok _) true; case _ false });
+        let vs = upload(w, [p, c]);
+        switch (vs[0].outcome, vs[1].outcome) {
+          case (#admitted, #admitted) {
+            assert passed and has(w, p) and has(w, c);
+            both += 1;
+            if (w.pool.evicted > evicted) took += 1;
+            ps.add(p);
+          };
+          case (#rejected _, #rejected _) {
+            if (txids() != before) Runtime.trap("a refused pair changed the store: seed " # seed.toText() # ": " # debug_show (vs[0].outcome, vs[1].outcome));
+            refused += 1;
+            if (w.pool.evicted != evicted) late += 1;
+          };
+          // The same parent came in before.
+          case (#known, _) {};
+          case (x, y) Runtime.trap("not both or neither: " # debug_show (x, y));
+        };
+      };
+      check(w.pool, w.chain);
+    };
+    (both, took, refused, late);
+  };
+
   // ------------------------------------------------------------------
   // What a chain costs: `n` links in one batch, then each of 8 fee bumps
   // of the last: the filter's and the admission's instructions.
@@ -1335,7 +1444,7 @@ persistent actor {
   public query func memory() : async (Nat, Nat) = async (Prim.rts_memory_size() / 1_000_000, Prim.rts_total_allocation() / 1_000_000);
 
   public query func tests() : async [Text] {
-    ["bumpLast", "bumpMiddle", "losers", "joins", "size", "batchJoins", "batchSizes", "between", "family", "familyInBatch", "rebuilt", "wide", "blocks", "blockTakesLoser", "undoStops"].concat(["pairIn", "pairApart", "pairFee", "pairChildLeaves", "pairSignatures", "pairRefused", "pairCounts", "pairCallback", "pairEvictsNothing", "pairCap", "pairStops", "pairDust", "pairBlocks"]);
+    ["bumpLast", "bumpMiddle", "losers", "joins", "size", "batchJoins", "batchSizes", "between", "family", "familyInBatch", "rebuilt", "wide", "blocks", "blockTakesLoser", "undoStops"].concat(["pairIn", "pairApart", "pairFee", "pairChildLeaves", "pairSignatures", "pairRefused", "pairCounts", "pairCallback", "pairEvictsNothing", "pairOneGroup", "pairKeepsLost", "pairCap", "pairStops", "pairDust", "pairBlocks"]);
   };
 
   public func run(name : Text) : async () {
@@ -1364,6 +1473,8 @@ persistent actor {
       case "pairCounts" await* pairCounts();
       case "pairCallback" await* pairCallback();
       case "pairEvictsNothing" await* pairEvictsNothing();
+      case "pairOneGroup" await* pairOneGroup();
+      case "pairKeepsLost" await* pairKeepsLost();
       case "pairCap" await* pairCap();
       case "pairStops" await* pairStops();
       case "pairDust" await* pairDust();

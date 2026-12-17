@@ -55,7 +55,7 @@ def call(what, *args, whole=False):
 
 
 (names,) = fresh(lambda p, c: pic.decode(p.query(c, "tests", pic.encode([], []))))
-assert len(names) >= 28, names
+assert len(names) >= 30, names
 for name in names:
     call(name, "run", pic.encode(["text"], [name]))
 tally = [0] * 7
@@ -73,6 +73,14 @@ for seed in range(1, SEEDS + 1):
     both = [a + b for a, b in zip(both, t or (0, 0))]
 print("random pairs, in all: %d that could come in, %d that couldn't" % tuple(both), flush=True)
 if min(both) < 10 * SEEDS:
+    failed += 1
+    print("FAILED: too few of them")
+groups = [0] * 4
+for seed in range(1, SEEDS + 1):
+    t = call("random pairs among conflicts, seed %d" % seed, "randomGroups", pic.encode(["nat"], [seed]), whole=True)
+    groups = [a + b for a, b in zip(groups, t or [0] * 4)]
+print("random pairs among conflicts, in all: %d in, %d of them in others' place, %d refused, %d of them not by the first look" % tuple(groups), flush=True)
+if min(groups[:3]) < SEEDS:
     failed += 1
     print("FAILED: too few of them")
 for n in (24, 63):

@@ -267,6 +267,9 @@ def chunks(xs, n):
 # replayed with --parts-in, so that two runs send the same messages.
 PARTS_OUT, PARTS_IN = {}, None
 
+# The most transactions Gate takes in a call (Mempool.MAX_BATCH).
+MAX_BATCH = 1000
+
 
 def push_mempool(g, txs, batch, label, log):
     counts = {"ok": 0, "admitted": 0, "known": 0, "rejected": 0}
@@ -283,6 +286,7 @@ def push_mempool(g, txs, batch, label, log):
         todo = list(chunks(txs, batch))[::-1]
     PARTS_OUT[label] = []
     splits = 0
+    carried = None  # the parent last put before its child (below)
     while todo:
         part = todo.pop()
         s0 = g.stats()
@@ -293,15 +297,21 @@ def push_mempool(g, txs, batch, label, log):
             if "batch limit" in res[1] and len(part) > 1 and PARTS_IN is None:
                 rec["split"] = True
                 splits += 1
-                todo += [part[len(part) // 2:], part[:len(part) // 2]]
+                # (Not between that parent and its child, unless there's no
+                # more: the two can't go then.)
+                cut = max(len(part) // 2, 2 if part[0] is carried and len(part) > 2 else 1)
+                todo += [part[cut:], part[:cut]]
                 continue
             raise SystemExit("push_mempool: %r" % (res,))
         verdicts = res[1]
         # A parent whose child is to pay for it, cut off from it: again, with
-        # the next part, which begins with that child.
+        # the next part, which begins with that child. (Over MAX_BATCH, that
+        # one's last goes after it, alone.)
         last = verdicts[-1][H("outcome")]
-        if todo and PARTS_IN is None and OUTCOMES[last[0]] == "rejected" and "must come right after it" in last[1]:
-            todo.append([part.pop()] + todo.pop())
+        if todo and PARTS_IN is None and part[-1] is not carried and OUTCOMES[last[0]] == "rejected" and "must come right after it" in last[1]:
+            carried = part.pop()
+            both = [carried] + todo.pop()
+            todo += [p for p in (both[MAX_BATCH:], both[:MAX_BATCH]) if p]
             verdicts = verdicts[:-1]
         # (Cut off from its child it may have been alone, in a batch of one:
         # no part then, an empty batch is refused.)

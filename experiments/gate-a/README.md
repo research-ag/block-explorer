@@ -277,6 +277,13 @@ Caveats:
     that a block took goes with the block's undo, and the uploader sends
     the two again, together. The case where block_explorer's re-entry batch
     ends between the two doesn't exist here.
+  - **Not in block_explorer's copy yet** (from CodeRabbit's reviews of PR
+    #145): what the parent takes the place of goes once the child is in
+    too, so a pair that is refused then has evicted nothing; the first look
+    at the child counts the versions that the parent conflicts with in its
+    conflict group; the kept versions (`gone`) go for the room both leave,
+    not for the parent's alone; and that look doesn't copy the batch's
+    admitted transactions.
   - **Cost:** about 3,500 instructions more a transaction (0.4% of what a
     link of a chain of 24 takes in `cluster_test.py`). Admitting one of such
     a pair takes 0.37M, the child being checked twice, in a batch of 500
