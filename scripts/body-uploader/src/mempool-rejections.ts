@@ -42,9 +42,12 @@ export class Rejections {
     else this.stales.set(txid, { until: this.now() + this.retryAfterMs, judgedAt });
   }
 
-  // Whether the pass leaves `txid` for now.
-  waits(txid: string): boolean {
-    return this.finals.has(txid) || this.stales.has(txid);
+  // Whether the pass leaves `txid` for now. A parent below the min relay fee
+  // with the child that pays for it (`payer`, mempool-pairs.ts): as long as
+  // that one waits. Refused with another child, it goes with this one.
+  waits(txid: string, payer?: string): boolean {
+    if (this.finals.has(txid)) return true;
+    return payer === undefined ? this.stales.has(txid) : this.finals.has(payer) || this.stales.has(payer);
   }
 
   // At a pass: without what's due, and without what left the node's mempool.
