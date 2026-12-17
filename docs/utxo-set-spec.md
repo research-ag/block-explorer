@@ -4006,7 +4006,9 @@ word.
   signature and its child, the fee and policy reasons, the cap, the
   cluster limits, `inspect`, the sync, the routes, and the Mempool
   page's summary and pages, as admission, an applied block and an undo
-  leave them. test/MempoolPairs.test.mo: the parent its child pays for.
+  leave them. test/MempoolPairs.test.mo: the parent its child pays for;
+  test/MempoolPairsEvict.test.mo: what the two take the place of, and
+  that a refused pair leaves the mempool as it was.
   The uploader's stream: `mempool-stream.selftest.ts`,
   offline (the parser, ZMTP against a publisher in the process, the
   stream's rules against a fake node and canister).
@@ -4178,17 +4180,24 @@ frontend's sync and the mainnet check wait for the user's word.
       the version doesn't matter.
     - **Both or neither:** if the child fails a check, in the filter or
       in the callback (a signature, or what changed in the mempool
-      meanwhile), the parent isn't admitted either. The callback looks at
-      the child before it stores the parent, so a refused pair evicts
-      nothing and leaves the mempool as it was.
+      meanwhile), the parent isn't admitted either.
       `min relay fee not met: the child that pays for it must come right
       after it`, or `…, right after it, didn't come in`. The stops and
       the re-entry's prefix don't come between the two.
-      That's when they come in. Later, in the same call or another, the
-      child can go without its parent, as any transaction can: when a
-      full conflict group evicts it, say. The parent then stays, as
-      Core's does when its child is replaced, until another child pays
-      for it or the cap evicts it.
+    - **A refused pair leaves the mempool as it was.** The callback looks
+      at the child before it stores the parent. What the parent takes the
+      place of, in its conflict group, its family or among the kept
+      versions, goes only once the child is in too. (In the first build,
+      of 2026-12-17, it went with the parent, and a child refused after
+      that, for a place in the same group, left it evicted.)
+      One thing goes before the child is in: a waiting descendant that
+      can never be mined with a parent back after an undo ("The sync",
+      below). While it's there the parent may not count, nor the child
+      then. So the look at the child takes it for gone.
+    - **Later,** in the same call or another, the child can go without its
+      parent, as any transaction can: when a full conflict group evicts
+      it, say. The parent then stays, as Core's does when its child is
+      replaced, until another child pays for it or the cap evicts it.
     - **The global cap** asks once for both, by the rank of the two
       together.
     - **Dust:** a transaction may have one dust output if it pays no fee
@@ -4202,7 +4211,10 @@ frontend's sync and the mainnet check wait for the user's word.
       checked again.
     - **Cost:** about 2,000 instructions more per transaction. On the
       bench the filter of 100 takes 37.91M instead of 37.71M, their
-      admission 193.33M instead of 193.06M.
+      admission 193.33M instead of 193.06M. Admitting such a pair takes
+      0.75M (bench/mempool-pairs.bench.mo), as the child is checked
+      twice, 400 of them in a batch as 100; two transactions that each
+      pay for themselves, 0.58M.
     - **Still not Core's:** one child paying for several such parents
       (Core takes them by `submitpackage`; from its peers only one
       parent with one child, as here); two versions of such a parent,
