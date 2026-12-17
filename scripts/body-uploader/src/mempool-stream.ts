@@ -461,7 +461,8 @@ export class Stream {
       }
       bytes += size;
     }
-    this.queue = keep;
+    // A child queued before its parent was kept, then went with it.
+    this.queue = keep.filter((p) => !inBatch.has(p.txid));
     return batch;
   }
 

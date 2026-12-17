@@ -757,6 +757,27 @@ const admitted = (txids: string[]) => Object.fromEntries(txids.map((t) => [t, "a
 }
 
 {
+  // The child queued before its parent (a poll's two lookups): both in one
+  // call, and the child once.
+  const h = harness(1, 100, null, 2);
+  h.stream.endRead(new Set(), new Set());
+  const p = tx([], 147);
+  const c = tx([p.txid], 148);
+  h.mempool.set(p.txid, []).set(c.txid, [p.txid]);
+  h.fees.set(p.txid, 0);
+  h.stream.arrive(c.raw);
+  await tick();
+  h.stream.arrive(p.raw);
+  await tick();
+  h.stream.go();
+  await tick();
+  check("a pair, the child first: the parent before it", h.calls.length === 1 && eq(h.calls[0].txids, [p.txid, c.txid]) && h.stream.queued === 0, `${JSON.stringify(h.calls.map((k) => k.txids))}, queued ${h.stream.queued}`);
+  h.calls[0].land(admitted([p.txid, c.txid]));
+  await tick();
+  check("a pair, the child first: sent once", h.calls.length === 1 && h.stream.room() === 2, `${h.calls.length} calls, room ${h.stream.room()}`);
+}
+
+{
   // One whose child hasn't arrived, or can't go yet, is the pass's, and its
   // child too. A later child of one in the canister goes as any other.
   const h = harness(1);

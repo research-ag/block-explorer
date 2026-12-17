@@ -4185,8 +4185,12 @@ frontend's sync and the mainnet check wait for the user's word.
     - **Dust:** a transaction may have one dust output if it pays no fee
       (`dust` otherwise), and whatever spends that transaction while
       it's unconfirmed must spend the dust output too
-      (`missing-ephemeral-spends`). So a dust output never stays behind
-      unspent. Core's ephemeral dust.
+      (`missing-ephemeral-spends`). Core's ephemeral dust. As in Core,
+      that's checked when a transaction comes in, not later: a parent
+      whose child a block invalidates stays, at no fee the last to be
+      mined, until another child spends it or the cap evicts it; and
+      after an undo, what already spends a returning parent isn't
+      checked again.
     - **Cost:** about 2,000 instructions more per transaction. On the
       bench the filter of 100 takes 37.91M instead of 37.71M, their
       admission 193.33M instead of 193.06M.
