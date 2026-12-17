@@ -28,6 +28,11 @@
  *   needs restarting. The stream starts after the first pass's reads. With
  *   MAX_IN_FLIGHT=0 there's no stream, and passes come every 10 s.
  *
+ * Both keep a parent below the min relay fee and the child that pays for it
+ * together, the child right after it in the same call: the canister takes
+ * such a parent only so (mempool-pairs.ts). One whose child the stream
+ * doesn't have yet is the pass's.
+ *
  * A pass cuts what it sends into batches of at most BATCH_SIZE
  * transactions (and MAX_BATCH_BYTES bytes), each asked about first with the
  * free query `mempool_precheck` (the update's filter, no scripts): only
@@ -108,6 +113,8 @@ import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 
 import { idlFactory } from "../block_explorer.did.js";
 import type { _SERVICE } from "../block_explorer.did.js";
+import { cut, feeOf, marked, mempoolOrder } from "./mempool-pairs.js";
+import type { MempoolEntry, Tx } from "./mempool-pairs.js";
 import { Stream, parseTx, passTodo } from "./mempool-stream.js";
 import { Tally, displayHex, newStats, push } from "./mempool-push.js";
 import type { Outcomes, PushDeps, RejectedIn } from "./mempool-push.js";
@@ -241,42 +248,15 @@ async function btcRpcBatch<T = unknown>(method: string, params: unknown[][], tim
   return out;
 }
 
-type MempoolEntry = { time: number; depends: string[]; vsize: number; wtxid: string; fees?: { base: number } };
-
 // How long the stream's question to the node may take: then its
 // transactions are the pass's.
 const LOOKUP_TIMEOUT_MS = 10_000;
 
-// The node's mempool, parents first (Kahn's order over `depends`; among
-// transactions free to go, the earlier seen first).
-async function nodeMempool(): Promise<{ order: string[]; entries: Record<string, MempoolEntry> }> {
+// The node's mempool, parents first, and the children that pay for a parent
+// right after it (`mempoolOrder`).
+async function nodeMempool(): Promise<{ order: string[]; payer: Map<string, string>; entries: Record<string, MempoolEntry> }> {
   const entries = await btcRpc<Record<string, MempoolEntry>>("getrawmempool", [true]);
-  const waiting = new Map<string, number>();
-  const children = new Map<string, string[]>();
-  for (const [txid, e] of Object.entries(entries)) {
-    const parents = e.depends.filter((p) => p in entries);
-    waiting.set(txid, parents.length);
-    for (const p of parents) {
-      const cs = children.get(p);
-      if (cs) cs.push(txid); else children.set(p, [txid]);
-    }
-  }
-  const byTime = (a: string, b: string) => entries[a].time - entries[b].time || (a < b ? -1 : 1);
-  let ready = [...waiting].filter(([, n]) => n === 0).map(([t]) => t).sort(byTime);
-  const order: string[] = [];
-  while (ready.length > 0) {
-    const next: string[] = [];
-    for (const t of ready) {
-      order.push(t);
-      for (const c of children.get(t) ?? []) {
-        const n = waiting.get(c)! - 1;
-        waiting.set(c, n);
-        if (n === 0) next.push(c);
-      }
-    }
-    ready = next.sort(byTime);
-  }
-  return { order, entries };
+  return { ...mempoolOrder(entries), entries };
 }
 
 // Raw transactions from the node (those it still holds).
@@ -362,19 +342,11 @@ function rejecter(): PushDeps["reject"] {
 // One pass
 // ---------------------------------------------------------------------------
 
-function cutByCost(txs: { txid: string; raw: Uint8Array; cost: bigint }[]): { txid: string; raw: Uint8Array }[][] {
-  const out: { txid: string; raw: Uint8Array }[][] = [];
-  let cur: { txid: string; raw: Uint8Array }[] = [];
-  let cost = 0n;
-  for (const t of txs) {
-    if (cur.length > 0 && cost + t.cost > BATCH_COST) { out.push(cur); cur = []; cost = 0n; }
-    cur.push(t);
-    cost += t.cost;
-  }
-  if (cur.length > 0) out.push(cur);
-  return out;
-}
+type Priced = Tx & { cost: bigint };
+const cutByCost = (txs: Priced[]): Priced[][] => cut(txs, (b) => b.reduce((n, t) => n + t.cost, 0n) <= BATCH_COST);
 
+const cutBySize = (txs: Tx[], most: number): Tx[][] =>
+  cut(txs, (b) => b.length <= most && b.reduce((n, t) => n + t.raw.length, 0) <= MAX_BATCH_BYTES);
 
 // Each transaction's outcome, in `outcomes` too: the stream's view.
 const RETRY_MS = 1_000;
@@ -393,7 +365,7 @@ function pushDeps(actor: _SERVICE): PushDeps {
 
 async function pass(actor: _SERVICE, stream: Stream | null): Promise<void> {
   stream?.beginRead();
-  const [{ order, entries }, have] = await Promise.all([nodeMempool(), canisterTxids(actor)]);
+  const [{ order, payer, entries }, have] = await Promise.all([nodeMempool(), canisterTxids(actor)]);
   for (const t of rawCache.keys()) if (!(t in entries)) rawCache.delete(t);
   rejections.prune((t) => t in entries);
   // What the stream has in the canister since the read began, or queued,
@@ -406,34 +378,27 @@ async function pass(actor: _SERVICE, stream: Stream | null): Promise<void> {
     inCanister = stream.inCanister;
     busy = stream.busy();
   }
-  const todo = passTodo(order, (t) => entries[t]?.depends ?? [], inCanister, busy, (t) => rejections.waits(t));
+  const todo = passTodo(order, (t) => entries[t]?.depends ?? [], inCanister, busy, (t) => rejections.waits(t, payer.get(t)), payer);
   // The stream's children of these wait for them.
   stream?.track(todo);
   stream?.go();
   try {
-    await send(actor, todo, stream, order.length, have.size);
+    await send(actor, todo, payer, stream, order.length, have.size);
   } finally {
     stream?.settle(new Map(), todo);
   }
 }
 
-async function send(actor: _SERVICE, todo: string[], stream: Stream | null, nodeCount: number, canisterCount: number): Promise<void> {
+async function send(actor: _SERVICE, todo: string[], payer: Map<string, string>, stream: Stream | null, nodeCount: number, canisterCount: number): Promise<void> {
   const stats = newStats();
   const raws = await rawOf(todo);
-  const txs = todo.filter((t) => raws.has(t)).map((t) => ({ txid: t, raw: raws.get(t)! }));
-  let i = 0;
-  while (i < txs.length && !shuttingDown) {
-    const batch: { txid: string; raw: Uint8Array }[] = [];
-    let bytes = 0;
-    while (i < txs.length && batch.length < BATCH_SIZE && (batch.length === 0 || bytes + txs[i].raw.length <= MAX_BATCH_BYTES)) {
-      batch.push(txs[i]);
-      bytes += txs[i].raw.length;
-      i++;
-    }
+  const txs = marked(todo.filter((t) => raws.has(t)).map((t) => ({ txid: t, raw: raws.get(t)! })), payer);
+  for (const batch of cutBySize(txs, BATCH_SIZE)) {
+    if (shuttingDown) break;
     const reject = rejecter();
     const pre = await actor.mempool_precheck(batch.map((t) => t.raw));
     if ("err" in pre) throw new Error(`mempool_precheck: ${pre.err}`);
-    const ok: { txid: string; raw: Uint8Array; cost: bigint }[] = [];
+    const ok: Priced[] = [];
     const prechecked: Outcomes = new Map();
     pre.ok.forEach((v, k) => {
       const o = v.outcome;
@@ -468,11 +433,12 @@ async function send(actor: _SERVICE, todo: string[], stream: Stream | null, node
 function makeStream(actor: _SERVICE): Stream {
   return new Stream(
     {
-      // getmempoolentry's `depends` are its parents in the mempool, and
-      // its wtxid says which bytes the node holds.
+      // getmempoolentry's `depends` are its parents in the mempool, its
+      // wtxid says which bytes the node holds, and its fee whether it needs
+      // a child to pay for it.
       inMempool: async (txids) => {
         const es = await btcRpcBatch<MempoolEntry>("getmempoolentry", txids.map((t) => [t]), LOOKUP_TIMEOUT_MS);
-        return es.map((e) => (e ? { depends: e.depends, wtxid: e.wtxid } : null));
+        return es.map((e) => (e ? { depends: e.depends, wtxid: e.wtxid, ...feeOf(e) } : null));
       },
       // One call (its retries and halves), as the pass makes it. A failure
       // leaves what it hadn't sent to the pass.
@@ -630,7 +596,7 @@ async function measureDelay(actor: _SERVICE): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function compare(actor: _SERVICE): Promise<void> {
-  const [{ order, entries }, have] = await Promise.all([nodeMempool(), canisterTxids(actor)]);
+  const [{ order, payer, entries }, have] = await Promise.all([nodeMempool(), canisterTxids(actor)]);
   const nodeOnly = order.filter((t) => !have.has(t));
   const canisterOnly = [...have].filter((t) => !(t in entries));
   const both = order.length - nodeOnly.length;
@@ -639,19 +605,11 @@ async function compare(actor: _SERVICE): Promise<void> {
   // and MAX_BATCH_BYTES (each batch's parents first; a child of one in an
   // earlier batch counts as missing its input).
   const raws = await rawOf(nodeOnly);
-  const sendable = nodeOnly.filter((t) => raws.has(t));
+  const sendable = marked(nodeOnly.filter((t) => raws.has(t)).map((t) => ({ txid: t, raw: raws.get(t)! })), payer);
   const tally = new Tally();
   let passes = 0;
-  let i = 0;
-  while (i < sendable.length) {
-    const part: string[] = [];
-    let bytes = 0;
-    while (i < sendable.length && part.length < 200 && (part.length === 0 || bytes + raws.get(sendable[i])!.length <= MAX_BATCH_BYTES)) {
-      part.push(sendable[i]);
-      bytes += raws.get(sendable[i])!.length;
-      i++;
-    }
-    const pre = await actor.mempool_precheck(part.map((t) => raws.get(t)!));
+  for (const part of cutBySize(sendable, 200)) {
+    const pre = await actor.mempool_precheck(part.map((t) => t.raw));
     if ("err" in pre) throw new Error(`mempool_precheck: ${pre.err}`);
     for (const v of pre.ok) {
       const o = v.outcome;

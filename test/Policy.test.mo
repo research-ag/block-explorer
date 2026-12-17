@@ -147,16 +147,18 @@ suite(
       "IsStandardTx",
       func() {
         let i = input(1, 0, "", 0xffff_fffd);
-        assert Policy.standardTx(plain([i], [OUT])) == null;
-        assert Policy.standardTx({ plain([i], [OUT]) with version = 4 }) == ?"version";
-        assert Policy.standardTx(plain([input(1, 0, "\ac", 0)], [OUT])) == ?"scriptsig-not-pushonly";
-        assert Policy.standardTx(plain([i], [{ value = 10_000; script = multisig(1, 4) }])) == ?"scriptpubkey";
-        assert Policy.standardTx(plain([i], [{ value = 10_000; script = multisig(1, 3) }])) == null;
-        assert Policy.standardTx(plain([i], [{ value = 10_000; script = multisig(1, 17) }])) == ?"scriptpubkey";
-        assert Policy.standardTx(plain([i], [{ value = 100; script = P2WPKH }])) == ?"dust";
-        assert Policy.standardTx(plain([i], [{ value = 0; script = B.join(["\6a", push(B.fill(80, 8))]) }, OUT])) == null;
-        assert Policy.standardTx(txOf(2, [i], [OUT], [], 0, 64, 64)) == ?"tx-size-small";
-        assert Policy.standardTx(txOf(2, [i], [OUT], [], 0, 100_001, 100_001)) == ?"tx-size";
+        assert Policy.standardTx(plain([i], [OUT])) == #ok false;
+        assert Policy.standardTx({ plain([i], [OUT]) with version = 4 }) == #err "version";
+        assert Policy.standardTx(plain([input(1, 0, "\ac", 0)], [OUT])) == #err "scriptsig-not-pushonly";
+        assert Policy.standardTx(plain([i], [{ value = 10_000; script = multisig(1, 4) }])) == #err "scriptpubkey";
+        assert Policy.standardTx(plain([i], [{ value = 10_000; script = multisig(1, 3) }])) == #ok false;
+        assert Policy.standardTx(plain([i], [{ value = 10_000; script = multisig(1, 17) }])) == #err "scriptpubkey";
+        // One dust output, which the fee decides on (Mempool.mo); not two.
+        assert Policy.standardTx(plain([i], [{ value = 100; script = P2WPKH }])) == #ok true;
+        assert Policy.standardTx(plain([i], [{ value = 100; script = P2WPKH }, OUT, { value = 0; script = P2WPKH }])) == #err "dust";
+        assert Policy.standardTx(plain([i], [{ value = 0; script = B.join(["\6a", push(B.fill(80, 8))]) }, OUT])) == #ok false;
+        assert Policy.standardTx(txOf(2, [i], [OUT], [], 0, 64, 64)) == #err "tx-size-small";
+        assert Policy.standardTx(txOf(2, [i], [OUT], [], 0, 100_001, 100_001)) == #err "tx-size";
       },
     );
     test(

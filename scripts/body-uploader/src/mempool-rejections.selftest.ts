@@ -52,6 +52,27 @@ function setup(blocks: [number, string][], answer?: (n: number) => string | null
   check("then it's asked about again", !r.waits("x") && r.stale === 0);
 }
 
+// --- A parent below the min relay fee, with the child that pays for it ---
+{
+  const { s, rejections: r } = setup([]);
+  r.add("p", "min relay fee not met: the child that pays for it, right after it, didn't come in", "");
+  s.t = 1_000;
+  r.add("c", MISSING, "");
+  check("a pair waits together", r.waits("p", "c") && r.waits("c"));
+  s.t = RETRY;
+  r.prune(all);
+  check("a pair: the parent as long as the child", r.waits("p", "c") && !r.waits("p"));
+  check("a pair: with another child it goes", !r.waits("p", "d"));
+  r.add("p", "min relay fee not met: …", "");
+  check("a pair: refused with the last child, it goes with a new one", r.waits("p") && !r.waits("p", "d"));
+  s.t = 2 * RETRY;
+  r.add("c", "mandatory-script-verify-flag-failed (a signature check failed)", "");
+  r.prune(all);
+  check("a pair: the child final, both", r.waits("p", "c") && !r.waits("p"));
+  r.add("p", "mandatory-script-verify-flag-failed (a signature check failed)", "");
+  check("a pair: the parent final", r.waits("p", "d"));
+}
+
 // --- A block applied ---
 {
   const { s, rejections: r, applied, wait } = setup([[0, "A"], [22_000, "B"]]);

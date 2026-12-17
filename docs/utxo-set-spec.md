@@ -3706,7 +3706,8 @@ word.
   Core's reasons: it parses; isn't in the mempool or a block already;
   CheckTransaction; IsStandardTx (version, weight, scriptSig size and
   push-only, output types, bare multisig up to 3 keys, OP_RETURN data,
-  dust at 3,000 sat/kvB; Core's multisig template, with up to 20 keys
+  dust at 3,000 sat/kvB, where one dust output passes if the
+  transaction pays no fee; Core's multisig template, with up to 20 keys
   for a spent output); IsFinalTx; every input in the UTXO set (not an
   output of the block the raw upload has in progress, which an undo
   could take away), the mempool or earlier in the batch, and not spent
@@ -3715,14 +3716,16 @@ word.
   (with BIP54's 2,500 legacy sigops) and IsWitnessStandard; the sigop
   limit; the fee over the min relay fee
   (100 sat/kvB, v31.3's default of 0.1 sat/vB, on the sigop-adjusted
-  vsize; the DAppNode's Core 26.2 relays from 1 sat/vB); a version 3
+  vsize; the DAppNode's Core 26.2 relays from 1 sat/vB), its own or
+  together with the child right after it ("A parent its child pays for"
+  in step 2d, since 2026-12-17); a version 3
   (TRUC) transaction's 10,000 vB; BIP68; Core's cluster limits (64
   transactions and 101,000 vB since 2026-12-16, "Chains of unconfirmed
   transactions" in step 2d; its ancestor and descendant limits of 25
   before), a returning parent's descendants in the mempool included; the
-  global cap. Core v31.3's policy, as far as it doesn't
-  need the mempool's package rules (nor TRUC's topology: one
-  unconfirmed parent and child, a child of 1,000 vB).
+  global cap. Core v31.3's policy, but for packages of more than one
+  parent and its child, and TRUC's topology (one unconfirmed parent and
+  child, a child of 1,000 vB).
 - **The filter's work** is bounded per batch: the mempool's ancestors
   are looked up once per transaction they're asked for, and a cluster is
   walked once, for all in the batch that join it (many children of one
@@ -3931,6 +3934,15 @@ word.
       64 MiB); over that, the pass has it. While ZMQ is down or unset,
       `getrawmempool` every second takes its place, fetching no more
       new transactions than the stream has room for.
+    - **A parent its child pays for** (step 2d) goes with that child
+      right after it, in one call
+      ([mempool-pairs.ts](../scripts/body-uploader/src/mempool-pairs.ts)).
+      The node takes the two together, so they arrive together; if the
+      child isn't queued yet, or waits for another parent, the pass has
+      both, and holds the parent back as long as the child can't go. The
+      pass orders the node's mempool so that each such parent
+      is followed by the child that pays for it, the one at the highest
+      fee rate, and no batch is cut between the two.
     - **Parents first:** a child goes in its parent's call, after it,
       or once the parent's call came back with it in. A rejected parent
       leaves its children to the pass, also when a call is split in
@@ -3990,7 +4002,8 @@ word.
   signature and its child, the fee and policy reasons, the cap, the
   cluster limits, `inspect`, the sync, the routes, and the Mempool
   page's summary and pages, as admission, an applied block and an undo
-  leave them. The uploader's stream: `mempool-stream.selftest.ts`,
+  leave them. test/MempoolPairs.test.mo: the parent its child pays for.
+  The uploader's stream: `mempool-stream.selftest.ts`,
   offline (the parser, ZMTP against a publisher in the process, the
   stream's rules against a fake node and canister).
 - **Bench** (`bench/mempool.bench.mo`): Appendix A, "Calibration, step
@@ -4145,10 +4158,43 @@ frontend's sync and the mainnet check wait for the user's word.
       the ancestors and for the family's 100, since an undo puts it
       back, but doesn't link clusters. So an undo, too, can leave a
       cluster over 64.
-    - **Still not Core's:** a parent below the min relay fee, or with a
-      dust output, that its child pays for. Core takes the two together
-      as a package; here each transaction stands alone (19 such refusals
-      in three hours, 03:00 to 06:00 UTC on 2026-12-16).
+  - **A parent its child pays for** (2026-12-17). Core takes a parent
+    below the min relay fee if it comes with a child and the two
+    together pay that fee. Lightning's version 3 commitments are such:
+    no fee of their own. Until then each transaction here stood alone.
+    From 2026-12-16 11:35 to 2026-12-17 05:15 UTC we refused 26 such
+    parents, and their children for the missing input. All 26 were
+    version 3 and paid nothing, two of them with an output of 1 sat;
+    all were mined, each with its child right after it, and all 26 meet
+    the rule below.
+    - **The rule:** such a parent passes only if the very next
+      transaction of the same batch spends it and the two together pay
+      100 sat/kvB on their two vsizes. `push_mempool` is unchanged, and
+      nothing is remembered from one call to the next. As in Core 32.1,
+      the version doesn't matter.
+    - **Both or neither:** if the child fails a check, in the filter or
+      in the callback (a signature), the parent isn't admitted either.
+      `min relay fee not met: the child that pays for it must come right
+      after it`, or `…, right after it, didn't come in`. The stops and
+      the re-entry's prefix don't come between the two.
+    - **The global cap** asks once for both, by the rank of the two
+      together.
+    - **Dust:** a transaction may have one dust output if it pays no fee
+      (`dust` otherwise), and whatever spends that transaction while
+      it's unconfirmed must spend the dust output too
+      (`missing-ephemeral-spends`). So a dust output never stays behind
+      unspent. Core's ephemeral dust.
+    - **Cost:** about 2,000 instructions more per transaction. On the
+      bench the filter of 100 takes 37.90M instead of 37.71M, their
+      admission 193.29M instead of 193.06M.
+    - **Still not Core's:** one child paying for several such parents
+      (Core takes them by `submitpackage`; from its peers only one
+      parent with one child, as here); two versions of such a parent,
+      which Core compares with their children (its package RBF) and we
+      by their own rates, so that the first seen stays counted; and
+      TRUC's topology. If a batch of the re-entry after an undo ends
+      between the two, both are refused, and the uploader sends them
+      again.
   - **The label** (`Mempool.coreRefuses`): Core v31.3 would refuse it
     if it paid less than the counted versions it displaces and their
     descendants (rule 3), or not more by 100 sat/kvB on its own vsize

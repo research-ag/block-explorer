@@ -165,13 +165,15 @@ function tx(parents, salt) {
     return { raw, txid: parseTx(raw).txid };
 }
 // A fake node (its mempool: txid → its parents there; its wtxid is the
-// txid unless `wtxids` says otherwise) and canister (each call held until
+// txid unless `wtxids` says otherwise, its fee enough unless `fees` says
+// otherwise, at 100 vB) and canister (each call held until
 // the test lands it).
 // With `hold`, each mempool lookup waits until the test calls the
 // resolver it pushes there; with `fail`, it throws.
 function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000, sendInterval = 0, now = () => Date.now(), maxBytes = 1_000_000) {
     const mempool = new Map();
     const wtxids = new Map();
+    const fees = new Map();
     const calls = [];
     const logs = [];
     const node = { fail: false };
@@ -183,12 +185,13 @@ function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000, 
                 throw new Error("timed out");
             return txids.map((t) => {
                 const ps = mempool.get(t);
-                return ps === undefined ? null : { depends: ps, wtxid: wtxids.get(t) ?? t };
+                return ps === undefined ? null : { depends: ps, wtxid: wtxids.get(t) ?? t, fee: fees.get(t) ?? 1_000, vsize: 100 };
             });
         },
         send: (batch) => new Promise((resolve) => {
             calls.push({
                 txids: batch.map((b) => b.txid),
+                withNext: batch.filter((b) => b.withNext).map((b) => b.txid),
                 land: (o) => resolve({ outcomes: new Map(Object.entries(o)), calls: 1 }),
             });
         }),
@@ -196,7 +199,7 @@ function harness(maxInFlight, maxBatch = 100, hold = null, maxBacklog = 10_000, 
         log: (m) => logs.push(m),
     };
     const stream = new Stream(deps, maxInFlight, maxBatch, maxBytes, maxBacklog, undefined, sendInterval);
-    return { stream, mempool, wtxids, node, calls, logs };
+    return { stream, mempool, wtxids, fees, node, calls, logs };
 }
 const tick = () => sleep(5);
 const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"]));
@@ -704,6 +707,81 @@ const admitted = (txids) => Object.fromEntries(txids.map((t) => [t, "admitted"])
     const after = performance.now() - t0;
     check("full batch, two in flight: the second at the interval", h.calls.length === 3 && eq(h.calls[2].txids, ids.slice(3, 5)) && after >= 145, `${sent()}, after ${after.toFixed(0)} ms`);
     h.stream.stop();
+}
+{
+    // A parent below the min relay fee: its child right after it in the same
+    // call, also where others are queued between them, and no full batch comes
+    // between the two.
+    const h = harness(1, 3);
+    h.stream.endRead(new Set(), new Set());
+    const [a, b, x] = [tx([], 141), tx([], 142), tx([], 143)];
+    const p = tx([], 144);
+    const c = tx([p.txid], 145);
+    const other = tx([p.txid], 146); // it can't pay for both
+    for (const t of [a, b, x, p])
+        h.mempool.set(t.txid, []);
+    h.mempool.set(other.txid, [p.txid]).set(c.txid, [p.txid]);
+    h.fees.set(p.txid, 0).set(other.txid, 12);
+    for (const t of [a, b, p, other, x, c])
+        h.stream.arrive(t.raw);
+    await tick();
+    h.stream.go();
+    await tick();
+    check("a pair: not cut by a full batch", h.calls.length === 1 && eq(h.calls[0].txids, [a.txid, b.txid, x.txid]) && h.calls[0].withNext.length === 0, JSON.stringify(h.calls.map((k) => k.txids)));
+    h.calls[0].land(admitted([a.txid, b.txid, x.txid]));
+    await tick();
+    check("a pair: the child right after its parent", h.calls.length === 2 && eq(h.calls[1].txids, [p.txid, c.txid, other.txid]) && eq(h.calls[1].withNext, [p.txid]), JSON.stringify(h.calls[1]?.txids));
+    h.calls[1].land(admitted([p.txid, c.txid, other.txid]));
+    await tick();
+    check("a pair: nothing left", h.stream.queued === 0 && h.stream.busy().size === 0);
+}
+{
+    // One whose child hasn't arrived, or can't go yet, is the pass's, and its
+    // child too. A later child of one in the canister goes as any other.
+    const h = harness(1);
+    h.stream.endRead(new Set(), new Set());
+    h.stream.go();
+    const p = tx([], 151);
+    const c = tx([p.txid], 152);
+    h.mempool.set(p.txid, []).set(c.txid, [p.txid]);
+    h.fees.set(p.txid, 0);
+    h.stream.arrive(p.raw);
+    await tick();
+    h.stream.arrive(c.raw);
+    await tick();
+    check("a pair, the child late: both left to the pass", h.calls.length === 0 && h.stream.queued === 0 && h.stream.busy().size === 0 && h.stream.stats.orphaned === 2, String(h.stream.stats.orphaned));
+    const todo = passTodo([p.txid, c.txid], (t) => h.mempool.get(t) ?? [], h.stream.inCanister, h.stream.busy(), () => false);
+    check("a pair, the child late: the pass sends both", eq(todo, [p.txid, c.txid]));
+    h.stream.track(todo);
+    h.stream.settle(new Map(todo.map((t) => [t, "admitted"])));
+    const d = tx([p.txid], 153);
+    h.mempool.set(d.txid, [p.txid]);
+    h.stream.arrive(d.raw);
+    await tick();
+    check("a pair in the canister: its later child alone", h.calls.length === 1 && eq(h.calls[0].txids, [d.txid]));
+}
+{
+    // The pass: a parent below the fee waits with the child that pays for it,
+    // and so do its other descendants; the rest goes.
+    const depends = { p: [], c: ["p", "x"], d: ["p"], e: ["d"], q: ["e"], f: ["q"], x: [], y: [], r: [], g: ["r"] };
+    const order = ["x", "p", "c", "d", "e", "q", "f", "y", "r", "g"];
+    const payer = new Map([["p", "c"], ["q", "f"], ["r", "g"]]);
+    const todo = (busy, waits = [], inCanister = []) => passTodo(order, (t) => depends[t], new Set(inCanister), new Set(busy), (t) => waits.includes(t), payer).join("");
+    check("passTodo: pairs whole", todo([]) === "xpcdeqfyrg", todo([]));
+    check("passTodo: the child the stream's", todo(["c"]) === "xyrg", todo(["c"]));
+    check("passTodo: the child's other parent the stream's", todo(["x"]) === "yrg", todo(["x"]));
+    check("passTodo: both wait", todo([], ["r", "g"]) === "xpcdeqfy", todo([], ["r", "g"]));
+    check("passTodo: the pair in the canister", todo([], [], ["x", "p", "c"]) === "deqfyrg", todo([], [], ["x", "p", "c"]));
+}
+{
+    // A split batch's second half: no parent without the child that pays for
+    // it.
+    const x = tx([], 161);
+    const p = { ...tx([], 162), withNext: true };
+    const c = tx([p.txid, x.txid], 163);
+    const y = tx([], 164);
+    check("secondHalf: a pair whose child spends a rejected one", eq(secondHalf([x], [p, c, y], new Map([[x.txid, "rejected"]])).map((t) => t.txid), [y.txid]));
+    check("secondHalf: a pair", eq(secondHalf([x], [p, c, y], new Map([[x.txid, "admitted"]])).map((t) => t.txid), [p.txid, c.txid, y.txid]));
 }
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);
 process.exit(failures ? 1 : 0);

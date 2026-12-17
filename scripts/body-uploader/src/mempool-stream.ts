@@ -29,6 +29,10 @@
  *   same call. While a parent's call is out, it waits. A parent rejected,
  *   unsent or not known to the stream leaves the child to the full pass,
  *   which sends the node's mempool parents first.
+ * - **A parent below the min relay fee** goes with the child that pays for
+ *   it right after it (mempool-pairs.ts): the canister takes it only so. The
+ *   node takes the two together, so they arrive together. One whose child
+ *   isn't queued, or can't go yet, is left to the full pass.
  * - **The full pass** (mempool-uploader.ts, every minute) reads the node's
  *   mempool and the canister's, and sends what only the node has. Its reads
  *   keep the stream's view current (`endRead`), and the stream waits for the
@@ -43,6 +47,9 @@
 
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
+
+import { isLow, paysFor } from "./mempool-pairs.js";
+import type { Fee, Tx } from "./mempool-pairs.js";
 
 // ---------------------------------------------------------------------------
 // A raw transaction: its txid, its inputs' txids, whether it's a coinbase.
@@ -118,9 +125,9 @@ export function parseTx(raw: Uint8Array): Parsed {
 // ---------------------------------------------------------------------------
 
 // A split batch's second half, without the descendants of what the first
-// half didn't get in (a rejected parent's children are the pass's): what
-// to send of it.
-export function secondHalf<T extends { txid: string; raw: Uint8Array }>(
+// half didn't get in (a rejected parent's children are the pass's), nor a
+// parent whose paying child is one: what to send of it.
+export function secondHalf<T extends Tx>(
   first: T[],
   second: T[],
   outcomes: Map<string, Outcome>,
@@ -130,10 +137,11 @@ export function secondHalf<T extends { txid: string; raw: Uint8Array }>(
     return o !== "admitted" && o !== "known";
   }));
   const send: T[] = [];
-  for (const t of second) {
-    if (parseTx(t.raw).parents.some((p) => out.has(p))) out.add(t.txid);
+  const orphan = (t: T) => parseTx(t.raw).parents.some((p) => out.has(p));
+  second.forEach((t, i) => {
+    if (orphan(t) || (t.withNext && i + 1 < second.length && orphan(second[i + 1]))) out.add(t.txid);
     else send.push(t);
-  }
+  });
   return send;
 }
 
@@ -141,25 +149,33 @@ export function secondHalf<T extends { txid: string; raw: Uint8Array }>(
 // the canister lacks and the stream doesn't have (`busy`), without what
 // waits (a rejection). A descendant of the stream's goes with or after it,
 // by the stream or the next pass: prechecked alone, it would miss its
-// inputs and wait 10 minutes.
+// inputs and wait 10 minutes. So does a parent below the min relay fee whose
+// child that pays for it (`payer`) doesn't go now, and its descendants.
 export function passTodo(
   order: string[],
   depends: (txid: string) => string[],
   inCanister: Set<string>,
   busy: Set<string>,
   waits: (txid: string) => boolean,
+  payer: Map<string, string> = new Map(),
 ): string[] {
-  const later = new Set(busy);
-  const out: string[] = [];
-  for (const t of order) {
-    if (inCanister.has(t) || busy.has(t)) continue;
-    if (depends(t).some((p) => later.has(p))) {
-      later.add(t);
-      continue;
+  const held = new Set(busy);
+  for (;;) {
+    const later = new Set(held);
+    const out: string[] = [];
+    for (const t of order) {
+      if (inCanister.has(t) || held.has(t)) continue;
+      if (depends(t).some((p) => later.has(p))) {
+        later.add(t);
+        continue;
+      }
+      if (!waits(t)) out.push(t);
     }
-    if (!waits(t)) out.push(t);
+    const going = new Set(out);
+    const alone = out.filter((t) => payer.has(t) && !going.has(payer.get(t)!));
+    if (alone.length === 0) return out;
+    for (const t of alone) held.add(t);
   }
-  return out;
 }
 
 // Parents before their children, among `ps` (Kahn's order; otherwise as
@@ -186,17 +202,19 @@ function parentsFirst<T extends { txid: string; parents: string[] }>(ps: T[]): T
 export type Outcome = "admitted" | "known" | "rejected" | "unsent";
 
 export type StreamDeps = {
-  // For each txid, its parents in the node's mempool and the wtxid the
-  // mempool holds, or null where the mempool doesn't hold it.
-  inMempool: (txids: string[]) => Promise<({ depends: string[]; wtxid: string } | null)[]>;
+  // For each txid, its parents in the node's mempool, the wtxid the
+  // mempool holds, and its fee and vsize, or null where the mempool doesn't
+  // hold it.
+  inMempool: (txids: string[]) => Promise<(InMempool | null)[]>;
   // One send (a call, with its retries and halves): an outcome per txid
   // (one missing is unsent), and how many calls it took.
-  send: (batch: { txid: string; raw: Uint8Array }[]) => Promise<{ outcomes: Map<string, Outcome>; calls: number }>;
+  send: (batch: Tx[]) => Promise<{ outcomes: Map<string, Outcome>; calls: number }>;
   now: () => number;
   log: (msg: string) => void;
 };
 
-type Pending = { txid: string; raw: Uint8Array; parents: string[]; at: number };
+type InMempool = { depends: string[]; wtxid: string } & Fee;
+type Pending = { txid: string; raw: Uint8Array; parents: string[]; at: number } & Fee;
 
 export class StreamStats {
   arrived = 0;
@@ -310,7 +328,7 @@ export class Stream {
         this.arrivals = [];
         // Still the stream's while asked about: the pass leaves them.
         for (const a of batch) this.asking.add(a.txid);
-        let entries: ({ depends: string[]; wtxid: string } | null)[];
+        let entries: (InMempool | null)[];
         try {
           entries = await this.deps.inMempool(batch.map((a) => a.txid));
         } catch (e) {
@@ -341,7 +359,7 @@ export class Stream {
           // In the canister or the pass's already (a read since): not again.
           else if (byPass || this.passing.has(a.txid) || this.inCanister.has(a.txid)) this.stats.duplicate++;
           else {
-            held.push({ txid: a.txid, raw: a.raw, at: a.at, parents: e.depends });
+            held.push({ txid: a.txid, raw: a.raw, at: a.at, parents: e.depends, fee: e.fee, vsize: e.vsize });
             return;
           }
           this.unlog(a.raw);
@@ -394,21 +412,32 @@ export class Stream {
   // The queue's transactions that can go now, in order, up to maxBatch and
   // maxBytes: each whose parents are in the canister or before it in this
   // call. One whose parent is out (or waits) waits; one whose parent the
-  // stream doesn't have is left to the pass.
-  private take(): Pending[] {
-    const batch: Pending[] = [];
+  // stream doesn't have is left to the pass. A parent below the min relay
+  // fee goes with the child that pays for it right after it, else it's left
+  // to the pass too.
+  private take(): (Pending & { withNext?: boolean })[] {
+    const batch: (Pending & { withNext?: boolean })[] = [];
     const inBatch = new Set<string>();
     const waiting = new Set<string>();
     const queued = new Set([...this.queue.map((p) => p.txid), ...this.arrivals.map((a) => a.txid), ...this.asking]);
     const keep: Pending[] = [];
     let bytes = 0;
     for (const p of this.queue) {
+      // It went with its parent.
+      if (inBatch.has(p.txid)) continue;
       let state: "go" | "wait" | "drop" = "go";
       for (const q of p.parents) {
         if (this.inCanister.has(q) || inBatch.has(q)) continue;
         if (this.sending.has(q) || this.passing.has(q) || waiting.has(q) || queued.has(q)) { state = "wait"; continue; }
         state = "drop";
         break;
+      }
+      const unit = [p];
+      if (state === "go" && isLow(p)) {
+        const child = this.queue.find(
+          (c) => c.parents.includes(p.txid) && paysFor(p, c) && c.parents.every((q) => q === p.txid || this.inCanister.has(q) || inBatch.has(q)),
+        );
+        if (child) unit.push(child); else state = "drop";
       }
       if (state === "drop") {
         this.stats.orphaned++;
@@ -418,28 +447,31 @@ export class Stream {
         queued.delete(p.txid);
         continue;
       }
-      const full = batch.length >= this.maxBatch || (batch.length > 0 && bytes + p.raw.length > this.maxBytes);
+      const size = unit.reduce((n, t) => n + t.raw.length, 0);
+      const full = batch.length > 0 && (batch.length + unit.length > this.maxBatch || bytes + size > this.maxBytes);
       if (state === "wait" || full) {
         keep.push(p);
         waiting.add(p.txid);
         continue;
       }
-      batch.push(p);
-      inBatch.add(p.txid);
-      bytes += p.raw.length;
-      this.unlog(p.raw);
+      batch.push(...(unit.length > 1 ? [{ ...p, withNext: true }, unit[1]] : unit));
+      for (const t of unit) {
+        inBatch.add(t.txid);
+        this.unlog(t.raw);
+      }
+      bytes += size;
     }
     this.queue = keep;
     return batch;
   }
 
-  private fly(batch: Pending[]): void {
+  private fly(batch: (Pending & { withNext?: boolean })[]): void {
     this.flying++;
     this.stats.mostInFlight = Math.max(this.stats.mostInFlight, this.flying);
     this.stats.sends++;
     this.stats.sent += batch.length;
     for (const p of batch) this.sending.add(p.txid);
-    this.deps.send(batch.map((p) => ({ txid: p.txid, raw: p.raw }))).then(
+    this.deps.send(batch.map(({ txid, raw, withNext }) => (withNext ? { txid, raw, withNext } : { txid, raw }))).then(
       (r) => { this.stats.calls += r.calls; this.landed(batch, r.outcomes); },
       (e) => {
         this.deps.log(`stream: a call failed (${e instanceof Error ? e.message.split("\n")[0] : e}); ${batch.length} left to the pass`);
