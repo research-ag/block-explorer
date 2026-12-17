@@ -48,6 +48,9 @@ const internal = (txid: string) => Buffer.from(txid, "hex").reverse();
 const REFUSED = "Call was rejected: Reject code: 4 Reject text: Canister 5alk6 rejected the message: canister_inspect_message explicitly refused message";
 const TRAPPED = `Reject text: Canister 5alk6 trapped: ${INSPECT_INSTRUCTION_LIMIT}`;
 
+const NEEDS_CHILD = "min relay fee not met: the child that pays for it must come right after it";
+const WITHOUT_CHILD = "min relay fee not met: the child that pays for it, right after it, didn't come in";
+
 // A fake canister: the filter rejects what's in `bad` (inspect refuses a
 // batch with any), and inspect traps on a batch over `trapOver`. With
 // `refuseAll`, inspect refuses every call, though the precheck passes.
@@ -55,15 +58,17 @@ const TRAPPED = `Reject text: Canister 5alk6 trapped: ${INSPECT_INSTRUCTION_LIMI
 // it: the canister moved on, or a signature failed). `group`: versions of
 // one transaction (a txid's group), of which a batch takes the first; a
 // later one fails as CONFLICT_IN_BATCH, and what spends one that fails
-// fails too, its input missing.
-function canister(opts: { bad?: Map<string, string>; lateBad?: Map<string, string>; trapOver?: number; refuseAll?: boolean; overLimit?: number; precheckErr?: string; group?: Map<string, number> }) {
+// fails too, its input missing. `pairs`: parents below the min relay fee,
+// each with the child that pays for it: it fails unless that one is right
+// after it and passes.
+function canister(opts: { bad?: Map<string, string>; lateBad?: Map<string, string>; trapOver?: number; refuseAll?: boolean; overLimit?: number; precheckErr?: string; group?: Map<string, number>; pairs?: Map<string, string> }) {
   const bad = opts.bad ?? new Map<string, string>();
   const group = opts.group ?? new Map<string, number>();
   // The filter's verdicts on a batch, in order: what fails, and why.
   const fails = (raws: Uint8Array[]): Map<string, string> => {
     const out = new Map<string, string>();
     const groups = new Set<number>();
-    for (const r of raws) {
+    raws.forEach((r, i) => {
       const p = parseTx(r);
       let why = bad.get(p.txid);
       const g = group.get(p.txid);
@@ -72,8 +77,12 @@ function canister(opts: { bad?: Map<string, string>; lateBad?: Map<string, strin
         else groups.add(g);
       }
       if (why === undefined && p.parents.some((q) => out.has(q))) why = "bad-txns-inputs-missingorspent";
+      const child = opts.pairs?.get(p.txid);
+      if (why === undefined && child !== undefined && (i + 1 >= raws.length || txidOf(raws[i + 1]) !== child)) why = NEEDS_CHILD;
       if (why !== undefined) out.set(p.txid, why);
-    }
+      const before = i > 0 ? txidOf(raws[i - 1]) : "";
+      if (why !== undefined && opts.pairs?.get(before) === p.txid && !out.has(before)) out.set(before, WITHOUT_CHILD);
+    });
     return out;
   };
   const lateBad = opts.lateBad ?? new Map<string, string>();
@@ -254,6 +263,58 @@ const eqs = (a: number[], b: number[]) => a.length === b.length && a.every((x, i
   const out: Outcomes = new Map();
   await push(c.deps, [a1, txOf(823), a2], stats, out);
   check("two versions, the rest refused: the later not sent", out.size === 0 && c.log.rejected.size === 0 && eqs(c.log.pushes, [3, 3, 2, 2]), `pushes ${JSON.stringify(c.log.pushes)}, out ${JSON.stringify([...out])}`);
+}
+
+// A parent below the min relay fee with the child that pays for it.
+const pairOf = (n: number): [Tx, Tx] => {
+  const p = txOf(n);
+  return [{ ...p, withNext: true }, spending(p.txid, n + 1)];
+};
+
+{
+  // Halves at every size: no pair is cut in two.
+  for (let before = 0; before < 8; before++) {
+    const [p, c] = pairOf(900);
+    const batch = [...Array.from({ length: before }, (_, i) => txOf(910 + i)), p, c, ...Array.from({ length: 7 - before }, (_, i) => txOf(920 + i))];
+    for (const limit of [{ trapOver: 2 }, { overLimit: 2 }, { trapOver: 3 }]) {
+      const k = canister({ ...limit, pairs: new Map([[p.txid, c.txid]]) });
+      const out: Outcomes = new Map();
+      await push(k.deps, batch, newStats(), out);
+      check(`halves: the pair whole (${before} before it, ${JSON.stringify(limit)})`, count(out, "admitted") === 9 && k.log.rejected.size === 0, JSON.stringify([k.log.pushes, [...k.log.rejected.values()]]));
+    }
+  }
+}
+
+{
+  // A pair that can't go even alone: both wait, and it ends.
+  const [p, c] = pairOf(930);
+  for (const limit of [{ trapOver: 1 }, { overLimit: 1 }]) {
+    const k = canister({ ...limit, pairs: new Map([[p.txid, c.txid]]) });
+    const stats = newStats();
+    const out: Outcomes = new Map();
+    await push(k.deps, [p, c], stats, out);
+    check(`a pair too large: refused (${JSON.stringify(limit)})`, count(out, "rejected") === 2 && k.log.rejected.size === 2 && stats.refused === 2 && k.log.pushes.length <= 2, JSON.stringify([k.log.pushes, [...k.log.rejected.values()]]));
+  }
+}
+
+{
+  // A pair whose child is the later of two versions in the batch: both go
+  // after the rest, in a call of their own.
+  const [p, c] = pairOf(940);
+  const v = txOf(950);
+  const k = canister({ group: new Map([[v.txid, 1], [c.txid, 1]]), pairs: new Map([[p.txid, c.txid]]) });
+  const out: Outcomes = new Map();
+  await push(k.deps, [v, p, c, txOf(951)], newStats(), out);
+  check("a pair, the child a later version: both in the next call", count(out, "admitted") === 4 && k.log.rejected.size === 0 && eqs(k.log.pushes, [4, 4, 2, 2]), JSON.stringify([k.log.pushes, [...k.log.rejected.values()]]));
+}
+
+{
+  // A pair whose child fails: both wait, with their reasons.
+  const [p, c] = pairOf(960);
+  const k = canister({ bad: new Map([[c.txid, "bad-txns-inputs-missingorspent"]]), pairs: new Map([[p.txid, c.txid]]) });
+  const out: Outcomes = new Map();
+  await push(k.deps, [txOf(970), p, c], newStats(), out);
+  check("a pair, the child fails: both rejected", count(out, "admitted") === 1 && k.log.rejected.get(p.txid) === WITHOUT_CHILD && k.log.rejected.get(c.txid) === "bad-txns-inputs-missingorspent");
 }
 
 console.log(`${passed} checks passed${failures ? `, ${failures} failed` : ""}`);

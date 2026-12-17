@@ -25,8 +25,12 @@
  *   refused twice waits like a rejected one.
  * - **The update's #err for a batch over its limit:** split in halves at
  *   once.
+ * - **A parent below the min relay fee and the child right after it that
+ *   pays for it** (`withNext`, mempool-pairs.ts) stay together in all of
+ *   this: the canister takes both or neither.
  */
 import { parseTx, secondHalf } from "./mempool-stream.js";
+import { units } from "./mempool-pairs.js";
 // Why transactions were rejected, by reason without the input.
 export class Tally {
     counts = new Map();
@@ -85,8 +89,12 @@ export async function push(deps, batch, stats, outcomes, sifted = false) {
                 // batch cut at BATCH_COST can be over the limit there. Nothing was
                 // admitted: its halves go instead. A single transaction is never
                 // over it.
+                // A parent with the child that pays for it can't go at all.
                 if (batch.length > 1 && r.err.includes(OVER_BATCH_LIMIT)) {
-                    await halves(deps, batch, stats, outcomes);
+                    if (units(batch).length > 1)
+                        await halves(deps, batch, stats, outcomes);
+                    else
+                        refuse(deps, batch, `${r.err}, with the child that pays for it`, stats, outcomes);
                     return;
                 }
                 throw new Error(`push_mempool: ${r.err}`);
@@ -104,13 +112,10 @@ export async function push(deps, batch, stats, outcomes, sifted = false) {
                 continue;
             }
             if (trappedInInspect(e)) {
-                if (batch.length > 1) {
+                if (units(batch).length > 1)
                     await halves(deps, batch, stats, outcomes);
-                    return;
-                }
-                stats.refused++;
-                deps.reject(batch[0].txid, "refused in inspect", "inspect");
-                outcomes.set(batch[0].txid, "rejected");
+                else
+                    refuse(deps, batch, "refused in inspect", stats, outcomes);
                 return;
             }
             // Refused by the filter, though the precheck passed it: the canister
@@ -122,6 +127,14 @@ export async function push(deps, batch, stats, outcomes, sifted = false) {
             await sift(deps, batch, stats, outcomes);
             return;
         }
+    }
+}
+// What can't be split further, held like any rejection.
+function refuse(deps, unit, reason, stats, outcomes) {
+    for (const t of unit) {
+        stats.refused++;
+        deps.reject(t.txid, reason, "inspect");
+        outcomes.set(t.txid, "rejected");
     }
 }
 // The canister's reason for the later of two versions in one batch
@@ -136,7 +149,8 @@ export const CONFLICT_IN_BATCH = "it conflicts with an earlier transaction of th
 // unsent), they're left unsent too: else the later version would come in
 // before the earlier. The precheck sees
 // the batch in order, as inspect does, so a child of a rejected
-// transaction is rejected too (its inputs missing). #err (the set can't be
+// transaction is rejected too (its inputs missing). A parent whose paying
+// child is such a later version goes with it. #err (the set can't be
 // read): all left unsent.
 async function sift(deps, batch, stats, outcomes) {
     stats.sifted++;
@@ -148,6 +162,10 @@ async function sift(deps, batch, stats, outcomes) {
     const ok = [];
     const later = [];
     const deferred = new Set();
+    const conflicts = (k) => {
+        const o = pre.ok[k].outcome;
+        return "rejected" in o && o.rejected.includes(CONFLICT_IN_BATCH);
+    };
     pre.ok.forEach((v, k) => {
         const t = batch[k];
         const o = v.outcome;
@@ -158,7 +176,7 @@ async function sift(deps, batch, stats, outcomes) {
             outcomes.set(t.txid, "known");
         }
         else if ("rejected" in o) {
-            if (o.rejected.includes(CONFLICT_IN_BATCH) || (deferred.size > 0 && parseTx(t.raw).parents.some((q) => deferred.has(q)))) {
+            if (conflicts(k) || (t.withNext && conflicts(k + 1)) || (deferred.size > 0 && parseTx(t.raw).parents.some((q) => deferred.has(q)))) {
                 later.push(t);
                 deferred.add(t.txid);
                 return;
@@ -177,10 +195,11 @@ async function sift(deps, batch, stats, outcomes) {
 // second half's children of what the first didn't get in aren't sent
 // (left unsent, to the pass).
 async function halves(deps, batch, stats, outcomes) {
-    const half = Math.ceil(batch.length / 2);
-    const first = batch.slice(0, half);
+    const us = units(batch);
+    const half = Math.ceil(us.length / 2);
+    const first = us.slice(0, half).flat();
     await push(deps, first, stats, outcomes);
-    const rest = secondHalf(first, batch.slice(half), outcomes);
+    const rest = secondHalf(first, us.slice(half).flat(), outcomes);
     if (rest.length > 0)
         await push(deps, rest, stats, outcomes);
 }
