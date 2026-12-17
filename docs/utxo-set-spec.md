@@ -2721,7 +2721,8 @@ reads the set.
     if `blocks_applied` or `log.blocks_undone` changed during the read
     (the dump's block undone and applied again).
 
-**Built (2026-12-07), not deployed.**
+**Built (2026-12-07).** Deployed 2026-12-07, 20:50 UTC (main `c3a9230`;
+`deployed/MANIFEST.md` of #45).
 - **The code:**
   - `main.mo`: the engine behind `SnapshotPin.PIN` (the snapshot below).
     The statement after the stable `engine` var creates it on the first
@@ -2833,7 +2834,8 @@ failed check now undoes its block and flags it (`#invalidBlock`).
     an undo has shortened;
   - a deep reorg with full-size blocks, to find where the push traps.
 
-**Built (2026-12-07), not deployed.**
+**Built (2026-12-07).** Deployed 2026-12-08, 12:52 UTC (main `e66dd27`;
+`deployed/MANIFEST.md` of #53).
 - **The code:**
   - `UndoLog.mo` (new): the records and their flags, the ring, the window
     with `floor` and its hash, the queue of late frees, the mark, and the
@@ -2967,7 +2969,8 @@ failed check now undoes its block and flags it (`#invalidBlock`).
   Also outspends and address answers for transactions above the newest
   applied block and during a block, and `/block/:hash` for a fork block.
 
-**Built (2026-12-08), not deployed.**
+**Built (2026-12-08).** Deployed 2026-12-08, 12:52 UTC, with step 1e (main
+`e66dd27`; `deployed/MANIFEST.md` of #53).
 - **The code:**
   - The `esplora` package, research-ag/esplora#4 (merged; `mops.toml`
     pins its main by URL, `d1d6b5c` since step 1g): `ScriptStats`, `ScriptSummary`,
@@ -3676,9 +3679,8 @@ upload to admission, with a simpler store.
     fee and we don't yet, so replacements are the expected difference;
   - the cost per transaction, measured against "Cost".
 
-**Done (2026-12-09), not deployed yet.** Built and tested; the deploy,
-the uploader on the DAppNode and the mainnet check wait for the user's
-word.
+**Done (2026-12-09).** Deployed 2026-12-09, 18:32 UTC (main `19897c0`;
+`deployed/MANIFEST.md` of #77).
 - **The methods** (main.mo), open to anyone:
   - `push_mempool : (vec blob) -> (Result<vec Verdict, text>)`, a batch
     of raw transactions, parents first. Each gets `#admitted`, `#known`
@@ -4054,8 +4056,8 @@ word.
   their shape, and `/api/tx/:txid/conflicts` and
   `/api/mempool/replacements` in Esplora's style.
 
-**Done (2026-12-10), not deployed yet.** Built and tested; the deploy, the
-frontend's sync and the mainnet check wait for the user's word.
+**Done (2026-12-10).** Deployed 2026-12-10, 13:43 UTC (main `1141299`; the
+frontend synced 13:45; `deployed/MANIFEST.md` of #97).
 - **The decisions** (the user, 2026-12-10):
   - **N = 24:** a group keeps 25 versions (`Mempool.CONFLICT_N`,
     `GROUP_LIMIT`). The recommendation was 10.
@@ -4756,7 +4758,8 @@ the mainnet check ran:
   rather than trap at a query's limit: on 2026-12-14, a mempool of
   15,000 mostly in chains of 6 to 25 took `/api/fee-estimates` past 5B.
 - **UTXO lists** (`/address/:address/utxo` and `/scripthash/:hash/utxo`,
-  2026-12-17, not deployed yet; `Mempool.outputsIn`, `Esplora.utxoPage`).
+  2026-12-17, deployed that day, 11:11 UTC, main `d27f798`,
+  `deployed/MANIFEST.md` of #147; `Mempool.outputsIn`, `Esplora.utxoPage`).
   Until then they listed the set alone, where electrs applies its
   mempool: on 2026-12-17 we still listed outputs that a mempool
   transaction spent, and missed those one funded.
