@@ -169,6 +169,35 @@ suite(
       },
     );
     test(
+      "its child pushed out of a full conflict group later: the parent stays, in one call as in two",
+      func() {
+        for (together in [true, false].values()) {
+          let s = setup(3);
+          // 23 versions spend X; the bridge B spends X and Y: 24, and the
+          // pair's child, spending X too, is the 25th, ranked last.
+          for (i in Nat.range(0, 23)) expectOutcomes(upload(s, [pay([inOf(s.coins[0])], 10_000 + 1_000 * i).full]), ["admitted"]);
+          let b = pay([inOf(s.coins[0]), inOf(s.coins[1])], 60_000);
+          expectOutcomes(upload(s, [b.full]), ["admitted"]);
+          let p = pay([inOf(s.coins[2])], 0);
+          let c = pay([out0(p, AMOUNT), inOf(s.coins[0])], 1_000);
+          // D spends Y: in the group through B, and no conflict of C's.
+          let d = pay([inOf(s.coins[1])], 50_000);
+          if together {
+            expectOutcomes(upload(s, [p.full, c.full, d.full]), ["admitted", Mempool.EVICTED_IN_BATCH, "admitted"]);
+          } else {
+            expectOutcomes(upload(s, [p.full, c.full]), ["admitted", "admitted"]);
+            expectOutcomes(upload(s, [d.full]), ["admitted"]);
+          };
+          check(s);
+          assert has(s, p.txid) and not has(s, c.txid) and has(s, d.txid);
+          // Another child pays for it, alone in its call.
+          let again = pay([out0(p, AMOUNT)], 3_000);
+          expectOutcomes(upload(s, [again.full]), ["admitted"]);
+          assert counted(s, p) and counted(s, again);
+        };
+      },
+    );
+    test(
       "a signature of the child or of the parent fails: neither comes in",
       func() {
         let s = setup(3);

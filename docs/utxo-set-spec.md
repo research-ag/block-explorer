@@ -4180,6 +4180,11 @@ frontend's sync and the mainnet check wait for the user's word.
       `min relay fee not met: the child that pays for it must come right
       after it`, or `…, right after it, didn't come in`. The stops and
       the re-entry's prefix don't come between the two.
+      That's when they come in. Later, in the same call or another, the
+      child can go without its parent, as any transaction can: when a
+      full conflict group evicts it, say. The parent then stays, as
+      Core's does when its child is replaced, until another child pays
+      for it or the cap evicts it.
     - **The global cap** asks once for both, by the rank of the two
       together.
     - **Dust:** a transaction may have one dust output if it pays no fee
