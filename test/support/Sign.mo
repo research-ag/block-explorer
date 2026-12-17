@@ -79,40 +79,51 @@ module {
 
   // A version-2 transaction spending P2WPKH coins of `key`, each
   // (txid, vout, amount), to `outs`, every input signed (SIGHASH_ALL).
-  public func spendP2wpkh(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false, 0, 0xffff_ffff);
+  public func spendP2wpkh(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false, 0, 0xffff_ffff, 2, false);
 
   // As `spendP2wpkh`, each input's sequence 0xfffffffd: it signals
   // replaceability (BIP125).
-  public func spendP2wpkhRbf(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false, 0, 0xffff_fffd);
+  public func spendP2wpkhRbf(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false, 0, 0xffff_fffd, 2, false);
 
   // As `spendP2wpkh`, signed with another nonce: the same txid, another
   // witness (and wtxid).
-  public func spendP2wpkhNonce(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], nonce : Nat) : B.Tx = spendWith(d, key, ins, outs, false, nonce, 0xffff_ffff);
+  public func spendP2wpkhNonce(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], nonce : Nat) : B.Tx = spendWith(d, key, ins, outs, false, nonce, 0xffff_ffff, 2, false);
 
   // As `spendP2wpkh`, each signature made for another hash: well-formed,
   // and failing its check.
-  public func spendP2wpkhBadSig(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, true, 0, 0xffff_ffff);
+  public func spendP2wpkhBadSig(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, true, 0, 0xffff_ffff, 2, false);
 
-  func spendWith(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], bad : Bool, nonce : Nat, seq : Nat) : B.Tx {
+  // As `spendP2wpkh`, version 3 (TRUC).
+  public func spendP2wpkhV3(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false, 0, 0xffff_ffff, 3, false);
+
+  // A pay-to-anchor output's script (P2A), which anyone can spend, without
+  // a witness.
+  public let ANCHOR : Blob = "\51\02\4e\73";
+
+  // As `spendP2wpkhV3`, the first of `ins` a pay-to-anchor output.
+  public func spendAnchorV3(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out]) : B.Tx = spendWith(d, key, ins, outs, false, 0, 0xffff_ffff, 3, true);
+
+  func spendWith(d : Sha256.Digest, key : Nat, ins : [(Blob, Nat, Nat)], outs : [B.Out], bad : Bool, nonce : Nat, seq : Nat, version : Nat, anchor : Bool) : B.Tx {
     let pub = publicKey(key);
     let pkh = Interpreter.hash160(pub);
-    let unsigned = B.txSeq(d, ins.map<(Blob, Nat, Nat), B.In>(func((t, v, _)) = (t, v)), outs, null, 0, seq);
-    let tx = switch (BitcoinTx.parse(unsigned.stripped)) {
+    let v2 = B.txSeq(d, ins.map<(Blob, Nat, Nat), B.In>(func((t, v, _)) = (t, v)), outs, null, 0, seq).stripped;
+    let stripped = B.join([B.le(version, 4), v2.toArray().sliceToArray(4, v2.size()).toBlob()]);
+    let tx = switch (BitcoinTx.parse(stripped)) {
       case (#ok t) t;
       case (#err e) Runtime.trap("Sign.spendP2wpkh: " # e);
     };
-    let spent = ins.map<(Blob, Nat, Nat), BitcoinTx.Output>(func((_, _, a)) = { value = a.toNat64(); script = Script.witness(0, pkh) });
+    let spent = Array.tabulate<BitcoinTx.Output>(ins.size(), func k = { value = ins[k].2.toNat64(); script = if (anchor and k == 0) ANCHOR else Script.witness(0, pkh) });
     let c = Sighash.cache(tx, spent);
     let code = B.join(["\76\a9\14", pkh, "\88\ac"]);
     let wit = List.empty<Blob>();
-    for (k in ins.keys()) {
+    for (k in ins.keys()) if (anchor and k == 0) wit.add("\00" : Blob) else {
       let h = Sighash.segwitV0(c, code, k, 1, spent[k].value);
       let sig = signWith(key, if bad B.dsha(d, h) else h, 1, nonce);
       wit.add(B.join([B.cs(2), B.cs(sig.size()), sig, B.cs(pub.size()), pub]));
     };
-    let n = unsigned.stripped.size();
-    let body = unsigned.stripped.toArray().sliceToArray(4, n - 4 : Nat).toBlob();
-    let full = B.join([B.le(2, 4), "\00\01", body, B.join(wit.toArray()), B.le(0, 4)]);
-    { full; stripped = unsigned.stripped; txid = unsigned.txid; wtxid = B.dsha(d, full) };
+    let n = stripped.size();
+    let body = stripped.toArray().sliceToArray(4, n - 4 : Nat).toBlob();
+    let full = B.join([B.le(version, 4), "\00\01", body, B.join(wit.toArray()), B.le(0, 4)]);
+    { full; stripped; txid = B.dsha(d, stripped); wtxid = B.dsha(d, full) };
   };
 };
