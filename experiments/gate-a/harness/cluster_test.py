@@ -77,5 +77,19 @@ if min(both) < 10 * SEEDS:
     print("FAILED: too few of them")
 for n in (24, 63):
     call("a chain of %d in one batch, then 8 fee bumps of its last" % n, "cost", pic.encode(["nat"], [n]))
+# A batch full of pairs: what a transaction of it takes doesn't grow with
+# the batch, and stays far below the estimate, which holds the batch to what
+# the callback may spend.
+each = []
+for n, same in ((50, True), (500, True), (500, False)):
+    t = call("%d parents that their children pay for, in one batch, over %s set" % (n, "the same" if same else "another"),
+             "costPairs", pic.encode(["nat", "bool"], [n, same]))
+    if t:
+        a, e = t[pic.field_hash("admit")] / 2 / n, t[pic.field_hash("estimate")] / 2 / n
+        print("  a transaction: %.3fM to admit, estimated at %.3fM for all" % (a / 1e6, e / 1e6), flush=True)
+        each.append(a)
+        if a > 1.5 * each[0] or 4 * a > e:
+            failed += 1
+            print("FAILED: too much")
 print("%d failed" % failed if failed else "ok, all passed")
 sys.exit(1 if failed else 0)

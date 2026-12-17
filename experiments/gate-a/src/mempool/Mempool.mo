@@ -1053,7 +1053,11 @@ module {
   // `into`: the one it became part of, a transaction having joined them.
   type Cluster = { id : Nat; var size : Nat; var weight : Nat; var down : Nat; var into : ?Cluster };
 
-  func emptyBatch(seed : Nat64) : Batch = {
+  func emptyBatch(seed : Nat64) : Batch = batchAfter(seed, Map.empty());
+
+  // An empty batch, the transactions of `admitted` in the store already: the
+  // map itself, not a copy (only `admit` writes it).
+  func batchAfter(seed : Nat64, admitted : Map.Map<Blob, ()>) : Batch = {
     passed = Map.empty();
     spends = Map.empty();
     order = Map.empty();
@@ -1068,7 +1072,7 @@ module {
     counts = HashIndex.empty(seed);
     clusters = HashIndex.empty(seed);
     var walked = 0;
-    admitted = Map.empty();
+    admitted;
   };
 
   func listed(m : Map.Map<Blob, [Blob]>, k : Blob) : [Blob] = switch (m.get(Blob.compare, k)) {
@@ -2584,8 +2588,7 @@ module {
     // which passes with `p`, wouldn't come in after that one.
     func childFails(i : Nat, p : Ok) : ?Text {
       let #ok ok = items[i].outcome else return ?"bad-txns-inputs-missingorspent";
-      let trial = emptyBatch(self.txs.seed);
-      for (t in memo.admitted.keys()) trial.admitted.add(Blob.compare, t, ());
+      let trial = batchAfter(self.txs.seed, memo.admitted);
       join(self, trial, items[i - 1 : Nat].raw, items[i - 1 : Nat].txid, p);
       switch (again(i, trial, ok, { parent = ?p; next = func() = null })) {
         case (#ok c) if (c.ancestors.any(func(a : Blob) : Bool = isIn(p.evicts, a) or isIn(p.doomed, a) or isIn(p.surplus, a))) ?CHILD_OF_EVICTED else null;

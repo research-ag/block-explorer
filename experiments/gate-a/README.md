@@ -278,7 +278,9 @@ Caveats:
     the two again, together. The case where block_explorer's re-entry batch
     ends between the two doesn't exist here.
   - **Cost:** about 3,500 instructions more a transaction (0.4% of what a
-    link of a chain of 24 takes in `cluster_test.py`).
+    link of a chain of 24 takes in `cluster_test.py`). Admitting one of such
+    a pair takes 0.37M, the child being checked twice, in a batch of 500
+    pairs as of 50; a link of that chain takes 0.21M.
   - **The uploader** must send the two side by side: `mempool-uploader`
     does since PR #143. The one on the node (`~/gate-b/mempool`) is older
     and doesn't. It works with the new Gate, which goes on refusing such a

@@ -1305,6 +1305,32 @@ persistent actor {
     { filter = c1 - c0; admit = c2 - c1; bumps = Prim.performanceCounter(0) - c3 };
   };
 
+  // And what `n` parents cost with the children that pay for them, in one
+  // batch of 2n: the admission's instructions over the set as it was
+  // (`same`), or over another, next to the batch's estimate for all of the
+  // update (`batchCost`).
+  public func costPairs(n : Nat, same : Bool) : async { filter : Nat64; admit : Nat64; estimate : Nat } {
+    let w = World(n);
+    let ts = List.empty<Tx>();
+    for (i in Nat.range(0, n)) {
+      let p = parentOf(w.coin(i), 10_000);
+      ts.add(p);
+      ts.add(childOf(p, false, 5_000));
+    };
+    let pairs = ts.toArray();
+    await tick();
+    let b = w.base();
+    let c0 = Prim.performanceCounter(0);
+    let items = filtered(w, pairs);
+    let c1 = Prim.performanceCounter(0);
+    let col = Mempool.collect(items);
+    let c2 = Prim.performanceCounter(0);
+    let vs = w.pool.admit(if same b else ({ b with next = b.next + 1 }), b, sha, items, col, Array.repeat(true, col.checks.size()), 0, never);
+    let c3 = Prim.performanceCounter(0);
+    assert vs.all(func(v : Mempool.Verdict) : Bool = v.outcome == #admitted);
+    { filter = c1 - c0; admit = c3 - c2; estimate = Mempool.batchCost(items).0 };
+  };
+
   // The memory it has grown to, and all it has allocated, in MB.
   public query func memory() : async (Nat, Nat) = async (Prim.rts_memory_size() / 1_000_000, Prim.rts_total_allocation() / 1_000_000);
 
