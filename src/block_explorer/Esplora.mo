@@ -144,8 +144,9 @@
 //     counts: electrs's node holds one version of a conflict, ours
 //     several. Also by those in a block the set hasn't applied yet (its
 //     txids are complete): what they pay is listed with that block, so
-//     the list doesn't change when the raw upload applies it, but for
-//     transactions the mempool never had. A read of the mempool over the
+//     the list doesn't change when the raw upload applies it, nor while
+//     it does (a transaction applied in part counts with the rest), but
+//     for transactions the mempool never had. A read of the mempool over the
 //     routes' instructions is a 503, as the view's below.
 //   - Their order is ours (electrs: the confirmed in none, then the
 //     unconfirmed): newest first, so the unconfirmed, the last admitted

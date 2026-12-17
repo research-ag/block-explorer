@@ -9,7 +9,8 @@
 //     cursor on an output unconfirmed, spent in the mempool, outranked or
 //     gone;
 //   - a block whose txids are complete and that the set hasn't applied:
-//     the list is already the one after it;
+//     the list is already the one after it, and stays it at every pause
+//     of the apply, inside a transaction too;
 //   - the routes' stop, and no mempool.
 
 import { test; suite } "mo:test";
@@ -28,6 +29,7 @@ import Chain "../src/block_explorer/Chain";
 import Esplora "../src/block_explorer/Esplora";
 import HeaderValue "../src/block_explorer/HeaderValue";
 import Query "../src/block_explorer/Query";
+import RawBlocks "../src/block_explorer/RawBlocks";
 import B "support/Blocks";
 import Sign "support/Sign";
 import W "support/World";
@@ -253,6 +255,58 @@ suite(
           expectPages(s, [oc, ob, c0]);
         };
         assert has(s, c.txid) and not has(s, a.txid) and not has(s, b.txid);
+      },
+    );
+    test(
+      "a block applied one input or output at a time: the same list at every pause",
+      func() {
+        let s = setup(7);
+        let cs = s.coins.map<W.Coin, Out>(func c = inOf(c));
+        // T spends three coins and has four outputs, three of them the
+        // script's, one spent by C, its child.
+        let outs : [B.Out] = [(100_000, SCRIPT), (200_000, OTHER), (300_000, SCRIPT), (2_390_000, SCRIPT)];
+        let t = spend([cs[5], cs[1], cs[3]], outs);
+        let c = pay([(t.txid, 2, 300_000)], 1_000);
+        // L shares only T's last input, and has an input of its own: a
+        // version that loses to T, but not by T's first input. D is its
+        // child.
+        let l = pay([cs[3], cs[2]], 1_000);
+        let d = pay([out0(l, 2 * AMOUNT - 1_000)], 1_000);
+        // P pays the script, and is mined after T. Only T pays OTHER.
+        let p = pay([cs[6]], 1_000);
+        expectOutcomes(upload(s, [t.full, c.full, p.full]), ["admitted", "admitted", "admitted"]);
+        expectOutcomes(upload(s, [l.full]), ["admitted"]);
+        expectOutcomes(upload(s, [d.full]), ["admitted"]);
+        let (oc, op) : (Out, Out) = ((c.txid, 0, 299_000), (p.txid, 0, AMOUNT - 1_000));
+        let (t3, t2, t0) : (Out, Out, Out) = ((t.txid, 3, 2_390_000), (t.txid, 2, 300_000), (t.txid, 0, 100_000));
+        let b = s.w.blockOf([(t, outs, 10_000), (p, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000)], W.p2wpkh(84), true);
+        let all = [oc, op, t3, t0, cs[4], cs[2], cs[0]];
+        func check() {
+          expectPages(s, all);
+          expect(s, OTHERS, 200, listOf(s, [(t.txid, 1, 200_000)]));
+          // After T's output that C spends.
+          expect(s, UTXO # "?" # after(t2), 200, listOf(s, drop(all, 3)));
+        };
+        check();
+        let w = s.w;
+        B.uploadWtxids(SHA, w.raw, w.chain, w.eng(), b);
+        ignore B.get(B.pushBoth(SHA, w.raw, w.chain, w.eng(), b.hash, 0, b.txs.map<B.Tx, RawBlocks.Entry>(func x = #whole(x.full))));
+        // Where the pauses fell in T: (inputs, outputs) done.
+        var within : [(Nat, Nat)] = [];
+        while (w.raw.workPending(w.chain, w.eng())) {
+          assert w.raw.step(w.chain, SHA, w.eng(), B.steps(1)) == null;
+          switch (w.eng().state.block) {
+            case (?x) if (x.applied == 1) switch (x.cursor) {
+              case (?at) within := within.concat([(at.input, at.output)]);
+              case null {};
+            };
+            case null {};
+          };
+          check();
+        };
+        w.notHalted();
+        assert [(1, 0), (2, 0), (3, 0), (3, 1), (3, 2), (3, 3)].all(func(x : (Nat, Nat)) : Bool = within.any(func(y : (Nat, Nat)) : Bool = x == y));
+        assert not has(s, t.txid) and not has(s, l.txid) and not has(s, d.txid) and has(s, c.txid);
       },
     );
     test(

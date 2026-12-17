@@ -4167,8 +4167,8 @@ module {
 
   // What the view leaves out: the store's transactions a block whose
   // txids are complete holds, which stay until the raw upload applies
-  // them (`held`), and the versions that conflict with them, with their
-  // descendants (`out`). Read from the txids of the blocks between the
+  // them (`held`), and the versions that conflict with them, or with the
+  // one it's applying, with their descendants (`out`). Read from the txids of the blocks between the
   // newest applied and the txid upload's tip while there are at most
   // HELD_BLOCKS; otherwise (the catch-up, a reorg) each transaction the
   // view reads is looked up in the txid index (`lookup`), and its
@@ -4206,15 +4206,26 @@ module {
       h += 1;
     };
     let kids = Map.empty<Blob, ()>();
+    // The other versions of `e`, which a block holds. False once stopped.
+    func beats(e : Entry) : Bool {
+      for (k in e.prevouts.values()) for (s in liveSpenders(self, k).values()) {
+        if (spent()) return false;
+        if (s != e.txid and not held.containsKey(Blob.compare, s) and not out.containsKey(Blob.compare, s)) {
+          out.add(Blob.compare, s, ());
+          for (d in descendantsIn(self, s, GROUP_WALK).values()) if (not held.containsKey(Blob.compare, d)) out.add(Blob.compare, d, ());
+        };
+      };
+      true;
+    };
+    // The transaction the raw upload is applying left the store at its
+    // first input; the versions it beats by a later one are still there.
+    switch (self.journaled.get(self.lastTxid)) {
+      case (?e) if (not beats(e)) return lookup;
+      case null {};
+    };
     for (t in held.keys()) switch (self.txs.get(t)) {
       case (?e) {
-        for (k in e.prevouts.values()) for (s in liveSpenders(self, k).values()) {
-          if (spent()) return lookup;
-          if (s != t and not held.containsKey(Blob.compare, s) and not out.containsKey(Blob.compare, s)) {
-            out.add(Blob.compare, s, ());
-            for (d in descendantsIn(self, s, GROUP_WALK).values()) if (not held.containsKey(Blob.compare, d)) out.add(Blob.compare, d, ());
-          };
-        };
+        if (not beats(e)) return lookup;
         for (c in descendantsIn(self, t, GROUP_WALK).values()) if (not held.containsKey(Blob.compare, c)) kids.add(Blob.compare, c, ());
       };
       case null {};
@@ -4842,7 +4853,7 @@ module {
     estimates : () -> [Esplora.Estimate];
     view : Blob -> ?Esplora.TxView;
     script : Blob -> Esplora.ScriptMempool;
-    scriptOutputs : Blob -> ?Esplora.ScriptOutputs;
+    scriptOutputs : (Blob, ?Partial) -> ?Esplora.ScriptOutputs;
     stopped : () -> Bool;
   };
 
@@ -4893,7 +4904,7 @@ module {
       estimates;
       view = func(txid : Blob) : ?Esplora.TxView = viewOf(self, chain, held(), both().1, projection, txid, spent);
       script = func(hash : Blob) : Esplora.ScriptMempool = scriptIn(self, chain, held(), hash, spent);
-      scriptOutputs = func(hash : Blob) : ?Esplora.ScriptOutputs = outputsIn(self, chain, held, hash, spent);
+      scriptOutputs = func(hash : Blob, partial : ?Partial) : ?Esplora.ScriptOutputs = outputsIn(self, chain, held, partial, hash, spent);
       stopped = func() : Bool = stopped;
     };
   };
@@ -4927,18 +4938,39 @@ module {
     { funded_count; funded_sum; spent_count; spent_sum; tx_count; txids = txids.toArray() };
   };
 
+  // The mempool's transaction the raw upload paused in, if any: its entry
+  // (the journal's, since its first input), its F, and how many of its
+  // outputs the set has.
+  type Partial = { entry : Entry; f : Nat; outputs : Nat };
+
+  func partialOf(self : State, chain : Chain.State, set : ?BlockEngine.Engine) : ?Partial = do ? {
+    let b = set!.state.block!;
+    let c = b.cursor!;
+    let f = b.firstTx + b.applied;
+    { entry = self.journaled.get(chain.txidAtIndex(f)!.0)!; f; outputs = c.output };
+  };
+
   // What the mempool does to a script's unspent outputs
-  // (Esplora.ScriptOutputs), for `/address/:address/utxo`; null if no
-  // transaction of the store pays it or spends from it. By the counted
+  // (Esplora.ScriptOutputs), for `/address/:address/utxo`; null if none of
+  // its transactions pays it or spends from it. By the counted
   // transactions, as `scriptIn`, and by those a block holds: the set hasn't
   // applied them, so it still has what they spend, and not yet what they
-  // pay. In the chain already, they count whatever the ranking says.
-  func outputsIn(self : State, chain : Chain.State, held : () -> Held, hash : Blob, spent : () -> Bool) : ?Esplora.ScriptOutputs {
-    let ?m = self.byScript.get(hash) else return null;
+  // pay. In the chain already, they count whatever the ranking says. The
+  // one applied in part (`partial`) counts with what's left of it.
+  func outputsIn(self : State, chain : Chain.State, held : () -> Held, partial : ?Partial, hash : Blob, spent : () -> Bool) : ?Esplora.ScriptOutputs {
+    let m : Map.Map<Nat, Blob> = switch (self.byScript.get(hash)) {
+      case (?m) m;
+      case null {
+        let ?p = partial else return null;
+        if (not p.entry.scripts.any(func((sh, _) : (Blob, Touch)) : Bool = sh == hash)) return null;
+        Map.empty();
+      };
+    };
     let h = held();
+    func isPartial(t : Blob) : Bool = switch partial { case (?p) p.entry.txid == t; case null false };
     func live(e : Entry) : Bool = isHeld(chain, h, e.txid) or (e.view.counted and not h.out.containsKey(Blob.compare, e.txid));
     func spends(txid : Blob, vout : Nat) : Bool = not spent() and spendersAt(self, Policy.outpoint(txid, vout.toNat32())).any(
-      func((s, _) : (Blob, Nat)) : Bool = switch (self.txs.get(s)) { case (?e) live(e); case null false }
+      func((s, _) : (Blob, Nat)) : Bool = switch (self.txs.get(s)) { case (?e) live(e); case null isPartial(s) }
     );
     // The script, once an output that pays it was found by its hash: the
     // others are compared with it.
@@ -4957,17 +4989,22 @@ module {
       let from : ?(Entry, Nat, ?Nat) = switch after {
         case null null;
         case (?(t, vout)) {
-          let ?e = self.txs.get(t) else return null;
+          let (e, f) : (Entry, ?Nat) = switch (self.txs.get(t), partial) {
+            case (?e, _) (e, if (isHeld(chain, h, t)) do ? { chain.indexedTxLocation(t)!.index } else null);
+            case (null, ?p) if (p.entry.txid == t) (p.entry, ?p.f) else return null;
+            case (null, null) return null;
+          };
           if (vout >= e.outputs.size() or not pays(e.outputs[vout])) return null;
-          ?(e, vout, if (isHeld(chain, h, t)) do ? { chain.indexedTxLocation(t)!.index } else null);
+          ?(e, vout, f);
         };
       };
       let out = List.empty<Esplora.PoolOutput>();
-      // `e`'s outputs, below the cursor's if it's the cursor's.
-      func list(e : Entry) {
+      // `e`'s outputs from `first` up, below the cursor's if it's the
+      // cursor's.
+      func list(e : Entry, first : Nat) {
         if (not e.scripts.any(func((sh, x) : (Blob, Touch)) : Bool = sh == hash and x.funded > 0)) return;
         var v = switch from { case (?(c, vout, _)) if (c.txid == e.txid) vout else e.outputs.size(); case null e.outputs.size() };
-        while (v > 0 and out.size() < max) {
+        while (v > first and out.size() < max) {
           v -= 1;
           let o = e.outputs[v];
           if (pays(o) and not spends(e.txid, v)) out.add({ txid = e.txid; vout = v; value = o.value.toNat() });
@@ -4982,11 +5019,12 @@ module {
       label entries for ((_, t) in pending) {
         if (out.size() >= max or spent()) break entries;
         switch (self.txs.get(t)) {
-          case (?e) if (live(e) and not isHeld(chain, h, t)) list(e);
+          case (?e) if (live(e) and not isHeld(chain, h, t)) list(e, 0);
           case null {};
         };
       };
-      // Then a block's, by F, as the set will have them.
+      // Then a block's, by F, as the set will have them; last the one
+      // applied in part, whose first outputs the set has.
       if (out.size() < max and (h.lookup or h.held.size() > 0)) {
         let mined = List.empty<(Nat, Entry)>();
         label entries for (t in m.values()) if (spent()) break entries else if (isHeld(chain, h, t)) switch (self.txs.get(t), chain.indexedTxLocation(t)) {
@@ -4995,8 +5033,12 @@ module {
         };
         let last = switch from { case (?(_, _, f)) f; case null null };
         for ((f, e) in mined.toArray().sort(func(a : (Nat, Entry), b : (Nat, Entry)) : Order.Order = Nat.compare(b.0, a.0)).values()) {
-          if (switch last { case (?x) f <= x; case null true }) list(e);
+          if (switch last { case (?x) f <= x; case null true }) list(e, 0);
         };
+      };
+      switch partial {
+        case (?p) list(p.entry, p.outputs);
+        case null {};
       };
       ?out.toArray();
     };
@@ -5336,7 +5378,7 @@ module {
   // Each entry's prevouts are kept with it, so the set isn't read. The
   // mempool view (step 2e) is computed when first read, once.
   // `stop`: the viewer's (the typed query's budget, or the routes').
-  public func pool(self : State, chain : Chain.State, raw : RawBlocks.State, _set : ?BlockEngine.Engine, now : Int, stop : () -> Bool) : Esplora.Pool {
+  public func pool(self : State, chain : Chain.State, raw : RawBlocks.State, set : ?BlockEngine.Engine, now : Int, stop : () -> Bool) : Esplora.Pool {
     let pending = func(txid : Blob) : ?Entry {
       let ?e = self.txs.get(txid) else return null;
       if (chain.indexedTxLocation(txid) != null) null else ?e;
@@ -5348,7 +5390,7 @@ module {
       estimates = v.estimates;
       view = v.view;
       script = v.script;
-      scriptOutputs = v.scriptOutputs;
+      scriptOutputs = func(hash : Blob) : ?Esplora.ScriptOutputs = v.scriptOutputs(hash, partialOf(self, chain, set));
       stopped = v.stopped;
       raw = func(txid : Blob) : ?Blob = switch (pending(txid)) {
         case (?e) ?e.raw;

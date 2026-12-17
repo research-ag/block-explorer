@@ -4764,6 +4764,14 @@ the mainnet check ran:
     transactions the mempool never had (only the blocks' txids are read).
     While more than two blocks wait, the versions that conflict with
     theirs stay, as in the view.
+  - **An apply that pauses inside a transaction:** queries are answered
+    between its steps. The mempool's copy left the store at its first
+    input, so until it's applied whole the list takes it from the
+    journal (`Mempool.partialOf`): the inputs still to come count as
+    spent, and the outputs the set doesn't have yet are listed, by the
+    engine's cursor. The versions it beats only by a later input are
+    still in the store; `heldOf` leaves them out, for the whole view. So
+    the list is the same at every pause too.
   - **The order,** newest first: the unconfirmed, by admission, the last
     first; then such a block's, then the set's, the last in the chain
     first; a transaction's highest vout first. Unconfirmed first, unlike
