@@ -32,11 +32,15 @@ every deploy (the git history of this directory is the deploy log).
 >   for byte the same, and so was `/api/blocks` (tip 980,571). The
 >   3,939,594 transaction records and the 15,676 double-spends logged
 >   (23.0 MB) were kept.
-> - **`set_utxos` on `/metrics` isn't the set's size:** it reads the most
->   UTXOs the set has ever held (161,617,966), so the figure in the records
->   below shows nothing about those upgrades. The set's own count is
->   `status`'s `set.utxos`: 161,095,442 at 980,572, and our node counts the
->   same there (`gettxoutsetinfo`). #149 corrects the metric.
+> - **`set_utxos` on `/metrics` isn't the set's size** in this module and
+>   those before it. `main.mo` imports only stable-trie's `Enumeration`, so
+>   its `.size()` on the set's maps is `Enumeration.size`, which also
+>   counts the leaves that spent outputs freed: the most UTXOs the set has
+>   ever held, 161,617,966. The figure in the records below shows nothing
+>   about those upgrades. The set's own count is `status`'s `set.utxos`:
+>   161,095,442 at 980,572, where the metric still read 161,617,966 and our
+>   node counts 161,095,442 (`gettxoutsetinfo`). #149, merged after this
+>   deploy, corrects the metric from the next one on.
 > - **`/utxo`, after the refill:** the 3,592 coins of the same 14 addresses
 >   as below were looked up in our node (`gettxout` with its mempool). At
 >   18:50:29, 3,590 agreed. The other two, both of one address, were listed
