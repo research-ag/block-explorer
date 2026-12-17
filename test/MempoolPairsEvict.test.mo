@@ -40,7 +40,7 @@ func split(from : [C.Out], amounts : [Nat]) : B.Tx = Sign.spendP2wpkh(SHA, KEY, 
 
 // As `split`, with one signature for every input, of nothing: where the
 // checks count as passed (`admitted`). Real ones take most of the time and
-// heap of a random test.
+// heap of a test with many transactions.
 let WITNESS = do {
   let (sig, pub) = (Sign.sign(KEY, B.fill(32, 7), 1), Sign.publicKey(KEY));
   B.join([B.cs(2), B.cs(sig.size()), sig, B.cs(pub.size()), pub]);
@@ -71,6 +71,9 @@ func passing(s : H.Setup, ts : [B.Tx]) : [Mempool.Item] {
   for (it in items.values()) switch (it.outcome) { case (#ok _) {}; case o Runtime.trap(debug_show o) };
   items;
 };
+
+// `ts` come in, one at a time, their checks taken as passed.
+func admits(s : H.Setup, ts : [B.Tx]) = for (t in ts.values()) expectOutcomes(admitted(s, passing(s, [t]), true, Mempool.CAP_BYTES), ["admitted"]);
 
 func sum(outs : [C.Out]) : Nat {
   var n = 0;
@@ -312,6 +315,117 @@ suite(
         let before = standing(s);
         expectOutcomes(upload(s, [p.full, c.full]), [WITHOUT, Mempool.EVICTS_ANCESTOR]);
         assert standing(s) == before;
+      },
+    );
+    test(
+      "its child's conflict group is without what goes, and by the packages with it in",
+      func() {
+        let s = setup(8);
+        for ((k, same) in [(0, true), (3, false)].values()) {
+          let (a, y, e) = (inOf(s.coins[k]), inOf(s.coins[k + 1]), inOf(s.coins[k + 2]));
+          let amounts = [1_500_000, 500_000];
+          let p = unsigned([a, y], amounts);
+          let b = unsigned([(p.txid, 1, 500_000)], [250_000, 240_000]);
+          undone(s, [(p, sats amounts, 0)], func() = admits(s, [b]));
+          // D can't be mined with P, whose coin Y it spends, so DD, which
+          // spends its output, can't either. DD spends E too, as 24 others
+          // do: 25 versions, all above C.
+          let d = unsigned([(b.txid, 0, 250_000), y], [AMOUNT + 190_000]);
+          let dd = unsigned([(d.txid, 0, AMOUNT + 190_000), e], [2 * AMOUNT + 130_000]);
+          admits(s, [d, dd]);
+          admits(s, Array.tabulate<B.Tx>(24, func i = unsigned([e], [AMOUNT - 2_500 - 10 * i])));
+          let c = unsigned([(p.txid, 0, 1_500_000), e], [AMOUNT + 1_497_000]);
+          let n = stored(s).size();
+          // C has DD's place.
+          expectOutcomes(admitted(s, passing(s, [p, c]), same, Mempool.CAP_BYTES), ["admitted", "admitted"]);
+          assert has(s, p.txid) and has(s, c.txid) and has(s, b.txid) and not has(s, d.txid) and not has(s, dd.txid) and stored(s).size() == n;
+          check(s);
+        };
+        // V, which waits for P, ranks above C, as the 24 others do. With P,
+        // which pays nothing, it ranks last.
+        let (a, e) = (inOf(s.coins[6]), inOf(s.coins[7]));
+        let amounts = [600_000, AMOUNT - 600_000] : [Nat];
+        let p = unsigned([a], amounts);
+        let v = unsigned([(p.txid, 1, AMOUNT - 600_000), e], [2 * AMOUNT - 602_500]);
+        undone(s, [(p, sats amounts, 0)], func() = admits(s, [v]));
+        admits(s, Array.tabulate<B.Tx>(24, func i = unsigned([e], [AMOUNT - 2_500 - 10 * i])));
+        let c = unsigned([(p.txid, 0, 600_000), e], [AMOUNT + 596_500]);
+        expectOutcomes(admitted(s, passing(s, [p, c]), true, Mempool.CAP_BYTES), ["admitted", "admitted"]);
+        assert has(s, p.txid) and has(s, c.txid) and not has(s, v.txid);
+        check(s);
+      },
+    );
+    test(
+      "what goes for it leaves its room to the two",
+      func() {
+        let s = setup(7);
+        for ((k, feeD) in [(0, 200), (3, 100_000)].values()) {
+          let (a, y, w) = (inOf(s.coins[k]), inOf(s.coins[k + 1]), inOf(s.coins[k + 2]));
+          let amounts = [1_500_000, 500_000];
+          let p = unsigned([a, y], amounts);
+          let b = unsigned([(p.txid, 1, 500_000)], [250_000, 240_000]);
+          undone(s, [(p, sats amounts, 0)], func() = admits(s, [b]));
+          // X, large, ranks below the two. D, which can't be mined with P,
+          // spends an output of X.
+          let x = unsigned([w], Array.repeat<Nat>((AMOUNT - 5_000) / 30, 30));
+          let shareX = (AMOUNT - 5_000) / 30;
+          let d = unsigned([(b.txid, 0, 250_000), y, (x.txid, 0, shareX)], Array.repeat<Nat>((250_000 + AMOUNT + shareX - feeD) / 20, 20));
+          admits(s, [x, d]);
+          let c = unsigned([(p.txid, 0, 1_500_000)], [1_495_000]);
+          let items = passing(s, [p, c]);
+          // The store with the two in and D out.
+          let exact = s.pool.bytes + p.full.size() + c.full.size() - d.full.size() : Nat;
+          if (k == 0) {
+            // A byte less than X and D leave: neither, and both are there
+            // still. Then X goes too.
+            let before = standing(s);
+            // Nor does D leave anything to Z when P goes out of the batch.
+            s.pool.cap := s.pool.bytes;
+            let z = unsigned([inOf(s.coins[6])], [AMOUNT - 200]);
+            expectOutcomes(Mempool.verdicts(filtered(s, [p, unsigned([(p.txid, 0, 1_500_000)], [1_499_999]), z])), [WITHOUT, Mempool.PAIR_UNDERPAYS, Mempool.MEMPOOL_FULL]);
+            s.pool.cap := Mempool.CAP_BYTES;
+            for (same in [true, false].values()) {
+              expectOutcomes(admitted(s, items, same, exact - x.full.size() - 1), [WITHOUT, Mempool.MEMPOOL_FULL]);
+              assert standing(s) == before;
+            };
+            expectOutcomes(admitted(s, items, true, exact - x.full.size()), ["admitted", "admitted"]);
+            assert not has(s, x.txid) and s.pool.bytes == (exact - x.full.size() : Nat);
+          } else {
+            // D, which ranks above the two, leaves enough: X stays.
+            expectOutcomes(admitted(s, items, true, exact), ["admitted", "admitted"]);
+            assert has(s, x.txid) and s.pool.bytes == exact;
+          };
+          assert has(s, p.txid) and has(s, c.txid) and has(s, b.txid) and not has(s, d.txid);
+          check(s);
+        };
+      },
+    );
+    test(
+      "what goes for it from its own batch takes no place in a conflict group either",
+      func() {
+        let s = setup(5);
+        let (a, y, k1, k2, w) = (inOf(s.coins[0]), inOf(s.coins[1]), inOf(s.coins[2]), inOf(s.coins[3]), inOf(s.coins[4]));
+        let amounts = [1_500_000, 490_000];
+        let p = unsigned([a, y], amounts);
+        let b = unsigned([(p.txid, 1, 490_000)], [250_000, 230_000]);
+        undone(s, [(p, sats amounts, 10_000)], func() = admits(s, [b]));
+        // D can't be mined with P; DD, in P's batch, spends its output.
+        let d = unsigned([(b.txid, 0, 250_000), y], [AMOUNT + 200_000]);
+        let dd = unsigned([(d.txid, 0, AMOUNT + 200_000), k1], [2 * AMOUNT]);
+        // X ranks below DD and above T.
+        let x = unsigned([k1, k2], [2 * AMOUNT - 5_000]);
+        // W with 62 children: 63. With T or N 64, with both 65.
+        let share = (AMOUNT - 5_000) / 64;
+        let top = unsigned([w], Array.repeat<Nat>(share, 64));
+        admits(s, [d, x, top]);
+        admits(s, Array.tabulate<B.Tx>(62, func i = unsigned([(top.txid, i, share)], [share - 1_000])));
+        let t = unsigned([(top.txid, 62, share), k2], [share + AMOUNT - 1_000]);
+        let n = unsigned([(top.txid, 63, share)], [share - 1_000]);
+        // With DD in, X would lose, and T count. DD goes with D: X counts,
+        // T doesn't, and N is the 64th.
+        expectOutcomes(admitted(s, passing(s, [dd, p, t, n]), true, Mempool.CAP_BYTES), [Mempool.EVICTED_IN_BATCH, "admitted", "admitted", "admitted"]);
+        assert not has(s, d.txid) and not has(s, dd.txid) and counted(s, x) and not counted(s, t) and counted(s, n);
+        check(s);
       },
     );
     test(

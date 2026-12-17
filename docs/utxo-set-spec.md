@@ -4193,7 +4193,8 @@ frontend's sync and the mainnet check wait for the user's word.
       One thing goes before the child is in: a waiting descendant that
       can never be mined with a parent back after an undo ("The sync",
       below). While it's there the parent may not count, nor the child
-      then. So the look at the child takes it for gone.
+      then. So the look at the child takes it for gone: it counts in no
+      conflict group, family or package, and its bytes are free.
     - **Later,** in the same call or another, the child can go without its
       parent, as any transaction can: when a full conflict group evicts
       it, say. The parent then stays, as Core's does when its child is
