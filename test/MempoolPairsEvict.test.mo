@@ -464,6 +464,36 @@ suite(
       },
     );
     test(
+      "a pair whose room is as far down as the scan goes: what its parent moves lower isn't in the way",
+      func() {
+        let s = setup(3);
+        let (a, y, x) = (inOf(s.coins[0]), inOf(s.coins[1]), inOf(s.coins[2]));
+        let amounts = [1_500_000, 500_000];
+        let p = unsigned([a, y], amounts);
+        // B stays, and can't go for room: G below it pays more than the two.
+        let b = unsigned([(p.txid, 1, 500_000)], [250_000, 248_900]);
+        let g = unsigned([(b.txid, 1, 248_900)], [148_900]);
+        undone(s, [(p, sats amounts, 0)], func() { admits(s, [b]); admits(s, [g]) });
+        // D can't be mined with P.
+        let d = unsigned([(b.txid, 0, 250_000), y], [AMOUNT + 190_000]);
+        let v = unsigned([x], [AMOUNT - 400]);
+        admits(s, [d, v]);
+        func below(t : B.Tx, u : B.Tx) : Bool {
+          let (?k, ?l) = (entryOf(s, t.txid).view.key, entryOf(s, u.txid).view.key) else Runtime.unreachable();
+          Mempool.compareKey(k, l) == #less;
+        };
+        // V is the lowest now; with P in, B is.
+        assert below(v, b);
+        let c = unsigned([(p.txid, 0, 1_500_000)], [1_497_000]);
+        let items = passing(s, [p, c]);
+        let cap = s.pool.bytes + p.full.size() + c.full.size() - d.full.size() - v.full.size() : Nat;
+        s.pool.roomWalk := 1;
+        expectOutcomes(admitted(s, items, true, cap), ["admitted", "admitted"]);
+        assert not has(s, d.txid) and not has(s, v.txid) and has(s, b.txid) and has(s, g.txid) and s.pool.bytes == cap;
+        assert below(b, c);
+      },
+    );
+    test(
       "a pair refused in a batch leaves nothing to what waits for its parent",
       func() {
         let s = setup(4);

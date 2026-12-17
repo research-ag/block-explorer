@@ -1076,6 +1076,9 @@ module {
     // for the batch's later ones it's gone, from the ranking, the conflict
     // groups, the families and the bytes (`freed`).
     leaving : Map.Map<Blob, Blob>;
+    // Admission's: the one checked is a child whose room the look at it
+    // found, with its parent in now (`roomFor`).
+    var found : Bool;
   };
 
   // A cluster as Core's mempool would hold it, the transactions the ranking
@@ -1106,6 +1109,7 @@ module {
     var walked = 0;
     admitted;
     leaving = Map.empty();
+    var found = false;
   };
 
   func listed(m : Map.Map<Blob, [Blob]>, k : Blob) : [Blob] = switch (m.get(Blob.compare, k)) {
@@ -1499,6 +1503,7 @@ module {
       clusters = HashIndex.empty<Cluster>(self.txs.seed);
       var walked = 0;
       leaving = batch.leaving.clone();
+      var found = batch.found;
     };
     markLeaving(self, b, txid, doomed);
     b;
@@ -1746,6 +1751,8 @@ module {
   // room in the look at it (`admit`) has it once its parent is in. What
   // ranks lower only then, as what waits for a parent back after an undo
   // may, isn't taken: a pair can be refused that would have found room.
+  // The parent may move that below what the look found, too: for such a
+  // child (`Batch.found`) the walk goes on past ROOM_WALK until it's there.
   // Kept: one a block whose txids are complete holds, which keeps its
   // inputs until the block is applied (CONFLICT_IN_BLOCK); and one with a
   // descendant in the journal (an undo puts it back) or in the batch (it
@@ -1756,12 +1763,13 @@ module {
   func roomFor(self : State, chain : Chain.State, batch : ?Batch, taken : Map.Map<Blob, ()>, needed : Nat, key : Key, protect : [Blob]) : ?([Blob], Nat, [Blob]) {
     let admitted = switch batch { case (?bt) bt.admitted; case null Map.empty<Blob, ()>() };
     let leaving = switch batch { case (?bt) bt.leaving; case null Map.empty<Blob, Blob>() };
+    let found = switch batch { case (?bt) bt.found; case null false };
     let roots = List.empty<Blob>();
     let covered = Map.empty<Blob, ()>();
     var freed = 0;
     var looked = 0;
     label scan for ((k, (t, _, _)) in self.ranking.entries()) {
-      if (compareKey(k, key) != #less or looked >= self.roomWalk) break scan;
+      if (compareKey(k, key) != #less or (looked >= self.roomWalk and not found)) break scan;
       if (admitted.containsKey(Blob.compare, t) or leaving.containsKey(Blob.compare, t)) continue scan;
       looked += 1;
       if (covered.containsKey(Blob.compare, t) or taken.containsKey(Blob.compare, t) or isIn(protect, t)) continue scan;
@@ -2739,6 +2747,7 @@ module {
         case (#ok child) ?child.tx;
         case _ null;
       };
+      memo.found := switch before { case (?_) true; case null false };
       switch (again(i, memo, ok, { parent = before; next })) {
         case (#known) ({ txid = it.txid; outcome = #known });
         case (#rejected r) rejected(i, r);

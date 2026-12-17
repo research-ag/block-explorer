@@ -4726,6 +4726,9 @@ the mainnet check ran:
   - **Not enough** among the 200 lowest (`ROOM_WALK`; in admission,
     the batch's transactions admitted so far, which the filter didn't
     see, not counted): "mempool full".
+    For the child of a parent just admitted, the look at it found the
+    room among those 200. The parent may have moved others below that, so
+    admission goes on until it gets there.
   - **The filter plans the room,** so `inspect` answers as admission
     will, and refuses a later transaction of the batch whose ancestor
     the plan evicts; admission evicts. The plan evicts only the
