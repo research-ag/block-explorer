@@ -2672,13 +2672,16 @@ module {
             evictedAny := true;
           };
           // Both are in: what the parent takes the place of goes now.
-          case (?(p, ok), _) if (trimWaited(self, b.chain, p, ok, now)) {
+          case (?(p, ok), _) if (trimWaited(self, b.chain, p, ok)) {
             memo.ups.clear();
             memo.clusters.clear();
             evictedAny := true;
           };
           case _ {};
         };
+        // The kept versions go for what's left of the cap then, not between
+        // a parent and the child that makes the room for both.
+        if (parent == null) expire(self, now);
         v;
       },
     );
@@ -2700,11 +2703,11 @@ module {
   // ranking counts it in their place; whether Core would have refused it
   // is kept as a label. Then its group keeps the GROUP_LIMIT that rank
   // first, the rest evicted with their descendants. Whether any was
-  // evicted. One that waits for its child (`Ok.waits`) leaves that, its
-  // family's cap and the kept versions to `trimWaited`, once the child is
-  // in: should that one fail, nothing has gone for the two. (But what can
-  // never be mined with it, `ok.doomed`: only of a parent that comes back
-  // above its descendants, which Gate's undo evicts.)
+  // evicted. One that waits for its child (`Ok.waits`) leaves that and its
+  // family's cap to `trimWaited`, once the child is in: should that one
+  // fail, nothing has gone for the two. (But what can never be mined with
+  // it, `ok.doomed`: only of a parent that comes back above its
+  // descendants, which Gate's undo evicts.)
   func insert(self : State, chain : Chain.State, d : Sha256.Digest, raw : Blob, txid : Blob, ok : Ok, now : Int) : Bool {
     let prevouts = ok.prevouts;
     let seq = seqFor(self, txid);
@@ -2808,33 +2811,32 @@ module {
       settle(self);
       return dropped;
     };
-    let evicted = trimFor(self, group, me, ok, now);
+    let evicted = trimFor(self, group, me, ok);
     dropped or evicted;
   };
 
   // What goes for `me`, just admitted with `ok`, its conflict group
   // `group`. Whether any transaction did.
-  func trimFor(self : State, group : [Member], me : Member, ok : Ok, now : Int) : Bool {
+  func trimFor(self : State, group : [Member], me : Member, ok : Ok) : Bool {
     // The per-group cap: those past GROUP_LIMIT go, with their
     // descendants (not this one: it ranks within it, and none of them is
     // its ancestor, `conflictCheck`).
     var evicted = group.size() + 1 > GROUP_LIMIT and capGroup(self, group.concat([me]).sort(rankOrder), ?me.txid);
     // And its family's: the versions that lose and no longer fit.
     for (r in ok.surplus.values()) if (self.txs.containsKey(r) and evict(self, r, ?me.txid, false)) evicted := true;
-    expire(self, now);
     settle(self);
     evicted;
   };
 
   // `trimFor` a parent that waited for its child, which is in now too and
   // may have taken some of the group already.
-  func trimWaited(self : State, chain : Chain.State, txid : Blob, ok : Ok, now : Int) : Bool {
+  func trimWaited(self : State, chain : Chain.State, txid : Blob, ok : Ok) : Bool {
     let ?e = self.txs.get(txid) else return false;
     let group = if (ok.evicts.size() == 0) [] else switch (groupOf(self, txid, ok.prevouts, GROUP_WALK)) {
       case (?g) g.map<Entry, Member>(func x = memberOf(chain, x));
       case null [];
     };
-    trimFor(self, group, memberNow(e), ok, now);
+    trimFor(self, group, memberNow(e), ok);
   };
 
   // A group, `ranked`, keeps the GROUP_LIMIT that rank first; the rest

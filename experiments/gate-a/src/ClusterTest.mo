@@ -1014,6 +1014,24 @@ persistent actor {
       assert count(w) == 2 and not has(w, old) and Mempool.status(w.pool).gone_bytes == kept;
       await tick();
     };
+    // Nor before what the parent takes the place of went: X, a large one,
+    // the last of 25 versions. Till then there's room for the two, but not
+    // for the kept one too.
+    for (same in [true, false].values()) {
+      let w = World(3);
+      put(w, [pay([w.coin(0)], 1_000)]);
+      w.mine([pay([w.coin(0)], 2_000)]);
+      let kept = Mempool.status(w.pool).gone_bytes;
+      let (a, b) = (w.coin(1), w.coin(2));
+      let x = big(a, 5_000, 0);
+      put(w, [x, childOf(x, false, 5_000)]);
+      for (i in Nat.range(0, 24)) { put(w, [pay([a, b], 2_000 + 10 * i)]); await tick() };
+      let p = split(b, [AMOUNT - 10_014, 10_000]);
+      let c = childOf(p, false, 5_000);
+      expectOf(admitAt(w, [p, c], same, w.pool.bytes + p.full.size() + c.full.size() + 10), ["admitted", "admitted"]);
+      assert has(w, p) and has(w, c) and not has(w, x) and Mempool.status(w.pool).gone_bytes == kept;
+      await tick();
+    };
   };
 
   // The global cap: the room for both, by the rank of the two.
