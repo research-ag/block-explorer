@@ -1668,6 +1668,12 @@ module {
     { memberNow(e) with fee = f; vsize = v };
   };
 
+  // Where one of the store's will rank once the batch is in (`place`).
+  func keyWith(self : State, batch : Batch, e : Entry) : Key {
+    let m = storedMember(self, batch, e);
+    (if (countsIn(self, batch, e.txid)) 1 else 0, rateKey(m.fee, m.vsize), e.seq);
+  };
+
   // Whether `settle` will have `t`, the store's or the batch's, win its
   // conflict group (`own`) once the batch so far is in: ranked with the
   // batch's (`groupWithBatch`), each member by its package then. The
@@ -1735,9 +1741,11 @@ module {
   // admissions so far, which the filter didn't see, not counted) don't free
   // enough. So a parent with a child that pays for it (CPFP) goes only as
   // low as the child ranks. Uncounted versions rank lowest: they go first.
-  // Ranked as the store has them now: what waits for a parent of the batch
-  // back after an undo may rank lower once that one is in, and isn't taken
-  // for it here, so a pair can be refused that would have found room.
+  // They rank below `key` as the store has them now, and with the batch in
+  // (`keyWith`): what goes is below either way, so that a child that finds
+  // room in the look at it (`admit`) has it once its parent is in. What
+  // ranks lower only then, as what waits for a parent back after an undo
+  // may, isn't taken: a pair can be refused that would have found room.
   // Kept: one a block whose txids are complete holds, which keeps its
   // inputs until the block is applied (CONFLICT_IN_BLOCK); and one with a
   // descendant in the journal (an undo puts it back) or in the batch (it
@@ -1769,6 +1777,11 @@ module {
           if (not covered.containsKey(Blob.compare, d)) bytes += de.raw.size();
         };
         case null continue scan;
+      };
+      // Nor with the batch in, by which it may count, or rank higher.
+      switch batch {
+        case (?bt) if (bt.touched and sub.any(func(d : Blob) : Bool = switch (self.txs.get(d)) { case (?de) compareKey(keyWith(self, bt, de), key) != #less; case null true })) continue scan;
+        case _ {};
       };
       roots.add(t);
       for (d in sub.values()) covered.add(Blob.compare, d, ());
@@ -2409,9 +2422,13 @@ module {
     batch.order.remove(Blob.compare, txid);
     batch.passed.remove(Blob.compare, txid);
     for (k in ok.prevouts.values()) batch.spends.remove(Blob.compare, k);
-    let others = func(l : [Blob]) : [Blob] = l.filter(func(t : Blob) : Bool = t != txid);
-    for (p in ok.parents.values()) batch.kids.add(Blob.compare, p, others(listed(batch.kids, p)));
-    for (c in ok.below.values()) batch.inherited.add(Blob.compare, c, others(listed(batch.inherited, c)));
+    for (p in ok.parents.values()) batch.kids.add(Blob.compare, p, listed(batch.kids, p).filter(func(t : Blob) : Bool = t != txid));
+    // What it gave those below it, its ancestors too, which another of the
+    // batch may have given them as well.
+    if (ok.below.size() > 0) {
+      batch.inherited.clear();
+      for ((t, o) in batch.passed.entries()) credit(batch, t, o);
+    };
     if (ok.doomed.size() > 0) for ((t, by) in batch.leaving.entries().toArray().values()) if (by == txid) {
       batch.leaving.remove(Blob.compare, t);
       batch.freed -= bytesLeft(self, batch, t);

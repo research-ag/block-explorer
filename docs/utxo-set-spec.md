@@ -4715,6 +4715,11 @@ the mainnet check ran:
   ancestor. A parent whose child pays for it (CPFP) so goes only as low
   as the child ranks. The newcomer counts as its conflict group, with
   it, would count it.
+  With a parent back after an undo in the batch, what goes has to rank
+  below the newcomer both in the store as it is and once the batch is in:
+  a version may count then, when the one it loses to can't be mined with
+  that parent. So a child that finds room in the look at it has it once
+  its parent is in.
   - **Kept:** what a block holds (its inputs stay taken until the block
     is applied), and one with a descendant in the journal (an undo puts
     it back) or in the batch (not ranked yet).

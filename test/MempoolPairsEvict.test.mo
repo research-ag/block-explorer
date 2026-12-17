@@ -431,6 +431,67 @@ suite(
       },
     );
     test(
+      "a pair whose room something above it would have to make: what goes for the parent stays",
+      func() {
+        let s = setup(8);
+        for ((k, feeE) in [(0, 200), (4, 3_000)].values()) {
+          let (a, y, e) = (inOf(s.coins[k]), inOf(s.coins[k + 1]), inOf(s.coins[k + 2]));
+          let amounts = [1_500_000, 500_000];
+          let p = unsigned([a, y], amounts);
+          let b = unsigned([(p.txid, 1, 500_000)], [250_000, 240_000]);
+          undone(s, [(p, sats amounts, 0)], func() = admits(s, [b]));
+          // D can't be mined with P. E loses to it, so it ranks last now, but
+          // counts once D is gone.
+          let d = unsigned([(b.txid, 0, 250_000), y, e], [2 * AMOUNT + 190_000]);
+          let v = unsigned([e], [AMOUNT - feeE]);
+          admits(s, [d, v]);
+          assert counted(s, d) and not counted(s, v);
+          let c = unsigned([(p.txid, 0, 1_500_000)], [1_497_000]);
+          let items = passing(s, [p, c]);
+          // Room for the two once D and E are gone.
+          let cap = s.pool.bytes + p.full.size() + c.full.size() - d.full.size() - v.full.size() : Nat;
+          let before = standing(s);
+          if (feeE == 3_000) for (same in [true, false].values()) {
+            // E would rank above the two.
+            expectOutcomes(admitted(s, items, same, cap), [WITHOUT, Mempool.MEMPOOL_FULL]);
+            assert standing(s) == before;
+          } else {
+            // E still ranks below them, and goes.
+            expectOutcomes(admitted(s, items, true, cap), ["admitted", "admitted"]);
+            assert not has(s, d.txid) and not has(s, v.txid) and s.pool.bytes == cap;
+          };
+        };
+      },
+    );
+    test(
+      "a pair refused in a batch leaves nothing to what waits for its parent",
+      func() {
+        let s = setup(4);
+        let (q1, q2, a1, a2) = (inOf(s.coins[0]), inOf(s.coins[1]), inOf(s.coins[2]), inOf(s.coins[3]));
+        // B waits for P1 and P2, the children of T1 and T2.
+        let top = [AMOUNT - 2_000] : [Nat];
+        let (t1, t2) = (unsigned([q1], top), unsigned([q2], top));
+        let half = [AMOUNT, AMOUNT - 4_000] : [Nat];
+        let free = [AMOUNT, AMOUNT - 2_000] : [Nat];
+        let p1 = unsigned([(t1.txid, 0, AMOUNT - 2_000), a1], half);
+        let p2 = unsigned([(t2.txid, 0, AMOUNT - 2_000), a2], free);
+        let b = unsigned([(p1.txid, 1, AMOUNT - 4_000), (p2.txid, 1, AMOUNT - 2_000)], [AMOUNT, AMOUNT - 16_000]);
+        undone(
+          s,
+          [(t1, sats top, 2_000), (t2, sats top, 2_000), (p1, sats half, 2_000), (p2, sats free, 0)],
+          func() = admits(s, [b]),
+        );
+        admits(s, [t1, t2]);
+        // P2's child pays too little: both are out of the batch. P1 is in it.
+        let c = unsigned([(p2.txid, 0, AMOUNT)], [AMOUNT - 1]);
+        func after(coin : C.Out, n : Nat) : B.Tx = unsigned([(b.txid, n, if (n == 0) AMOUNT else AMOUNT - 16_000), coin], [AMOUNT]);
+        // A child of B that spends T1's coin can't be mined with P1, but one
+        // that spends T2's has nothing to do with P2 now.
+        func says(ts : [B.Tx]) : [Text] = Mempool.verdicts(filtered(s, ts)).map<Mempool.Verdict, Text>(func v = switch (v.outcome) { case (#ok _) "ok"; case (#rejected r) r; case _ "" });
+        assert says([p1, p2, c, after(q1, 0), after(q2, 1)]) == ["ok", WITHOUT, Mempool.PAIR_UNDERPAYS, Mempool.SPENDS_CONFLICTING, "ok"];
+      },
+    );
+    test(
       "what it takes the place of is what its check found, not what it ranks above once it's in",
       func() {
         let s = setup(3);
