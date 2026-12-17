@@ -235,6 +235,9 @@ in about 2^48 hashes, hours on a GPU, and pay to both. So:
     rejected; that catches a cursor from another address. Then the walk
     continues.
   - **If that outpoint was spent** in the meantime, the client starts over.
+  - **With the mempool** (2026-12-17): the outputs it spends are left
+    out and those it funds listed, ahead of the set's (step 2e, "UTXO
+    lists"). There a cursor spent only in the mempool still works.
   - **The largest address** holds 1,533,184 UTXOs, so its full listing
     takes many pages.
 - **While the set is in transition** after a reorg, or halted, these
@@ -3050,7 +3053,8 @@ failed check now undoes its block and flags it (`#invalidBlock`).
 - **Where the answers differ from blockstream.info:** `tx_count` null and
   nothing spent in `chain_stats`; no spender in a spent outspend; the
   missing-vout and not-stored cases above; the UTXO lists newest first,
-  in pages (electrs: in its index's order, refused over 500); the 503s;
+  in pages (electrs: in no order, refused over 500), and without the
+  mempool until 2026-12-17 (step 2e, "UTXO lists"); the 503s;
   and `extras`, which is mempool.space's.
 - **The upgrade:** no stable variable changes; `moc --stable-compatible`
   passes against `deployed/`. The Candid interface is unchanged.
@@ -4676,6 +4680,72 @@ the mainnet check ran:
   instructions than a query may here"), not what the read had so far,
   rather than trap at a query's limit: on 2026-12-14, a mempool of
   15,000 mostly in chains of 6 to 25 took `/api/fee-estimates` past 5B.
+- **UTXO lists** (`/address/:address/utxo` and `/scripthash/:hash/utxo`,
+  2026-12-17, not deployed yet; `Mempool.outputsIn`, `Esplora.utxoPage`).
+  Until then they listed the set alone, where electrs applies its
+  mempool: on 2026-12-17 we still listed outputs that a mempool
+  transaction spent, and missed those one funded.
+  - **What electrs does** (Blockstream/electrs `5b6a9ca`,
+    `src/new_index/query.rs` and `mempool.rs`, `utxo`): the confirmed
+    UTXOs, less those any mempool transaction spends, then the outputs
+    mempool transactions pay the script, less those another one spends,
+    `{"confirmed":false}`. Over 500 (`--utxos-limit`), counted before and
+    after, it refuses. The confirmed ones come from a hash map, in no
+    order.
+  - **Ours is the same list,** by the transactions the ranking counts:
+    electrs's node keeps one version of a conflict. An output that only an
+    outranked version spends stays listed (its `/outspend` names that
+    version), and what such a version pays isn't.
+  - **A block the set hasn't applied** (its txids are complete, the raw
+    upload isn't there yet): its transactions that the mempool has count
+    too, whatever the ranking says, and the versions that conflict with
+    them don't. The set still has what they spend and not yet what they
+    pay; that is listed with the block's status. Without this, each block
+    would bring the outputs it spent back into the list until its apply.
+    The list is the same before and after the apply, but for
+    transactions the mempool never had (only the blocks' txids are read).
+    While more than two blocks wait, the versions that conflict with
+    theirs stay, as in the view.
+  - **The order,** newest first: the unconfirmed, by admission, the last
+    first; then such a block's, then the set's, the last in the chain
+    first; a transaction's highest vout first. Unconfirmed first, unlike
+    electrs: an output mined between two pages then stays ahead of a
+    cursor in the set, neither repeated nor missed. Last, it would move
+    from behind the cursor to the front, and be missed.
+  - **The cursor** is a place in that order, not an output of the list. A
+    cursor in the set goes on there, also when the mempool has spent it.
+    Else it's looked up in the mempool's store, by its transaction's
+    admission number or, in a block, its F, and goes on from there, also
+    when it has been spent in the mempool or outranked. Else (a block
+    spent it, its transaction was evicted or lost, another script's) the
+    400 as before.
+  - **Not covered: a block between two pages, the first of which ended in
+    an unconfirmed output.** What was mined goes from its place among the
+    unconfirmed to the confirmed: an output already listed may repeat,
+    and if the cursor itself was mined, the unconfirmed ones after it are
+    missed. `<txid>:<vout>` doesn't say whether the client saw it
+    unconfirmed, so the route can't refuse it. The client starts over if
+    the tip has moved. With the default limit that takes an address with
+    500 unconfirmed outputs or more.
+  - **No mempool,** or none of its transactions touching the script: the
+    set's list as before, one lookup more.
+  - **Cost.** The script's mempool transactions are read until the page is
+    full, and again for what a block holds while one waits to be applied.
+    Each UTXO of the set is a lookup in the mempool's spends. On
+    the view's bench, a script with 300 unconfirmed outputs and 660 UTXOs,
+    all spent by those 300 transactions: 197M for the page, which lists
+    the 300 and walks past the 660; 1.6M with `limit=1`. That is 0.2M an
+    output. With mainnet's page reads (about ten at 80K each, modeled),
+    up to 1M.
+  - **The stop:** asked every 16 steps, a step being an output looked up or
+    a transaction read; a 503 as for the view's other reads, never a
+    short list. A page's own 500 stay far below it, but what is spent
+    and walked past isn't bounded by the page: at 1M each, about 4,000 of
+    an address's UTXOs in a row spent in the mempool end it.
+  - **The typed query** is left as it is: a script's `utxos` are the
+    set's, and its `mempool` part has what the mempool pays and spends of
+    it (counts, sums, the newest 50 transactions) apart.
+  - **Tests:** `test/MempoolUtxo.test.mo`.
 - **The typed query:** `mempool_blocks` (the projected blocks and the
   estimates); a mempool transaction's `view` (its package, counted, the
   vsize in front, its projected block), also in `mempool_entry`; a

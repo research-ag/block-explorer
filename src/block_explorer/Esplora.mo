@@ -34,7 +34,8 @@
 //   GET /api/address/:address             -> json {address, chain_stats, mempool_stats}
 //   GET /api/scripthash/:hash             -> json {chain_stats, mempool_stats, scripthash}
 //   GET /api/address/:address/utxo        -> json [{txid, vout, status, value}, ...],
-//   GET /api/scripthash/:hash/utxo           newest first, in pages: ?limit=&after=
+//   GET /api/scripthash/:hash/utxo           newest first, in pages: ?limit=&after=,
+//                                            as the mempool leaves them
 //   GET /api/tx/:txid/outspend/:vout      -> json {spent}
 //   GET /api/tx/:txid/outspends           -> json [{spent}, ...]
 //   and in /api/block/:hash and /api/blocks, mempool.space's fee fields
@@ -133,14 +134,37 @@
 //     count, `funded_txo_sum` = the balance, `spent_txo_count` =
 //     `spent_txo_sum` = 0 and `tx_count` null; funded - spent is the
 //     balance, as with electrs. An address with no UTXOs answers zeros.
-//     `mempool_stats` is zeros (the mempool isn't by address). The scripthash is the
-//     script's plain SHA-256, not reversed (as Esplora's).
-//   - UTXO lists, our own paging (electrs has none and refuses over 500):
-//     newest first, `limit` of them (UTXO_LIMIT, the default and the
-//     most), and with `after=<txid>:<vout>`, the last of the page before,
-//     from the one after it (the colon may come as `%3A`: the query's
-//     names and values are percent-decoded). A cursor that isn't one of
-//     the address's UTXOs (spent since) is a 400: start over.
+//     `mempool_stats` is the mempool's part (step 2e, below), zeros without
+//     a mempool. The scripthash is the script's plain SHA-256, not reversed
+//     (as Esplora's).
+//   - UTXO lists, as the mempool leaves them, like electrs: without the
+//     set's UTXOs that a mempool transaction spends, and with the outputs
+//     mempool transactions pay the script (but those another one spends),
+//     `"status":{"confirmed":false}`. Only by the transactions the ranking
+//     counts: electrs's node holds one version of a conflict, ours
+//     several. Also by those in a block the set hasn't applied yet (its
+//     txids are complete): what they pay is listed with that block, so
+//     the list doesn't change when the raw upload applies it, but for
+//     transactions the mempool never had. A read of the mempool over the
+//     routes' instructions is a 503, as the view's below.
+//   - Their order is ours (electrs: the confirmed in none, then the
+//     unconfirmed): newest first, so the unconfirmed, the last admitted
+//     first, then the confirmed, the last in the chain first; of one
+//     transaction, the highest vout first.
+//   - Their paging too (electrs has none and refuses over 500): `limit` of
+//     them (UTXO_LIMIT, the default and the most), and with
+//     `after=<txid>:<vout>`, the last of the page before, from the one
+//     after it (the colon may come as `%3A`: the query's names and values
+//     are percent-decoded). The cursor is a place in the order: it works
+//     on if its output has been spent in the mempool since, or its
+//     transaction outranked. It's a 400 (start over) once a block spent
+//     the output, or its transaction left the mempool unmined.
+//     What comes in between two pages goes to the front, so a later page
+//     doesn't have it. A block between them changes nothing after a
+//     confirmed cursor. After an unconfirmed one it does: what it mined
+//     moves behind the cursor, or the cursor itself moves, and outputs
+//     may repeat or be missed. So if a page ends in an unconfirmed output
+//     and the tip has moved before the next, start over.
 //   - Outspends say whether an output is unspent, not who spent it: a
 //     spent output is `{"spent":true}` without txid, vin and status. Where
 //     the transaction's bytes are stored (the raw buffer's blocks, and
@@ -224,6 +248,7 @@
 //                                            script and spend of it
 //   GET /api/address/:address/txs/mempool -> json [tx, ...], the newest 50,
 //   GET /api/scripthash/:hash/txs/mempool    newest first
+//   and /utxo of both (see "UTXO lists" above).
 // Each a 503 where its read of the view went over the instructions the
 // routes give it (main.mo: the typed query's, Query.INSTRUCTIONS), rather
 // than past a query's limit.
@@ -241,6 +266,7 @@ import List "mo:core/List";
 import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
+import Option "mo:core/Option";
 import Text "mo:core/Text";
 
 import Bitcoin "mo:merkle/Bitcoin";
@@ -591,7 +617,8 @@ module {
   // default: electrs's cap (it refuses a longer list), so an address with
   // up to 500 UTXOs gets all of them at once, as from electrs. A UTXO costs
   // a few page reads (its entry, its txid, its block), so a page stays far
-  // under a query's instruction limit.
+  // under a query's instruction limit. Those the mempool spends are read
+  // too and don't count: the routes' stop bounds them (Pool's `stopped`).
   public let UTXO_LIMIT : Nat = 500;
 
   // The most outputs `/tx/:txid/outspends` answers for: each is a lookup
@@ -667,6 +694,9 @@ module {
     estimates : () -> [Estimate];
     view : (txid : Blob) -> ?TxView;
     script : (scripthash : Blob) -> ScriptMempool;
+    // What it does to a script's unspent outputs (`/utxo`); null if none
+    // of its transactions pays the script or spends from it.
+    scriptOutputs : (scripthash : Blob) -> ?ScriptOutputs;
     // A read of the view stopped where its budget ran out (the typed
     // query's, or the routes'): what it and every read after it answer is
     // incomplete.
@@ -717,6 +747,23 @@ module {
   // spend of it, how many, and the newest (Mempool.SCRIPT_TXS), newest
   // first.
   public type ScriptMempool = { funded_count : Nat; funded_sum : Nat; spent_count : Nat; spent_sum : Nat; tx_count : Nat; txids : [Blob] };
+
+  // A script's unspent outputs, as the mempool's live transactions leave
+  // them (Mempool.outputsIn): the ones the ranking counts, and those a
+  // block the set hasn't applied yet holds. `spends`: whether one of them
+  // spends an output, of the set or of the mempool. `unspent`: the outputs
+  // they pay the script that none of them spends, newest first (the
+  // unconfirmed ones, the last admitted first, then those such a block
+  // holds, the last in the chain first; a transaction's highest vout
+  // first), at most `max`: from the newest, or from the one after `after`,
+  // an output that a transaction of the store pays the script, whether
+  // it's spent or counted now or not. Null if `after` isn't one.
+  public type ScriptOutputs = {
+    unspent : (after : ?(Blob, Nat), max : Nat) -> ?[PoolOutput];
+    spends : (txid : Blob, vout : Nat) -> Bool;
+  };
+
+  public type PoolOutput = { txid : Blob; vout : Nat; value : Nat };
 
   // A rate in sat/kvB as Esplora's sat/vB (a JSON number).
   func satVb(r : Nat) : Text = decimal(r, 1000, 3);
@@ -1193,10 +1240,11 @@ module {
     };
   };
 
-  // `.../utxo`: a page of record `r`'s UTXOs, newest first (see "The UTXO
-  // set" above): `limit` (at most UTXO_LIMIT) from the newest, or from the
-  // one after `after=<txid>:<vout>`.
-  func utxoPage(chain : Chain.State, en : BlockEngine.Engine, r : ?UtxoSet.Record, url : Text) : Response {
+  // `.../utxo`: a page of a script's unspent outputs, newest first (see
+  // "The UTXO set" above): `limit` (at most UTXO_LIMIT) from the newest, or
+  // from the one after `after=<txid>:<vout>`. First the mempool's, then
+  // record `r`'s in the set, those the mempool spends left out.
+  func utxoPage(chain : Chain.State, en : BlockEngine.Engine, r : ?UtxoSet.Record, pool : ?Pool, hash : Blob, url : Text) : Response {
     let params = queryParams(url);
     let limit = switch (param(params, "limit")) {
       case (?t) switch (Parse.nat(t)) {
@@ -1205,55 +1253,83 @@ module {
       };
       case null UTXO_LIMIT;
     };
-    // The cursor, as the key of its UTXO; `gone` when it isn't one of the
-    // record's (spent since, or never this address's).
-    let (after, gone) : (?Blob, Response) = switch (param(params, "after")) {
-      case null (null, badRequest(""));
+    // Null without a mempool, or if it doesn't touch the script: then the
+    // list is the set's alone.
+    let mp = do ? { pool!.scriptOutputs(hash)! };
+    // The set's UTXOs of the script after the one at key `k` (null: all);
+    // null if it has none there.
+    func inSet(k : ?Blob) : ?Iter.Iter<UtxoSet.Listed> = switch r {
+      case (?rec) en.state.set.newest(rec, k);
+      case null if (k == null) ?Iter.empty() else null;
+    };
+    // What the page reads: the mempool's outputs (`ahead`), then the set's.
+    // A cursor in the set has all of the mempool's before it; one that
+    // isn't is the mempool's, with all of the set's after it, or gone
+    // (spent by a block since, its transaction out of the mempool, or never
+    // this address's).
+    let (ahead, confirmed) : ([PoolOutput], Iter.Iter<UtxoSet.Listed>) = switch (param(params, "after")) {
+      case null (
+        switch mp { case (?m) m.unspent(null, limit).get([]); case null [] },
+        inSet(null).get(Iter.empty()),
+      );
       case (?t) {
         let bad = badRequest("Invalid after: expected <txid>:<vout>, the last UTXO of the page before");
         let parts = t.split(#char ':');
         let ?txid = do ? { Parse.hash(parts.next()!)! } else return bad;
         let ?vout = do ? { Parse.vout(parts.next()!)! } else return bad;
         if (parts.next() != null) return bad;
-        let gone = badRequest("after=" # t # " is not an unspent output of this address (spent since the page before?): start over");
-        let ?(f, _) = chain.txIndexOf(txid) else return gone;
-        if (vout > UtxoKey.MAX_VOUT7.toNat()) return gone;
-        (?UtxoSet.keyOf(f, vout), gone);
+        let older = do ? {
+          let (f, _) = chain.txIndexOf(txid)!;
+          if (vout > UtxoKey.MAX_VOUT7.toNat()) null!;
+          inSet(?UtxoSet.keyOf(f, vout))!;
+        };
+        switch older {
+          case (?us) ([], us);
+          case null {
+            let ?outs = do ? { mp!.unspent(?(txid, vout), limit)! } else return badRequest("after=" # t # " is not an unspent output of this address (spent since the page before?): start over");
+            (outs, inSet(null).get(Iter.empty()));
+          };
+        };
       };
     };
-    let listed = switch (r, after) {
-      case (null, null) [];
-      case (null, ?_) return gone;
-      case (?rec, _) switch (en.state.set.listNewest(rec, after, limit)) {
-        case (?l) l;
-        case null return gone;
-      };
-    };
+    func stopped() : Bool = switch pool { case (?p) p.stopped(); case null false };
     // The block of the last UTXO's height, for the next one: a page's UTXOs
     // are in (F, vout) order, so neighbors often share a block.
     var cached : ?Chain.StoredBlock = null;
-    var i = 0;
+    var n = 0;
     let body = Json.utxos({
       next = func() : ?Types.Utxo {
-        if (i >= listed.size()) return null;
-        let u = listed[i];
-        i += 1;
-        let (txid, height) = switch (chain.txidAtIndex(u.f)) {
-          case (?x) x;
-          case null return ?{ txid = ""; vout = u.vout; status = #unconfirmed; value = u.amount }; // unreachable while the set can be read
+        if (n >= limit) return null;
+        if (n < ahead.size()) {
+          let o = ahead[n];
+          n += 1;
+          return ?{ txid = o.txid; vout = o.vout; status = txStatusOf(chain, chain.indexedTxLocation(o.txid)); value = o.value };
         };
-        let b = switch cached {
-          case (?b) if (b.height == height) ?b else chain.canonicalAt(height);
-          case null chain.canonicalAt(height);
+        loop {
+          let ?u = confirmed.next() else return null;
+          let (txid, height) = switch (chain.txidAtIndex(u.f)) {
+            case (?x) x;
+            case null return ?{ txid = ""; vout = u.vout; status = #unconfirmed; value = u.amount }; // unreachable while the set can be read
+          };
+          let spent = switch mp { case (?m) m.spends(txid, u.vout); case null false };
+          if (stopped()) return null;
+          if (not spent) {
+            n += 1;
+            let b = switch cached {
+              case (?b) if (b.height == height) ?b else chain.canonicalAt(height);
+              case null chain.canonicalAt(height);
+            };
+            cached := b;
+            let status : Types.TxStatus = switch b {
+              case (?b) #confirmed { blockHeight = height; blockHash = b.hash; blockTime = HeaderValue.timeOf(b.value) };
+              case null #unconfirmed;
+            };
+            return ?{ txid; vout = u.vout; status; value = u.amount };
+          };
         };
-        cached := b;
-        let status : Types.TxStatus = switch b {
-          case (?b) #confirmed { blockHeight = height; blockHash = b.hash; blockTime = HeaderValue.timeOf(b.value) };
-          case null #unconfirmed;
-        };
-        ?{ txid; vout = u.vout; status; value = u.amount };
       };
     });
+    if (stopped()) return unavailable(VIEW_STOPPED);
     json(200, body);
   };
 
@@ -1305,7 +1381,7 @@ module {
       };
       return json(200, Json.scriptSummary(summaryOf(key, r, mp)));
     };
-    utxoPage(chain, en, r, url);
+    utxoPage(chain, en, r, pool, hash, url);
   };
 
   let HISTORY_NOT_KEPT = "Address history is not kept (the explorer keeps the unspent outputs only): /";

@@ -9,9 +9,10 @@
 //   - the reads of a mempool of the 300: the projected blocks (with a
 //     template of 20,000 vB, so that three fill), the fee estimates,
 //     `/mempool`, the lowest ranked transaction's place, and a script that
-//     all 300 pay and spend from; a place read again (the projection
-//     read), at the top and the bottom of a band of 240: "in front"'s
-//     walk;
+//     all 300 pay and spend from; that script's `/utxo`: the 300's outputs
+//     and the set's 660, which they spend and the route walks past, and
+//     its first output alone; a place read again (the projection read), at
+//     the top and the bottom of a band of 240: "in front"'s walk;
 //   - the sync: a block mining the first 100 of the 300, its txids first
 //     (read as what it holds, `heldOf`; the projected blocks and the
 //     estimates with it, these walking the band of 240 to its end, the
@@ -31,10 +32,14 @@ import List "mo:core/List";
 import Map "mo:core/Map";
 import Nat "mo:core/Nat";
 import Runtime "mo:core/Runtime";
+import Text "mo:core/Text";
 
 import Bench "mo:bench";
 import Sha256 "mo:sha2/Sha256";
 
+import Header "mo:bitcoin-primitives/Header";
+
+import Esplora "../src/block_explorer/Esplora";
 import Mempool "../src/block_explorer/Mempool";
 import B "../test/support/Blocks";
 import Sign "../test/support/Sign";
@@ -54,6 +59,8 @@ module {
       "/mempool, 300 txs",
       "a tx's place, 300 txs",
       "a script's mempool, 300 txs",
+      "its /utxo: 300 unconfirmed, 660 of the set spent by them",
+      "its /utxo?limit=1",
       "a tx's place read again, the top of a band of 240",
       "a tx's place read again, the lowest of a band of 240",
       // Last: they add a block to the world.
@@ -176,6 +183,16 @@ module {
       d.sum();
     };
 
+    // The script's `/utxo`, which lists `n`.
+    func utxos(query_ : Text, n : Nat) {
+      let pool = view.pool(w.chain, w.raw, ?w.eng(), 0, func() = false);
+      let r = Esplora.handleWith(w.chain, w.raw, ?w.eng(), ?pool, d, func() = "", { method = "GET"; url = "/api/scripthash/" # Header.bytesToHex(scripthash) # "/utxo" # query_; headers = []; body = "" });
+      let ?body = r.body.decodeUtf8() else Runtime.trap("not text");
+      var listed = 0;
+      for (_ in body.split(#text "\"txid\"")) listed += 1;
+      if (r.status_code != 200 or listed != n + 1) Runtime.trap("utxo: " # listed.toText() # " listed");
+    };
+
     bench.runner(
       func(row, _col) {
         if (row == "admission only, 100 txs, the cap full") {
@@ -200,6 +217,8 @@ module {
           if (m.tx_count != txs) Runtime.trap("script: " # m.tx_count.toText());
           return;
         };
+        if (row == "its /utxo: 300 unconfirmed, 660 of the set spent by them") return utxos("", txs);
+        if (row == "its /utxo?limit=1") return utxos("?limit=1", 1);
         if (row == "a tx's place read again, the top of a band of 240") {
           let ?t = top else Runtime.trap("no top");
           let ?v = cached.view(t) else Runtime.trap("no view");

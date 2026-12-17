@@ -209,7 +209,9 @@ codes and error texts as its electrs backend):
     balance, nothing spent, `tx_count` null.
   - `GET /api/address/:address/utxo` and `/api/scripthash/:hash/utxo` —
     newest first, in pages: `?limit=` (default and most 500) and
-    `&after=<txid>:<vout>`, the last of the page before.
+    `&after=<txid>:<vout>`, the last of the page before. As electrs's,
+    with the mempool: without the outputs it spends, with those it funds
+    (`"confirmed":false`), these first.
   - `GET /api/tx/:txid/outspend/:vout` and `/api/tx/:txid/outspends` —
     whether each output is spent, not by whom (`{"spent":true}`);
     `/outspends` for transactions whose bytes are stored (the raw

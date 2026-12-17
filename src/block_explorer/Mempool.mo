@@ -4672,6 +4672,7 @@ module {
     estimates : () -> [Esplora.Estimate];
     view : Blob -> ?Esplora.TxView;
     script : Blob -> Esplora.ScriptMempool;
+    scriptOutputs : Blob -> ?Esplora.ScriptOutputs;
     stopped : () -> Bool;
   };
 
@@ -4722,6 +4723,7 @@ module {
       estimates;
       view = func(txid : Blob) : ?Esplora.TxView = viewOf(self, chain, held(), both().1, projection, txid, spent);
       script = func(hash : Blob) : Esplora.ScriptMempool = scriptIn(self, chain, held(), hash, spent);
+      scriptOutputs = func(hash : Blob) : ?Esplora.ScriptOutputs = outputsIn(self, chain, held, hash, spent);
       stopped = func() : Bool = stopped;
     };
   };
@@ -4753,6 +4755,82 @@ module {
       case null {};
     };
     { funded_count; funded_sum; spent_count; spent_sum; tx_count; txids = txids.toArray() };
+  };
+
+  // What the mempool does to a script's unspent outputs
+  // (Esplora.ScriptOutputs), for `/address/:address/utxo`; null if no
+  // transaction of the store pays it or spends from it. By the counted
+  // transactions, as `scriptIn`, and by those a block holds: the set hasn't
+  // applied them, so it still has what they spend, and not yet what they
+  // pay. In the chain already, they count whatever the ranking says.
+  func outputsIn(self : State, chain : Chain.State, held : () -> Held, hash : Blob, spent : () -> Bool) : ?Esplora.ScriptOutputs {
+    let ?m = self.byScript.get(hash) else return null;
+    let h = held();
+    func live(e : Entry) : Bool = isHeld(chain, h, e.txid) or (e.view.counted and not h.out.containsKey(Blob.compare, e.txid));
+    func spends(txid : Blob, vout : Nat) : Bool = not spent() and spendersAt(self, Policy.outpoint(txid, vout.toNat32())).any(
+      func((s, _) : (Blob, Nat)) : Bool = switch (self.txs.get(s)) { case (?e) live(e); case null false }
+    );
+    // The script, once an output that pays it was found by its hash: the
+    // others are compared with it.
+    var script : ?Blob = null;
+    func pays(o : BitcoinTx.Output) : Bool = switch script {
+      case (?s) o.script == s;
+      case null {
+        let found = Sha256.fromBlob(#sha256, o.script) == hash;
+        if found script := ?o.script;
+        found;
+      };
+    };
+    func unspent(after : ?(Blob, Nat), max : Nat) : ?[Esplora.PoolOutput] {
+      // The cursor: its transaction, its vout, and its F if a block holds
+      // it.
+      let from : ?(Entry, Nat, ?Nat) = switch after {
+        case null null;
+        case (?(t, vout)) {
+          let ?e = self.txs.get(t) else return null;
+          if (vout >= e.outputs.size() or not pays(e.outputs[vout])) return null;
+          ?(e, vout, if (isHeld(chain, h, t)) do ? { chain.indexedTxLocation(t)!.index } else null);
+        };
+      };
+      let out = List.empty<Esplora.PoolOutput>();
+      // `e`'s outputs, below the cursor's if it's the cursor's.
+      func list(e : Entry) {
+        if (not e.scripts.any(func((sh, x) : (Blob, Touch)) : Bool = sh == hash and x.funded > 0)) return;
+        var v = switch from { case (?(c, vout, _)) if (c.txid == e.txid) vout else e.outputs.size(); case null e.outputs.size() };
+        while (v > 0 and out.size() < max) {
+          v -= 1;
+          let o = e.outputs[v];
+          if (pays(o) and not spends(e.txid, v)) out.add({ txid = e.txid; vout = v; value = o.value.toNat() });
+        };
+      };
+      // The unconfirmed ones, unless the cursor is past them.
+      let pending = switch from {
+        case null m.reverseEntries();
+        case (?(e, _, null)) m.reverseEntriesFrom(Nat.compare, e.seq);
+        case (?(_, _, ?_)) Iter.empty<(Nat, Blob)>();
+      };
+      label entries for ((_, t) in pending) {
+        if (out.size() >= max or spent()) break entries;
+        switch (self.txs.get(t)) {
+          case (?e) if (live(e) and not isHeld(chain, h, t)) list(e);
+          case null {};
+        };
+      };
+      // Then a block's, by F, as the set will have them.
+      if (out.size() < max and (h.lookup or h.held.size() > 0)) {
+        let mined = List.empty<(Nat, Entry)>();
+        label entries for (t in m.values()) if (spent()) break entries else if (isHeld(chain, h, t)) switch (self.txs.get(t), chain.indexedTxLocation(t)) {
+          case (?e, ?l) mined.add((l.index, e));
+          case _ {};
+        };
+        let last = switch from { case (?(_, _, f)) f; case null null };
+        for ((f, e) in mined.toArray().sort(func(a : (Nat, Entry), b : (Nat, Entry)) : Order.Order = Nat.compare(b.0, a.0)).values()) {
+          if (switch last { case (?x) f <= x; case null true }) list(e);
+        };
+      };
+      ?out.toArray();
+    };
+    ?{ unspent; spends };
   };
 
   // ------------------------------------------------------------------
@@ -5100,6 +5178,7 @@ module {
       estimates = v.estimates;
       view = v.view;
       script = v.script;
+      scriptOutputs = v.scriptOutputs;
       stopped = v.stopped;
       raw = func(txid : Blob) : ?Blob = switch (pending(txid)) {
         case (?e) ?e.raw;

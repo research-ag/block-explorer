@@ -764,16 +764,16 @@ module {
   // A UTXO of a listing: its outpoint and amount.
   public type Listed = { f : Nat; vout : Nat; amount : Nat };
 
-  // Up to `n` of record `r`'s UTXOs, newest first (the spec's
-  // `/address/:address/utxo`): from its newest, or with `after`, the key
-  // of one of its UTXOs, from the one before it. Null if `after` isn't
-  // one of `r`'s UTXOs: spent since, or another address's. Each step
-  // follows a `prev` link, and the walk ends at `oldest`.
-  public func listNewest(self : State, r : Record, after : ?Blob, n : Nat) : ?[Listed] {
-    let out = List.empty<Listed>();
-    var l : Nat32 = switch after {
+  // Record `r`'s UTXOs, newest first (the spec's `/address/:address/utxo`):
+  // from its newest, or with `after`, the key of one of its UTXOs, from the
+  // one before it. Null if `after` isn't one of `r`'s UTXOs: spent since,
+  // or another address's. Each step follows a `prev` link, as it's asked
+  // for, and the walk ends at `oldest`; nothing may change the set while it
+  // runs.
+  public func newest(self : State, r : Record, after : ?Blob) : ?Iter.Iter<Listed> {
+    var l : ?Nat32 = ?(switch after {
       case null {
-        if (r.count == 0) return ?[];
+        if (r.count == 0) return ?Iter.empty();
         entryAt(self, r.oldest).prev;
       };
       case (?k) {
@@ -784,23 +784,27 @@ module {
           case (?(v, index)) {
             let e = decodeEntry(v);
             if (e.address != recordLink(r)) return null;
-            if (link(high, index) == r.oldest) return ?[];
+            if (link(high, index) == r.oldest) return ?Iter.empty();
             e.prev;
           };
         };
       };
+    });
+    ?{
+      next = func() : ?Listed {
+        let ?at = l else return null;
+        let m = utxoMapOf(self, at);
+        let index = linkIndex(at);
+        let (f, vout) = outpointOf(m.keyAt(index));
+        let e = decodeEntry(m.valueAt(index));
+        l := if (at == r.oldest) null else ?e.prev;
+        ?{ f; vout; amount = amountOf(self, e, f, vout) };
+      };
     };
-    while (out.size() < n) {
-      let m = utxoMapOf(self, l);
-      let index = linkIndex(l);
-      let (f, vout) = outpointOf(m.keyAt(index));
-      let e = decodeEntry(m.valueAt(index));
-      out.add({ f; vout; amount = amountOf(self, e, f, vout) });
-      if (l == r.oldest) return ?out.toArray();
-      l := e.prev;
-    };
-    ?out.toArray();
   };
+
+  // Up to `n` of them.
+  public func listNewest(self : State, r : Record, after : ?Blob, n : Nat) : ?[Listed] = do ? { newest(self, r, after)!.take(n).toArray() };
 
   // The outpoints of a record's UTXOs, oldest first.
   public func outpointsOf(self : State, r : Record) : [(Nat, Nat)] {
