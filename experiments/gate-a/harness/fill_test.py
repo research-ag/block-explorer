@@ -24,7 +24,8 @@ coin), with the last block's transactions in the mempool while the one
 before it is undone and applied again: the undo must evict exactly the
 ones that spend the undone block's outputs, and their descendants, and
 they must come back after. `get` must then show the new tip and an empty
-mempool.
+mempool. Last, a parent that pays no fee and the child that pays for it:
+both come in, in one push in that order, or neither does.
 
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
 
@@ -44,7 +45,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
 sys.path.insert(0, HERE)
 import pic  # noqa: E402
-from replay import COIN, GATE, HEADERS, KEY, OUTCOMES, STUB, Gate, install, parse_block, push_mempool, unhex_id  # noqa: E402
+from replay import COIN, GATE, HEADERS, KEY, OUTCOMES, STUB, Gate, dsha, install, parse_block, push_mempool, unhex_id  # noqa: E402
 
 TOOLS = os.path.join(HERE, "..", "..", "..", "scripts", "body-uploader", "dist")
 SECP_P = 2**256 - 2**32 - 977
@@ -731,7 +732,7 @@ def main():
         part = part[:20]
         # And those may hold no signature (a bare OP_TRUE behind a P2SH,
         # say): only a push the verifier's failure fails has called it.
-        MODE = ("variant", [("yes", "null"), ("short", "null"), ("long", "null"), ("reject", "null")])
+        MODE = ("variant", [("yes", "null"), ("last_no", "null"), ("short", "null"), ("long", "null"), ("reject", "null")])
         verifier = lambda mode: p.update(stub, "set_mode", pic.encode([MODE], [(mode, None)]))
         # One over the batch limit has called nothing yet: its halves, then.
         verifier("reject")
@@ -894,6 +895,32 @@ def main():
             raise SystemExit("an undo after an upgrade: to %d, redone to %d, stable memory %d bytes, %d before"
                              % (u["height"], q["tip"], stable_bytes(g), stable))
         print("the last block undone and redone after an upgrade: stable memory the same", flush=True)
+
+        # A parent that pays no fee, and the child that pays for both, from a
+        # made-up Taproot coin (the stub verifies no signature).
+        def spend(txid, vout, amount):
+            body = (b"\x01" + txid + struct.pack("<I", vout) + b"\x00" + b"\xff" * 4
+                    + b"\x01" + struct.pack("<Q", amount) + b"\x22\x51\x20" + b"\x07" * 32)
+            version, lock = struct.pack("<I", 3), b"\x00" * 4
+            return version + b"\x00\x01" + body + b"\x01\x40" + b"\x09" * 64 + lock, dsha(version + body + lock)
+        t, v, val = next((t, v, val) for t, v, val, s, h, cb in edges if s[:2] == b"\x51\x20" and val > 10**6 and not cb)
+        parent, parent_id = spend(t, v, val)
+        child, child_id = spend(parent_id, 0, val - 5_000)
+        for raws in ([parent], [child, parent]):
+            refused(NOT_TAKEN, lambda: stranger_push(raws))
+        (res,), _ = g.call("push_mempool", [("vec", "blob")], [[parent]], "push of a parent alone")
+        outcomes = lambda res: [(OUTCOMES[x[H("outcome")][0]], x[H("outcome")][1]) for x in res[1]]
+        if [(o, "must come right after it" in r) for o, r in outcomes(res)] != [("rejected", True)]:
+            raise SystemExit("a parent alone: %r" % (res,))
+        verifier("last_no")
+        failed = outcomes(stranger_push([parent, child]))
+        verifier("yes")
+        if [o for o, _ in failed] != ["rejected"] * 2 or "didn't come in" not in failed[0][1] or "a signature check failed" not in failed[1][1] or mempool_set(g):
+            raise SystemExit("a pair, the child's signature failing: %r, %d in the mempool" % (failed, len(mempool_set(g))))
+        both = outcomes(stranger_push([parent, child]))
+        if [o for o, _ in both] != ["admitted"] * 2 or mempool_set(g) != {parent_id, child_id} or ask_get(g)["summary"][H("count")] != 2:
+            raise SystemExit("a pair: %r" % both)
+        print("a parent without a fee: refused alone, after its child, and when the child's signature fails; admitted with its child after it", flush=True)
         if bad:
             raise SystemExit(1)
         print("ok, but not tested: " + "; ".join(skipped) if skipped else "ok, all of it")
