@@ -28,7 +28,9 @@ before it is undone and applied again: the undo must evict exactly the
 ones that spend the undone block's outputs, and their descendants, and
 they must come back after. `get` must then show the new tip and an empty
 mempool. Last, a parent that pays no fee and the child that pays for it:
-both come in, in one push in that order, or neither does.
+both come in, in one push in that order, or neither does. And the
+signature checks (`set_signature_checks`), the controllers' switch: off,
+a push calls no verifier and its checks pass; an upgrade keeps it.
 
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
 
@@ -440,6 +442,9 @@ def main():
             # default.
             if s2["mempool_cap"] != CAP_DEFAULT:
                 raise SystemExit("the mempool's cap after the upgrade: %r" % s2["mempool_cap"])
+            # Nor a switch for the signature checks: on.
+            if s2["signature_checks"] is not True:
+                raise SystemExit("the signature checks after the upgrade: %r" % s2["signature_checks"])
             # The same mempool again, which the upgrade emptied.
             m = push_mempool(g, txs0[1:], 100, "mempool (upgraded)", lambda line: print(line, flush=True))
             blocks = ask_get(g)["blocks"]
@@ -918,10 +923,18 @@ def main():
         # An upgrade keeps the records too: the last block undone and
         # applied again after it takes no stable memory (measured after the
         # upgrade, which saves the stable variables there).
+        # The signature checks, switched off before it, stay off.
+        switch = lambda on: g.call("set_signature_checks", ["bool"], [on], "setup")
+        if g.stats()["signature_checks"] is not True:
+            raise SystemExit("the signature checks before they were switched: %r" % g.stats()["signature_checks"])
+        switch(False)
         install(p, c, open(GATE, "rb").read(), init, mode="upgrade")
         if g.stats()["mempool_cap"] != CAP:
             raise SystemExit("the mempool's cap after an upgrade: %r" % g.stats()["mempool_cap"])
-        print("the mempool's cap kept by an upgrade: %d" % CAP, flush=True)
+        if g.stats()["signature_checks"] is not False:
+            raise SystemExit("the signature checks after an upgrade: %r" % g.stats()["signature_checks"])
+        switch(True)
+        print("the mempool's cap kept by an upgrade: %d; the signature checks too (off)" % CAP, flush=True)
         stable = stable_bytes(g)
         u, _ = g.undo("undo after an upgrade")
         apply(len(parsed) - 1, "redo after an upgrade")
@@ -956,6 +969,32 @@ def main():
         if [o for o, _ in both] != ["admitted"] * 2 or mempool_set(g) != {parent_id, child_id} or ask_get(g)["summary"][H("count")] != 2:
             raise SystemExit("a pair: %r" % both)
         print("a parent without a fee: refused alone, after its child, and when the child's signature fails; admitted with its child after it", flush=True)
+
+        # The signature checks: the controllers' switch (a feeder's call
+        # passes `inspect`, and the update refuses it). Off, a push calls no
+        # verifier and its checks pass: the pair's grandchild goes in, from a
+        # stranger, with the stub failing every call. On again, the call is
+        # back, and the stub's failure fails the push.
+        refused(NOT_TAKEN, lambda: as_stranger("set_signature_checks", ["bool"], [False]))
+        refused("only a controller may switch the signature checks",
+                lambda: p.wait(p.submit(c, "set_signature_checks", pic.encode(["bool"], [False]), effective=c, sender=feeder)))
+        grand, grand_id = spend(child_id, 0, val - 10_000)
+        great, great_id = spend(grand_id, 0, val - 15_000)
+        s0 = g.stats()
+        switch(False)
+        verifier("reject")
+        off = outcomes(stranger_push([grand]))
+        s1 = g.stats()
+        if ([o for o, _ in off] != ["admitted"] or grand_id not in mempool_set(g) or s1["signature_checks"] is not False
+                or s1["verifier_calls"] != s0["verifier_calls"] or s1["checks_trusted"] != s0["checks_trusted"] + 1):
+            raise SystemExit("a push with the signature checks off: %r, %r" % (off, s1))
+        switch(True)
+        on = stranger_push([great])
+        s2 = g.stats()
+        verifier("yes")
+        if on[0] != H("err") or "the verifier call failed" not in on[1] or great_id in mempool_set(g) or s2["verifier_calls"] != s1["verifier_calls"] + 1:
+            raise SystemExit("a push with the signature checks on again: %r, %r" % (on, s2))
+        print("the signature checks: refused to a stranger and a feeder; off, a push calls no verifier and its checks pass; on, it calls it again", flush=True)
         if bad:
             raise SystemExit(1)
         print("ok, but not tested: " + "; ".join(skipped) if skipped else "ok, all of it")

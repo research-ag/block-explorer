@@ -166,7 +166,8 @@ HEADERS = ("vec", ("record", [(0, "nat"), (1, "blob"), (2, "nat32")]))  # height
 H = pic.field_hash
 OUTCOMES = {H("ok"): "ok", H("admitted"): "admitted", H("known"): "known", H("rejected"): "rejected"}
 STATS = ["push_calls", "push_txs", "admitted", "known", "rejected", "first_instructions", "callback_instructions",
-         "gc_first", "gc_callback", "gc_block", "gc_other", "verifier_calls", "checks", "block_calls",
+         "gc_first", "gc_callback", "gc_block", "gc_other", "verifier_calls", "checks", "signature_checks",
+         "checks_trusted", "block_calls",
          "block_instructions", "block_txs", "block_inputs", "block_outputs", "last_first", "last_callback",
          "last_block", "heap", "max_live", "memory", "allocated", "groups", "outputs", "pages", "overflow_pages",
          "compactions", "collisions", "mempool_txs", "mempool_bytes", "mempool_cap", "tip", "tip_mtp", "rejections"]

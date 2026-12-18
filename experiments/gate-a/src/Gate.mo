@@ -16,6 +16,8 @@
 //   and `set_headers` (the tip and the heights BIP68 asks about).
 // - `stats`: instructions by part, the garbage collector's, heap, table.
 // - `set_mempool_cap`: the mempool's cap, the controllers' (stable).
+// - `set_signature_checks`: whether uploads' signatures go to the verifier,
+//   the controllers' switch (stable).
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Error "mo:core/Error";
@@ -160,6 +162,21 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     mempool.cap := bytes;
   };
 
+  // Whether an upload's signatures go to the verifier (`verify_paid`): the
+  // controllers' switch, on until it's set, in a stable variable. Off, for
+  // a trusted uploader, no verifier call is made and every check is taken
+  // to pass: a transaction with a bad signature is admitted as a good one
+  // would be. From anyone, since uploads are open to all. The other checks
+  // (the coins, the fee, the scripts' standardness, the limits) stay as
+  // they are. `stats` reads it (`signature_checks`) and counts the checks
+  // taken on trust (`checks_trusted`).
+  var signatureChecks : Bool = true;
+
+  public shared ({ caller }) func set_signature_checks(on : Bool) : async () {
+    if (not Prim.isController(caller)) Runtime.trap("only a controller may switch the signature checks");
+    signatureChecks := on;
+  };
+
   // Whether Gate serves (`get`, the mempool's uploads): `undo_block` turns
   // it off when Gate can't follow the chain any more (the snapshot's own
   // block left it), as Gate's set and mempool are then another branch's.
@@ -249,6 +266,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     var rejected = 0;
     var verifierCalls = 0;
     var checks = 0;
+    var checksTrusted = 0;
     var blockCalls = 0;
     var blockTxs = 0;
     var blockInputs = 0;
@@ -692,8 +710,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     switch (Mempool.sizeError(items, instructions())) { case (?e) { Prof.abort(prof); return #err e }; case null {} };
     Prof.enter(prof, Prof.MEMPOOL);
     let col = Mempool.collect(items);
-    let groups = Mempool.groups(col.checks);
+    // The switch as this upload began: off, no call, every check passes.
+    let verify = signatureChecks;
+    let groups = if verify Mempool.groups(col.checks) else [];
     Prof.leave(prof);
+    if (not verify) m.checksTrusted += col.checks.size();
     let calls = List.empty<async [Bool]>();
     for (g in groups.values()) {
       calls.add((with cycles = VERIFIER_DEPOSIT) verifier.verify_paid(g));
@@ -712,6 +733,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     // other checks. After a failure the other calls, sent already, are
     // still awaited, their answers dropped.
     let verdicts = List.empty<Bool>();
+    if (not verify) for (_ in col.checks.values()) verdicts.add(true);
     var failure : ?Text = null;
     for (i in groups.keys()) {
       try {
@@ -796,6 +818,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       #set_profile : Any;
       #set_serving : Any;
       #set_settle_each_input : Any;
+      #set_signature_checks : Any;
       #set_tip : Any;
       #stats : Any;
       #tip : Any;
@@ -811,7 +834,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
           case (#err _) false;
         };
       };
-      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_mempool_cap _ or #set_profile _ or #set_serving _ or #set_settle_each_input _ or #set_tip _ or #undo_block _) false;
+      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_mempool_cap _ or #set_profile _ or #set_serving _ or #set_settle_each_input _ or #set_signature_checks _ or #set_tip _ or #undo_block _) false;
       case _ true;
     };
   };
@@ -1100,6 +1123,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     gc_other : Nat;
     verifier_calls : Nat;
     checks : Nat;
+    signature_checks : Bool;
+    checks_trusted : Nat;
     block_calls : Nat;
     block_instructions : Nat;
     block_txs : Nat;
@@ -1141,6 +1166,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       gc_other = Prof.get(prof, Prof.G_GC_OTHER);
       verifier_calls = m.verifierCalls;
       checks = m.checks;
+      signature_checks = signatureChecks;
+      checks_trusted = m.checksTrusted;
       block_calls = m.blockCalls;
       block_instructions = Prof.get(prof, Prof.G_BLOCK);
       block_txs = m.blockTxs;
