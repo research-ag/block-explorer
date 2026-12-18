@@ -13,19 +13,27 @@ Per-script data (script records, revealed pubkeys and redeem scripts) is counted
 before deduplication (K["per_script_*"]); estimate.py applies the reuse rate.
 Per 50,000-block era it keeps the same counters, for the growth rate.
 
-Usage:  sample.py {lossless|pruned} STEP OFFSET OUT.json
+Usage:  sample.py {lossless|pruned} STEP OFFSET OUT.json [TIP]
+TIP, the last height sampled, defaults to the node's tip; the spec's runs used 980664.
 The node is reached with BTC_RPC_HOST (127.0.0.1), BTC_RPC_PORT (8332),
-BTC_RPC_USER and BTC_RPC_PASSWORD from the environment.
+BTC_RPC_USER and BTC_RPC_PASSWORD from the environment. The RPC is plain HTTP with
+Basic authentication, so another host is refused unless BTC_RPC_ALLOW_REMOTE=1:
+reach a remote node through an SSH tunnel to a local port instead.
 Every 100th block (STEP 100) of 980,664 took under 5 minutes on the node.
 """
 import base64, http.client, json, os, sys, time, zlib
 from collections import Counter
 
 MODE, STEP, OFF, OUT = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+TIP = int(sys.argv[5]) if len(sys.argv) > 5 else None
 assert MODE in ("lossless", "pruned"), MODE
 PRUNED = MODE == "pruned"
+HOST = os.environ.get("BTC_RPC_HOST", "127.0.0.1")
+if HOST not in ("127.0.0.1", "localhost", "::1") and os.environ.get("BTC_RPC_ALLOW_REMOTE") != "1":
+    sys.exit(f"BTC_RPC_HOST={HOST}: the RPC credentials would cross the network in the clear; "
+             "use an SSH tunnel to a local port, or set BTC_RPC_ALLOW_REMOTE=1")
 AUTH = base64.b64encode(f"{os.environ.get('BTC_RPC_USER', '')}:{os.environ.get('BTC_RPC_PASSWORD', '')}".encode()).decode()
-conn = http.client.HTTPConnection(os.environ.get("BTC_RPC_HOST", "127.0.0.1"), int(os.environ.get("BTC_RPC_PORT", "8332")), timeout=120)
+conn = http.client.HTTPConnection(HOST, int(os.environ.get("BTC_RPC_PORT", "8332")), timeout=120)
 
 
 def rpc(method, *params):
@@ -81,7 +89,7 @@ def pushes(s):  # the pushed items, or None unless the script is minimal pushes 
     return out if enc == bytes(s) else None
 
 
-def der_ok(sig):  # BIP66 strict DER + hashtype, r and s at most 32 bytes of value
+def der_ok(sig):  # BIP66 strict DER + hashtype, r and s at most 32 bytes of value (33 with a zero sign byte)
     n = len(sig)
     if n < 9 or n > 73 or sig[0] != 0x30 or sig[1] != n - 3 or sig[2] != 2: return False
     lr = sig[3]
@@ -90,10 +98,18 @@ def der_ok(sig):  # BIP66 strict DER + hashtype, r and s at most 32 bytes of val
     if lr + ls + 7 != n or sig[4 + lr] != 2 or ls == 0: return False
     if sig[4] & 0x80 or (lr > 1 and sig[4] == 0 and not sig[5] & 0x80): return False
     if sig[lr + 6] & 0x80 or (ls > 1 and sig[lr + 6] == 0 and not sig[lr + 7] & 0x80): return False
-    return lr <= 33 and ls <= 33
+    return lr <= 33 and ls <= 33 and (lr < 33 or sig[4] == 0) and (ls < 33 or sig[lr + 6] == 0)
 
 
 def is_pubkey(x): return (len(x) == 33 and x[0] in (2, 3)) or (len(x) == 65 and x[0] == 4)
+
+
+P_FIELD = 2 ** 256 - 2 ** 32 - 977
+
+
+def on_curve(k):  # an uncompressed secp256k1 key whose point is valid: only those compress and re-expand
+    x, y = int.from_bytes(k[1:33], "big"), int.from_bytes(k[33:65], "big")
+    return k[0] == 4 and x < P_FIELD and y < P_FIELD and (y * y - x * x * x - 7) % P_FIELD == 0
 
 
 C = Counter()                         # counts
@@ -110,7 +126,7 @@ def sig_compact(x):  # compacted bytes of one pushed signature: r || s and the h
     return 1 + len(x)
 
 
-def out_script(s):  # (type, bytes of its script record), or (type, None) if kept inline
+def out_script(s):  # (type, bytes of its script record), or (type, None) for OP_RETURN, kept inline
     n = len(s)
     if n == 25 and s[0] == 0x76 and s[1] == 0xa9 and s[2] == 0x14 and s[23] == 0x88 and s[24] == 0xac: return "p2pkh", 21
     if n == 23 and s[0] == 0xa9 and s[1] == 0x14 and s[22] == 0x87: return "p2sh", 21
@@ -118,11 +134,19 @@ def out_script(s):  # (type, bytes of its script record), or (type, None) if kep
     if n == 34 and s[0] == 0 and s[1] == 0x20: return "p2wsh", 33
     if n == 34 and s[0] == 0x51 and s[1] == 0x20: return "p2tr", 33
     if n == 35 and s[0] == 0x21 and s[34] == 0xac: return "p2pk33", 34
-    if n == 67 and s[0] == 0x41 and s[66] == 0xac: return "p2pk65", 34
+    if n == 67 and s[0] == 0x41 and s[66] == 0xac and on_curve(s[1:66]): return "p2pk65", 34
     if n == 4 and bytes(s) == b"\x51\x02\x4e\x73": return "p2a", 1
     if n >= 1 and s[0] == 0x6a: return "op_return", None
     if n >= 1 and s[-1] == 0xae: return "multisig", 1 + cslen(n) + n
-    return "other", None
+    return "other", 1 + cslen(n) + n  # nonstandard: a raw record, so it has an S and a history too
+
+
+def control_block(x): return len(x) >= 33 and (len(x) - 33) % 32 == 0 and x[0] & 0xfe in (0xc0, 0xc2)
+
+
+def taproot_script_path(w):  # [..., script, control] or, with an annex (0x50 first), [..., script, control, annex]
+    if len(w) >= 3 and w[-1][:1] == b"\x50" and control_block(w[-2]): return True
+    return len(w) >= 2 and control_block(w[-1])
 
 
 def input_lossless(b, i, wit_items, coinbase):
@@ -157,9 +181,9 @@ def input_lossless(b, i, wit_items, coinbase):
                     cls, comp, per_script = ("p2sh-p2wpkh" if nested else "p2wpkh"), 1 + sig_compact(w[0]), 33
                 elif not nested and len(w) in (1, 2) and len(w[0]) in (64, 65) and (len(w) == 1 or w[1][:1] == b"\x50"):
                     cls, comp = "p2tr_key", 1 + len(w[0]) + (cslen(len(w[1])) + len(w[1]) if len(w) == 2 else 0)
-                elif not nested and len(w) >= 2 and len(w[-1]) >= 33 and (len(w[-1]) - 33) % 32 == 0 and w[-1][0] & 0xfe in (0xc0, 0xc2):
+                elif not nested and taproot_script_path(w):
                     cls = "p2tr_script"
-                    tap = w[-2]
+                    tap = w[-3] if w[-1][:1] == b"\x50" else w[-2]  # an annex is the last item
                     if b"\x00\x63\x03ord" in tap:  # an inscription envelope: OP_FALSE OP_IF "ord"
                         cls = "p2tr_inscription"; C["insc"] += 1; B["insc_tapscript"] += len(tap)
                         if C["insc"] % 10 == 0: B["insc_z_in"] += len(tap); B["insc_z_out"] += len(zlib.compress(tap, 6))
@@ -212,7 +236,10 @@ do_input = input_pruned if PRUNED else input_lossless
 
 def parse_tx(b, i):
     t0 = i
+    ver = int.from_bytes(b[i:i+4], "little")
     C["txs"] += 1; B["version"] += 4; i += 4
+    if ver == 3: C["ver3"] += 1
+    if ver not in (1, 2, 3): C["ver_other"] += 1
     seg = b[i] == 0 and b[i + 1] == 1
     if seg: C["segwit_txs"] += 1; B["marker_flag"] += 2; i += 2
     nin, j = cs(b, i); B["counts"] += j - i; i = j
@@ -240,14 +267,14 @@ def parse_tx(b, i):
         B["witness"] += i - w0
         if PRUNED: K["wit_size"] += varint_len(i - w0)
     lock = int.from_bytes(b[i:i+4], "little"); B["locktime"] += 4; i += 4
-    K["tx_head"] += 1 + (0 if lock == 0 else 4) + cslen(nin) + cslen(nout)
+    K["tx_head"] += 1 + (0 if ver in (1, 2, 3) else 4) + (0 if lock == 0 else 4) + cslen(nin) + cslen(nout)
     coinbase = nin == 1 and b[ins[0]:ins[0] + 32] == bytes(32) and b[ins[0] + 32:ins[0] + 36] == b"\xff\xff\xff\xff"
     for k in range(nin): do_input(b, ins[k], wits[k], coinbase)
     B["tx_total"] += i - t0
     return i
 
 
-tip = rpc("getblockcount")
+tip = rpc("getblockcount") if TIP is None else TIP
 t = time.time()
 era = {}
 for n, h in enumerate(range(OFF, tip + 1, STEP)):

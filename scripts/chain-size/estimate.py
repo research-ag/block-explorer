@@ -15,12 +15,17 @@ LIVE_GB = 83.5                     # block_explorer's live state: 165.9 GB memor
 TRIE_NODES = 16.8e9 / 1_491_717_910  # root and internal nodes per key: the live txid trie, 2026-12-05
 TXID_TRIE_LEAF = 35                # txid trie leaf: 32-byte txid + 3-byte height
 CYCLES_GIB_DAY = 318_000 * 86_400  # storage on a 13-node subnet
-REUSE = (0.40, 0.55, 0.65)         # share of standard outputs whose script appeared before
+REUSE = (0.40, 0.55, 0.65)         # share of outputs (OP_RETURN aside) whose script appeared before
 G, GiB = 1e9, 2 ** 30
 STRIPPED_SIZE = 2                  # bytes a transaction: its non-witness size (VARINT), pruned variants
 
 L, P = (json.load(open(p)) for p in sys.argv[1:3])
-assert L["mode"] == "lossless" and P["mode"] == "pruned" and L["step"] == P["step"]
+if L["mode"] != "lossless" or P["mode"] != "pruned":
+    sys.exit(f"want a lossless and a pruned run, in that order; got {L['mode']} and {P['mode']}")
+for k in ("step", "off", "tip"):
+    if L[k] != P[k]: sys.exit(f"the runs sampled different blocks: {k} {L[k]} vs {P[k]}")
+if L["C"]["blocks"] != P["C"]["blocks"] or sorted(L["era"]) != sorted(P["era"]):
+    sys.exit("the runs sampled different blocks: block counts or eras differ")
 cnt = lambda d, k: Counter(d[k])
 ps = lambda k: k.startswith("per_script")
 
@@ -42,6 +47,7 @@ def model(lC, lB, lK, pC, pK, pOT, pOTB, sc, r):
     table_pr = (1 - r) * (pK["per_script_out"] + pK["per_script_in"]) * sc
     idx = {
         "tx -> offset (5 B)": 5 * n_tx,
+        "script -> record offset (5 B)": 5 * n_scripts,
         "tx -> first output (5 B)": 5 * n_tx,
         "output -> spending tx (5 B)": 5 * n_out,
         "history: outputs, spends, heads (5 B each)": 5 * (n_ref + n_spend + n_scripts),
@@ -72,7 +78,7 @@ n_tx, n_in, n_out, n_ref, _ = m["n"]
 g = lambda x: x * sc / G
 
 print(f"## Sample\n{lC['blocks']} blocks of {L['tip'] + 1} (every {L['step']}th from {L['off']}), scale {sc:.2f}")
-print(f"transactions {n_tx/1e9:.3f}B (node: {TXCOUNT/1e9:.3f}B, {n_tx/TXCOUNT-1:+.1%}), inputs {n_in/1e9:.3f}B, outputs {n_out/1e9:.3f}B, standard {n_ref/1e9:.3f}B")
+print(f"transactions {n_tx/1e9:.3f}B (node: {TXCOUNT/1e9:.3f}B, {n_tx/TXCOUNT-1:+.1%}), inputs {n_in/1e9:.3f}B, outputs {n_out/1e9:.3f}B, with a script number {n_ref/1e9:.3f}B")
 print(f"\n## Raw chain: {g(lB['block_total']):.1f} GB (blk + rev on disk {ON_DISK/G:.1f} GB)")
 for k in ("prevout", "sequence", "scriptsig_len", "scriptsig", "witness", "marker_flag", "value", "spk_len", "spk", "version", "counts", "locktime", "header"):
     print(f"  {k:14s} {g(lB[k]):6.1f} GB {lB[k]/lB['block_total']:6.1%}")

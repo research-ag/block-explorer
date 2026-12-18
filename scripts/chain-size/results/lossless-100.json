@@ -7,12 +7,14 @@
   "blocks": 9807,
   "txs": 15043107,
   "outs": 40703459,
-  "outs_ref": 37646210,
+  "outs_ref": 37647141,
   "ins": 36269639,
   "sig_ecdsa": 36066888,
-  "ins_per_script": 32903910,
+  "ins_per_script": 32903904,
   "segwit_txs": 9446849,
-  "insc": 1144699
+  "insc": 1144705,
+  "ver_other": 39,
+  "ver3": 2132
  },
  "B": {
   "block_total": 7961213956,
@@ -31,21 +33,21 @@
   "sig_ecdsa_raw": 2574932549,
   "marker_flag": 18893698,
   "witness": 2887570508,
-  "insc_tapscript": 466438238,
-  "insc_z_in": 45974588,
-  "insc_z_out": 40092463
+  "insc_tapscript": 466439178,
+  "insc_z_in": 44896014,
+  "insc_z_out": 40421804
  },
  "K": {
   "value": 123395902,
-  "out_ref": 188231050,
-  "per_script_out": 844148440,
-  "tx_head": 52879421,
+  "out_ref": 188235705,
+  "per_script_out": 844176937,
+  "tx_head": 52879577,
   "seq": 39313395,
   "coinbase_ss": 773114,
   "prevout_ref": 181299160,
-  "input_body": 3132670619,
-  "per_script_in": 1298504948,
-  "out_inline": 75548383
+  "input_body": 3132670631,
+  "per_script_in": 1298504942,
+  "out_inline": 75519886
  },
  "CLS": {
   "coinbase": 9807,
@@ -56,10 +58,10 @@
   "p2sh-p2wpkh": 5192606,
   "p2wpkh": 10378478,
   "p2sh-p2wsh": 1426383,
-  "p2wsh": 609701,
+  "p2wsh": 609695,
   "p2tr_key": 2021455,
   "p2tr_script": 50517,
-  "p2tr_inscription": 1144699
+  "p2tr_inscription": 1144705
  },
  "CLSB": {
   "p2pk": 2934023,
@@ -69,10 +71,10 @@
   "p2sh-p2wpkh": 681685302,
   "p2wpkh": 1124303561,
   "p2sh-p2wsh": 376134298,
-  "p2wsh": 145351696,
+  "p2wsh": 145350132,
   "p2tr_key": 135749338,
   "p2tr_script": 31031422,
-  "p2tr_inscription": 582420978
+  "p2tr_inscription": 582422542
  },
  "OT": {
   "p2pk65": 8547,
@@ -246,7 +248,7 @@
     "blocks": 500,
     "txs": 58175,
     "outs": 133189,
-    "outs_ref": 133183,
+    "outs_ref": 133189,
     "ins": 122045,
     "sig_ecdsa": 116335,
     "ins_per_script": 117048
@@ -269,15 +271,14 @@
    },
    "K": {
     "value": 402194,
-    "out_ref": 665915,
-    "per_script_out": 2853510,
+    "out_ref": 665945,
+    "per_script_out": 2853693,
     "tx_head": 174561,
     "seq": 122045,
     "coinbase_ss": 19470,
     "prevout_ref": 607725,
     "input_body": 8058823,
-    "per_script_in": 3862622,
-    "out_inline": 183
+    "per_script_in": 3862622
    },
    "OT": {
     "p2pk65": 4327,
@@ -299,7 +300,7 @@
     "blocks": 500,
     "txs": 148994,
     "outs": 375601,
-    "outs_ref": 375593,
+    "outs_ref": 375598,
     "ins": 322484,
     "sig_ecdsa": 320514,
     "ins_per_script": 319531
@@ -322,15 +323,15 @@
    },
    "K": {
     "value": 1054655,
-    "out_ref": 1877965,
-    "per_script_out": 7995492,
+    "out_ref": 1877990,
+    "per_script_out": 7995683,
     "tx_head": 447156,
     "seq": 322484,
     "coinbase_ss": 24345,
     "prevout_ref": 1609920,
     "input_body": 21259543,
     "per_script_in": 10545739,
-    "out_inline": 323
+    "out_inline": 132
    },
    "OT": {
     "p2pkh": 372704,
@@ -411,7 +412,7 @@
     "blocks": 500,
     "txs": 268566,
     "outs": 828564,
-    "outs_ref": 828340,
+    "outs_ref": 828341,
     "ins": 773430,
     "sig_ecdsa": 776848,
     "ins_per_script": 772906
@@ -434,15 +435,15 @@
    },
    "K": {
     "value": 2560634,
-    "out_ref": 4141700,
-    "per_script_out": 17589816,
+    "out_ref": 4141705,
+    "per_script_out": 17589818,
     "tx_head": 809972,
     "seq": 773450,
     "coinbase_ss": 31896,
     "prevout_ref": 3864650,
     "input_body": 51285971,
     "per_script_in": 25797282,
-    "out_inline": 7046
+    "out_inline": 7044
    },
    "OT": {
     "p2pkh": 818833,
@@ -635,7 +636,7 @@
     "blocks": 500,
     "txs": 720224,
     "outs": 1930830,
-    "outs_ref": 1889178,
+    "outs_ref": 1889213,
     "ins": 2062252,
     "sig_ecdsa": 2368098,
     "ins_per_script": 2056754,
@@ -661,15 +662,15 @@
    },
    "K": {
     "value": 6474781,
-    "out_ref": 9445890,
-    "per_script_out": 39813224,
+    "out_ref": 9446065,
+    "per_script_out": 39814729,
     "tx_head": 2823192,
     "seq": 2074632,
     "coinbase_ss": 54678,
     "prevout_ref": 10308760,
     "input_body": 156618005,
     "per_script_in": 89772190,
-    "out_inline": 1580877
+    "out_inline": 1579372
    },
    "OT": {
     "p2pkh": 1237915,
@@ -697,7 +698,7 @@
     "blocks": 500,
     "txs": 1114655,
     "outs": 2818473,
-    "outs_ref": 2538663,
+    "outs_ref": 2538715,
     "ins": 2417265,
     "sig_ecdsa": 2745419,
     "ins_per_script": 2410385,
@@ -723,15 +724,15 @@
    },
    "K": {
     "value": 9079435,
-    "out_ref": 12693315,
-    "per_script_out": 53645525,
+    "out_ref": 12693575,
+    "per_script_out": 53647761,
     "tx_head": 4210155,
     "seq": 2498225,
     "coinbase_ss": 56256,
     "prevout_ref": 12083825,
     "input_body": 181743831,
     "per_script_in": 101481413,
-    "out_inline": 16853144
+    "out_inline": 16850908
    },
    "OT": {
     "p2pkh": 1332617,
@@ -1007,7 +1008,7 @@
     "blocks": 500,
     "txs": 1661497,
     "outs": 4592330,
-    "outs_ref": 4267249,
+    "outs_ref": 4267250,
     "ins": 3494774,
     "sig_ecdsa": 2580552,
     "ins_per_script": 2416210,
@@ -1037,15 +1038,15 @@
    },
    "K": {
     "value": 12830522,
-    "out_ref": 21336245,
-    "per_script_out": 108926417,
+    "out_ref": 21336250,
+    "per_script_out": 108926452,
     "tx_head": 5458537,
     "seq": 4440266,
     "coinbase_ss": 54768,
     "prevout_ref": 17471370,
     "input_body": 398518823,
     "per_script_in": 90962087,
-    "out_inline": 4354044
+    "out_inline": 4354009
    },
    "OT": {
     "p2pkh": 462595,
@@ -1073,12 +1074,13 @@
     "blocks": 500,
     "txs": 1663598,
     "outs": 4282564,
-    "outs_ref": 3629803,
+    "outs_ref": 3629817,
     "ins": 3857212,
     "sig_ecdsa": 3111742,
     "ins_per_script": 2974274,
     "segwit_txs": 1588443,
-    "insc": 229513
+    "insc": 229513,
+    "ver_other": 1
    },
    "B": {
     "block_total": 824032990,
@@ -1103,15 +1105,15 @@
    },
    "K": {
     "value": 11465672,
-    "out_ref": 18149015,
-    "per_script_out": 89230819,
-    "tx_head": 5422820,
+    "out_ref": 18149085,
+    "per_script_out": 89231205,
+    "tx_head": 5422824,
     "seq": 4304744,
     "coinbase_ss": 56149,
     "prevout_ref": 19283560,
     "input_body": 363359176,
     "per_script_in": 108092932,
-    "out_inline": 8315501
+    "out_inline": 8315115
    },
    "OT": {
     "p2pkh": 370390,
@@ -1139,12 +1141,14 @@
     "blocks": 500,
     "txs": 1577981,
     "outs": 4033276,
-    "outs_ref": 3402969,
+    "outs_ref": 3403441,
     "ins": 3501844,
     "sig_ecdsa": 2875351,
-    "ins_per_script": 2741299,
+    "ins_per_script": 2741295,
     "segwit_txs": 1491603,
-    "insc": 258928
+    "insc": 258932,
+    "ver_other": 25,
+    "ver3": 239
    },
    "B": {
     "block_total": 767199806,
@@ -1163,21 +1167,21 @@
     "sig_ecdsa_raw": 205268268,
     "marker_flag": 2983206,
     "witness": 423330032,
-    "insc_tapscript": 84563390,
-    "insc_z_in": 8286320,
-    "insc_z_out": 5191879
+    "insc_tapscript": 84564004,
+    "insc_z_in": 6682318,
+    "insc_z_out": 5097421
    },
    "K": {
     "value": 10804252,
-    "out_ref": 17014845,
-    "per_script_out": 81357807,
-    "tx_head": 5198823,
+    "out_ref": 17017205,
+    "per_script_out": 81369775,
+    "tx_head": 5198923,
     "seq": 3920932,
     "coinbase_ss": 60675,
     "prevout_ref": 17506720,
-    "input_body": 340619039,
-    "per_script_in": 100640983,
-    "out_inline": 13162656
+    "input_body": 340619047,
+    "per_script_in": 100640979,
+    "out_inline": 13150688
    },
    "OT": {
     "p2pkh": 325617,
@@ -1207,12 +1211,14 @@
     "blocks": 307,
     "txs": 1430001,
     "outs": 3257240,
-    "outs_ref": 2345551,
+    "outs_ref": 2345896,
     "ins": 2410472,
     "sig_ecdsa": 2157561,
-    "ins_per_script": 2089519,
+    "ins_per_script": 2089517,
     "segwit_txs": 1304633,
-    "insc": 17667
+    "insc": 17669,
+    "ver3": 1893,
+    "ver_other": 13
    },
    "B": {
     "block_total": 499352583,
@@ -1231,21 +1237,21 @@
     "sig_ecdsa_raw": 153658643,
     "marker_flag": 2609266,
     "witness": 260575327,
-    "insc_tapscript": 18179838,
-    "insc_z_in": 2263433,
-    "insc_z_out": 2098767
+    "insc_tapscript": 18180164,
+    "insc_z_in": 2788861,
+    "insc_z_out": 2522566
    },
    "K": {
     "value": 8133736,
-    "out_ref": 11727755,
-    "per_script_out": 50453523,
-    "tx_head": 4549041,
+    "out_ref": 11729480,
+    "per_script_out": 50465514,
+    "tx_head": 4549093,
     "seq": 2669208,
     "coinbase_ss": 34149,
     "prevout_ref": 12050825,
-    "input_body": 188678992,
-    "per_script_in": 74048061,
-    "out_inline": 19362431
+    "input_body": 188678996,
+    "per_script_in": 74048059,
+    "out_inline": 19350440
    },
    "OT": {
     "p2pkh": 142448,
@@ -1271,5 +1277,5 @@
    }
   }
  },
- "secs": 284.8185908794403
+ "secs": 292.64124941825867
 }

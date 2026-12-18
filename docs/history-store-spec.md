@@ -29,19 +29,19 @@ README list what that leaves out:
 
 | Variant | Keeps | Added to block_explorer | block_explorer in all | Storage a day |
 |---|---|---:|---:|---:|
-| **1. Pruned** | every transaction without witnesses, signatures and OP_RETURN data | 227 GB | 310 GB (289 GiB) | 7.9T |
-| **2. Pruned, address trie** | as 1, with the address lookup in a trie that also serves `/address-prefix` | 236 GB | 319 GB (297 GiB) | 8.2T |
-| **3. Lossless** | every byte: all Esplora routes but `POST /tx` | 582 GB | 666 GB (620 GiB) | 17.0T |
+| **1. Pruned** | every transaction without witnesses, signatures and OP_RETURN data | 236 GB | 319 GB (297 GiB) | 8.2T |
+| **2. Pruned, address trie** | as 1, with the address lookup in a trie that also serves `/address-prefix` | 244 GB | 328 GB (305 GiB) | 8.4T |
+| **3. Lossless** | every byte: all Esplora routes but `POST /tx` | 591 GB | 674 GB (628 GiB) | 17.3T |
 
 - **At 55% script reuse.** Reuse is the one input the sample can't
-  measure; 40% to 65% moves variant 1 between 290 and 341 GB in all
+  measure; 40% to 65% moves variant 1 between 297 and 352 GB in all
   (see "Uncertainties").
 - **"Added"** reuses block_explorer's txid trie. A standalone store
   needs 57 GB more for txids and their lookup.
 - **"In all"** is today's live state, 83.5 GB (165.9 GB of memory less
   the 76.7 GiB snapshot), plus the addition. Snapshots come on top.
 - **Storage a day** at 318K cycles per GiB a second.
-- **Variant 3 doesn't fit in one canister:** 620 GiB is over the 500 GiB
+- **Variant 3 doesn't fit in one canister:** 628 GiB is over the 500 GiB
   of stable memory a canister may have. Its input bodies (signatures and
   witnesses, 310 GB) would go to a second canister.
 
@@ -76,7 +76,7 @@ The fields, in order:
 
 | Field | Bytes | Encoding |
 |---|---:|---|
-| Head | 1 | version code (1, 2, or other with 4 bytes following), segwit flag, locktime-is-zero flag |
+| Head | 1 | version code (1, 2, 3, or other with 4 bytes following), segwit flag, locktime-is-zero flag |
 | Locktime | 0 or 4 | only when not zero |
 | Input count, output count | 1–3 each | CompactSize |
 | Sizes (pruned only) | 2 + 1–2 | the non-witness size and the witness size, VARINT: they keep `size`, `weight` and fee rates exact once bytes are dropped |
@@ -103,12 +103,15 @@ minimal pushes is "other" too, so every class re-encodes byte for byte.
 | P2WPKH, nested or not | signature | none | pubkey (nested: also its program) |
 | P2WSH, nested or not | signatures, other items raw | none | witness script (nested: also its program) |
 | P2TR key path | the 64- or 65-byte signature | none | |
-| P2TR script path, inscriptions | every witness item raw | none | |
+| P2TR script path, inscriptions | every witness item raw, an annex too | none | |
 | Coinbase | scriptSig and witness raw | scriptSig raw | |
 | Other | scriptSig and witness raw | scriptSig raw | |
 
-- **Signatures** in strict DER (BIP66) become r ‖ s and the hashtype,
+- **Signatures** in strict DER (BIP66), with r and s of at most 32
+  value bytes (33 with a zero sign byte), become r ‖ s and the hashtype,
   65 bytes, and re-encode exactly. Others stay raw.
+- **A Taproot annex** (a last witness item starting 0x50) belongs to the
+  transaction: it stays in the input body, never in a script's record.
 - **Pubkeys, redeem scripts and witness scripts** are stored once, in
   the script's record, at the first spend that reveals them. Later
   spends of the same script carry none. An uncompressed pubkey is stored
@@ -122,10 +125,11 @@ minimal pushes is "other" too, so every class re-encodes byte for byte.
 | Part | Bytes | Encoding |
 |---|---:|---|
 | Amount | 1–9 | Bitcoin Core's CompressAmount in VARINT: 3.0 bytes on average |
-| Script | 5 | its S, for the standard types below |
-| Script, other | varies | inline: a type byte, the length and the script |
+| Script | 5 | its S |
+| Script, OP_RETURN | varies | inline: a type byte, the length and the data |
 
-**Script records,** one per distinct script: a type byte and the payload.
+**Script records,** one per distinct script other than OP_RETURN: a
+type byte and the payload.
 
 | Type | Payload | Record |
 |---|---|---:|
@@ -134,10 +138,16 @@ minimal pushes is "other" too, so every class re-encodes byte for byte.
 | P2PK | the pubkey, compressed, its form in the type | 34 B |
 | P2A (anchor) | none | 1 B |
 | Bare multisig | the whole script | 2 B + script |
+| Other | the whole script | 2 B + script |
 
 - **OP_RETURN** is inline: lossless, the whole script; pruned, its type
   byte and length only. The output keeps its place, so vouts stay right.
-- **Nonstandard scripts** are inline and raw in every variant.
+  It's provably unspendable and has no address, so it needs no S.
+- **Every other script has an S,** nonstandard ones too, so every address
+  Esplora can name has a history, a future witness version's included.
+  An uncompressed P2PK key is compressed only if it's a valid curve
+  point, as in Bitcoin Core's compressor; otherwise its script is an
+  "other" record.
 
 ## Indexes
 
@@ -145,6 +155,7 @@ minimal pushes is "other" too, so every class re-encodes byte for byte.
 |---|---|---:|---:|
 | Txid trie (exists) | txid → F and height; F → txid | 46 per transaction | (69 today) |
 | Record offsets | F → the record's offset | 5 per transaction | 7.5 |
+| Script offsets | S → its record's offset | 5 per script | 8.5 |
 | First outputs | F → first(F) | 5 per transaction | 7.5 |
 | Spenders | O → the spending F, or none | 5 per output | 20.4 |
 | History | S → its entries in chain order | 5 per output, per spend, per script | 45.4 |
@@ -244,7 +255,9 @@ Everything else is byte for byte Esplora's.
   [estimate.py](../scripts/chain-size/estimate.py) scales them by 100,
   takes the signatures and OP_RETURN data out of the pruned run, and
   adds the indexes. The runs' output is in
-  [results/](../scripts/chain-size/results/).
+  [results/](../scripts/chain-size/results/); they reproduce with
+  `sample.py lossless 100 50 lossless-100.json 980679`, the same with
+  `pruned`, and `estimate.py lossless-100.json pruned-100.json`.
 - **The check:** the sample's transaction count, scaled, is within 0.4%
   of the node's.
 - **Per-script data is counted before deduplication** and multiplied by
@@ -267,7 +280,7 @@ Everything else is byte for byte Esplora's.
 - **Signatures:** 3.61B ECDSA signatures, 257.5 GB; 1.67B of them in
   scriptSigs (119.2 GB), the rest in witnesses.
 - **Inscriptions:** 114M reveals, 46.6 GB of tapscripts. zlib shrinks
-  them by 13% only: most are images, already compressed.
+  them by 10% only: most are images, already compressed.
 
 | Input class | Count | scriptSig + witness |
 |---|---:|---:|
@@ -301,7 +314,7 @@ GB, without indexes, at 55% reuse (1.69B distinct scripts):
 | Input bodies: signatures, witnesses, other pushes | 497.1 | 309.6 | 0.3 |
 | Spent outputs (O) | 130.6 | 18.1 | 18.1 |
 | Codes: sequences and input classes | 14.5 | 3.9 | 3.9 |
-| Output scripts (S), inline scripts | 104.4 | 26.4 | 19.4 |
+| Output scripts (S), OP_RETURN inline | 104.4 | 26.4 | 19.4 |
 | Amounts | 32.6 | 12.3 | 12.3 |
 | Transaction heads, sizes | 16.9 | 5.3 | 9.6 |
 | Block headers, coinbases | 0.1 | 0.2 | 0.1 |
@@ -324,12 +337,12 @@ GB, without indexes, at 55% reuse (1.69B distinct scripts):
 | | Reuse 40% | 55% | 65% |
 |---|---:|---:|---:|
 | Distinct scripts | 2.26B | 1.69B | 1.32B |
-| **1. Pruned:** added | 257 GB | 227 GB | 207 GB |
-| in all | 341 GB (317 GiB) | 310 GB (289 GiB) | 290 GB (270 GiB) |
-| **2. Pruned, address trie:** added | 269 GB | 236 GB | 214 GB |
-| in all | 353 GB (328 GiB) | 319 GB (297 GiB) | 297 GB (277 GiB) |
-| **3. Lossless:** added | 627 GB | 582 GB | 553 GB |
-| in all | 711 GB (662 GiB) | 666 GB (620 GiB) | 636 GB (592 GiB) |
+| **1. Pruned:** added | 269 GB | 236 GB | 214 GB |
+| in all | 352 GB (328 GiB) | 319 GB (297 GiB) | 297 GB (277 GiB) |
+| **2. Pruned, address trie:** added | 280 GB | 244 GB | 220 GB |
+| in all | 364 GB (339 GiB) | 328 GB (305 GiB) | 304 GB (283 GiB) |
+| **3. Lossless:** added | 639 GB | 591 GB | 559 GB |
+| in all | 722 GB (672 GiB) | 674 GB (628 GiB) | 643 GB (599 GiB) |
 
 Standalone, without block_explorer's txid trie: 57 GB more than "added"
 (txids 48 GB, their lookup 9 GB).
@@ -344,12 +357,12 @@ at 55% reuse:
 |---|---:|
 | Raw blocks | 85.5 |
 | Txid trie (245M transactions) | 11.3 |
-| **1. Pruned:** added | 23.6 |
-| with the txid trie | 35.0 |
-| **2. Pruned, address trie:** added | 24.6 |
+| **1. Pruned:** added | 24.5 |
 | with the txid trie | 35.9 |
-| **3. Lossless:** added | 64.8 |
-| with the txid trie | 76.2 |
+| **2. Pruned, address trie:** added | 25.5 |
+| with the txid trie | 36.8 |
+| **3. Lossless:** added | 65.7 |
+| with the txid trie | 77.1 |
 
 - **Storage grows** by about 0.9T a day each year for variant 1, and
   2.0T for variant 3.
@@ -363,7 +376,9 @@ at 55% reuse:
 ### Uncertainties
 
 - **Script reuse** is the largest: the sample can't tell whether an
-  output's script appeared before. Counting distinct scripts exactly
+  output's script appeared before. The revealed pubkeys and scripts are
+  counted with the same rate, though spends may reuse scripts more or
+  less than outputs do. Counting distinct scripts exactly
   takes a full pass over all blocks (a HyperLogLog sketch), a few hours
   on the node.
 - **Data-structure slack** isn't counted: free space in regions, the
