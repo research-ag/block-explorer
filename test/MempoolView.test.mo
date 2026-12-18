@@ -527,7 +527,7 @@ suite(
         expectRoute(s, "/api/scripthash/" # scripthashHex(OTHER) # "/txs/mempool", 200, "[]");
         expectRoute(s, "/api/scripthash/" # scripthashHex(OTHER), 200, "\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":0}");
         switch (Query.utxos(reads(s, Query.REPLY_BYTES), SHA, SCRIPT, null, 10)) {
-          case (#ok u) assert u.mempool == ?{ funded_count = 2; funded_sum = 2 * AMOUNT - 3_000 : Nat; spent_count = 2; spent_sum = 2 * AMOUNT - 1_000 : Nat; tx_count = 2; txids = [b.txid, a.txid] };
+          case (#ok u) assert u.mempool == ?{ funded_count = 2; funded_sum = 2 * AMOUNT - 3_000 : Nat; spent_count = 2; spent_sum = 2 * AMOUNT - 1_000 : Nat; tx_count = 2; txids = [b.txid, a.txid]; utxos = [{ txid = b.txid; vout = 0 : Nat32; value = (AMOUNT - 2_000 : Nat).toNat64(); height = null }]; more = false };
           case (#err e) Runtime.trap(debug_show e);
         };
         // A mined and applied: B stays, spending A's output.

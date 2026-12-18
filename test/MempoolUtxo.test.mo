@@ -11,13 +11,20 @@
 //   - a block whose txids are complete and that the set hasn't applied:
 //     the list is already the one after it, and stays it at every pause
 //     of the apply, inside a transaction too;
-//   - the routes' stop, and no mempool.
+//   - the routes' stop, and no mempool;
+//   - the typed query's script part (Query.withMempool) in every world
+//     above: the mempool's outputs, then the set's UTXOs that nothing
+//     spends, are the route's list; each other UTXO with its spender (and
+//     its block, where one holds it); at most MEMPOOL_UTXOS of the
+//     mempool's; all of the mempool or none where the budget ends.
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Nat "mo:core/Nat";
 import Nat16 "mo:core/Nat16";
+import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
 import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 import Json "mo:esplora/Json";
@@ -54,6 +61,7 @@ let {
   routeStopping;
   entryOf;
   reads;
+  readsStopping;
   statusOf;
 } = H.Harness();
 
@@ -89,9 +97,48 @@ func gone(s : Setup, o : Out) = expect(s, UTXO # "?" # after(o), 400, after(o) #
 
 func drop<T>(xs : [T], n : Nat) : [T] = xs.sliceToArray(Nat.min(n, xs.size()), xs.size());
 
+// The block that holds `txid`, if its txids are complete.
+func heightIn(s : Setup, txid : Blob) : ?Nat = do ? { s.w.chain.indexedTxLocation(txid)!.height };
+
+// SCRIPT's typed query, all of its UTXOs in one page, from `r`.
+func viewWith(r : Query.Reads) : Query.ScriptUtxos = switch (Query.utxos(r, SHA, SCRIPT, null, Query.UTXO_LIMIT)) {
+  case (#ok u) u;
+  case (#err e) Runtime.trap(debug_show e);
+};
+
+func view(s : Setup) : Query.ScriptUtxos = viewWith(reads(s, Query.REPLY_BYTES));
+
+func outOf(u : Query.Utxo) : Out = (u.txid, u.vout.toNat(), u.value.toNat());
+
+// UTXO `o` of the set in SCRIPT's typed query: its spender there.
+func spenderIn(u : Query.ScriptUtxos, o : Out) : ?Query.Spender {
+  let ?x = u.utxos.find(func(x : Query.Utxo) : Bool = outOf(x) == o) else Runtime.trap("not a UTXO of the set: " # hex(o.0) # ":" # o.1.toText());
+  x.spender;
+};
+
+// SCRIPT's typed query has the route's list `outs`: the mempool's outputs
+// (`mempool.utxos`, each with the block that holds it, if one does), then
+// the set's UTXOs without a spender. Each set UTXO with one is one that a
+// live transaction spends: the route leaves it out.
+func expectView(s : Setup, outs : [Out]) {
+  let u = view(s);
+  let ?m = u.mempool else Runtime.trap("no mempool");
+  let mine = m.utxos.map<Query.MempoolUtxo, Out>(func o = (o.txid, o.vout.toNat(), o.value.toNat()));
+  let unspent = u.utxos.filter(func(x : Query.Utxo) : Bool = x.spender == null).map<Query.Utxo, Out>(outOf);
+  let got = mine.concat(unspent);
+  if (got != outs) Runtime.trap("the typed query's list: " # debug_show got # "\nexpected " # debug_show outs);
+  assert not m.more;
+  for (o in m.utxos.values()) assert o.height == heightIn(s, o.txid);
+  for (x in u.utxos.values()) switch (x.spender) {
+    case (?sp) assert sp.height == heightIn(s, sp.txid) and sp.txid != x.txid;
+    case null {};
+  };
+};
+
 // SCRIPT's list is `outs`, whole and in pages of every size, each from the
-// last output of the page before.
+// last output of the page before; and the typed query's.
 func expectPages(s : Setup, outs : [Out]) {
+  expectView(s, outs);
   expect(s, UTXO, 200, listOf(s, outs));
   for (limit in Nat.range(1, outs.size() + 2)) {
     var from = 0;
@@ -125,9 +172,15 @@ suite(
         expect(s, OTHERS # "?" # after((t.txid, 1, 0)), 200, listOf(s, [(t.txid, 0, 400_000)]));
         // The spent coin is still a place in the list to go on from.
         expect(s, UTXO # "?" # after(c1), 200, listOf(s, [c0]));
-        // The typed query has the set's, and the mempool's part apart.
+        // The typed query has the set's, and the mempool's part apart: the
+        // spent coin with its spender.
         switch (Query.utxos(reads(s, Query.REPLY_BYTES), SHA, SCRIPT, null, 10)) {
-          case (#ok u) assert u.utxos.size() == 3 and (do ? { u.mempool!.spent_count }) == ?1 and (do ? { u.mempool!.funded_count }) == ?0;
+          case (#ok u) {
+            assert u.utxos.size() == 3 and (do ? { u.mempool!.spent_count }) == ?1 and (do ? { u.mempool!.funded_count }) == ?0;
+            assert spenderIn(u, c1) == ?{ txid = t.txid; vin = 0; height = null };
+            assert spenderIn(u, c0) == null and spenderIn(u, c2) == null;
+            assert (do ? { u.mempool!.utxos.size() }) == ?0;
+          };
           case (#err e) Runtime.trap(debug_show e);
         };
         // Without a mempool, the set's alone.
@@ -212,6 +265,8 @@ suite(
         let (om, ox) : (Out, Out) = ((m.txid, 0, AMOUNT - 500), (x.txid, 0, AMOUNT - 50_000));
         let set = [cs[3], cs[1], cs[0]];
         expectPages(s, [ox, o3, o2, o13, o10].concat(set));
+        // Coin 4: X spends it, unconfirmed.
+        assert spenderIn(view(s), cs[4]) == ?{ txid = x.txid; vin = 0; height = null };
         // A block holds T2, M and T1, in this order, which isn't the
         // mempool's: M's output is listed, not X's; T3 stays.
         let b = s.w.blockOf([(t2, [(AMOUNT - 1_000 : Nat, SCRIPT)], 1_000), (m, [(AMOUNT - 500 : Nat, SCRIPT)], 500), (t1, [(100_000, SCRIPT), (200_000, OTHER), (300_000, SCRIPT), (390_000, SCRIPT)], 10_000)], W.p2wpkh(81), true);
@@ -223,6 +278,13 @@ suite(
         };
         assert has(s, x.txid) and statusIn(s, m.txid) != #unconfirmed;
         check();
+        // Coin 4 now: M, in the block.
+        let ?hb = heightIn(s, m.txid) else Runtime.trap("no block");
+        assert spenderIn(view(s), cs[4]) == ?{ txid = m.txid; vin = 0; height = ?hb };
+        switch (view(s).mempool) {
+          case (?mp) assert mp.utxos.find(func(o : Query.MempoolUtxo) : Bool = o.txid == m.txid) == ?{ txid = m.txid; vout = 0; value = (AMOUNT - 500 : Nat).toNat64(); height = ?hb };
+          case null assert false;
+        };
         // Applied: the same list, M's and T1's outputs the set's now.
         ignore s.w.upload(b, 10, 10_000_000);
         s.w.notHalted();
@@ -286,6 +348,15 @@ suite(
           expect(s, OTHERS, 200, listOf(s, [(t.txid, 1, 200_000)]));
           // After T's output that C spends.
           expect(s, UTXO # "?" # after(t2), 200, listOf(s, drop(all, 3)));
+          // The typed query: T's coins the set still has, T's input each;
+          // T's output 2, once the set has it, C's.
+          let u = view(s);
+          for ((o, by, vin) in [(cs[5], t.txid, 0), (cs[1], t.txid, 1), (cs[3], t.txid, 2), (t2, c.txid, 0)].values()) {
+            switch (u.utxos.find(func(x : Query.Utxo) : Bool = outOf(x) == o)) {
+              case (?x) assert (do ? { x.spender!.txid }) == ?by and (do ? { x.spender!.vin }) == ?vin;
+              case null {};
+            };
+          };
         };
         check();
         let w = s.w;
@@ -333,6 +404,100 @@ suite(
         expect(s, OTHERS, 200, "[]");
         assert routeStopping(s, OTHERS, func() = true) == (200, "[]");
         assert entryOf(s, t.txid).fee == 1_000;
+      },
+    );
+    test(
+      "the typed query: confirmed outputs an unconfirmed transaction spends, and what it pays back",
+      func() {
+        // As bc1qeaz8f8…: two confirmed outputs, a transaction of the
+        // mempool spending both, paying the address back at vout 1.
+        let s = setup(3);
+        let (c0, c1, c2) = (inOf(s.coins[0]), inOf(s.coins[1]), inOf(s.coins[2]));
+        let t = spend([c0, c2], [(1_988_000, OTHER), (11_225, SCRIPT)]);
+        expectOutcomes(upload(s, [t.full]), ["admitted"]);
+        let back : Out = (t.txid, 1, 11_225);
+        expectPages(s, [back, c1]);
+        let u = view(s);
+        assert u.count == 3 and u.balance == 3 * AMOUNT and u.utxos.size() == 3;
+        assert spenderIn(u, c0) == ?{ txid = t.txid; vin = 0; height = null };
+        assert spenderIn(u, c2) == ?{ txid = t.txid; vin = 1; height = null };
+        assert spenderIn(u, c1) == null;
+        switch (u.mempool) {
+          case (?m) {
+            assert m.utxos == [{ txid = t.txid; vout = 1 : Nat32; value = 11_225 : Nat64; height = null }] and not m.more;
+            assert m.tx_count == 1 and m.txids == [t.txid] and m.funded_sum == 11_225 and m.spent_sum == 2 * AMOUNT;
+          };
+          case null assert false;
+        };
+        // A page from a cursor: the same spenders, the same mempool.
+        switch (Query.utxos(reads(s, Query.REPLY_BYTES), SHA, SCRIPT, ?{ txid = c2.0; vout = c2.1.toNat32() }, 1)) {
+          case (#ok p) {
+            assert p.utxos.size() == 1 and outOf(p.utxos[0]) == c1 and p.utxos[0].spender == null and p.next == ?{ txid = c1.0; vout = c1.1.toNat32() };
+            assert (do ? { p.mempool!.utxos }) == (do ? { u.mempool!.utxos });
+          };
+          case (#err e) Runtime.trap(debug_show e);
+        };
+        // A script the mempool doesn't touch: an empty mempool part.
+        switch (Query.utxos(reads(s, Query.REPLY_BYTES), SHA, Sign.p2wpkh(0x0b5e), null, 10)) {
+          case (#ok o) assert o.utxos.size() == 0 and o.mempool == ?{ funded_count = 0; funded_sum = 0; spent_count = 0; spent_sum = 0; tx_count = 0; txids = []; utxos = []; more = false };
+          case (#err e) Runtime.trap(debug_show e);
+        };
+        // Without a mempool: the set's, no spenders.
+        let alone = viewWith(Query.Reads(s.w.chain, s.w.raw, ?s.w.eng(), Query.Budget(Query.REPLY_BYTES, Query.INSTRUCTIONS, func() = 0), null));
+        assert alone.mempool == null and alone.utxos.all(func(x : Query.Utxo) : Bool = x.spender == null) and alone.utxos.size() == 3;
+      },
+    );
+    test(
+      "the typed query: at most MEMPOOL_UTXOS of the mempool's outputs, `more` past them",
+      func() {
+        let s = setup(1);
+        let n = Query.MEMPOOL_UTXOS + 1;
+        let outs = Array.tabulate<B.Out>(n, func(_) = (19_000, SCRIPT));
+        let t = spend([inOf(s.coins[0])], outs);
+        expectOutcomes(upload(s, [t.full]), ["admitted"]);
+        // The highest vout first: n - 1 down to 1, vout 0 past the cap.
+        let ?m = view(s).mempool else Runtime.trap("no mempool");
+        assert m.more and m.utxos.size() == Query.MEMPOOL_UTXOS;
+        for (i in m.utxos.keys()) assert m.utxos[i] == { txid = t.txid; vout = (n - 1 - i : Nat).toNat32(); value = 19_000 : Nat64; height = null };
+        // The route lists them all.
+        let (code, body) = route(s, UTXO);
+        assert code == 200 and body == listOf(s, Array.tabulate<Out>(n, func i = (t.txid, n - 1 - i, 19_000)));
+        // One spent in the mempool: the rest fit.
+        let c = spend([(t.txid, 0, 19_000)], [(18_000, OTHER)]);
+        expectOutcomes(upload(s, [c.full]), ["admitted"]);
+        expectView(s, Array.tabulate<Out>(n - 1, func i = (t.txid, n - 1 - i, 19_000)));
+      },
+    );
+    test(
+      "the typed query's budget: all of the mempool's part or none",
+      func() {
+        let s = setup(4);
+        let cs = s.coins.map<W.Coin, Out>(func c = inOf(c));
+        let t = spend([cs[0], cs[1]], [(1_000_000, OTHER), (990_000, SCRIPT)]);
+        let n = pay([cs[3]], 1_000);
+        expectOutcomes(upload(s, [t.full, n.full]), ["admitted", "admitted"]);
+        let whole = view(s);
+        let ?m = whole.mempool else Runtime.trap("no mempool");
+        assert m.utxos.size() == 2 and whole.utxos.size() == 4;
+        // The page's bytes, then the mempool's outputs, then the spenders.
+        let need = 64 * 4 + Query.MEMPOOL_UTXO_BYTES * 2 + Query.SPENDER_BYTES * 3;
+        for (b in Nat.range(0, need + 1)) {
+          let u = viewWith(reads(s, b));
+          if (b < need) {
+            if (u.mempool != null or u.utxos.any(func(x : Query.Utxo) : Bool = x.spender != null)) Runtime.trap("a part at " # b.toText() # " bytes");
+          } else assert u == whole;
+        };
+        // The view's stop, wherever it falls: none of it.
+        s.pool.stopEvery := 1;
+        var asked = 0;
+        assert viewWith(readsStopping(s, Query.REPLY_BYTES, func() { asked += 1; false })) == whole;
+        assert asked > 0;
+        for (k in Nat.range(0, asked)) {
+          var left = k;
+          let u = viewWith(readsStopping(s, Query.REPLY_BYTES, func() : Bool { if (left == 0) return true; left -= 1; false }));
+          if (u.mempool != null or u.utxos.any(func(x : Query.Utxo) : Bool = x.spender != null)) Runtime.trap("stopped after " # k.toText() # ": a part");
+          assert u.utxos.size() == 4 and u.count == 4;
+        };
       },
     );
   },

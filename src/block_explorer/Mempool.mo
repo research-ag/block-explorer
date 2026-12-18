@@ -5195,9 +5195,25 @@ module {
     let h = held();
     func isPartial(t : Blob) : Bool = switch partial { case (?p) p.entry.txid == t; case null false };
     func live(e : Entry) : Bool = isHeld(chain, h, e.txid) or (e.view.counted and not h.out.containsKey(Blob.compare, e.txid));
-    func spends(txid : Blob, vout : Nat) : Bool = not spent() and spendersAt(self, Policy.outpoint(txid, vout.toNat32())).any(
-      func((s, _) : (Blob, Nat)) : Bool = switch (self.txs.get(s)) { case (?e) live(e); case null isPartial(s) }
-    );
+    // A live spender of the output, and its input: one a block holds (the
+    // one applied in part too) before a counted one. While more than two
+    // blocks wait to be applied (`lookup`), a held version and a counted
+    // one can both be live.
+    func spender(txid : Blob, vout : Nat) : ?(Blob, Nat) {
+      if (spent() or vout >= 0x1_0000_0000) return null;
+      var found : ?(Blob, Nat) = null;
+      for ((s, vin) in spendersAt(self, Policy.outpoint(txid, vout.toNat32())).values()) {
+        let (alive, mined) = switch (self.txs.get(s)) {
+          case (?e) (live(e), isHeld(chain, h, s));
+          case null (isPartial(s), true);
+        };
+        if (alive) {
+          if mined return ?(s, vin);
+          if (found == null) found := ?(s, vin);
+        };
+      };
+      found;
+    };
     // The script, once an output that pays it was found by its hash: the
     // others are compared with it.
     var script : ?Blob = null;
@@ -5233,7 +5249,7 @@ module {
         while (v > first and out.size() < max) {
           v -= 1;
           let o = e.outputs[v];
-          if (pays(o) and not spends(e.txid, v)) out.add({ txid = e.txid; vout = v; value = o.value.toNat() });
+          if (pays(o) and spender(e.txid, v) == null) out.add({ txid = e.txid; vout = v; value = o.value.toNat() });
         };
       };
       // The unconfirmed ones, unless the cursor is past them.
@@ -5266,7 +5282,7 @@ module {
       };
       ?out.toArray();
     };
-    { unspent; spends };
+    { unspent; spender };
   };
 
   // For tests: the address index against a walk of the store. Each
