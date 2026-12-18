@@ -3,9 +3,10 @@
 // (mempool/Mempool.mo). The cases are those of block_explorer's tests
 // (test/MempoolCluster*.test.mo, test/MempoolPairs.test.mo), which build on
 // its own chain and engine, over the prototype's shims; then Gate's own: a
-// block settled once at its end, and an undo that evicts what spent the
-// block's outputs. harness/cluster_test.py runs them, each in messages of
-// its own (`tick`), so that the heap is collected in between.
+// block settled once at its end, an undo that evicts what spent the
+// block's outputs, and a cap lowered under what the mempool holds.
+// harness/cluster_test.py runs them, each in messages of its own
+// (`tick`), so that the heap is collected in between.
 //
 // The transactions are Taproot key-path spends with a 64-byte witness item
 // that isn't a signature: a check is taken to pass, unless the case says it
@@ -708,6 +709,33 @@ persistent actor {
     };
     // One in the evictions, and one at least for each of the 31.
     assert k > 32 and stops == k;
+  };
+
+  // Gate's cap lowered under what the mempool holds (`set_mempool_cap`):
+  // nothing goes for it. An upload that the lowest ranked can't make room
+  // for (ROOM_WALK of them; 3 here) is refused, whatever it pays; a block
+  // takes the mempool down under the cap, and uploads come in again. At
+  // the cap, one that ranks below all is refused, and comes in once the
+  // cap is raised.
+  func capLowered() : async* () {
+    let w = World(14);
+    let old = Array.tabulate<Tx>(12, func i = pay([w.coin(i)], 1_000 + 100 * i));
+    put(w, old);
+    let held = w.pool.bytes;
+    w.pool.roomWalk := 3;
+    w.pool.cap := held / 2;
+    let high = pay([w.coin(12)], 90_000);
+    refused(w, [high], [Mempool.MEMPOOL_FULL]);
+    assert count(w) == 12 and w.pool.bytes == held and Mempool.status(w.pool).trimmed == 0;
+    w.mine(old.sliceToArray(0, 10));
+    assert count(w) == 2 and w.pool.bytes < w.pool.cap;
+    put(w, [high]);
+    w.pool.cap := w.pool.bytes;
+    let low = pay([w.coin(13)], 200);
+    refused(w, [low], [Mempool.MEMPOOL_FULL]);
+    w.pool.cap := Mempool.CAP_BYTES;
+    put(w, [low]);
+    assert count(w) == 4 and Mempool.status(w.pool).trimmed == 0;
   };
 
   // ------------------------------------------------------------------
@@ -1462,7 +1490,7 @@ persistent actor {
   public query func memory() : async (Nat, Nat) = async (Prim.rts_memory_size() / 1_000_000, Prim.rts_total_allocation() / 1_000_000);
 
   public query func tests() : async [Text] {
-    ["bumpLast", "bumpMiddle", "losers", "joins", "size", "batchJoins", "batchSizes", "between", "family", "familyInBatch", "rebuilt", "wide", "blocks", "blockTakesLoser", "undoStops"].concat(["pairIn", "pairApart", "pairFee", "pairChildLeaves", "pairSignatures", "pairRefused", "pairCounts", "pairCallback", "pairEvictsNothing", "pairOneGroup", "pairKeepsLost", "pairCap", "pairStops", "pairDust", "pairBlocks"]);
+    ["bumpLast", "bumpMiddle", "losers", "joins", "size", "batchJoins", "batchSizes", "between", "family", "familyInBatch", "rebuilt", "wide", "blocks", "blockTakesLoser", "undoStops", "capLowered"].concat(["pairIn", "pairApart", "pairFee", "pairChildLeaves", "pairSignatures", "pairRefused", "pairCounts", "pairCallback", "pairEvictsNothing", "pairOneGroup", "pairKeepsLost", "pairCap", "pairStops", "pairDust", "pairBlocks"]);
   };
 
   public func run(name : Text) : async () {
@@ -1482,6 +1510,7 @@ persistent actor {
       case "blocks" await* blocks();
       case "blockTakesLoser" await* blockTakesLoser();
       case "undoStops" await* undoStops();
+      case "capLowered" await* capLowered();
       case "pairIn" await* pairIn();
       case "pairApart" await* pairApart();
       case "pairFee" await* pairFee();

@@ -16,7 +16,10 @@ or for another number of buckets is refused. So is a directory converted
 again while the upload opens it, or one without a summary (an interrupted
 conversion). The seed takes only the whole fill of its own conversion and
 closes it, and Gate serves from the first block after it. A verifier that
-answers a verdict too few or too many, or not at all, admits nothing. Then
+answers a verdict too few or too many, or not at all, admits nothing. The
+mempool's cap (`set_mempool_cap`) is refused to a stranger, to a feeder and
+past its bounds; a reinstall starts from the default, and an upgrade and
+the mempool that an undo makes anew keep what was set. Then
 the first block's transactions go in as the
 mempool, and `get` (the typed query's mempool parts) must count them; then
 the blocks apply on the filled set (each of their inputs must find its
@@ -48,6 +51,9 @@ import pic  # noqa: E402
 from replay import COIN, GATE, HEADERS, KEY, OUTCOMES, STUB, Gate, dsha, install, parse_block, push_mempool, unhex_id  # noqa: E402
 
 TOOLS = os.path.join(HERE, "..", "..", "..", "scripts", "body-uploader", "dist")
+# The mempool's cap: Mempool.CAP_BYTES until `set_mempool_cap`, and the
+# value set here.
+CAP_DEFAULT, CAP = 100_000_000, 200_000_000
 SECP_P = 2**256 - 2**32 - 977
 GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
 GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
@@ -430,6 +436,10 @@ def main():
                 raise SystemExit("the upgrade ended the service")
             print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back, serving"
                   % (s2["groups"], s2["outputs"], again, len(edges)), flush=True)
+            # The mempool's cap, which the old wasm had no setting for: the
+            # default.
+            if s2["mempool_cap"] != CAP_DEFAULT:
+                raise SystemExit("the mempool's cap after the upgrade: %r" % s2["mempool_cap"])
             # The same mempool again, which the upgrade emptied.
             m = push_mempool(g, txs0[1:], 100, "mempool (upgraded)", lambda line: print(line, flush=True))
             blocks = ask_get(g)["blocks"]
@@ -461,6 +471,21 @@ def main():
             g.query(method, types, values)
             refused(NOT_TAKEN, lambda: as_stranger(method, types, values))
             refused("only a controller or a feeder", lambda: p.query(c, method, pic.encode(types, values), sender=stranger))
+        # The mempool's cap: the controllers' alone (a feeder's call passes
+        # `inspect`, and the update refuses it), from 1 MB to 300 MB.
+        set_cap = lambda n: g.call("set_mempool_cap", ["nat"], [n], "setup")
+        refused(NOT_TAKEN, lambda: as_stranger("set_mempool_cap", ["nat"], [CAP]))
+        refused("only a controller may set the mempool's cap",
+                lambda: p.wait(p.submit(c, "set_mempool_cap", pic.encode(["nat"], [CAP]), effective=c, sender=feeder)))
+        for n in (0, 999_999, 300_000_001):
+            refused("the mempool's cap is from 1000000 to 300000000 bytes", lambda: set_cap(n))
+        if g.stats()["mempool_cap"] != CAP_DEFAULT:
+            raise SystemExit("the mempool's cap before it was set: %r" % g.stats()["mempool_cap"])
+        for n in (1_000_000, 300_000_000, CAP):
+            set_cap(n)
+            if g.stats()["mempool_cap"] != n:
+                raise SystemExit("the mempool's cap set to %d reads %r" % (n, g.stats()["mempool_cap"]))
+        print("the mempool's cap: refused to a stranger, a feeder and past its bounds; set to %d" % CAP, flush=True)
         # A call of an upload that began before a reinstall.
         refused("no fill has begun", lambda: g.call("fill_groups", ["blob", "blob"], [b"", b""], "setup"))
         # Nor the headers of its seed, or a block of its feeder.
@@ -548,6 +573,10 @@ def main():
             # every call goes again.
             install(p, c, open(GATE, "rb").read(), init, mode="reinstall")
             name_feeder()
+            # It starts from the default cap, which is set again.
+            if g.stats()["mempool_cap"] != CAP_DEFAULT:
+                raise SystemExit("the mempool's cap after a reinstall: %r" % g.stats()["mempool_cap"])
+            set_cap(CAP)
             if not re.search(r" 0 in the canister already", fill("upload", out_dir)):
                 raise SystemExit("the upload skipped calls the reinstalled canister lacks")
             fill("check", out_dir)
@@ -877,7 +906,10 @@ def main():
                 # The new mempool writes its records where the old one did.
                 if stable_bytes(g) != stable:
                     raise SystemExit("the mempool's replacement took stable memory: %d bytes, %d before" % (stable_bytes(g), stable))
-                print("an undo past the evictions' limit: the tip undone, all %d out, and back after a refill; stable memory the same" % len(held), flush=True)
+                # The new mempool takes the cap that was set.
+                if g.stats()["mempool_cap"] != CAP:
+                    raise SystemExit("the mempool's cap after its replacement: %r" % g.stats()["mempool_cap"])
+                print("an undo past the evictions' limit: the tip undone, all %d out, and back after a refill; stable memory the same, the cap kept" % len(held), flush=True)
         apply(len(parsed) - 1)
         q = ask_get(g)
         print("get after the blocks: tip %d, mempool %d" % (q["tip"], q["mempool"][H("count")]), flush=True)
@@ -887,6 +919,9 @@ def main():
         # applied again after it takes no stable memory (measured after the
         # upgrade, which saves the stable variables there).
         install(p, c, open(GATE, "rb").read(), init, mode="upgrade")
+        if g.stats()["mempool_cap"] != CAP:
+            raise SystemExit("the mempool's cap after an upgrade: %r" % g.stats()["mempool_cap"])
+        print("the mempool's cap kept by an upgrade: %d" % CAP, flush=True)
         stable = stable_bytes(g)
         u, _ = g.undo("undo after an upgrade")
         apply(len(parsed) - 1, "redo after an upgrade")

@@ -15,6 +15,7 @@
 //   replay touches), `add_coins` (the replay's real prevouts), `set_tip`
 //   and `set_headers` (the tip and the heights BIP68 asks about).
 // - `stats`: instructions by part, the garbage collector's, heap, table.
+// - `set_mempool_cap`: the mempool's cap, the controllers' (stable).
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Error "mo:core/Error";
@@ -90,7 +91,16 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // they outlive the mempool, at an upgrade and where `undo_block` drops
   // it whole. New ones would each leave a Region that nothing reclaims.
   let records = TxRecords.newIn(prof);
-  transient var mempool = Mempool.keeping(Mempool.newLog(), records);
+  // The mempool's cap (Mempool.State.cap): its transactions' bytes, as
+  // uploaded. Stable, so that an upgrade keeps what `set_mempool_cap` set;
+  // Mempool.CAP_BYTES until then. Every mempool Gate builds takes it.
+  var mempoolCap : Nat = Mempool.CAP_BYTES;
+  func newMempool() : Mempool.State {
+    let p = Mempool.keeping(Mempool.newLog(), records);
+    p.cap := mempoolCap;
+    p;
+  };
+  transient var mempool = newMempool();
   // Every start: the mempool's hash indexes get a secret seed from
   // `raw_rand`, as block_explorer's do, so that nobody can choose txids
   // that pile into one run of a table (Mempool.SEED until then; the
@@ -130,6 +140,25 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   public query func get_feeders() : async [Principal] { feeders };
+
+  // The mempool's cap, in bytes of its transactions as uploaded: the
+  // controllers' alone, from MEMPOOL_CAP_MIN to MEMPOOL_CAP_MAX (wasm32's
+  // 4 GiB: a full mempool of 100 MB took a peak of 1.1 GB of memory).
+  // `stats` reads it (`mempool_cap`). Raised, the mempool takes more at
+  // once. Lowered under what it holds, nothing goes for it in this
+  // message: an upload then needs room as when the mempool is full, from
+  // the ROOM_WALK lowest ranked below it (Mempool.roomCheck), else it's
+  // "mempool full"; an undo's trim is bounded the same way; and blocks
+  // take the mempool down under the cap.
+  transient let MEMPOOL_CAP_MIN : Nat = 1_000_000;
+  transient let MEMPOOL_CAP_MAX : Nat = 300_000_000;
+
+  public shared ({ caller }) func set_mempool_cap(bytes : Nat) : async () {
+    if (not Prim.isController(caller)) Runtime.trap("only a controller may set the mempool's cap");
+    if (bytes < MEMPOOL_CAP_MIN or bytes > MEMPOOL_CAP_MAX) Runtime.trap("the mempool's cap is from " # MEMPOOL_CAP_MIN.toText() # " to " # MEMPOOL_CAP_MAX.toText() # " bytes");
+    mempoolCap := bytes;
+    mempool.cap := bytes;
+  };
 
   // Whether Gate serves (`get`, the mempool's uploads): `undo_block` turns
   // it off when Gate can't follow the chain any more (the snapshot's own
@@ -615,7 +644,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       // fills it again.
       case null {
         let settleEachInput = mempool.settleEachInput;
-        mempool := Mempool.keeping(Mempool.newLog(), records);
+        mempool := newMempool();
         mempool.settleEachInput := settleEachInput;
         reseed();
         held;
@@ -763,6 +792,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       #set_evict_limit : Any;
       #set_feeders : Any;
       #set_headers : Any;
+      #set_mempool_cap : Any;
       #set_profile : Any;
       #set_serving : Any;
       #set_settle_each_input : Any;
@@ -781,7 +811,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
           case (#err _) false;
         };
       };
-      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_profile _ or #set_serving _ or #set_settle_each_input _ or #set_tip _ or #undo_block _) false;
+      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_mempool_cap _ or #set_profile _ or #set_serving _ or #set_settle_each_input _ or #set_tip _ or #undo_block _) false;
       case _ true;
     };
   };
@@ -1090,6 +1120,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     collisions : Nat;
     mempool_txs : Nat;
     mempool_bytes : Nat;
+    mempool_cap : Nat;
     tip : Nat;
     tip_mtp : Nat32;
     rejections : [Text];
@@ -1130,6 +1161,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       collisions = table.collisions;
       mempool_txs = mempool.txs.size;
       mempool_bytes = mempool.bytes;
+      mempool_cap = mempool.cap;
       tip = tipHeight;
       tip_mtp = tipMtp;
       rejections = m.rejections;
