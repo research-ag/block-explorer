@@ -2959,8 +2959,11 @@ module {
     Prof.enter(self.prof, Prof.ADDRESS);
     for ((h, _) in e.scripts.values()) switch (self.byScript.get(h)) {
       case (? #few ts) {
-        let rest = ts.filter(func(t : Blob) : Bool = t != e.txid);
-        if (rest.size() == 0) self.byScript.remove(h) else if (rest.size() < ts.size()) self.byScript.add(h, #few rest);
+        let n = ts.size();
+        let i = indexIn(ts, e.txid);
+        if (i < n) {
+          if (n == 1) self.byScript.remove(h) else self.byScript.add(h, #few(Array.tabulate<Blob>(n - 1 : Nat, func j = if (j < i) ts[j] else ts[j + 1])));
+        };
       };
       case (? #many m) {
         m.remove(Nat.compare, e.seq);
@@ -3002,7 +3005,7 @@ module {
     Prof.enter(self.prof, Prof.ADDRESS);
     for ((h, _) in e.scripts.values()) switch (self.byScript.get(h)) {
       case null self.byScript.add(h, #few([e.txid]));
-      case (? #few ts) if (not ts.any(func(t : Blob) : Bool = t == e.txid)) {
+      case (? #few ts) if (indexIn(ts, e.txid) == ts.size()) {
         let n = ts.size();
         if (n < FEW) self.byScript.add(h, #few(Array.tabulate<Blob>(n + 1, func i = if (i < n) ts[i] else e.txid))) else {
           // Past FEW: into a map, each under its admission's number.
@@ -3018,6 +3021,13 @@ module {
       case (? #many m) m.add(Nat.compare, e.seq, e.txid);
     };
     Prof.leave(self.prof);
+  };
+
+  // Where `txid` is in `ts`; `ts.size()` if it isn't.
+  func indexIn(ts : [Blob], txid : Blob) : Nat {
+    var i = 0;
+    while (i < ts.size() and ts[i] != txid) i += 1;
+    i;
   };
 
   // ------------------------------------------------------------------
