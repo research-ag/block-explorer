@@ -234,7 +234,7 @@ Caveats:
   time on chains).
 - **The live version** is commit 34696a5 (module `0x27efa72c…`, PR #151:
   the mempool's cap as a setting), since 2026-12-18 10:15 UTC, with the cap
-  at 150 MB. 7c8c7ea (`0x18dd2371…`) isn't a way back: moc refuses to drop
+  at 150 MB, and 200 MB since 14:09 UTC. 7c8c7ea (`0x18dd2371…`) isn't a way back: moc refuses to drop
   the stable variable 34696a5 adds (`mempoolCap`); setting 100 MB again is.
   Before it, 7c8c7ea since 2026-12-17 15:02 UTC; 277d459, 4046466 and
   0d0875f have its interface and stable variables. 3f40eb3 isn't one
@@ -270,14 +270,19 @@ Caveats:
 - **The bench's queries** that read the whole mempool (`mempool_digest`,
   `page_bench`) answer only the controllers and the feeders, live since
   7c8c7ea.
-- **The mempool's cap,** 150 MB since 2026-12-18 10:15 UTC:
+- **The mempool's cap,** 200 MB since 2026-12-18 14:09 UTC (150 MB from
+  10:15):
   `set_mempool_cap(bytes)`, the controllers' alone, from 1 MB to 300 MB, in
   a stable variable, so an upgrade keeps it; `Mempool.CAP_BYTES` (100 MB) until it's set, and
   `stats` reads it (`mempool_cap`). Every mempool Gate makes takes it: at a
   start, after an upgrade, and where `undo_block` drops the mempool whole.
   Full at 100 MB on 2026-12-18, Gate's memory had grown to 1.11 GB, with
   390 MB live at most; wasm32 can't pass 4 GiB, and Gate's memory limit is
-  3 GiB. Lowered under what the mempool holds, nothing goes for it in that
+  3 GiB. Full at 150 MB (11:16-14:09, ~100K transactions), 1.24 GB, 369 MB
+  live at most, the heap 0.33-1.01 GB, blocks 2.1-4.3B with no collection
+  under way at their end. 200 MB is as far as it goes on wasm32: a block
+  that ends while one is pays up to 24 instructions a byte of the heap
+  (f3ed5db), ~37B of the 40B there by those figures. Lowered under what the mempool holds, nothing goes for it in that
   message: an upload then needs room as when the mempool is full, from the
   200 lowest ranked below it (`ROOM_WALK`), else it's "mempool full"; and
   blocks take the mempool down under the cap (`ClusterTest`'s
