@@ -1,0 +1,127 @@
+## Sample
+9807 blocks of 980680 (every 100th from 50), scale 100.00
+transactions 1.504B (node: 1.499B, +0.4%), inputs 3.627B, outputs 4.070B, standard 3.765B
+
+## Raw chain: 796.1 GB (blk + rev on disk 901.9 GB)
+  prevout         130.6 GB  16.4%
+  sequence         14.5 GB   1.8%
+  scriptsig_len     3.8 GB   0.5%
+  scriptsig       204.6 GB  25.7%
+  witness         288.8 GB  36.3%
+  marker_flag       1.9 GB   0.2%
+  value            32.6 GB   4.1%
+  spk_len           4.1 GB   0.5%
+  spk             100.3 GB  12.6%
+  version           6.0 GB   0.8%
+  counts            3.0 GB   0.4%
+  locktime          6.0 GB   0.8%
+  header            0.1 GB   0.0%
+  ECDSA signatures 3.61B (257.5 GB raw); in scriptSigs 1.67B
+  inscriptions 114M reveals, 46.6 GB of tapscripts, zlib to 87%
+
+## Input classes (lossless run): count, raw scriptSig + witness
+  p2pkh               1401M  155.4 GB
+  p2wpkh              1038M  112.4 GB
+  p2sh-p2wpkh          519M   68.2 GB
+  p2tr_inscription     114M   58.2 GB
+  p2sh-p2wsh           143M   37.6 GB
+  p2sh                 129M   33.6 GB
+  p2wsh                 61M   14.5 GB
+  p2tr_key             202M   13.6 GB
+  p2tr_script            5M    3.1 GB
+  p2pk                   4M    0.3 GB
+  other                 10M    0.0 GB
+  coinbase               1M    0.0 GB
+## Output types: count, raw script bytes
+  p2pkh        1446M   36.1 GB
+  p2wpkh       1076M   23.7 GB
+  p2sh          791M   18.2 GB
+  p2tr          373M   12.7 GB
+  op_return     306M    6.9 GB
+  p2wsh          63M    2.1 GB
+  p2a            10M    0.0 GB
+  p2pk33          3M    0.1 GB
+  multisig        3M    0.3 GB
+  p2pk65          1M    0.1 GB
+  other           0M    0.0 GB
+
+## Compacted, without the script table (GB): lossless | pruned
+  input_body          309.6 |    0.3
+  out_ref              18.8 |   18.8
+  prevout_ref          18.1 |   18.1
+  value                12.3 |   12.3
+  out_inline            7.6 |    0.6
+  tx_head               5.3 |    5.3
+  seq                   3.9 |    3.9
+  headers               0.1 |    0.1
+  coinbase_ss           0.1 |    0.1
+  stripped_size         0.0 |    3.0
+  block_size_weight     0.0 |    0.0
+  wit_size              0.0 |    1.3
+  sum                 375.9 |   63.9
+script table before dedup: records 84.4; revealed data lossless 129.8, pruned 75.7
+pruned input classes: count, body GB, per-script GB before dedup
+  p2pkh             1401M   92.4   46.2
+  p2sh               129M   17.5   13.8
+  native_segwit     1430M    1.4    0.0
+  p2sh-p2wpkh        519M    0.5   10.9
+  p2pk                 4M    0.3    0.0
+  p2sh-p2wsh         143M    0.1    4.7
+  other                0M    0.0    0.0
+  coinbase             1M    0.0    0.0
+
+## Reuse 0.40: 2.26B distinct scripts; tables lossless 128.6, pruned 96.0; hash map 13.6, trie 25.4; standalone txids 57.2
+    tx -> offset (5 B)                              7.5 GB
+    tx -> first output (5 B)                        7.5 GB
+    output -> spending tx (5 B)                    20.4 GB
+    history: outputs, spends, heads (5 B each)     48.2 GB
+    blocks: hash -> height, first tx                0.1 GB
+  1. pruned                                     standalone  314.4 GB ( 293 GiB) | added  257.2 GB | block_explorer  340.7 GB ( 317 GiB),  8.7T/day
+  2. pruned, address trie instead of hash map   standalone  326.3 GB ( 304 GiB) | added  269.1 GB | block_explorer  352.6 GB ( 328 GiB),  9.0T/day
+  3. lossless, trie and hash map                standalone  684.3 GB ( 637 GiB) | added  627.2 GB | block_explorer  710.7 GB ( 662 GiB), 18.2T/day
+
+## Reuse 0.55: 1.69B distinct scripts; tables lossless 96.4, pruned 72.0; hash map 10.2, trie 19.1; standalone txids 57.2
+    tx -> offset (5 B)                              7.5 GB
+    tx -> first output (5 B)                        7.5 GB
+    output -> spending tx (5 B)                    20.4 GB
+    history: outputs, spends, heads (5 B each)     45.4 GB
+    blocks: hash -> height, first tx                0.1 GB
+  1. pruned                                     standalone  284.2 GB ( 265 GiB) | added  227.0 GB | block_explorer  310.5 GB ( 289 GiB),  7.9T/day
+  2. pruned, address trie instead of hash map   standalone  293.1 GB ( 273 GiB) | added  235.9 GB | block_explorer  319.4 GB ( 297 GiB),  8.2T/day
+  3. lossless, trie and hash map                standalone  639.6 GB ( 596 GiB) | added  582.5 GB | block_explorer  666.0 GB ( 620 GiB), 17.0T/day
+
+## Reuse 0.65: 1.32B distinct scripts; tables lossless 75.0, pruned 56.0; hash map 7.9, trie 14.8; standalone txids 57.2
+    tx -> offset (5 B)                              7.5 GB
+    tx -> first output (5 B)                        7.5 GB
+    output -> spending tx (5 B)                    20.4 GB
+    history: outputs, spends, heads (5 B each)     43.5 GB
+    blocks: hash -> height, first tx                0.1 GB
+  1. pruned                                     standalone  264.0 GB ( 246 GiB) | added  206.9 GB | block_explorer  290.4 GB ( 270 GiB),  7.4T/day
+  2. pruned, address trie instead of hash map   standalone  271.0 GB ( 252 GiB) | added  213.8 GB | block_explorer  297.3 GB ( 277 GiB),  7.6T/day
+  3. lossless, trie and hash map                standalone  609.8 GB ( 568 GiB) | added  552.6 GB | block_explorer  636.1 GB ( 592 GiB), 16.3T/day
+
+## Growth a year, from heights 950000+ (30700 blocks), reuse 0.55
+  raw 85.5 GB, transactions 245M, txid trie 11.3 GB
+  1. pruned                                     + 23.6 GB added, + 35.0 GB with the txid trie
+  2. pruned, address trie instead of hash map   + 24.6 GB added, + 35.9 GB with the txid trie
+  3. lossless, trie and hash map                + 64.8 GB added, + 76.2 GB with the txid trie
+  era       0: raw    0.0 GB, transactions     0M
+  era  50,000: raw    0.1 GB, transactions     0M
+  era 100,000: raw    0.6 GB, transactions     1M
+  era 150,000: raw    2.6 GB, transactions     6M
+  era 200,000: raw    6.9 GB, transactions    15M
+  era 250,000: raw    9.4 GB, transactions    18M
+  era 300,000: raw   15.6 GB, transactions    27M
+  era 350,000: raw   27.2 GB, transactions    47M
+  era 400,000: raw   40.0 GB, transactions    77M
+  era 450,000: raw   47.5 GB, transactions    93M
+  era 500,000: raw   43.5 GB, transactions    72M
+  era 550,000: raw   54.2 GB, transactions   111M
+  era 600,000: raw   57.7 GB, transactions   108M
+  era 650,000: raw   62.3 GB, transactions    99M
+  era 700,000: raw   59.2 GB, transactions    88M
+  era 750,000: raw   75.5 GB, transactions   109M
+  era 800,000: raw   84.6 GB, transactions   166M
+  era 850,000: raw   82.4 GB, transactions   166M
+  era 900,000: raw   76.7 GB, transactions   158M
+  era 950,000: raw   49.9 GB, transactions   143M
