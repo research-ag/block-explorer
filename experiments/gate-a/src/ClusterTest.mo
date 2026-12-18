@@ -262,7 +262,7 @@ persistent actor {
   };
   func put(w : World, ts : [Tx]) {
     expect(w, ts, Array.repeat<Text>("admitted", ts.size()));
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
   };
 
   func entry(m : Mempool.State, t : Tx) : Mempool.Entry = switch (m.get(t.txid)) { case (?e) e; case null Runtime.trap("not in the mempool") };
@@ -276,8 +276,13 @@ persistent actor {
   // there or confirmed, its package is itself and its ancestors, and it
   // counts if it and they all win; those that count conflict with none
   // other that does, and are linked 64 at most, 404,000 in weight; and each
-  // has 100 descendants at most.
-  func check(m : Mempool.State, chain : Chain.State) {
+  // has 100 descendants at most. And the address index holds and answers
+  // what a walk of the store finds (Mempool.checkScripts).
+  func check(m : Mempool.State, chain : Chain.State, raw : RawBlocks.State) {
+    switch (Mempool.checkScripts(m, chain, raw)) {
+      case (?what) Runtime.trap("the address index: " # what);
+      case null {};
+    };
     let es = List.empty<Mempool.Entry>();
     let at = Map.empty<Blob, Nat>();
     for (e in m.txs.values()) { at.add(Blob.compare, e.txid, es.size()); es.add(e) };
@@ -367,7 +372,7 @@ persistent actor {
     expect(w, [pay([last], 90_000)], [Mempool.CLUSTER_COUNT]);
     let next = pay([before], 40_000);
     expect(w, [next, pay([out(next, 0)], 1_000)], ["admitted", Mempool.CLUSTER_COUNT]);
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
   };
 
   // A bump further up, and the chain built again on it.
@@ -464,7 +469,7 @@ persistent actor {
       let items = filtered(w, sent);
       for (i in items.keys()) assert (switch (items[i].outcome) { case (#ok _) expected[i] == "admitted"; case (#rejected r) expected[i] == r; case _ false });
       expect(w, sent, expected);
-      check(w.pool, w.chain);
+      check(w.pool, w.chain, w.raw);
       await tick();
     };
   };
@@ -483,7 +488,7 @@ persistent actor {
     let both = pay([out(small, 0), out(large, 0)], 1_000);
     let after = big(out(both, 0), 45_000, 20_000);
     expect(w, [small, large, both, after], ["admitted", "admitted", "admitted", Mempool.CLUSTER_SIZE]);
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
   };
 
   // An upload admitted between another's filter and its admission, as while
@@ -508,7 +513,7 @@ persistent actor {
       let col = Mempool.collect(items);
       let vs = w.pool.admit(b, b, sha, items, col, Array.repeat(true, col.checks.size()), 0, never);
       for (i in vs.keys()) assert vs[i].outcome == (if (i < 22) #admitted else #rejected(Mempool.CLUSTER_COUNT));
-      check(w.pool, w.chain);
+      check(w.pool, w.chain, w.raw);
       assert evicted(w) == (if (crowd > 0) 23 else 0);
       await tick();
     };
@@ -605,7 +610,7 @@ persistent actor {
     expect(w, [all], ["admitted"]);
     assert counted(w, all) and count(w) == 426 and evicted(w) == 0;
     await tick();
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
     for ((more, refused) in [(0, true), (500, false)].values()) {
       await tick();
       let w = World(2);
@@ -636,16 +641,16 @@ persistent actor {
     let (chain, last) = chainFrom(w.coin(0), 64, 1_000);
     put(w, chain);
     w.mine(chain.sliceToArray(0, 10));
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
     assert count(w) == 54 and entry(w.pool, chain[63]).view.fee == 54_000;
     await tick();
     let (more, end) = chainFrom(last, 11, 1_000);
     expect(w, more, Array.tabulate<Text>(11, func i = if (i < 10) "admitted" else Mempool.CLUSTER_COUNT));
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
     ignore end;
     await tick();
     assert w.undo(never) == ?64 and count(w) == 0;
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
     put(w, chain);
     expect(w, [more[0]], [Mempool.CLUSTER_COUNT]);
   };
@@ -662,20 +667,20 @@ persistent actor {
     assert not counted(w, chain[63]) and counted(w, rest[23]);
     await tick();
     w.mine(chain.sliceToArray(0, 40));
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
     assert count(w) == 24 and not has(w, first) and not has(w, rest[23]) and counted(w, chain[63]);
     assert entry(w.pool, chain[63]).view.fee == 24_000;
     await tick();
     let (more, _) = chainFrom(last, 41, 1_000);
     expect(w, more, Array.tabulate<Text>(41, func i = if (i < 40) "admitted" else Mempool.CLUSTER_COUNT));
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
     await tick();
     // A block that takes another version altogether: nothing is left.
     let w2 = World(1);
     put(w2, chain);
     w2.mine(chain.sliceToArray(0, 39).concat([pay([out(chain[38], 0)], 7_000)]));
     assert count(w2) == 0;
-    check(w2.pool, w2.chain);
+    check(w2.pool, w2.chain, w2.raw);
   };
 
   // An undo evicts the version that won, and the one that lost counts again
@@ -699,7 +704,7 @@ persistent actor {
         case null stops += 1;
         case (?n) {
           assert n == 1 and calls <= k and count(w) == 31 and counted(w, rest[29]);
-          check(w.pool, w.chain);
+          check(w.pool, w.chain, w.raw);
           break sizes;
         };
       };
@@ -734,7 +739,7 @@ persistent actor {
     expectOf(precheck(w, ts), expected);
     expect(w, ts, expected);
     if (expected.all(func(e : Text) : Bool = e != "admitted")) assert count(w) == n and w.pool.bytes == bytes;
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
   };
 
   // A parent of `c` that pays nothing, with a second output of `extra`, and
@@ -823,7 +828,7 @@ persistent actor {
         put(w, [p, c]);
         put(w, [d]);
       };
-      check(w.pool, w.chain);
+      check(w.pool, w.chain, w.raw);
       assert has(w, p) and not has(w, c) and has(w, d);
       // Another child pays for it, alone in its call.
       let again = pay([out(p, 0)], 3_000);
@@ -839,7 +844,7 @@ persistent actor {
     let p = parentOf(w.coin(0), 10_000);
     let batch = [p, childOf(p, false, 10_000), pay([out(p, 1)], 1_000), pay([w.coin(1)], 2_000)];
     expectOf(uploadBad(w, batch, [1]), [Mempool.WITHOUT_CHILD, BAD_SIGNATURE, MISSING, "admitted"]);
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
     assert count(w) == 1 and evicted(w) == 0 and not has(w, p);
     let q = pay([w.coin(2)], 0);
     expectOf(uploadBad(w, [q, pay([out(q, 0)], 1_000)], [0]), [BAD_SIGNATURE, MISSING]);
@@ -913,7 +918,7 @@ persistent actor {
     w.pool.cap := cap;
     let vs = w.pool.admit(if same b else ({ b with next = b.next + 1 }), b, sha, items, col, Array.repeat(true, col.checks.size()), 0, never);
     w.pool.cap := Mempool.CAP_BYTES;
-    check(w.pool, w.chain);
+    check(w.pool, w.chain, w.raw);
     vs;
   };
 
@@ -1119,7 +1124,7 @@ persistent actor {
       let x = pay([w.coin(1)], 2_000);
       put(w, [x, p, c]);
       w.mine(if alone [p] else [p, c]);
-      check(w.pool, w.chain);
+      check(w.pool, w.chain, w.raw);
       assert count(w) == (if alone 2 else 1) and has(w, c) == alone;
       if alone assert entry(w.pool, c).view.vsize == vsizeOf(c);
       let next = pay([out(c, 0)], 1_000);
@@ -1188,7 +1193,7 @@ persistent actor {
         case (#rejected x, #rejected y) if (x != y) Runtime.trap(x # " / " # y);
         case (x, y) Runtime.trap(debug_show (x, y));
       };
-      check(w.pool, w.chain);
+      check(w.pool, w.chain, w.raw);
     };
     (pairs, failed);
   };
@@ -1344,7 +1349,7 @@ persistent actor {
           let ?x = many.get(e.txid) else Runtime.trap("in one only");
           assert e.view.counted == x.view.counted and e.view.fee == x.view.fee and e.view.vsize == x.view.vsize;
         };
-        check(one, w.chain);
+        check(one, w.chain, w.raw);
       };
     };
     done();
@@ -1404,7 +1409,7 @@ persistent actor {
           case (x, y) Runtime.trap("not both or neither: " # debug_show (x, y));
         };
       };
-      check(w.pool, w.chain);
+      check(w.pool, w.chain, w.raw);
     };
     (both, took, refused, late);
   };
@@ -1430,6 +1435,83 @@ persistent actor {
     let c3 = Prim.performanceCounter(0);
     for (t in bumps.values()) expect(w, [t], ["admitted"]);
     { filter = c1 - c0; admit = c2 - c1; bumps = Prim.performanceCounter(0) - c3 };
+  };
+
+  // ------------------------------------------------------------------
+  // The address index (Mempool.ScriptTxs): a scripthash's set as it grows
+  // past Mempool.FEW and shrinks to Mempool.FEW_BACK, through blocks, an
+  // undo (versions back under their old admission numbers) and a
+  // replacement. `check` holds the index and its answers to a walk of the
+  // store after each step.
+  // ------------------------------------------------------------------
+
+  func hashOf(script : Blob) : Blob {
+    sha.reset();
+    sha.writeBlob(script);
+    sha.sum();
+  };
+
+  // `script`'s set: a #many (`many`) or #few of `n`; none if `n` is 0.
+  func heldAs(w : World, script : Blob, many : Bool, n : Nat) = switch (w.pool.byScript.get(hashOf(script))) {
+    case (? #few ts) if (many or ts.size() != n) Runtime.trap("a #few of " # ts.size().toText());
+    case (? #many m) if (not many or m.size() != n) Runtime.trap("a #many of " # m.size().toText());
+    case null if (n > 0) Runtime.trap("no set");
+  };
+
+  func addresses() : async* () {
+    let w = World(12);
+    let a = join(["\51\20", fill(32, 0x11)]);
+    let b = join(["\51\20", fill(32, 0x22)]);
+    let ts = Array.tabulate<Tx>(12, func i = make([w.coin(i)], [(AMOUNT - 1_000 - i : Nat, a)]));
+    for (i in Nat.range(0, 8)) put(w, [ts[i]]);
+    heldAs(w, a, false, 8);
+    put(w, [ts[8]]);
+    heldAs(w, a, true, 9);
+    // A child that spends from A and pays A and B: once in A's set.
+    let c = make([out(ts[0], 0)], [(10_000, a), (AMOUNT - 21_000 : Nat, b)]);
+    put(w, [c]);
+    heldAs(w, a, true, 10);
+    heldAs(w, b, false, 1);
+    // A block takes 4 out: a #many of 6.
+    w.mine([ts[1], ts[2], ts[3], ts[4]]);
+    check(w.pool, w.chain, w.raw);
+    heldAs(w, a, true, 6);
+    // 8 replaced by one that pays B: kept, not counted, still in A's set.
+    let r = make([w.coin(8)], [(AMOUNT - 5_000 : Nat, b)]);
+    put(w, [r]);
+    assert not counted(w, ts[8]);
+    heldAs(w, a, true, 6);
+    heldAs(w, b, false, 2);
+    // A block with 5, 6 and the replacement: 8 loses for good. Down to
+    // FEW_BACK the map turns into a #few, which then loses 8.
+    w.mine([ts[5], ts[6], r]);
+    check(w.pool, w.chain, w.raw);
+    heldAs(w, a, false, 3);
+    heldAs(w, b, false, 1);
+    // Undone (Gate A's re-entry is the uploader's: nothing comes back by
+    // itself), then 5 and 6 sent again, under new numbers, and 8, kept
+    // as lost, under its own: older than c and 5, after them in the array.
+    ignore w.undo(never);
+    check(w.pool, w.chain, w.raw);
+    heldAs(w, a, false, 3);
+    put(w, [ts[5], ts[6], ts[8]]);
+    assert entry(w.pool, ts[8]).seq < entry(w.pool, c).seq and entry(w.pool, c).seq < entry(w.pool, ts[5]).seq;
+    heldAs(w, a, false, 6);
+    // The replacement again, under its own number (kept, as it replaced).
+    put(w, [r]);
+    assert not counted(w, ts[8]);
+    heldAs(w, b, false, 2);
+    // Past FEW again, with 8 in the set: into a map by their numbers.
+    put(w, [ts[9], ts[10]]);
+    heldAs(w, a, false, 8);
+    put(w, [ts[11]]);
+    heldAs(w, a, true, 9);
+    // A block with all that count: the sets go.
+    w.mine([ts[0], c, ts[5], ts[6], ts[7], ts[9], ts[10], ts[11], r]);
+    check(w.pool, w.chain, w.raw);
+    heldAs(w, a, false, 0);
+    heldAs(w, b, false, 0);
+    assert count(w) == 0 and w.pool.byScript.size() == 0;
   };
 
   // And what `n` parents cost with the children that pay for them, in one
@@ -1462,7 +1544,7 @@ persistent actor {
   public query func memory() : async (Nat, Nat) = async (Prim.rts_memory_size() / 1_000_000, Prim.rts_total_allocation() / 1_000_000);
 
   public query func tests() : async [Text] {
-    ["bumpLast", "bumpMiddle", "losers", "joins", "size", "batchJoins", "batchSizes", "between", "family", "familyInBatch", "rebuilt", "wide", "blocks", "blockTakesLoser", "undoStops"].concat(["pairIn", "pairApart", "pairFee", "pairChildLeaves", "pairSignatures", "pairRefused", "pairCounts", "pairCallback", "pairEvictsNothing", "pairOneGroup", "pairKeepsLost", "pairCap", "pairStops", "pairDust", "pairBlocks"]);
+    ["bumpLast", "bumpMiddle", "losers", "joins", "size", "batchJoins", "batchSizes", "between", "family", "familyInBatch", "rebuilt", "wide", "blocks", "blockTakesLoser", "undoStops"].concat(["pairIn", "pairApart", "pairFee", "pairChildLeaves", "pairSignatures", "pairRefused", "pairCounts", "pairCallback", "pairEvictsNothing", "pairOneGroup", "pairKeepsLost", "pairCap", "pairStops", "pairDust", "pairBlocks", "addresses"]);
   };
 
   public func run(name : Text) : async () {
@@ -1497,6 +1579,7 @@ persistent actor {
       case "pairStops" await* pairStops();
       case "pairDust" await* pairDust();
       case "pairBlocks" await* pairBlocks();
+      case "addresses" await* addresses();
       case _ Runtime.trap("no such test: " # name);
     };
   };

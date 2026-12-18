@@ -180,6 +180,13 @@ module {
   // (MAX_MEMPOOL_TXS).
   public let SCRIPT_TXS : Nat = 50;
 
+  // The address index holds a scripthash's transactions as an array of
+  // txids (`#few`) up to this many, in a map by admission's number
+  // (`#many`) past it, and goes back to an array once the map holds
+  // FEW_BACK (so a set that hovers at the edge isn't rebuilt each time).
+  public let FEW : Nat = 8;
+  public let FEW_BACK : Nat = 4;
+
   // The view leaves out the transactions of blocks whose txids are
   // complete and that the raw upload hasn't applied: read from those
   // blocks' txids while there are at most this many, else looked up one
@@ -382,6 +389,15 @@ module {
   // their sum, the outputs of it it spends and their sum.
   public type Touch = { funded : Nat; fundedSum : Nat; spent : Nat; spentSum : Nat };
 
+  // The transactions in the store that touch a scripthash: FEW at most as
+  // their txids, in no order (`scriptIn` sorts them); more by their
+  // admission's number. An empty map costs ~230 bytes, this array 12 and
+  // 4 a txid, and most scripthashes have one transaction.
+  public type ScriptTxs = {
+    #few : [Blob];
+    #many : Map.Map<Nat, Blob>;
+  };
+
   func newView(e : { fee : Nat; vsize : Nat }) : View = { var own = true; var fee = e.fee; var vsize = e.vsize; var counted = false; var key = null };
 
   // What became of a transaction the raw upload's block took out: applied
@@ -580,9 +596,8 @@ module {
     // those of the admission in progress (`admit`'s verdicts).
     var trimmed : Nat;
     trimmedNow : Map.Map<Blob, ()>;
-    // The address index: each scripthash's transactions, by admission's
-    // number.
-    byScript : HashIndex.HashIndex<Map.Map<Nat, Blob>>;
+    // The address index: each scripthash's transactions.
+    byScript : HashIndex.HashIndex<ScriptTxs>;
     // Step 2f: the per-transaction records (main.mo's, stable), written as
     // the raw upload applies each transaction (`recordTx`). For the
     // transaction at `lastF`: the versions it beat (its outpoints'
@@ -2943,9 +2958,18 @@ module {
     Prof.leave(self.prof);
     Prof.enter(self.prof, Prof.ADDRESS);
     for ((h, _) in e.scripts.values()) switch (self.byScript.get(h)) {
-      case (?m) {
+      case (? #few ts) {
+        let n = ts.size();
+        let i = indexIn(ts, e.txid);
+        if (i < n) {
+          if (n == 1) self.byScript.remove(h) else self.byScript.add(h, #few(Array.tabulate<Blob>(n - 1 : Nat, func j = if (j < i) ts[j] else ts[j + 1])));
+        };
+      };
+      case (? #many m) {
         m.remove(Nat.compare, e.seq);
-        if (m.size() == 0) self.byScript.remove(h);
+        if (m.size() <= FEW_BACK) {
+          if (m.size() == 0) self.byScript.remove(h) else self.byScript.add(h, #few(m.values().toArray()));
+        };
       };
       case null {};
     };
@@ -2979,18 +3003,31 @@ module {
     for (k in e.prevouts.values()) self.regroup.add(Blob.compare, k, ());
     Prof.leave(self.prof);
     Prof.enter(self.prof, Prof.ADDRESS);
-    for ((h, _) in e.scripts.values()) {
-      let m = switch (self.byScript.get(h)) {
-        case (?m) m;
-        case null {
+    for ((h, _) in e.scripts.values()) switch (self.byScript.get(h)) {
+      case null self.byScript.add(h, #few([e.txid]));
+      case (? #few ts) if (indexIn(ts, e.txid) == ts.size()) {
+        let n = ts.size();
+        if (n < FEW) self.byScript.add(h, #few(Array.tabulate<Blob>(n + 1, func i = if (i < n) ts[i] else e.txid))) else {
+          // Past FEW: into a map, each under its admission's number.
           let m = Map.empty<Nat, Blob>();
-          self.byScript.add(h, m);
-          m;
+          for (t in ts.values()) switch (self.txs.get(t)) {
+            case (?x) m.add(Nat.compare, x.seq, t);
+            case null {};
+          };
+          m.add(Nat.compare, e.seq, e.txid);
+          self.byScript.add(h, #many m);
         };
       };
-      m.add(Nat.compare, e.seq, e.txid);
+      case (? #many m) m.add(Nat.compare, e.seq, e.txid);
     };
     Prof.leave(self.prof);
+  };
+
+  // Where `txid` is in `ts`; `ts.size()` if it isn't.
+  func indexIn(ts : [Blob], txid : Blob) : Nat {
+    var i = 0;
+    while (i < ts.size() and ts[i] != txid) i += 1;
+    i;
   };
 
   // ------------------------------------------------------------------
@@ -4711,30 +4748,80 @@ module {
   // A scripthash's counted transactions (what a block holds left out):
   // what they pay it and spend of it, how many, and the newest
   // SCRIPT_TXS, newest first.
-  func scriptIn(self : State, chain : Chain.State, h : Held, hash : Blob, spent : () -> Bool) : Esplora.ScriptMempool {
+  func scriptIn(self : State, chain : Chain.State, h : Held, hash : Blob, spent : () -> Bool) : Esplora.ScriptMempool = switch (self.byScript.get(hash)) {
+    case (? #many m) scriptOf(chain, h, hash, m.reverseEntries().filterMap(func((_, t) : (Nat, Blob)) : ?Entry = self.txs.get(t)), spent);
+    case (? #few ts) scriptOf(chain, h, hash, newestFirst(ts.filterMap<Blob, Entry>(func t = self.txs.get(t))).values(), spent);
+    case null scriptOf(chain, h, hash, Iter.empty<Entry>(), spent);
+  };
+
+  // `scriptIn`'s answer from `entries`, newest first.
+  func scriptOf(chain : Chain.State, h : Held, hash : Blob, entries : Iter.Iter<Entry>, spent : () -> Bool) : Esplora.ScriptMempool {
     var funded_count = 0;
     var funded_sum = 0;
     var spent_count = 0;
     var spent_sum = 0;
     var tx_count = 0;
     let txids = List.empty<Blob>();
-    switch (self.byScript.get(hash)) {
-      case (?m) label entries for ((_, t) in m.reverseEntries()) if (spent()) break entries else switch (self.txs.get(t)) {
-        case (?e) if (e.view.counted and not isOut(chain, h, t)) {
-          tx_count += 1;
-          if (txids.size() < SCRIPT_TXS) txids.add(t);
-          for ((sh, x) in e.scripts.values()) if (sh == hash) {
-            funded_count += x.funded;
-            funded_sum += x.fundedSum;
-            spent_count += x.spent;
-            spent_sum += x.spentSum;
-          };
+    label walk for (e in entries) {
+      if (spent()) break walk;
+      if (e.view.counted and not isOut(chain, h, e.txid)) {
+        tx_count += 1;
+        if (txids.size() < SCRIPT_TXS) txids.add(e.txid);
+        for ((sh, x) in e.scripts.values()) if (sh == hash) {
+          funded_count += x.funded;
+          funded_sum += x.fundedSum;
+          spent_count += x.spent;
+          spent_sum += x.spentSum;
         };
-        case null {};
       };
-      case null {};
     };
     { funded_count; funded_sum; spent_count; spent_sum; tx_count; txids = txids.toArray() };
+  };
+
+  func newestFirst(es : [Entry]) : [Entry] = es.sort(func(a : Entry, b : Entry) : Order.Order = Nat.compare(b.seq, a.seq));
+
+  // For tests: the address index against a walk of the store. Each
+  // scripthash an entry touches holds exactly the entries that touch it,
+  // FEW at most as `#few`, more than FEW_BACK as `#many` (each under its
+  // admission's number), and answers as the store's entries that touch
+  // it, newest first, would. Null if so, else what differs.
+  public func checkScripts(self : State, chain : Chain.State, raw : RawBlocks.State) : ?Text {
+    let touching = Map.empty<Blob, List.List<Entry>>();
+    let numbers = Map.empty<Nat, ()>();
+    for (e in self.txs.values()) {
+      if (numbers.containsKey(Nat.compare, e.seq)) return ?"two entries with one admission number";
+      numbers.add(Nat.compare, e.seq, ());
+      for ((sh, _) in e.scripts.values()) switch (touching.get(Blob.compare, sh)) {
+        case (?l) l.add(e);
+        case null touching.add(Blob.compare, sh, List.singleton<Entry>(e));
+      };
+    };
+    if (self.byScript.size() != touching.size()) return ?("an index of " # self.byScript.size().toText() # " scripthashes, " # touching.size().toText() # " touched");
+    for ((sh, s) in self.byScript.entries()) {
+      let ?l = touching.get(Blob.compare, sh) else return ?"a scripthash that no entry touches";
+      let txids = switch s {
+        case (#few ts) {
+          if (ts.size() == 0 or ts.size() > FEW) return ?("a #few of " # ts.size().toText());
+          ts;
+        };
+        case (#many m) {
+          if (m.size() <= FEW_BACK) return ?("a #many of " # m.size().toText());
+          for ((n, t) in m.entries()) switch (self.txs.get(t)) {
+            case (?e) if (e.seq != n) return ?"an entry under another admission number";
+            case null return ?"a txid not in the store";
+          };
+          m.values().toArray();
+        };
+      };
+      if (txids.size() != l.size()) return ?(txids.size().toText() # " txids where " # l.size().toText() # " entries touch it");
+      for (e in l.values()) if (not txids.any(func(t : Blob) : Bool = t == e.txid)) return ?"an entry that touches it missing";
+    };
+    let held = heldOf(self, chain, raw, func() = false);
+    let never = func() : Bool = false;
+    for ((sh, l) in touching.entries()) {
+      if (scriptIn(self, chain, held, sh, never) != scriptOf(chain, held, sh, newestFirst(l.toArray()).values(), never)) return ?"an answer that differs from the store's";
+    };
+    null;
   };
 
   // ------------------------------------------------------------------
