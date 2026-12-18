@@ -3791,7 +3791,11 @@ upload to admission, with a simpler store.
     (`INCOMING_MINUTES`). An undo's restore isn't an admission.
 - **The global cap:** 100 MB of raw transactions (`Mempool.CAP_BYTES`),
   open. Full, its heap (a few times the raw bytes) costs under 0.01T
-  cycles a day in storage, at 318K cycles a GiB a second.
+  cycles a day in storage, at 318K cycles a GiB a second. The
+  controllers can set another, 1 MB to 200 MB (`set_mempool_cap`, kept
+  across upgrades); lowered under what the mempool holds, it evicts
+  nothing at once: uploads need room as when it's full, and blocks take
+  it down.
 - **The sync:**
   - **Confirmed** isn't a stored mark: a mempool transaction whose txid
     the chain's txid index has is confirmed, and the routes answer it

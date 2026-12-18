@@ -138,9 +138,10 @@ module {
   public let LEAVES_DUST = "missing-ephemeral-spends: it spends its parent but not the parent's dust output";
 
   // The global cap: the transactions' bytes, as uploaded (decided
-  // 2026-12-10: 100 MB). Full, an upload evicts the lowest package fee
-  // rates, each with its descendants, if all of them rank below it
-  // (`roomFor`); otherwise it is rejected ("mempool full").
+  // 2026-12-10: 100 MB), until the controllers set another (main.mo's
+  // `set_mempool_cap`, State.cap). Full, an upload evicts the lowest
+  // package fee rates, each with its descendants, if all of them rank
+  // below it (`roomFor`); otherwise it is rejected ("mempool full").
   public let CAP_BYTES : Nat = 100_000_000;
   // `roomFor` looks at most this many of the lowest ranked: past them an
   // upload is rejected (MEMPOOL_FULL). Their descendants' walk is bounded
@@ -541,7 +542,7 @@ module {
     var bytes : Nat;
     var vsize : Nat;
     var fees : Nat;
-    var cap : Nat; // CAP_BYTES; tests set a smaller one
+    var cap : Nat; // CAP_BYTES, or main.mo's `set_mempool_cap`; tests set a smaller one
     var template : Nat; // TEMPLATE_WEIGHT (`project`); tests set a smaller one
     var blockVsize : Nat; // BLOCK_VSIZE (`estimatesOf`); tests set a smaller one
     var frontWalk : Nat; // IN_FRONT_WALK (`inFront`); tests set a smaller one

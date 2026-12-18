@@ -328,17 +328,28 @@ actor BlockExplorer {
   // starts it empty; the first block applied after it sets F₀.
   let txRecords : TxRecords.State = TxRecords.new();
 
+  // The mempool's cap (Mempool.State.cap): its transactions' bytes, as
+  // uploaded. Stable, so that an upgrade keeps what `set_mempool_cap` set;
+  // Mempool.CAP_BYTES until then. The mempool below, built at every
+  // start, takes it.
+  var mempoolCap : Nat = Mempool.CAP_BYTES;
+
   // Steps 2c and 2d: the mempool (Mempool.mo), conflicts kept. On the heap
   // and transient: an upgrade drops it (allowed through step 2e), and the
   // mempool uploader sends the node's whole mempool again at its start.
   // From step 2f on, an upgrade loses the first-seen times of what it
   // holds (the records of what is mined later say "not seen").
-  transient let mempool = Mempool.keeping(doubleSpends, reorgedSpends, txRecords);
+  transient let mempool = do {
+    let m = Mempool.keeping(doubleSpends, reorgedSpends, txRecords);
+    m.cap := mempoolCap;
+    m;
+  };
 
   // The verifier canister (verifier/, step 2b) on the explorer's subnet:
   // `verify_paid` answers whether each check passes, for the cycles the
   // call carries. The explorer takes its verdicts only as replies to its
-  // own calls. A constant: every method is open, so no call may change it.
+  // own calls. A constant: every method but the controllers'
+  // `set_mempool_cap` is open, and no call may change it.
   transient let VERIFIER = "74vyd-jyaaa-aaaag-azlmq-cai";
   transient let verifier = actor (VERIFIER) : actor { verify_paid : [Checks.Check] -> async [Bool] };
 
@@ -565,10 +576,11 @@ actor BlockExplorer {
   // runs, and its steps since the canister's last start.
   renderer.addValue(PT.newValue("set_apply_chain_running", [], func() = if (chainStarted == null) 0 else 1));
   renderer.addValue(PT.newValue("set_apply_steps", [], func() = chainSteps));
-  // The mempool (step 2c): its transactions and bytes, and what came and
-  // went since the last upgrade.
+  // The mempool (step 2c): its transactions and bytes, its cap
+  // (`set_mempool_cap`), and what came and went since the last upgrade.
   renderer.addValue(PT.newValue("mempool_txs", [], func() = mempool.status().count));
   renderer.addValue(PT.newValue("mempool_bytes", [], func() = mempool.bytes));
+  renderer.addValue(PT.newValue("mempool_cap", [], func() = mempool.cap));
   renderer.addValue(PT.newValue("mempool_admitted", [], func() = mempool.admitted));
   renderer.addValue(PT.newValue("mempool_rejected", [], func() = mempool.rejected));
   renderer.addValue(PT.newValue("mempool_removed", [], func() = mempool.removed));
@@ -1391,6 +1403,8 @@ actor BlockExplorer {
   //                                    chunk.
   //   push_coinbases_backfill        — Chain.validatePushCoinbasesBackfillFirst.
   //   push_fork_coinbase             — Chain.validatePushForkCoinbase.
+  //   set_mempool_cap                — a controller's call, within the
+  //                                    bounds (MEMPOOL_CAP_MIN, _MAX).
   //   http_request, plus all queries — accept (nothing to validate).
   //
   // See Chain.validate* for the per-method check-by-check mirror of the
@@ -1442,6 +1456,7 @@ actor BlockExplorer {
       #rehash : () -> (start : Nat, n : Nat);
       #reorg_log : () -> (offset : Nat, limit : Nat);
       #script_checks : () -> (req : Checks.Request);
+      #set_mempool_cap : () -> (bytes : Nat);
       #status : () -> ();
       #total_indexed_txids : () -> ();
       #tx_count_of : () -> (height : Nat);
@@ -1510,6 +1525,7 @@ actor BlockExplorer {
         let (hash, cb) = fetch();
         isOk(chain.validatePushForkCoinbase(hash, cb));
       };
+      case (#set_mempool_cap fetch) Prim.isController(caller) and mempoolCapAllowed(fetch());
       case (_) true;
     };
   };
@@ -2076,6 +2092,36 @@ actor BlockExplorer {
   public query func mempool_entry(txid : Blob) : async ?Mempool.Info {
     // Its view stops where the typed query's would (Query.INSTRUCTIONS).
     mempool.info(chain, raw, txid, func() = Prim.performanceCounter(0) >= Query.INSTRUCTIONS);
+  };
+
+  // The mempool's cap, in bytes of its transactions as uploaded: the
+  // controllers' alone (the canister's only method that isn't open), from
+  // MEMPOOL_CAP_MIN to MEMPOOL_CAP_MAX. `status` (`mempool.cap`) and
+  // `/metrics` (`mempool_cap`) read it. Raised, the mempool takes more at
+  // once. Lowered under what it holds, nothing goes for it in this
+  // message: an upload then needs room as when the mempool is full, from
+  // the ROOM_WALK lowest ranked below it (Mempool.roomCheck), else it's
+  // "mempool full", in `inspect` too; an undo's trim (Mempool.trimToCap)
+  // is bounded the same way; the lost versions kept (step 2d), which only
+  // use the cap's slack, go at the next upload or block (Mempool.expire);
+  // and blocks take the mempool down under the cap.
+  //
+  // MEMPOOL_CAP_MAX by the memory a mempool byte takes, read on the live
+  // canister (2026-12-18): full at 100 MB, it had 0.78 GB live at most
+  // and 2.35 GB of Wasm memory, 0.45 GB and 1.2 GB more than with a
+  // near-empty mempool. So 200 MB comes to some 3.6 GB of Wasm memory:
+  // past about 150 MB the canister's `wasm_memory_limit` (3 GiB) must be
+  // raised first, and Wasm64's 6 GiB leaves room for the estimate's error.
+  transient let MEMPOOL_CAP_MIN : Nat = 1_000_000;
+  transient let MEMPOOL_CAP_MAX : Nat = 200_000_000;
+
+  func mempoolCapAllowed(bytes : Nat) : Bool = bytes >= MEMPOOL_CAP_MIN and bytes <= MEMPOOL_CAP_MAX;
+
+  public shared ({ caller }) func set_mempool_cap(bytes : Nat) : async () {
+    if (not Prim.isController(caller)) Runtime.trap("only a controller may set the mempool's cap");
+    if (not mempoolCapAllowed(bytes)) Runtime.trap("the mempool's cap is from " # MEMPOOL_CAP_MIN.toText() # " to " # MEMPOOL_CAP_MAX.toText() # " bytes");
+    mempoolCap := bytes;
+    mempool.cap := bytes;
   };
 
   // ---------------------------------------------------------------------
