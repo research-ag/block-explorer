@@ -239,8 +239,13 @@ const idlFactoryFor = (gate) => ({ IDL }) => {
     was_confirmed: WasConfirmed,
   });
   const TxPage = IDL.Record({ start: IDL.Nat, txs: IDL.Vec(Tx), next: IDL.Opt(IDL.Nat) });
-  const Utxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Nat });
-  // A script's transactions in the mempool (step 2e).
+  // A UTXO of the set, and its spender in the mempool.
+  const Utxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Nat, spender: IDL.Opt(Spender) });
+  // An output the mempool pays a script and doesn't spend: unconfirmed, or
+  // in a block the set hasn't applied yet (`height`).
+  const MempoolUtxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Opt(IDL.Nat) });
+  // A script's transactions in the mempool (step 2e), and the outputs they
+  // pay it that none of them spends (at most 50, `more` past them).
   const ScriptMempool = IDL.Record({
     funded_count: IDL.Nat,
     funded_sum: IDL.Nat,
@@ -248,6 +253,8 @@ const idlFactoryFor = (gate) => ({ IDL }) => {
     spent_sum: IDL.Nat,
     tx_count: IDL.Nat,
     txids: IDL.Vec(Blob),
+    utxos: IDL.Vec(MempoolUtxo),
+    more: IDL.Bool,
   });
   const ScriptUtxos = IDL.Record({
     count: IDL.Nat,
@@ -1346,7 +1353,7 @@ function renderSync(s, tip, txidHeight) {
         link("#double-spends", "The double-spends the explorer keeps", "those it double-spent for good"),
         ")",
       ],
-      ["Address balances", "unspent outputs only: no history, no mempool"],
+      ["Address balances", "unspent outputs only, with what the mempool pays and spends of them: no history"],
       ["Block size and weight", `canonical blocks above height ${fmtNat(st.start_height)}`],
       ["Block fees", ...(ratesFrom !== null ? ["blocks ", heightLink(ratesFrom), " and up, as the set applies them"] : ["none yet"])],
       [
@@ -2895,23 +2902,26 @@ function renderConflicts(c, ck, loss) {
   );
 }
 
+// An output's spender in the mempool: unconfirmed, or in a block whose
+// transactions the set hasn't applied yet.
+function spentBy(spender) {
+  const h = opt(spender.height);
+  return el(
+    "span",
+    {},
+    el("span", { class: "warn" }, "spent"),
+    " by ",
+    txLink(spender.txid, `${shortHex(hashToHex(spender.txid))}:${spender.vin}`),
+    " ",
+    h !== null ? el("span", { class: "sub" }, "in block ", heightLink(h), ", not applied yet") : el("span", { class: "sub" }, "unconfirmed"),
+  );
+}
+
 // An output's spent cell: spent or unspent in the UTXO set, and where the
-// set has it unspent, its spender in the mempool: unconfirmed, or in a
-// block whose transactions the set hasn't applied yet.
+// set has it unspent, its spender in the mempool (`spentBy`).
 function spentCell(o) {
   const spender = opt(o.spender);
-  if (spender) {
-    const h = opt(spender.height);
-    return el(
-      "span",
-      {},
-      el("span", { class: "warn" }, "spent"),
-      " by ",
-      txLink(spender.txid, `${shortHex(hashToHex(spender.txid))}:${spender.vin}`),
-      " ",
-      h !== null ? el("span", { class: "sub" }, "in block ", heightLink(h), ", not applied yet") : el("span", { class: "sub" }, "unconfirmed"),
-    );
-  }
+  if (spender) return spentBy(spender);
   const spent = opt(o.spent);
   return spent === null
     ? el("span", { class: "muted" }, "—")
@@ -2954,7 +2964,10 @@ function inputDetails(input) {
 
 // ---------------------------------------------------------------------------
 // An address: its unspent outputs, their count and sum, in pages newest
-// first. No history, no mempool.
+// first. With the mempool (step 2e): first, on the first page, the
+// outputs its transactions pay the address that none of them spends (as
+// Esplora's /utxo lists them), and each of the set's that one spends
+// marked with its spender. No history.
 // ---------------------------------------------------------------------------
 
 let addrText = null;
@@ -3004,7 +3017,8 @@ async function loadAddress(text, page = 0, after = null) {
   setStatus($("addr-status"), "");
   setCell("addr-count", fmtNat(v.count));
   setCell("addr-balance", `${fmtBtc(v.balance)} BTC`);
-  renderAddrMempool(opt(v.mempool));
+  const m = opt(v.mempool);
+  renderAddrMempool(m);
   const inProgress = opt(v.in_progress);
   setCell(
     "addr-height",
@@ -3015,32 +3029,60 @@ async function loadAddress(text, page = 0, after = null) {
       : "",
   );
   addrNext = opt(v.next);
+  // The mempool's outputs on the first page, above the set's: unconfirmed,
+  // or in a block whose transactions the set hasn't applied yet.
+  const pending = page === 0 && m ? m.utxos : [];
+  const confirmations = (h) => fmtNat(r.tip.height - h + 1n);
   $("addr-utxos").replaceChildren(
-    ...v.utxos.map((u) =>
-      el(
+    ...pending.map((o) => {
+      const h = opt(o.height);
+      return el(
         "tr",
         {},
-        el("td", {}, txLink(u.txid, `${hashToHex(u.txid)}:${u.vout}`)),
+        el("td", {}, txLink(o.txid, `${hashToHex(o.txid)}:${o.vout}`)),
+        el("td", {}, fmtBtc(o.value)),
+        el("td", {}, h !== null ? [heightLink(h), el("span", { class: "muted" }, ", not applied yet")] : el("span", { class: "warn" }, "unconfirmed")),
+        el("td", {}, h !== null ? confirmations(h) : el("span", { class: "warn" }, "unconfirmed")),
+      );
+    }),
+    ...v.utxos.map((u) => {
+      const spender = opt(u.spender);
+      return el(
+        "tr",
+        {},
+        el("td", {}, txLink(u.txid, `${hashToHex(u.txid)}:${u.vout}`), spender ? el("div", {}, spentBy(spender)) : null),
         el("td", {}, fmtBtc(u.value)),
         el("td", {}, heightLink(u.height)),
-        el("td", {}, fmtNat(r.tip.height - u.height + 1n)),
-      ),
-    ),
+        el("td", {}, confirmations(u.height)),
+      );
+    }),
   );
-  // A cursor names an output, not its rank now: outputs spent since the
-  // first page shift the ranks, so a later page says its count and the
-  // current total, not "outputs 26–50".
-  $("addr-shown").textContent = v.utxos.length
-    ? page === 0
-      ? `${range("output", 1, v.utxos.length)} of ${fmtNat(v.count)}, newest first`
-      : `page ${fmtNat(page + 1)}: ${plural(v.utxos.length, "output")} older than the page before, of ${fmtNat(v.count)} unspent now`
-    : v.count === 0n
-      ? "no unspent outputs: an address that spent everything it received shows nothing here"
-      : "";
+  $("addr-shown").textContent = addrShown(page, v, pending, m !== null && m.more);
   $("addr-newest").disabled = page === 0;
   $("addr-newer").disabled = page === 0;
   $("addr-older").disabled = addrNext === null;
   return true;
+}
+
+// What the address's page shows: the mempool's outputs, then the set's.
+// A cursor names an output, not its rank now: outputs spent since the
+// first page shift the ranks, so a later page says its count and the
+// current total, not "outputs 26–50".
+function addrShown(page, v, pending, more) {
+  const spent = v.utxos.filter((u) => opt(u.spender) !== null).length;
+  const set =
+    (v.utxos.length
+      ? page === 0
+        ? `${range("output", 1, v.utxos.length)} of ${fmtNat(v.count)}, newest first`
+        : `page ${fmtNat(page + 1)}: ${plural(v.utxos.length, "output")} older than the page before, of ${fmtNat(v.count)} unspent now`
+      : v.count === 0n
+        ? pending.length
+          ? "no confirmed ones"
+          : "no unspent outputs: an address that spent everything it received shows nothing here"
+        : "") + (spent ? `; ${fmtNat(spent)} of them spent in the mempool` : "");
+  if (!pending.length) return set;
+  const mine = plural(pending.length, "unconfirmed output");
+  return `${more ? `the newest ${mine} (more not shown)` : mine}, then ${set}`;
 }
 
 // The address's transactions in the mempool (step 2e): how many, what they

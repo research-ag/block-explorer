@@ -378,7 +378,7 @@
       <div class="card-head">
         <h2>Address</h2>
         <span class="spacer"></span>
-        <span class="muted" title="Unspent outputs only, as the UTXO set holds them: no transaction history (spent outputs, past payments). The mempool's unconfirmed transactions are apart (Unconfirmed): what they pay the address and spend of it.">unspent outputs only ⓘ</span>
+        <span class="muted" title="Unspent outputs only: no transaction history (spent outputs, past payments). First the outputs the mempool's transactions pay the address that none of them spends (unconfirmed), then the UTXO set's, newest first, each one a mempool transaction spends marked with it. Balance and Unspent outputs count the set's; Unconfirmed, what the mempool's transactions pay the address and spend of it.">unspent outputs only ⓘ</span>
       </div>
       <div class="hashline">
         <span id="addr-text" class="hash"></span><button class="copy-btn" data-copy-target="addr-text" title="Copy">⎘</button>
