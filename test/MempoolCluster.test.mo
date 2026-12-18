@@ -3,19 +3,26 @@
 // to one another and 101,000 virtual bytes, counted as Core's mempool would
 // hold them: a transaction that joins clusters counts them all, unless it
 // loses; the size; and a parent back after an undo, its descendants counted
-// the same way. After each step, the whole store is checked the slow way
-// (`check`).
+// the same way. And the address index (Mempool.ScriptTxs): a scripthash's
+// set past Mempool.FEW and back to Mempool.FEW_BACK. After each step, the
+// whole store is checked the slow way (`check`), the address index too.
 
 import { test; suite } "mo:test";
 import Array "mo:core/Array";
+import Map "mo:core/Map";
+import Nat "mo:core/Nat";
+import Runtime "mo:core/Runtime";
+import Sha256 "mo:sha2/Sha256";
+import HashIndex "../src/block_explorer/HashIndex";
 import Mempool "../src/block_explorer/Mempool";
 import B "support/Blocks";
 import C "support/Clusters";
 import H "support/MempoolHarness";
+import Sign "support/Sign";
 import W "support/World";
 
-let { SHA; SCRIPT; AMOUNT; setup; inOf; pay; out0; base; upload; expectOutcomes; has; entryOf } = H.Harness();
-let { chainFrom; big; raws; admitAll; counted } = C.Clusters();
+let { SHA; KEY; SCRIPT; AMOUNT; OTHER; setup; inOf; pay; out0; base; upload; expectOutcomes; has; entryOf } = H.Harness();
+let { chainFrom; big; raws; admitAll; counted; check } = C.Clusters();
 
 suite(
   "the cluster limits",
@@ -106,6 +113,103 @@ suite(
           assert has(s, a.txid) and counted(s, bump) and s.pool.status().count == 66;
           expectOutcomes(upload(s, [after.full]), [Mempool.CLUSTER_COUNT]);
         };
+      },
+    );
+  },
+);
+
+// --- The address index -------------------------------------------------
+
+// `script`'s set in the address index: a #many (`many`) or #few of `n`;
+// none if `n` is 0.
+func heldAs(s : H.Setup, script : Blob, many : Bool, n : Nat) = switch (s.pool.byScript.get(Sha256.fromBlob(#sha256, script))) {
+  case (? #few ts) if (many or ts.size() != n) Runtime.trap("a #few of " # ts.size().toText());
+  case (? #many m) if (not many or m.size() != n) Runtime.trap("a #many of " # m.size().toText());
+  case null if (n > 0) Runtime.trap("no set");
+};
+
+// A block of `txs` (each with its outputs and fee), applied, and the store
+// checked.
+func mine(s : H.Setup, txs : [W.Paid], seed : Nat) {
+  ignore s.w.upload(s.w.blockOf(txs, W.p2wpkh(seed), true), 10, 10_000_000);
+  s.w.notHalted();
+  check(s);
+};
+
+suite(
+  "the address index",
+  func() {
+    test(
+      "a scripthash's set past FEW and back to FEW_BACK, through blocks, an undo and a replacement; the lost version again under its old number",
+      func() {
+        let s = setup(12);
+        // A: a script of another key, so that its outputs can be spent; B:
+        // paid only.
+        let KEY_A = 0x5eed_aaaa;
+        let a = Sign.p2wpkh(KEY_A);
+        let b = OTHER;
+        let ps = Array.tabulate<W.Paid>(12, func i { let outs = [(AMOUNT - 1_000 - i : Nat, a)]; (Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[i])], outs), outs, 1_000 + i) });
+        let ts = ps.map<W.Paid, B.Tx>(func p = p.0);
+        for (i in Nat.range(0, 8)) admitAll(s, [ts[i]]);
+        heldAs(s, a, false, 8);
+        admitAll(s, [ts[8]]);
+        heldAs(s, a, true, 9);
+        // SCRIPT, which each spends from: past FEW too.
+        heldAs(s, SCRIPT, true, 9);
+        // A child that spends from A and pays A and B: once in A's set.
+        let cOuts = [(10_000, a), (AMOUNT - 21_000 : Nat, b)];
+        let c = Sign.spendP2wpkh(SHA, KEY_A, [out0(ts[0], AMOUNT - 1_000)], cOuts);
+        admitAll(s, [c]);
+        heldAs(s, a, true, 10);
+        heldAs(s, b, false, 1);
+        // A block takes 4 out: a #many of 6.
+        mine(s, [ps[1], ps[2], ps[3], ps[4]], 80);
+        heldAs(s, a, true, 6);
+        // 8 replaced by one that pays B: kept, not counted, still in A's set.
+        let rOuts = [(AMOUNT - 5_000 : Nat, b)];
+        let r = Sign.spendP2wpkh(SHA, KEY, [inOf(s.coins[8])], rOuts);
+        admitAll(s, [r]);
+        assert not counted(s, ts[8]);
+        heldAs(s, a, true, 6);
+        heldAs(s, b, false, 2);
+        // A block with 5, 6 and the replacement: 8 loses for good. Down to
+        // FEW_BACK the map turns into a #few, which then loses 8.
+        let m = s.w.mark();
+        mine(s, [ps[5], ps[6], (r, rOuts, 5_000)], 81);
+        heldAs(s, a, false, 3);
+        heldAs(s, b, false, 1);
+        // Undone, by a branch without it: nothing comes back by itself.
+        // Then 5 and 6 sent again, under new numbers, and 8, kept as lost,
+        // under its own: older than C and 5, after them in the array.
+        s.w.back(m);
+        let e1 = s.w.blockOf([], W.p2wpkh(82), false);
+        let e2 = s.w.blockOf([], W.p2wpkh(83), false);
+        ignore B.drain(SHA, s.w.raw, s.w.chain, s.w.eng(), 1_000);
+        ignore s.w.upload(e1, 10, 10_000_000);
+        ignore s.w.upload(e2, 10, 10_000_000);
+        s.w.notHalted();
+        check(s);
+        assert not has(s, ts[5].txid) and not has(s, r.txid);
+        heldAs(s, a, false, 3);
+        admitAll(s, [ts[5], ts[6], ts[8]]);
+        assert entryOf(s, ts[8].txid).seq < entryOf(s, c.txid).seq and entryOf(s, c.txid).seq < entryOf(s, ts[5].txid).seq;
+        heldAs(s, a, false, 6);
+        // The replacement again, under its own number (kept, as it
+        // replaced).
+        admitAll(s, [r]);
+        assert not counted(s, ts[8]);
+        heldAs(s, b, false, 2);
+        // Past FEW again, with 8 in the set: into a map by their numbers.
+        admitAll(s, [ts[9], ts[10]]);
+        heldAs(s, a, false, 8);
+        admitAll(s, [ts[11]]);
+        heldAs(s, a, true, 9);
+        // A block with all that count: the sets go.
+        mine(s, [ps[0], (c, cOuts, 10_000), ps[5], ps[6], ps[7], ps[9], ps[10], ps[11], (r, rOuts, 5_000)], 84);
+        heldAs(s, a, false, 0);
+        heldAs(s, b, false, 0);
+        heldAs(s, SCRIPT, false, 0);
+        assert s.pool.status().count == 0 and s.pool.byScript.size() == 0;
       },
     );
   },
