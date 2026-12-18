@@ -2106,14 +2106,16 @@ actor BlockExplorer {
   // use the cap's slack, go at the next upload or block (Mempool.expire);
   // and blocks take the mempool down under the cap.
   //
-  // MEMPOOL_CAP_MAX by the memory a mempool byte takes, read on the live
-  // canister (2026-12-18): full at 100 MB, it had 0.78 GB live at most
-  // and 2.35 GB of Wasm memory, 0.45 GB and 1.2 GB more than with a
-  // near-empty mempool. So 200 MB comes to some 3.6 GB of Wasm memory:
-  // past about 150 MB the canister's `wasm_memory_limit` (3 GiB) must be
-  // raised first, and Wasm64's 6 GiB leaves room for the estimate's error.
+  // MEMPOOL_CAP_MAX: 300 MB, as Gate's (the user, 2026-12-18). The memory
+  // a mempool byte takes, read on the live canister (2026-12-18): full at
+  // 100 MB, it had 0.78 GB live at most and 2.35 GB of Wasm memory, 0.45
+  // GB and 1.2 GB more than with a near-empty mempool. So 300 MB comes to
+  // some 4.8 GB of Wasm memory, within Wasm64's 6 GiB. Past about 150 MB
+  // the canister's `wasm_memory_limit` (3 GiB) must be raised first: at
+  // it, the messages that grow memory trap (`push_mempool`, the apply
+  // chain's steps).
   transient let MEMPOOL_CAP_MIN : Nat = 1_000_000;
-  transient let MEMPOOL_CAP_MAX : Nat = 200_000_000;
+  transient let MEMPOOL_CAP_MAX : Nat = 300_000_000;
 
   func mempoolCapAllowed(bytes : Nat) : Bool = bytes >= MEMPOOL_CAP_MIN and bytes <= MEMPOOL_CAP_MAX;
 
