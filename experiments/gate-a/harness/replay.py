@@ -169,7 +169,7 @@ STATS = ["push_calls", "push_txs", "admitted", "known", "rejected", "first_instr
          "gc_first", "gc_callback", "gc_block", "gc_other", "verifier_calls", "checks", "block_calls",
          "block_instructions", "block_txs", "block_inputs", "block_outputs", "last_first", "last_callback",
          "last_block", "heap", "max_live", "memory", "allocated", "groups", "outputs", "pages", "overflow_pages",
-         "compactions", "collisions", "mempool_txs", "mempool_bytes", "tip", "tip_mtp", "rejections"]
+         "compactions", "collisions", "mempool_txs", "mempool_bytes", "mempool_cap", "tip", "tip_mtp", "rejections"]
 
 
 GC_KEYS = ("gc_first", "gc_callback", "gc_block", "gc_other")
