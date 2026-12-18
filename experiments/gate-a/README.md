@@ -232,13 +232,15 @@ Caveats:
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
   block_explorer for the rest. The projected blocks are PR #127's (linear
   time on chains).
-- **The live version** is commit 7c8c7ea (module `0x18dd2371…`), since
-  2026-12-17 15:02 UTC. The ones before, 277d459, 4046466 and 0d0875f, are
-  ways back: their interface and stable variables are the same. 3f40eb3
-  isn't: moc's compatibility check refuses to drop the newer stable
-  variables. The feeder and its tools on the node are still 0d0875f's; the
+- **The live version** is commit 34696a5 (module `0x27efa72c…`, PR #151:
+  the mempool's cap as a setting), since 2026-12-18 10:15 UTC, with the cap
+  at 150 MB. 7c8c7ea (`0x18dd2371…`) isn't a way back: moc refuses to drop
+  the stable variable 34696a5 adds (`mempoolCap`); setting 100 MB again is.
+  Before it, 7c8c7ea since 2026-12-17 15:02 UTC; 277d459, 4046466 and
+  0d0875f have its interface and stable variables. 3f40eb3 isn't one
+  either. The feeder and its tools on the node are still 0d0875f's; the
   mempool uploader there is 7c8c7ea's (as `main`'s since #143), since 15:57
-  UTC that day.
+  UTC on 2026-12-17.
 - **After 2026-12-15's reviews,** live since 0d0875f: the fill and the
   seed's headers are bound to one conversion and closed by the seed, no
   block goes in before it, the bench's made-up groups and a conversion
@@ -268,9 +270,9 @@ Caveats:
 - **The bench's queries** that read the whole mempool (`mempool_digest`,
   `page_bench`) answer only the controllers and the feeders, live since
   7c8c7ea.
-- **The mempool's cap,** not live yet: `set_mempool_cap(bytes)`, the
-  controllers' alone, from 1 MB to 300 MB, in a stable variable, so an
-  upgrade keeps it; `Mempool.CAP_BYTES` (100 MB) until it's set, and
+- **The mempool's cap,** 150 MB since 2026-12-18 10:15 UTC:
+  `set_mempool_cap(bytes)`, the controllers' alone, from 1 MB to 300 MB, in
+  a stable variable, so an upgrade keeps it; `Mempool.CAP_BYTES` (100 MB) until it's set, and
   `stats` reads it (`mempool_cap`). Every mempool Gate makes takes it: at a
   start, after an upgrade, and where `undo_block` drops the mempool whole.
   Full at 100 MB on 2026-12-18, Gate's memory had grown to 1.11 GB, with
