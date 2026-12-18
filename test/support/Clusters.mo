@@ -1,7 +1,8 @@
 // What the tests of Core's cluster limits share (MempoolCluster.test.mo, and
 // Bumps, Batch, Family and Rebuilt after it; five files for the memory they
 // take, see MempoolHarness): chains, large transactions and
-// fans, uploads, and the whole store checked the slow way (`check`).
+// fans, uploads, and the whole store checked the slow way (`check`), its
+// address index too.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -59,8 +60,13 @@ module {
     // The store, checked without its indexes: each transaction's parents are
     // there or confirmed; those the ranking counts conflict with none other
     // counted, and are linked 64 at most; and each has 100 descendants at most,
-    // and its own package.
+    // and its own package. And the address index holds and answers what a
+    // walk of the store finds (Mempool.checkScripts).
     public func check(s : H.Setup) {
+      switch (s.pool.checkScripts(s.w.chain, s.w.raw)) {
+        case (?what) Runtime.trap("the address index: " # what);
+        case null {};
+      };
       if (not H.packaged(s.pool)) Runtime.trap("a package that isn't its ancestors'");
       let all = List.empty<Mempool.Entry>();
       for (e in s.pool.txs.values()) all.add(e);
