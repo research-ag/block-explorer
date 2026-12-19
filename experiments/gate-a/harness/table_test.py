@@ -16,12 +16,14 @@ OUT = os.path.join(HERE, "..", "out")
 # wasm-opt's build if there is one (build.sh makes it when wasm-opt is on the PATH).
 WASM = next(w for w in (os.path.join(OUT, "tabletest.opt.wasm"), os.path.join(OUT, "tabletest.wasm")) if os.path.exists(w))
 
+parts = sys.argv[2:] or ["random", "scenarios"]
+if len(sys.argv) < 2 or any(m not in ("random", "scenarios") for m in parts):
+    sys.exit("usage: table_test.py URL [random|scenarios]")
 failed = 0
 p = pic.PocketIC(url=sys.argv[1])
 try:
     c = p.create_canister()
     p.install(c, open(WASM, "rb").read())
-    parts = sys.argv[2:] or ["random", "scenarios"]
     for seed, ops, buckets in [] if "random" not in parts else [(1, 3000, 1), (2, 4000, 2), (3, 8000, 8), (4, 20000, 64), (5, 5000, 4), (6, 12000, 32)]:
         try:
             (r,) = pic.decode(p.update(c, "run", pic.encode(["nat64", "nat", "nat"], [seed, ops, buckets])))

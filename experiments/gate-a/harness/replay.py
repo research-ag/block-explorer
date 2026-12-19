@@ -391,6 +391,10 @@ def main():
                     help="before each block, push the next block's transactions too, so that descendants of what "
                          "the block confirms stay in the mempool (to compare --settle-each-input's ranking with the default's)")
     a = ap.parse_args()
+    if a.old_wasm and a.heap:
+        # --heap applies no block and ends before step 8: it would measure
+        # the old wasm alone, with no upgrade.
+        ap.error("--old-wasm takes no --heap")
     global PARTS_IN
     if a.parts_in:
         PARTS_IN = json.load(open(a.parts_in))
@@ -622,6 +626,10 @@ def main():
             s0 = g.stats()
             install(p, c, open(a.wasm, "rb").read(), init, mode="upgrade")
             started(p)
+            # The mempool is transient, its settle mode too (the profiler's
+            # switch is stable).
+            if a.settle_each_input:
+                g.call("set_settle_each_input", ["bool"], [True], "setup")
             s1 = g.stats()
             now = [g.coin(k, v) for k, v in sample]
             bad = sum(x != y for x, y in zip(was, now))
