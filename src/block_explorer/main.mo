@@ -334,6 +334,13 @@ actor BlockExplorer {
   // start, takes it.
   var mempoolCap : Nat = Mempool.CAP_BYTES;
 
+  // Whether the mempool's checks go to the verifier: the controllers'
+  // switch (`set_signature_checks`), on until it's set. Stable, so that an
+  // upgrade keeps it; an upgrade from a build without it reads it on.
+  var signatureChecks : Bool = true;
+  // The checks taken to pass with it off, since the last upgrade.
+  transient var checksTrusted = 0;
+
   // Steps 2c and 2d: the mempool (Mempool.mo), conflicts kept. On the heap
   // and transient: an upgrade drops it (allowed through step 2e), and the
   // mempool uploader sends the node's whole mempool again at its start.
@@ -349,7 +356,8 @@ actor BlockExplorer {
   // `verify_paid` answers whether each check passes, for the cycles the
   // call carries. The explorer takes its verdicts only as replies to its
   // own calls. A constant: every method but the controllers'
-  // `set_mempool_cap` is open, and no call may change it.
+  // `set_mempool_cap` and `set_signature_checks` is open, and no call may
+  // change it.
   transient let VERIFIER = "74vyd-jyaaa-aaaag-azlmq-cai";
   transient let verifier = actor (VERIFIER) : actor { verify_paid : [Checks.Check] -> async [Bool] };
 
@@ -581,6 +589,10 @@ actor BlockExplorer {
   renderer.addValue(PT.newValue("mempool_txs", [], func() = mempool.status().count));
   renderer.addValue(PT.newValue("mempool_bytes", [], func() = mempool.bytes));
   renderer.addValue(PT.newValue("mempool_cap", [], func() = mempool.cap));
+  // The signature checks' switch (`set_signature_checks`: 1 on, 0 off),
+  // and the checks taken to pass with it off.
+  renderer.addValue(PT.newValue("mempool_signature_checks", [], func() = if signatureChecks 1 else 0));
+  renderer.addValue(PT.newValue("mempool_checks_trusted", [], func() = checksTrusted));
   renderer.addValue(PT.newValue("mempool_admitted", [], func() = mempool.admitted));
   renderer.addValue(PT.newValue("mempool_rejected", [], func() = mempool.rejected));
   renderer.addValue(PT.newValue("mempool_removed", [], func() = mempool.removed));
@@ -1243,9 +1255,13 @@ actor BlockExplorer {
   public type Status = RawBlocks.Status and { set : ?SetStatus; mempool : ?MempoolStatus };
 
   // Step 2f: the re-entry, whether it's held (a verifier call failed; the
-  // next start of the chain lets it go) and why it was last held.
+  // next start of the chain lets it go) and why it was last held. The
+  // signature checks' switch (`set_signature_checks`), and the checks taken
+  // to pass with it off, since the last upgrade.
   public type MempoolStatus = Mempool.Status and {
     reentry : { held : Bool; last_error : ?{ time : Int; message : Text } };
+    signature_checks : Bool;
+    checks_trusted : Nat;
   };
 
   // The chain that applies, since the canister's last start (times in ns
@@ -1288,7 +1304,9 @@ actor BlockExplorer {
         mempool.status() with reentry = {
           held = reentryHeld;
           last_error = reentryError;
-        }
+        };
+        signature_checks = signatureChecks;
+        checks_trusted = checksTrusted;
       };
     };
   };
@@ -1405,6 +1423,7 @@ actor BlockExplorer {
   //   push_fork_coinbase             — Chain.validatePushForkCoinbase.
   //   set_mempool_cap                — a controller's call, within the
   //                                    bounds (MEMPOOL_CAP_MIN, _MAX).
+  //   set_signature_checks           — a controller's call.
   //   http_request, plus all queries — accept (nothing to validate).
   //
   // See Chain.validate* for the per-method check-by-check mirror of the
@@ -1457,6 +1476,7 @@ actor BlockExplorer {
       #reorg_log : () -> (offset : Nat, limit : Nat);
       #script_checks : () -> (req : Checks.Request);
       #set_mempool_cap : () -> (bytes : Nat);
+      #set_signature_checks : () -> (on : Bool);
       #status : () -> ();
       #total_indexed_txids : () -> ();
       #tx_count_of : () -> (height : Nat);
@@ -1526,6 +1546,7 @@ actor BlockExplorer {
         isOk(chain.validatePushForkCoinbase(hash, cb));
       };
       case (#set_mempool_cap fetch) Prim.isController(caller) and mempoolCapAllowed(fetch());
+      case (#set_signature_checks _) Prim.isController(caller);
       case (_) true;
     };
   };
@@ -1957,6 +1978,8 @@ actor BlockExplorer {
   // the filter, transaction by transaction, collects every input's checks
   // (the interpreter, under Mempool.FLAGS), has the verifier verify them,
   // at most Mempool.MAX_VERIFICATIONS a call and paid (VERIFIER_DEPOSIT),
+  // unless the controllers switched that off (`set_signature_checks`: then
+  // each check passes, and the admission runs in this message),
   // and admits in the callback, in batch order, each transaction whose
   // checks all pass and whose inputs are still there. #err: nothing was
   // admitted (the set can't be read, the batch is over its limit, or the
@@ -1982,15 +2005,21 @@ actor BlockExplorer {
 
   // The checks of `items` (the filter's, on base `b`): collected, verified
   // by the verifier, at most Mempool.MAX_VERIFICATIONS a call, and admitted
-  // in the callback, in order (Mempool.admit). #err: nothing was admitted
-  // (the verifier call failed, or the set can't be read after it).
+  // in the callback, in order (Mempool.admit); with the signature checks
+  // off (`set_signature_checks`), each taken to pass, and admitted in this
+  // message. #err: nothing was admitted (the verifier call failed, or the
+  // set can't be read after it).
   // `push_mempool`'s, and the re-entry's (step 2f).
   // `m`: the caller's measure (Cost.Measure), paused at each await and
   // resumed as `callback`; the caller ends it.
   func checkAndAdmit(b : Mempool.Base, items : [Mempool.Item], m : Cost.Measure, callback : Cost.Source) : async* Result.Result<[Mempool.Verdict], Text> {
     let col = Mempool.collect(items);
-    let groups = Mempool.groups(col.checks);
-    let verdicts = List.empty<Bool>();
+    // The switch as the batch begins (`set_signature_checks`): off, no
+    // verifier call, and every check is taken to pass.
+    let v = Mempool.verification(col.checks, signatureChecks);
+    let groups = v.groups;
+    checksTrusted += v.trusted.size();
+    let verdicts = List.fromArray<Bool>(v.trusted);
     if (groups.size() > 0) {
       mempool.calls += groups.size();
       let calls = List.empty<async [Bool]>();
@@ -2045,7 +2074,13 @@ actor BlockExplorer {
       case (#ok b) b;
       case (#err e) return #err("after the verifier call: " # e);
     };
-    #ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64()));
+    // The admission's stop counts its own instructions, ADMIT_LIMIT of
+    // them: in the callback, or with no verifier call (the switch off, or
+    // no checks) in this message, after the filter's and the scripts'. A
+    // transaction alone may take more than a batch in those
+    // (Mempool.sizeError), and the switch shouldn't refuse it.
+    let from = Prim.performanceCounter(0);
+    #ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) - from > Mempool.ADMIT_LIMIT.toNat64()));
   };
 
   // What `push_mempool` would make of a batch now, without the signatures:
@@ -2100,16 +2135,17 @@ actor BlockExplorer {
   };
 
   // The mempool's cap, in bytes of its transactions as uploaded: the
-  // controllers' alone (the canister's only method that isn't open), from
-  // MEMPOOL_CAP_MIN to MEMPOOL_CAP_MAX. `status` (`mempool.cap`) and
-  // `/metrics` (`mempool_cap`) read it. Raised, the mempool takes more at
-  // once. Lowered under what it holds, nothing goes for it in this
-  // message: an upload then needs room as when the mempool is full, from
-  // the ROOM_WALK lowest ranked below it (Mempool.roomCheck), else it's
-  // "mempool full", in `inspect` too; an undo's trim (Mempool.trimToCap)
-  // is bounded the same way; the lost versions kept (step 2d), which only
-  // use the cap's slack, go at the next upload or block (Mempool.expire);
-  // and blocks take the mempool down under the cap.
+  // controllers' alone (with `set_signature_checks`, the canister's only
+  // methods that aren't open), from MEMPOOL_CAP_MIN to MEMPOOL_CAP_MAX.
+  // `status` (`mempool.cap`) and `/metrics` (`mempool_cap`) read it.
+  // Raised, the mempool takes more at once. Lowered under what it holds,
+  // nothing goes for it in this message: an upload then needs room as
+  // when the mempool is full, from the ROOM_WALK lowest ranked below it
+  // (Mempool.roomCheck), else it's "mempool full", in `inspect` too; an
+  // undo's trim (Mempool.trimToCap) is bounded the same way; the lost
+  // versions kept (step 2d), which only use the cap's slack, go at the
+  // next upload or block (Mempool.expire); and blocks take the mempool
+  // down under the cap.
   //
   // MEMPOOL_CAP_MAX: 300 MB, as Gate's (the user, 2026-12-18). The memory
   // a mempool byte takes, read on the live canister (2026-12-18): full at
@@ -2129,6 +2165,24 @@ actor BlockExplorer {
     if (not mempoolCapAllowed(bytes)) Runtime.trap("the mempool's cap is from " # MEMPOOL_CAP_MIN.toText() # " to " # MEMPOOL_CAP_MAX.toText() # " bytes");
     mempoolCap := bytes;
     mempool.cap := bytes;
+  };
+
+  // The signature checks, the controllers' switch (`signatureChecks`, on
+  // until it's set, kept across upgrades). Off, for a trusted uploader,
+  // `push_mempool` and the re-entry (step 2f) make no verifier call (none
+  // of VERIFIER_DEPOSIT's cycles, nor the callback's message) and take
+  // every check to pass (Mempool.verification): a transaction with a bad
+  // signature is admitted as a good one would be. Uploads are open to
+  // anyone, so while it's off that holds for everyone's. The rest stays as
+  // it is: the filter (the coins, the fee, standardness, the cluster
+  // limits, the cap), the scripts, which still run (one that fails is
+  // rejected), and `inspect`. A batch takes the switch as it begins.
+  // `status` (`mempool.signature_checks`, and `mempool.checks_trusted`, the
+  // checks taken to pass since the last upgrade) and `/metrics`
+  // (`mempool_signature_checks`, `mempool_checks_trusted`) read it.
+  public shared ({ caller }) func set_signature_checks(on : Bool) : async () {
+    if (not Prim.isController(caller)) Runtime.trap("only a controller may switch the signature checks");
+    signatureChecks := on;
   };
 
   // ---------------------------------------------------------------------

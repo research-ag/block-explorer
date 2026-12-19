@@ -2649,6 +2649,15 @@ module {
     out.toArray();
   };
 
+  // What becomes of an upload's checks (`collect`), by main.mo's switch
+  // `set_signature_checks`: `on`, they go to the verifier in `groups`, one
+  // call each, and none is taken without one; off, no call, and each
+  // check is taken to pass (`trusted`, a verdict per check, in order). The
+  // verdicts `admit` takes are `trusted`, then the calls' answers.
+  public func verification(checks : [Check.Check], on : Bool) : { groups : [[Check.Check]]; trusted : [Bool] } {
+    if on ({ groups = groups(checks); trusted = [] }) else ({ groups = []; trusted = Array.repeat(true, checks.size()) });
+  };
+
   // What may have changed for a transaction that passed the filter while
   // the set stayed the same: another upload admitted it, or versions it
   // conflicts with (its group's cap), or evicted its parents; the txid

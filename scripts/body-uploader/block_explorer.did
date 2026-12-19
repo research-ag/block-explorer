@@ -663,6 +663,7 @@ type MempoolStatus =
    bytes: nat;
    calls: nat;
    cap: nat;
+   checks_trusted: nat;
    count: nat;
    double_spends: nat;
    double_spends_bytes: nat;
@@ -687,6 +688,7 @@ type MempoolStatus =
    removed: nat;
    returning: nat;
    returning_untried: nat;
+   signature_checks: bool;
    trimmed: nat;
    vsize: nat;
  };
@@ -1095,6 +1097,8 @@ service : {
   reorg_log: (offset: nat, limit: nat) -> (vec ReorgEvent) query;
   resume: () -> (bool);
   script_checks: (req: Request) -> (Response) query;
+  set_mempool_cap: (bytes: nat) -> ();
+  set_signature_checks: (on: bool) -> ();
   status: () -> (Status) query;
   total_indexed_txids: () -> (nat) query;
   tx_count_of: (height: nat) -> (opt nat) query;

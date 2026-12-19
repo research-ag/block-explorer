@@ -103,12 +103,24 @@ module {
 
     // The update's path, the verifier played by Check.verify, admitting at
     // `now` (ns).
-    public func uploadAt(s : Setup, raws : [Blob], now : Int) : [Mempool.Verdict] {
+    public func uploadAt(s : Setup, raws : [Blob], now : Int) : [Mempool.Verdict] = uploadChecking(s, raws, now, true).verdicts;
+
+    // The update's path with the signature checks `on` or off (main.mo's
+    // `set_signature_checks`, by Mempool.verification): the verifier,
+    // played by Check.verify, gets the groups it makes. `calls`: the
+    // verifier calls; `trusted`: the checks taken to pass without one.
+    public func uploadChecking(s : Setup, raws : [Blob], now : Int, on : Bool) : { verdicts : [Mempool.Verdict]; calls : Nat; trusted : Nat } {
       let b = base(s.w);
       let items = s.pool.filter(b, SHA, raws, true, func() = false);
       let col = Mempool.collect(items);
-      let verdicts = col.checks.map<Check.Check, Bool>(Check.verify);
-      s.pool.admit(b, base(s.w), SHA, items, col, verdicts, now, func() = false);
+      let v = Mempool.verification(col.checks, on);
+      let verdicts = List.fromArray<Bool>(v.trusted);
+      for (g in v.groups.values()) for (c in g.values()) verdicts.add(Check.verify(c));
+      {
+        verdicts = s.pool.admit(b, base(s.w), SHA, items, col, verdicts.toArray(), now, func() = false);
+        calls = v.groups.size();
+        trusted = v.trusted.size();
+      };
     };
 
     public func upload(s : Setup, raws : [Blob]) : [Mempool.Verdict] = uploadAt(s, raws, 0);
