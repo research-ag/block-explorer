@@ -743,6 +743,33 @@ persistent actor {
     assert count(w) == 4 and Mempool.status(w.pool).trimmed == 0;
   };
 
+  // Any cap a controller sets (`set_mempool_cap` has no bounds). At 0 and
+  // at 1 nothing comes in, whatever it pays, and nothing goes for it; a
+  // block still goes in, and its undo trims the mempool to the cap (all
+  // of it, within ROOM_WALK). Far past any mempool, all come in.
+  func capAny() : async* () {
+    let w = World(8);
+    let old = Array.tabulate<Tx>(4, func i = pay([w.coin(i)], 1_000 + 100 * i));
+    put(w, old);
+    let held = w.pool.bytes;
+    for (cap in [0, 1].values()) {
+      w.pool.cap := cap;
+      refused(w, [pay([w.coin(4)], 90_000)], [Mempool.MEMPOOL_FULL]);
+      assert count(w) == 4 and w.pool.bytes == held;
+    };
+    w.pool.cap := 0;
+    w.mine(old.sliceToArray(0, 2));
+    assert count(w) == 2;
+    check(w.pool, w.chain, w.raw);
+    let trimmed = Mempool.status(w.pool).trimmed;
+    ignore w.undo(never);
+    check(w.pool, w.chain, w.raw);
+    assert count(w) == 0 and w.pool.bytes == 0 and Mempool.status(w.pool).trimmed == trimmed + 2;
+    w.pool.cap := 2 ** 80;
+    put(w, [pay([w.coin(4)], 90_000), pay([w.coin(5)], 2_000), pay([w.coin(6)], 1_000)]);
+    assert count(w) == 3 and Mempool.status(w.pool).cap == 2 ** 80;
+  };
+
   // ------------------------------------------------------------------
   // A parent that pays less than the min relay fee, and the child right
   // after it that pays for both (`Ok.waits`): both come in or neither does.
@@ -1572,7 +1599,7 @@ persistent actor {
   public query func memory() : async (Nat, Nat) = async (Prim.rts_memory_size() / 1_000_000, Prim.rts_total_allocation() / 1_000_000);
 
   public query func tests() : async [Text] {
-    ["bumpLast", "bumpMiddle", "losers", "joins", "size", "batchJoins", "batchSizes", "between", "family", "familyInBatch", "rebuilt", "wide", "blocks", "blockTakesLoser", "undoStops", "capLowered"].concat(["pairIn", "pairApart", "pairFee", "pairChildLeaves", "pairSignatures", "pairRefused", "pairCounts", "pairCallback", "pairEvictsNothing", "pairOneGroup", "pairKeepsLost", "pairCap", "pairStops", "pairDust", "pairBlocks", "addresses"]);
+    ["bumpLast", "bumpMiddle", "losers", "joins", "size", "batchJoins", "batchSizes", "between", "family", "familyInBatch", "rebuilt", "wide", "blocks", "blockTakesLoser", "undoStops", "capLowered", "capAny"].concat(["pairIn", "pairApart", "pairFee", "pairChildLeaves", "pairSignatures", "pairRefused", "pairCounts", "pairCallback", "pairEvictsNothing", "pairOneGroup", "pairKeepsLost", "pairCap", "pairStops", "pairDust", "pairBlocks", "addresses"]);
   };
 
   public func run(name : Text) : async () {
@@ -1593,6 +1620,7 @@ persistent actor {
       case "blockTakesLoser" await* blockTakesLoser();
       case "undoStops" await* undoStops();
       case "capLowered" await* capLowered();
+      case "capAny" await* capAny();
       case "pairIn" await* pairIn();
       case "pairApart" await* pairApart();
       case "pairFee" await* pairFee();
