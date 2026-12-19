@@ -27,8 +27,10 @@
 // admission; 405 to 59,986, some 1.82B, just past ADMIT_LIMIT (391, 1.70B,
 // and 420, 1.95B, measured on PocketIC 15.0.0, 2026-12-19).
 //
-//   mops toolchain use pocket-ic 15.0.0   # not pinned, so CI doesn't fetch it;
-//   one-pocketic mops bench mempool-admit # leave it out of the commit
+//   mops toolchain use pocket-ic 15.0.0   # leave it out of the commit
+//   mops bench mempool-admit
+//
+// PocketIC isn't pinned in mops.toml, so CI doesn't fetch it.
 //
 // The work only, as bench/mempool.bench.mo: the world's stable memory is a
 // few pages, while on mainnet each input's coin lookup reads pages of its
