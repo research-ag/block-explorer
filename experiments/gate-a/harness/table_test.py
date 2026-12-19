@@ -12,13 +12,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
 import pic  # noqa: E402
 
-OUT = os.path.join(HERE, "..", "out")
-# wasm-opt's build if there is one (build.sh makes it when wasm-opt is on the PATH).
-WASM = next(w for w in (os.path.join(OUT, "tabletest.opt.wasm"), os.path.join(OUT, "tabletest.wasm")) if os.path.exists(w))
-
 parts = sys.argv[2:] or ["random", "scenarios"]
 if len(sys.argv) < 2 or any(m not in ("random", "scenarios") for m in parts):
     sys.exit("usage: table_test.py URL [random|scenarios]")
+
+OUT = os.path.join(HERE, "..", "out")
+# wasm-opt's build if there is one (build.sh makes it when wasm-opt is on the PATH).
+WASM = next((w for w in (os.path.join(OUT, "tabletest.opt.wasm"), os.path.join(OUT, "tabletest.wasm")) if os.path.exists(w)), None)
+if WASM is None:
+    sys.exit("no out/tabletest.wasm: run build.sh first")
 failed = 0
 p = pic.PocketIC(url=sys.argv[1])
 try:

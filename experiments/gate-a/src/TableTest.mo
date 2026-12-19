@@ -421,8 +421,8 @@ persistent actor {
       ignore await ignoreNat(2);
     };
 
-    // 3. The page's newest group spent whole: removed at once, its bytes
-    // free; its restores make it anew.
+    // 3. The page's newest group spent whole: removed at once (no entry
+    // left), its bytes free; its restores make it anew.
     round := 0;
     while (round < 6) {
       let what = "newest group";
@@ -430,6 +430,7 @@ persistent actor {
       let order = shuffled(64);
       let taken = spendAll(txid, order, what);
       hasTx(txid, null, what);
+      if (UtxoPages.groupLength(t, txid, 0) != null) Runtime.trap(what # ": left as a dropped group");
       audit(t, what # " spent");
       restoreAll(txid, order, taken, what);
       hasTx(txid, ?coins[0].height, what);
@@ -437,25 +438,32 @@ persistent actor {
       round += 1;
     };
 
-    // 4. A dropped group's transaction created again (a group behind it
-    // keeps it from being the newest), and an output put back at another
-    // height: each takes the dropped group's place.
-    func dropped() : Nat {
-      var d = 0;
-      var q : Nat64 = 0;
-      while (q < t.pages) { d += UtxoPages.pageHeader(t, q).1; q += 1 };
-      d;
-    };
-    var met = 0;
+    // 4. A dropped group's transaction created again, and an output put
+    // back at another height: each takes the dropped group's place, in two
+    // rounds each. Each round makes its dropped group: a group and one
+    // behind it, the first spent whole, again until the second landed in
+    // its page (it keeps the first from being the newest, so the first
+    // stays, dropped).
     round := 0;
     while (round < 4) {
       let what = "dropped group replaced";
-      let (txid, coins) = tx(1 + r.below(64), false);
-      ignore tx(1 + r.below(64), false);
-      let before = dropped();
-      ignore spendAll(txid, shuffled(coins.size()), what);
-      audit(t, what # ", dropped");
-      if (dropped() == before + 1) met += 1;
+      var txid : Blob = "";
+      var coins : [Coin] = [];
+      var tries = 0;
+      label setup loop {
+        if (tries == 20) Runtime.trap(what # ": no dropped group in 20 tries");
+        tries += 1;
+        let (x, cs) = tx(1 + r.below(64), false);
+        ignore tx(1 + r.below(64), false);
+        ignore spendAll(x, shuffled(cs.size()), what);
+        hasTx(x, null, what);
+        audit(t, what # ", spent");
+        if (UtxoPages.groupLength(t, x, 0) != null) {
+          txid := x;
+          coins := cs;
+          break setup;
+        };
+      };
       if (round % 2 == 0) {
         let n = 1 + r.below(64);
         let height = r.below(1_000_000);
@@ -472,7 +480,9 @@ persistent actor {
         hasTx(txid, ?height, what);
       } else {
         let c = { value = r.amount(); script = r.fullScript(r.below(7)); height = coins[0].height + 1; coinbase = false };
+        let before = t.collisions;
         UtxoPages.restore(t, txid, 5, c);
+        if (t.collisions != before) Runtime.trap(what # ": kept apart");
         ref.add(Blob.compare, keyOf(txid, 5), c);
         check(txid, 5, what);
         hasTx(txid, ?c.height, what);
@@ -480,7 +490,6 @@ persistent actor {
       audit(t, what);
       round += 1;
     };
-    if (met == 0) Runtime.trap("case 4 met no dropped group");
 
     // 5. An `add` of an output whose record is marked spent: the coin
     // added, the record left behind; its next spend and undo find the coin.
