@@ -551,15 +551,25 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   // `undo_block`'s evictions, and the ranking's settling after them, stop
-  // past this many instructions of the message's 40B. The 5B left are for
-  // the last of them, the undo's end and the collector's increment at the
-  // message's end. The collector is incremental: a whole collection's work
-  // grows with the heap, but it is spread over many messages, and one
-  // message's increment grows with what that message allocated (moc's
-  // limit: 5M steps, and 50 more for each object allocated while a
-  // collection is under way), not with the heap. So no reserve is kept
-  // for it.
-  transient var evictLimit : Nat64 = 35_000_000_000;
+  // past this many instructions of the message's 40B. The 20B left are a
+  // fixed reserve for the last of them, the undo's end and the collector's
+  // increment at the message's end.
+  // - moc's incremental collector ignores the 40B limit. At the end of
+  //   each update message it runs an increment of min(5M + 50 x the objects
+  //   allocated during the collection since the last increment, the rest
+  //   of the collection) steps, and checks no instructions
+  //   (rts/motoko-rts/src/gc/incremental.rs, `instance()`, moc 1.16.2 and
+  //   2.3.1).
+  // - So a long message needs a reserve: one that allocates heavily while
+  //   a collection is under way gets, at worst, the whole rest of it.
+  // - Measured on macOS PocketIC 15.0.0 (mainnet may cost up to 2x): a
+  //   whole collection takes ~22 instructions a byte of small-object live
+  //   data on wasm32, and a message that stopped at 35B trapped from a
+  //   6.4B increment on a 194 MB heap.
+  // - So 20B covers a whole collection of up to ~0.7-0.8 GB of live data.
+  //   Gate's live peak at the 200 MB cap was 451 MB; a much higher cap
+  //   needs this checked again.
+  transient var evictLimit : Nat64 = 20_000_000_000;
 
   func undoIsLong() : Bool = Prim.performanceCounter(0) > evictLimit;
 
