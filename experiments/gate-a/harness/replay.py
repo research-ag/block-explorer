@@ -187,7 +187,7 @@ STATS = ["push_calls", "push_txs", "admitted", "known", "rejected", "first_instr
          "last_block", "heap", "max_live", "memory", "allocated", "groups", "outputs", "pages", "overflow_pages",
          "compactions", "collisions", "mempool_txs", "mempool_bytes", "mempool_cap", "tip", "tip_mtp",
          "header_tip", "header_low", "header_switches", "header_forks", "headers_seen", "headers_instructions",
-         "undos", "undoing", "rejections"]
+         "undos", "undoing", "undo_records", "undo_low", "undo_bytes", "undo_end", "undo_region", "rejections"]
 
 
 GC_KEYS = ("gc_first", "gc_callback", "gc_block", "gc_other")

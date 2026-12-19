@@ -26,6 +26,11 @@
      below its tip is checked, a deeper one refused; that branch replaces
      the seed's block, and Gate, with no undo record for it, goes out of
      service.
+   The undo ring (`set_undo_ring`, made smaller): at most so many records,
+   a reorg as deep as they are undone and one deeper out of service until
+   its branch comes back; records in a ring of bytes, written over from
+   the oldest, undone across the ring's end; an upgrade's limits back to
+   100 blocks; the setter refused to a stranger.
 2. --real: on out/gate (Bitcoin's own checks), real mainnet headers
    (fetch_headers.py; HEADERS.json from 977760 on), the seed from the
    difficulty period's first block, the headers through the retarget at
@@ -41,7 +46,7 @@
 Each part's costs are printed: cycles per header pushed, the undos'
 instructions.
 """
-import argparse, json, os, struct, sys, time
+import argparse, hashlib, json, os, struct, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
@@ -310,6 +315,115 @@ def part_easy(p, stub):
           % (len(raws), deep, deep + 1), flush=True)
 
 
+def part_ring(p, stub):
+    print("1b. the undo ring on gate-easy", flush=True)
+    g, init = new_gate(p, stub, GATE_EASY)
+    chain = easychain.Chain(b"ring")
+    T = 800_000
+    raws, base = chain.seed(T, [int(time.time()) - 30 * 86400 + 600 * i for i in range(11)])
+    g.call("set_tip", TIP_TYPES, [T, base, [int(time.time()) - 30 * 86400 + 600 * i for i in range(11)]], "setup")
+    g.call("set_raw_headers", [("vec", "blob")], [raws], "seed")
+    bodies = {}
+    coinbase = {}
+
+    def blocks_on(parent, n, tag):
+        out = []
+        for i in range(n):
+            parent, bodies[parent] = easychain.coinbase_block(chain, parent, b"%s %d" % (tag, i))
+            coinbase[parent] = parse_block(bodies[parent])[1][0].txid
+            out.append(parent)
+        return out
+
+    def extend(blocks):
+        g.push_headers([chain.raw(h) for h in blocks], "headers")
+        catch_up(g, bodies)
+
+    # Refused to a stranger (by inspect) and to a feeder (by the call).
+    stranger = hashlib.sha256(b"stranger").digest()[:28] + b"\x02"
+    as_stranger = lambda: p.wait(p.submit(g.c, "set_undo_ring", pic.encode(["nat", "nat64"], [5, 1 << 40]), effective=g.c, sender=stranger))
+    refused("canister_inspect_message explicitly refused message", as_stranger)
+    g.call("set_feeders", [("vec", "principal")], [[stranger]], "setup")
+    refused("only a controller may change the undo ring", as_stranger)
+    g.call("set_feeders", [("vec", "principal")], [[]], "setup")
+
+    # At most 5 records.
+    g.call("set_undo_ring", ["nat", "nat64"], [5, 1 << 40], "setup")
+    A = blocks_on(base, 8, b"A")
+    extend(A)
+    s = g.stats()
+    if (s["undo_records"], s["undo_low"]) != (5, T + 4):
+        raise SystemExit("5 records: %r" % ((s["undo_records"], s["undo_low"]),))
+    # A reorg 5 deep: undone, by Gate.
+    B = blocks_on(A[2], 6, b"B")
+    undos = s["undos"]
+    g.push_headers([chain.raw(h) for h in B], "B")
+    s = g.wait_undos()
+    if s["undos"] - undos != 5 or g.chain_state()["tip"] != (T + 3, A[2]) or g.query("is_serving", [], [])[0] is not True:
+        raise SystemExit("a reorg 5 deep: %d undone, %r" % (s["undos"] - undos, g.chain_state()))
+    gone = sum(g.coin(coinbase[h], 0) is None for h in A[3:])
+    catch_up(g, bodies)
+    if g.chain_state()["tip"] != (T + 9, B[-1]) or gone != 5:
+        raise SystemExit("B's blocks: %r, %d of A's 5 coinbases gone" % (g.chain_state(), gone))
+    print("  at most 5 records; a reorg 5 deep undone by Gate (A's coinbases gone), B's blocks applied", flush=True)
+    # One 6 deep: 5 undone, then out of service until B comes back.
+    C = blocks_on(A[2], 7, b"C")
+    undos = g.stats()["undos"]
+    g.push_headers([chain.raw(h) for h in C], "C")
+    s = g.wait_undos()
+    (why,) = g.query("out_of_service", [], [])
+    if s["undos"] - undos != 5 or not why or "a reorg deeper than its undo records, at most 5 blocks" not in why[0][H("why")]:
+        raise SystemExit("a reorg 6 deep: %d undone, %r" % (s["undos"] - undos, why))
+    B += blocks_on(B[-1], 2, b"B")
+    g.push_headers([chain.raw(h) for h in B[-2:]], "B back")
+    if g.query("is_serving", [], [])[0] is not True:
+        raise SystemExit("B back: %r" % (g.query("out_of_service", [], []),))
+    catch_up(g, bodies)
+    if g.chain_state()["tip"] != (T + 11, B[-1]):
+        raise SystemExit("B's blocks again: %r" % (g.chain_state(),))
+    print("  a reorg 6 deep: 5 undone, then out of service (no record); in service when its branch came back, and B's blocks again", flush=True)
+
+    # A ring of 3 records' bytes: written over from the oldest.
+    s0 = g.stats()
+    D = blocks_on(B[-1], 1, b"D")
+    extend(D)
+    s1 = g.stats()
+    rec = s1["undo_end"] - s0["undo_end"]
+    g.call("set_undo_ring", ["nat", "nat64"], [100, 3 * rec], "setup")
+    D += blocks_on(D[-1], 10, b"D")
+    ends = []
+    for h in D[1:]:
+        extend([h])
+        ends.append(g.stats()["undo_end"])
+    s = g.stats()
+    if not (3 <= s["undo_records"] <= 4) or max(ends) > 4 * rec or s["undo_low"] != T + 23 - s["undo_records"]:
+        raise SystemExit("the ring of %d bytes: %r, ends %r" % (3 * rec, {k: s[k] for k in ("undo_records", "undo_low", "undo_end", "undo_bytes", "undo_region")}, ends))
+    held = s["undo_records"]
+    # Undone across the ring's end: all it holds.
+    E = blocks_on(D[-1 - held], held + 1, b"E")
+    undos = s["undos"]
+    g.push_headers([chain.raw(h) for h in E], "E")
+    s = g.wait_undos()
+    gone = sum(g.coin(coinbase[h], 0) is None for h in D[-held:])
+    kept = sum(g.coin(coinbase[h], 0) is not None for h in D[:-held])
+    if s["undos"] - undos != held or gone != held or kept != len(D) - held or g.chain_state()["tip"] != (T + 22 - held, D[-1 - held]):
+        raise SystemExit("across the ring's end: %d undone, %d gone, %d kept, %r" % (s["undos"] - undos, gone, kept, g.chain_state()))
+    catch_up(g, bodies)
+    print("  a ring of 3 records' bytes (%d): %d held, ends %s; all %d undone across its end, then E's blocks"
+          % (3 * rec, held, ends, held), flush=True)
+
+    # An upgrade: 100 records again.
+    install(p, g.c, open(GATE_EASY, "rb").read(), init, mode="upgrade")
+    started(p)
+    F = blocks_on(E[-1], 12, b"F")
+    n = g.stats()["undo_records"]
+    extend(F)
+    # (The first may write over the oldest record: the cursor is in the
+    # small ring's bytes.)
+    if g.stats()["undo_records"] < 12:
+        raise SystemExit("after the upgrade: %d records, %d before 12 blocks" % (g.stats()["undo_records"], n))
+    print("  after an upgrade, 100 records and 256 MiB again: %d records after 12 blocks (%d before)" % (g.stats()["undo_records"], n), flush=True)
+
+
 def coins_of(blocks, below):
     """The coins `blocks` spend that were made below height `below`."""
     return [(unhex_id(t), v, val, bytes.fromhex(s), h, cb) for b in blocks
@@ -423,6 +537,7 @@ def main():
         stub = p.create_canister()
         install(p, stub, open(STUB, "rb").read(), pic.encode([], []))
         part_easy(p, stub)
+        part_ring(p, stub)
         if a.real:
             part_real(p, stub, *a.real)
         if a.reorg:
