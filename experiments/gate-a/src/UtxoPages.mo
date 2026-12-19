@@ -258,97 +258,19 @@ module {
     (w & 0xffff, (w >> 16) & 0xff_ffff, n64to8(w >> 40));
   };
 
-  // ------------------------------------------------------------------
-  // A group's records, read where they are.
-  // ------------------------------------------------------------------
-
-  // A group's bytes read 8 at a time, never past its end (`end`; a group
-  // is longer than 8 bytes).
-  type Reader = { t : Table; end : Nat64; var at : Nat64; var w : Nat64 };
-
-  func reader(t : Table, end : Nat64) : Reader = { t; end; var at = end; var w = 0 };
-
-  // The byte at `i`, as a Nat64.
-  func byteAt(r : Reader, i : Nat64) : Nat64 {
-    if (i < r.at or i >= r.at + 8) {
-      let s = if (i + 8 <= r.end) i else r.end - 8;
-      r.w := PR.loadNat64(r.t.prof, Prof.TABLE_R, r.t.region, s);
-      r.at := s;
-    };
-    (r.w >> ((i - r.at) << 3)) & 0xff;
-  };
-
-  // The record at `i`: its first byte (vout & 63, with SPENT once spent),
-  // its compressed amount, where its script's type byte is and where the
-  // record ends. Only its length fields are read.
-  func recordAt(r : Reader, i : Nat64) : (Nat64, Nat64, Nat64, Nat64) {
-    let first = byteAt(r, i);
-    var j = i + 1;
-    var x : Nat64 = 0;
-    var shift : Nat64 = 0;
-    label amount loop {
-      let b = byteAt(r, j);
-      j += 1;
-      x |= (b & 0x7f) << shift;
-      if (b < 0x80) break amount;
-      shift += 7;
-    };
-    let end = switch (byteAt(r, j)) {
-      case (0 or 1 or 2) j + 21;
-      case (3 or 4) j + 33;
-      case 5 j + 34;
-      case 6 {
-        var k = j + 1;
-        var len : Nat64 = 0;
-        var sh : Nat64 = 0;
-        label length loop {
-          let b = byteAt(r, k);
-          k += 1;
-          len |= (b & 0x7f) << sh;
-          if (b < 0x80) break length;
-          sh += 7;
-        };
-        k + len;
-      };
-      case _ j + 9;
-    };
-    (first, x, j, end);
-  };
-
-  // The record of the group at `g` (`len` bytes) whose first byte is
-  // `byte`: where it starts, its amount, its type byte and its end.
-  func locate(t : Table, g : Nat64, len : Nat64, byte : Nat8) : ?(Nat64, Nat64, Nat64, Nat64) {
-    let first = n8to64(byte);
-    let r = reader(t, g + len);
-    var i = g + GROUP_HDR64;
-    while (i < g + len) {
-      let (f, x, ty, e) = recordAt(r, i);
-      if (f == first) return ?(i, x, ty, e);
+  // The bytes of group `g` its page counts as dead: its spent records, or
+  // all of it once dropped (no unspent output).
+  func deadIn(g : Blob) : Nat64 {
+    if (g[13] == 0) return natTo64(g.size());
+    var i = GROUP_HDR;
+    var dead = 0;
+    while (i < g.size()) {
+      let (_, afterAmount) = readLeb(g, i + 1);
+      let e = scriptEnd(g, afterAmount);
+      if (g[i] >= SPENT) dead += e - i;
       i := e;
     };
-    null;
-  };
-
-  // The coin of a located record in a group of height × 2 + coinbase `hc`:
-  // its own bytes read.
-  func coinOf(t : Table, hc : Nat64, x : Nat64, ty : Nat64, e : Nat64) : Coin {
-    let s = PR.loadBlob(t.prof, Prof.TABLE_R, t.region, ty, n64toNat(e - ty));
-    { value = decompressAmount(x); script = scriptAt(t, s, 0); height = n64toNat(hc >> 1); coinbase = hc & 1 == 1 };
-  };
-
-  // The bytes of the group at `g` (`len` bytes, `n` unspent outputs) its
-  // page counts as dead: its spent records, or all of it once dropped.
-  func deadIn(t : Table, g : Nat64, len : Nat64, n : Nat8) : Nat64 {
-    if (n == 0) return len;
-    let r = reader(t, g + len);
-    var i = g + GROUP_HDR64;
-    var dead : Nat64 = 0;
-    while (i < g + len) {
-      let (f, _, _, e) = recordAt(r, i);
-      if (f >= 0x80) dead += e - i;
-      i := e;
-    };
-    dead;
+    natTo64(dead);
   };
 
   // ------------------------------------------------------------------
@@ -497,9 +419,10 @@ module {
     (n64toNat(hc >> 1), hc & 1 == 1);
   };
 
-  // Output `vlo` of group `g` (its bytes): where its record starts and
-  // ends, and where its amount and script start. A record marked spent
-  // never matches (`vlo` is below SPENT).
+  // The record of group `g` (its bytes) whose first byte is `vlo` (an
+  // output's vout & 63, or with SPENT its spent record): where it starts
+  // and ends, and where its amount and script start. A record marked spent
+  // never matches an output's `vlo` (below SPENT).
   func findOut(g : Blob, vlo : Nat8) : ?(Nat, Nat, Nat) {
     var i = GROUP_HDR;
     while (i < g.size()) {
@@ -817,10 +740,15 @@ module {
     let ?(p, k, off) = find(t, bucketOf(t, lo), fp) else return null;
     let base = p * PAGE;
     let g = base + off;
-    let (len, hc, n) = headerAt(t, g);
+    let (len, _, n) = headerAt(t, g);
     if (n == 0) return null;
-    let ?(i, x, ty, e) = locate(t, g, len, vlo) else return null;
-    let c = coinOf(t, hc, x, ty, e);
+    // The group read whole, its record found by the length fields; only
+    // the record's first byte and the header written.
+    let b = PR.loadBlob(t.prof, Prof.TABLE_R, t.region, g, n64toNat(len));
+    let ?(s, e, a) = findOut(b, vlo) else return null;
+    let c = coinAt(t, b, s, a);
+    let i = g + natTo64(s);
+    let size = natTo64(e - s);
     t.outputs -= 1;
     t.spends += 1;
     if (n == 1) {
@@ -828,13 +756,13 @@ module {
       // The page's newest group removed at once, its bytes free (its other
       // records were spent before: the page counts them as dead).
       if (off == startOf(t, base)) {
-        removeAt(t, p, k, off, len, len - GROUP_HDR64 - (e - i));
+        removeAt(t, p, k, off, len, len - GROUP_HDR64 - size);
         return ?c;
       };
     };
     PR.storeNat8(t.prof, Prof.TABLE_R, t.region, i, vlo | SPENT);
     PR.storeNat8(t.prof, Prof.TABLE_R, t.region, g + 13, n - 1);
-    var dead = e - i;
+    var dead = size;
     if (n == 1) {
       // The group dropped: its header dead too.
       dead += GROUP_HDR64;
@@ -893,7 +821,7 @@ module {
     let (len, _, n) = headerAt(t, g);
     t.outputs -= Prim.nat8ToNat(n);
     if (n > 0) t.groups -= 1;
-    removeAt(t, p, i, off, len, deadIn(t, g, len, n));
+    removeAt(t, p, i, off, len, if (n == 0) len else deadIn(PR.loadBlob(t.prof, Prof.TABLE_R, t.region, g, n64toNat(len))));
   };
 
   // Output `vout` of `txid` put back (an undo of the block that spent it).
@@ -947,12 +875,14 @@ module {
         let g = base + off;
         let (len, ghc, n) = headerAt(t, g);
         let same = ghc == hc;
-        if (undo and same) switch (locate(t, g, len, vlo | SPENT)) {
-          case (?(r, _, _, e)) {
+        // The group read whole, for its records' length fields.
+        let b : Blob = if (same) PR.loadBlob(t.prof, Prof.TABLE_R, t.region, g, n64toNat(len)) else "";
+        if (undo and same) switch (findOut(b, vlo | SPENT)) {
+          case (?(s, e, _)) {
             // The spend undone: its mark cleared.
-            PR.storeNat8(t.prof, Prof.TABLE_R, t.region, r, vlo);
+            PR.storeNat8(t.prof, Prof.TABLE_R, t.region, g + natTo64(s), vlo);
             PR.storeNat8(t.prof, Prof.TABLE_R, t.region, g + 13, n + 1);
-            var live = e - r;
+            var live = natTo64(e - s);
             if (n == 0) {
               live += GROUP_HDR64;
               setDropped(t, base, droppedOf(t, base) - 1);
@@ -981,16 +911,18 @@ module {
           return;
         };
         // Not an undo: a record of the output marked spent is retired.
-        if (not undo) switch (locate(t, g, len, vlo | SPENT)) {
-          case (?(r, _, _, _)) PR.storeNat8(t.prof, Prof.TABLE_R, t.region, r, vlo | RETIRED);
-          case null {};
+        let old = if undo b else switch (findOut(b, vlo | SPENT)) {
+          case (?(s, _, _)) {
+            PR.storeNat8(t.prof, Prof.TABLE_R, t.region, g + natTo64(s), vlo | RETIRED);
+            PR.loadBlob(t.prof, Prof.TABLE_R, t.region, g, n64toNat(len));
+          };
+          case null b;
         };
         // The record gone (a compaction took it, its group's last spend
         // removed the group, or it is a new output): the group moved
         // whole, the record after it. Its spent records move along, dead
         // where they land too.
-        let counted = deadIn(t, g, len, n);
-        let old = PR.loadBlob(t.prof, Prof.TABLE_R, t.region, g, n64toNat(len));
+        let counted = deadIn(old);
         removeAt(t, p, i, off, len, counted);
         let one = recordBytes(t, vlo, c.value, c.script);
         let size = len + natTo64(one.size());
