@@ -31,6 +31,12 @@
    its branch comes back; records in a ring of bytes, written over from
    the oldest, undone across the ring's end; an upgrade's limits back to
    100 blocks; the setter refused to a stranger.
+   A stranger's headers (`push_headers` is open): taken when the first is
+   new and passes every check, refused by `inspect` otherwise (known,
+   proof of work, unknown parent, not 80 bytes, none, over 100); a junk
+   header after a good one refused by the call; a stranger's heavier
+   branch, which Gate undoes its blocks for; `set_raw_headers` and
+   `push_block` still refused to a stranger.
 2. --real: on out/gate (Bitcoin's own checks), real mainnet headers
    (fetch_headers.py; HEADERS.json from 977760 on), the seed from the
    difficulty period's first block, the headers through the retarget at
@@ -424,6 +430,70 @@ def part_ring(p, stub):
     print("  after an upgrade, 100 records and 256 MiB again: %d records after 12 blocks (%d before)" % (g.stats()["undo_records"], n), flush=True)
 
 
+def part_open(p, stub):
+    print("1c. a stranger's headers on gate-easy", flush=True)
+    g, _ = new_gate(p, stub, GATE_EASY)
+    chain = easychain.Chain(b"open")
+    T = 700_000
+    times = [int(time.time()) - 30 * 86400 + 600 * i for i in range(11)]
+    raws, base = chain.seed(T, times)
+    g.call("set_tip", TIP_TYPES, [T, base, times], "setup")
+    g.call("set_raw_headers", [("vec", "blob")], [raws], "seed")
+    stranger = hashlib.sha256(b"stranger").digest()[:28] + b"\x02"
+
+    def as_stranger(method, types, values):
+        return pic.decode(p.wait(p.submit(g.c, method, pic.encode(types, values), effective=g.c, sender=stranger)))
+
+    def push(raws):
+        (r,) = as_stranger("push_headers", [("vec", "blob")], [raws])
+        return r
+
+    INSPECT = "canister_inspect_message explicitly refused message"
+    bodies = {}
+    A, h = [], base
+    for i in range(3):
+        h, bodies[h] = easychain.coinbase_block(chain, h, b"A %d" % i)
+        A.append(h)
+    r = push([chain.raw(x) for x in A])
+    if r[H("taken")] != 3 or g.chain_state()["header_tip"] != (T + 3, A[-1]):
+        raise SystemExit("a stranger's headers: %r" % (r,))
+    print("  a stranger's 3 headers taken", flush=True)
+    refused(INSPECT, lambda: push([chain.raw(A[0])]))
+    t = chain.next_time(A[-1])
+    nonce = 0
+    while int.from_bytes(dsha(easychain.header(0x20000000, A[-1], dsha(b"x"), t, EASY_BITS, nonce)), "little") <= easychain.EASY_TARGET:
+        nonce += 1
+    refused(INSPECT, lambda: push([easychain.header(0x20000000, A[-1], dsha(b"x"), t, EASY_BITS, nonce)]))
+    refused(INSPECT, lambda: push([easychain.mine(0x20000000, dsha(b"nowhere"), dsha(b"y"), t)[0]]))
+    refused(INSPECT, lambda: push([chain.raw(chain.child(A[-1]))[:79]]))
+    refused(INSPECT, lambda: push([]))
+    run = chain.branch(A[-1], 101)
+    refused(INSPECT, lambda: push([chain.raw(x) for x in run]))
+    r = push([chain.raw(x) for x in run[:100]])
+    if r[H("taken")] != 100:
+        raise SystemExit("a stranger's 100 headers: %r" % (r,))
+    print("  inspect refuses a stranger's call whose first header is known, fails proof of work, has an unknown parent, isn't 80 bytes; none, or 101; 100 taken", flush=True)
+    junk = easychain.header(0x20000000, dsha(b"nowhere"), dsha(b"x"), t, EASY_BITS, 0)
+    r = push([chain.raw(run[100]), junk])
+    if r[H("taken")] != 1 or not r[H("refused")] or r[H("refused")][0][H("index")] != 1:
+        raise SystemExit("a good header, then junk: %r" % (r,))
+    print("  a good header, then junk: the first taken, the call refused the second (%s)" % r[H("refused")][0][H("why")], flush=True)
+    refused(INSPECT, lambda: as_stranger("set_raw_headers", [("vec", "blob")], [raws]))
+    refused(INSPECT, lambda: as_stranger("push_block", ["blob", ("vec", "blob")], [bodies[A[0]][:80], []]))
+    # A stranger's heavier branch: Gate undoes its blocks for it.
+    catch_up(g, bodies)
+    if g.chain_state()["tip"] != (T + 3, A[-1]):
+        raise SystemExit("A's blocks: %r" % (g.chain_state(),))
+    B = chain.branch(A[0], 104)
+    undos = g.stats()["undos"]
+    r = push([chain.raw(x) for x in B[:100]])
+    r2 = push([chain.raw(x) for x in B[100:]])
+    s = g.wait_undos()
+    if r2[H("switched")] != 1 or s["undos"] - undos != 2 or g.chain_state()["tip"] != (T + 1, A[0]):
+        raise SystemExit("a stranger's heavier branch: %r, %d undone, %r" % (r2, s["undos"] - undos, g.chain_state()))
+    print("  a stranger's heavier branch (104 on A's first): Gate undid A's 2 blocks above it by itself", flush=True)
+
+
 def coins_of(blocks, below):
     """The coins `blocks` spend that were made below height `below`."""
     return [(unhex_id(t), v, val, bytes.fromhex(s), h, cb) for b in blocks
@@ -538,6 +608,7 @@ def main():
         install(p, stub, open(STUB, "rb").read(), pic.encode([], []))
         part_easy(p, stub)
         part_ring(p, stub)
+        part_open(p, stub)
         if a.real:
             part_real(p, stub, *a.real)
         if a.reorg:

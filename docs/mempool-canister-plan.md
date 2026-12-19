@@ -1235,11 +1235,18 @@ running uploaders, which stay unchanged. It follows bitcoind:
   256 MiB; a deeper reorg puts it out of service until its branch comes
   back.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
-  block Gate's tip shares with bitcoind's chain, then the block Gate asks
-  for (`chain_state`'s `next`), by hash; it waits if bitcoind doesn't
-  have it. It never undoes.
-- Only the controllers and the feeder's principal may call `push_block`
-  and `push_headers` (a caller check).
+  block Gate's tip shares with bitcoind's chain, and the other branches
+  bitcoind knows (`getchaintips`) inside Gate's window, then the block
+  Gate asks for (`chain_state`'s `next`), by hash; it waits if bitcoind
+  doesn't have it. It never undoes.
+- **`push_headers` is open to anyone.** A stranger's call passes
+  `inspect` only with 1-100 headers whose first is new and passes every
+  check, so each one Gate pays for carries real proof of work.
+- **`push_block` stays the controllers' and the feeders'** (a caller
+  check). An open one would need `inspect` to check the merkle root, so
+  that a junk body under the right header costs Gate nothing; that takes
+  175-350M instructions for recent full blocks (sha2 on wasm32), over
+  inspect's 200M. The node can withhold a block, not forge one.
 - **Not checked:** a branch that leaves the chain below Gate's window of
   4,096 headers (its parent is unknown to Gate, so its headers are
   refused).

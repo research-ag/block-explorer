@@ -224,8 +224,23 @@ after an upload:
   restores it). An upgrade from a build without the ring keeps the
   records: the first block after it drops all but the newest 99.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
-  block Gate's tip shares with bitcoind's chain, then the block Gate asks
-  for, by hash, and waits if bitcoind doesn't have it.
+  block Gate's tip shares with bitcoind's chain, and once each the other
+  branches bitcoind knows (`getchaintips`) that leave its chain inside
+  Gate's window; then the block Gate asks for, by hash, and waits if
+  bitcoind doesn't have it.
+- **Who may send what:** `push_headers` is open: nothing rests on the
+  sender. A stranger's call passes `inspect` (at no cost to Gate) only
+  with 1-100 headers of 80 bytes whose first is new and passes every check
+  (`HeaderChain.verify`, ~0.14M instructions), so each one that comes in
+  carries real proof of work; the call checks the rest and stops at the
+  first it refuses. The 100 bound keeps each call small (~8 KB of
+  ingress), since every copy of one sent in the same round passes
+  `inspect` until the first runs. `push_block` stays the feeders' and the
+  controllers': to refuse a junk body under the right header at no cost,
+  `inspect` would have to check the merkle root, ~150-270 instructions a
+  byte of hashing with the sha2 package on wasm32: 175-350M for recent
+  full blocks, over inspect's 200M. bitcoind can withhold a block from
+  Gate, not forge one; another feeder covers that.
 - **Tests**: `out/gate-easy.wasm` and `out/gate-forcegc.wasm` take
   headers at regtest's difficulty (`Pow.EASY`, set only by build.sh's
   copy; neither may go on mainnet), so the tests can mine
