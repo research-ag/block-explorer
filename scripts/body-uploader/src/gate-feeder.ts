@@ -3,7 +3,7 @@
  *
  * Gate decides what the chain is: it checks every header itself (proof of
  * work, the bits and their retargets, the times, the versions) and follows
- * the heaviest chain it knows, over a window of 4,096 headers. When another
+ * the heaviest chain it knows, over a window of 6,144 headers. When another
  * branch becomes the heaviest, Gate undoes its blocks down to the common
  * ancestor by itself. bitcoind is no source of truth: what it sends counts
  * only as far as Gate can verify it. This only carries.
@@ -21,7 +21,8 @@
  *     is seeded. The canister takes both only for the conversion that
  *     fills it, and `set_tip` only on the whole fill. Last, the header
  *     window's seed (`set_raw_headers`), as `run` sends it where it's
- *     missing. A seed that stopped before `set_tip` can be run again. The
+ *     missing. A seed that stopped can be run again: before `set_tip`, all
+ *     of it; after, the header window's seed alone, where it's missing. The
  *     canister serves from the first block after its seed on.
  *
  *   node dist/gate-feeder.js run
@@ -37,7 +38,13 @@
  *     takes ahead of its blocks); and the block Gate asks for
  *     (`chain_state`'s `next`), fetched by its hash, its transactions
  *     stripped of witnesses. While Gate undoes blocks, this waits. If
- *     bitcoind doesn't have the block Gate asks for, this waits too.
+ *     bitcoind doesn't have the block Gate asks for, this waits too. Where
+ *     bitcoind's chain leaves Gate's deeper than Gate weighs a branch
+ *     (HeaderChain.FORK_DEPTH below its blocks, or the window's low end),
+ *     this says so as an error at every new bitcoind tip, and sends no
+ *     headers: Gate keeps its chain and serves it, and a controller must
+ *     look (a reorg that deep, or bitcoind far behind: reinstall Gate, dump
+ *     and fill again, if bitcoind is right).
  *
  * Env: CANISTER_ID, IDENTITY_JSON (a feeder or controller), IC_URL
  * (https://icp0.io), BTC_RPC_HOST/PORT/USER/PASSWORD.
@@ -68,6 +75,8 @@ const MAX_TIME_LOCK = 65_535 * 512;
 // Gate takes them ahead of its blocks (Gate.mo's HEADERS_AHEAD).
 const PUSH_HEADERS = Number(process.env.PUSH_HEADERS ?? 500);
 const HEADERS_AHEAD = 2016;
+// How far below its blocks Gate keeps a branch (HeaderChain.FORK_DEPTH).
+const FORK_DEPTH = 2000;
 
 // The lowest height of the header window's seed at `tip`
 // (HeaderChain.seedFrom): the current difficulty period's first block, and
@@ -110,6 +119,12 @@ async function seed(summaryFile: string): Promise<void> {
   const [h0, hash0] = await gate.tip();
   if (h0 !== 0n || hash0.length > 0) {
     if (displayHex(hash0) === base) {
+      // A seed cut short after `set_tip`: the header window's is the rest.
+      if (!(await gate.chain_state()).header_tip.ready) {
+        log(`seeded already at ${h0} ${base}, but for the header window`);
+        await seedHeaders(gate, Number(h0), base);
+        return;
+      }
       log(`seeded already at ${h0} ${base}`);
       return;
     }
@@ -160,11 +175,12 @@ async function seed(summaryFile: string): Promise<void> {
 }
 
 // Where bitcoind's active chain leaves the chain of header `hash`: the
-// height of their last common header, walked down from it.
-async function commonWithNode(hash: string): Promise<number> {
+// height of their last common header, walked down from it; or, once the
+// walk is below `floor`, its height there.
+async function commonWithNode(hash: string, floor = 0): Promise<number> {
   for (;;) {
     const hdr = await rpc.call<Header>("getblockheader", [hash]);
-    if (hdr.confirmations >= 0) return hdr.height;
+    if (hdr.confirmations >= 0 || hdr.height < floor) return hdr.height;
     if (!hdr.previousblockhash) throw new Error(`no common header with bitcoind's active chain below ${hash}`);
     hash = hdr.previousblockhash;
   }
@@ -179,29 +195,55 @@ const unknownToNode = (e: unknown) => /"code":\s*-5\b/.test(String(e));
 // more than one call (a tie keeps the first seen): the next call goes on
 // from this header, not from where Gate's heaviest chain and bitcoind's
 // meet, which would send the branch's first headers again and again. It is
-// forgotten where bitcoind's chain no longer holds it, and when Gate
-// refuses a header.
+// forgotten where bitcoind's chain no longer holds it, where it is above
+// Gate's header tip (a controller seeded the header window again, and Gate
+// holds it no more: with nothing above it to send, no refusal would say
+// so), and when Gate refuses a header.
 let sent: { height: number; hash: string } | null = null;
+
+// The last error said of a fork too deep for Gate: said again at bitcoind's
+// next tip.
+let deepTold = "";
 
 // bitcoind's active chain above where it meets Gate's heaviest chain (or
 // above the last header sent), as far as Gate takes it now. Where they
 // meet: walked down from Gate's header tip, which Gate had from bitcoind
 // unless someone else sent it; if bitcoind doesn't know that header, from
-// Gate's tip, whose block came from bitcoind. Whether there is more to
-// send at once: Gate took new headers, or bitcoind's chain goes on above
-// those Gate held already.
-async function pushHeaders(gate: ActorSubclass<GateService>, tip: number, tipHash: string, headerTip: string): Promise<boolean> {
+// Gate's tip, whose block came from bitcoind. Where they meet below the
+// lowest branch point Gate weighs (FORK_DEPTH below its blocks, or its
+// window's low end with the 10 times a header's median reads), nothing:
+// an error says so. Whether there is more to send at once: Gate took new
+// headers, or bitcoind's chain goes on above those Gate held already. Not
+// after a refusal: the same headers would come again at once.
+async function pushHeaders(
+  gate: ActorSubclass<GateService>,
+  tip: number,
+  tipHash: string,
+  header: { height: number; hash: string; low: number },
+): Promise<boolean> {
+  // A branch's first header is kept FORK_DEPTH below Gate's blocks (or
+  // its header tip, where that is lower), and its median reads 10 headers
+  // below its parent. The walk down goes no further.
+  const lowest = Math.max(header.low + 10, Math.min(header.height, tip) - FORK_DEPTH - 1);
   let common: number;
   try {
-    common = await commonWithNode(headerTip);
+    common = await commonWithNode(header.hash, lowest);
   } catch (e) {
     if (!unknownToNode(e)) throw e;
-    common = await commonWithNode(tipHash);
+    common = await commonWithNode(tipHash, lowest);
   }
   const best = await rpc.call<number>("getblockcount");
+  if (common < lowest) {
+    const m = `error: bitcoind's active chain (to ${best}) leaves Gate's below ${lowest}, the lowest branch point Gate weighs: Gate can't follow it (a reorg that deep, or bitcoind far behind). Gate keeps its chain and serves it; a controller must look (reinstall Gate, dump and fill again, if bitcoind is right)`;
+    if (m !== deepTold) log(m);
+    deepTold = m;
+    sent = null;
+    return false;
+  }
+  deepTold = "";
   let from = common;
   if (sent !== null && sent.height > common) {
-    if (sent.height <= best && (await rpc.call<string>("getblockhash", [sent.height])) === sent.hash) from = sent.height;
+    if (sent.height <= header.height && sent.height <= best && (await rpc.call<string>("getblockhash", [sent.height])) === sent.hash) from = sent.height;
     else sent = null;
   }
   const limit = Math.min(best, tip + HEADERS_AHEAD);
@@ -219,7 +261,7 @@ async function pushHeaders(gate: ActorSubclass<GateService>, tip: number, tipHas
   if (refused !== undefined) {
     log(`${what}; refused at ${from + 1 + Number(refused.index)}: ${refused.why}`);
     sent = null;
-    return r.taken > 0n;
+    return false;
   }
   log(what);
   sent = { height: to, hash: last };
@@ -255,7 +297,8 @@ async function run(): Promise<void> {
         await seedHeaders(gate, height, displayHex(st.tip.hash));
         continue;
       }
-      if (await pushHeaders(gate, height, displayHex(st.tip.hash), displayHex(st.header_tip.hash))) {
+      const header = { height: Number(st.header_tip.height), hash: displayHex(st.header_tip.hash), low: Number(st.header_tip.low) };
+      if (await pushHeaders(gate, height, displayHex(st.tip.hash), header)) {
         told = "";
         continue;
       }

@@ -39,6 +39,7 @@ rm -f "$here"/out/*.opt.wasm
 "$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/VerifierStub.mo" -o "$here/out/stub.wasm"
 "$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/TableTest.mo" -o "$here/out/tabletest.wasm"
 "$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/ClusterTest.mo" -o "$here/out/clustertest.wasm"
+"$MOC" "${flags[@]}" "${pkgs[@]}" -c "$here/src/RelayTest.mo" -o "$here/out/relaytest.wasm"
 # For tests only: headers at regtest's easy difficulty (Pow.mo), so that a
 # test can mine its own branches. Never to be installed for real.
 easy=$(mktemp -d)
@@ -51,7 +52,7 @@ grep -q "public let EASY = true;" "$easy/Pow.mo"
 # update message, with the easy headers too, as the replay makes them up.
 "$MOC" "${flags[@]}" --force-gc "${pkgs[@]}" -c "$easy/Gate.mo" -o "$here/out/gate-forcegc.wasm"
 if command -v wasm-opt >/dev/null; then
-  for w in gate stub tabletest clustertest gate-forcegc gate-easy; do
+  for w in gate stub tabletest clustertest relaytest gate-forcegc gate-easy; do
     wasm-opt -O3 --enable-bulk-memory --enable-multivalue --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int \
       "$here/out/$w.wasm" -o "$here/out/$w.opt.wasm"
   done

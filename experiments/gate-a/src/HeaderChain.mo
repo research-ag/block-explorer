@@ -19,8 +19,9 @@
 //   so a test can mine branches. Real headers then fail on their bits.
 //
 // The window holds everything a header's check reads: its parent's 11
-// times, the parent's bits, and for a retarget the time 2016 blocks below.
-// A header whose parent isn't in the window or the fork store is refused
+// times, the parent's bits, and for a retarget the time 2016 blocks below,
+// for the canonical chain and for every branch the fork store keeps. A
+// header whose parent isn't in the window or the fork store is refused
 // (unknown parent): a branch that forks below the window can't be weighed.
 //
 // The seed (`seed`) is the only trust: raw headers ending at a tip whose
@@ -45,8 +46,13 @@ import ForkStore "mo:heaviest-chain/ForkStore";
 import Reorg "mo:heaviest-chain/Reorg";
 
 module {
-  // Canonical headers kept: two difficulty periods and some.
-  public let WINDOW : Nat = 4096;
+  // Canonical headers kept: those a kept branch's checks read. The headers
+  // run up to 2,016 ahead of Gate's blocks (Gate's HEADERS_AHEAD), branches
+  // are kept down to FORK_DEPTH below those blocks, and such a branch's
+  // first retarget reads the time of a header up to 2,015 below its
+  // parent: 2,016 + 2,000 + 2,015 + 1 = 6,032 heights, and some. Fixed when
+  // the ring is made (`new`): another size needs a ring and a seed anew.
+  public let WINDOW : Nat = 6144;
   // Competing headers kept this far below the tip, or below the applied
   // blocks (`push`'s `applied`) where those are lower.
   public let FORK_DEPTH : Nat = 2000;
@@ -63,7 +69,7 @@ module {
   public let ONE_YEAR_SECS : Nat = 31_536_000;
 
   let SLOT : Nat64 = 128;
-  let RING_BYTES : Nat64 = 524_288; // WINDOW * SLOT
+  let RING_BYTES : Nat64 = 786_432; // WINDOW * SLOT
   let PAGE : Nat64 = 65_536;
   let RETARGET : Nat = 2016;
   let MTP_WINDOW : Nat = 11;

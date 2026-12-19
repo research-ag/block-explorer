@@ -48,6 +48,13 @@ itself, the feeder sends the branch's blocks, and waits for one bitcoind
 lacks. Then a branch bitcoind doesn't know, which someone else sends to
 Gate: the feeder goes on from Gate's tip instead of its header tip, and
 sends bitcoind's chain and blocks once that chain outweighs the branch.
+Then a controller seeds Gate's header window again while the feeder has
+sent headers above Gate's blocks (bitcoind withholding those): the feeder
+sends them again, and the blocks once bitcoind has them. Last, bitcoind's
+chain leaves Gate's at the window's lowest header, below where Gate weighs
+a branch: the feeder says so and sends nothing, and Gate serves on. The
+seed (`gate-feeder seed`) cut short after `set_tip`, run again, sends the
+header window's seed alone.
 
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
 
@@ -210,11 +217,12 @@ class FakeNode:
     `getblockcount`, `getblockhash`, `getblockheader` (verbose, with the
     confirmations of its active chain, or raw), and `getblock` (raw) for the
     blocks in `bodies`. Its active chain ends at `active` (`set_active`).
-    It doesn't know the headers in `hidden`."""
+    It doesn't know the headers in `hidden`, and doesn't give those in
+    `raw_hidden` raw."""
 
     def __init__(self, chain, active, bodies=None):
         node = self
-        self.chain, self.bodies, self.hidden = chain, dict(bodies or {}), set()
+        self.chain, self.bodies, self.hidden, self.raw_hidden = chain, dict(bodies or {}), set(), set()
         self.set_active(active)
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -261,6 +269,8 @@ class FakeNode:
             raise KeyError(method)
         raw, height = chain.by_hash[h]
         if len(params) > 1 and params[1] is False:
+            if h in self.raw_hidden:
+                raise KeyError(params[0])
             return raw.hex()
         return {"hash": params[0], "height": height, "time": easychain.time_of(raw), "mediantime": chain.mtp(h),
                 "confirmations": chain.height(self.tip) - height + 1 if self.by_height.get(height) == h else -1,
@@ -677,8 +687,18 @@ def main():
             fill("check", out_dir)
             buckets_filled(g, out_dir)
         refused("the tip isn't the block of the snapshot", lambda: set_tip(b"\x01" * 32))
-        if "the canister's tip: %d %s" % (first - 1, easychain.display(tip_hash)) not in seed() or "seeded already" not in seed():
-            raise SystemExit("the seed failed on a whole fill")
+        # A seed cut short after `set_tip` (bitcoind doesn't give the tip's
+        # raw header): run again, it sends the header window's seed alone.
+        rpc.raw_hidden.add(tip_hash)
+        cut = seed(fails=True)
+        rpc.raw_hidden.clear()
+        if "set_tip %d" % (first - 1) not in cut or "set_raw_headers" in cut:
+            raise SystemExit("the seed wasn't cut short after set_tip: %s" % cut[-400:])
+        refused("Gate has no headers yet", lambda: g.call("push_headers", [("vec", "blob")], [[]], "setup"))
+        again = seed()
+        if "but for the header window" not in again or "set_raw_headers" not in again or "seeded already at" not in seed():
+            raise SystemExit("the seed didn't send the header window's after a seed cut short: %s" % again[-400:])
+        print("the seed: cut short after set_tip, run again, it sent the header window's seed alone", flush=True)
         refused("Gate is seeded already", lambda: set_tip(tip_hash))
         refused("the headers are seeded already", lambda: p.wait(p.submit(c, "set_raw_headers", pic.encode([("vec", "blob")], [seed_raws]), effective=c, sender=feeder)))
         if "the fill is closed" not in node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env, fails=True):
@@ -1159,6 +1179,43 @@ def main():
             if st["tip"] != (tip3 + 7, more[-1]) or g3.stats()["undos"] != 2 or failed:
                 raise SystemExit("past a branch bitcoind doesn't know: %r, %d undos, %r" % (st, g3.stats()["undos"], failed))
             print("the feeder: past a header tip bitcoind doesn't know, from Gate's tip; bitcoind's heavier chain, then its blocks", flush=True)
+            # A controller seeds the header window again while the feeder
+            # has sent headers above Gate's blocks, which bitcoind withholds:
+            # Gate holds those headers no more, and nothing above them is
+            # left to send. The feeder sends them again, then the blocks
+            # once bitcoind has them.
+            late, late_bodies, h = [], {}, more[-1]
+            for i in range(3):
+                h, late_bodies[h] = easychain.coinbase_block(chain3, h, b"late %d" % i)
+                late.append(h)
+            node3.set_active(late[-1])
+            until("which bitcoind can't give")
+            if g3.stats()["header_tip"] != tip3 + 10:
+                raise SystemExit("the headers above Gate's blocks: %r" % (g3.stats()["header_tip"],))
+            reseed = chain3.path(more[-1], easychain.seed_from(tip3 + 7, False))
+            g3.call("set_raw_headers", [("vec", "blob")], [[chain3.raw(x) for x in reseed]], "seed again")
+            if g3.stats()["header_tip"] != tip3 + 7:
+                raise SystemExit("seeded again: header tip %r" % (g3.stats()["header_tip"],))
+            node3.bodies.update(late_bodies)
+            until("at the tip %d" % (tip3 + 10))
+            if g3.chain_state()["tip"] != (tip3 + 10, late[-1]):
+                raise SystemExit("after the header window's seed again: %r" % (g3.chain_state(),))
+            print("the feeder: a controller seeded the header window again under headers it had sent; it sent them again, then their blocks", flush=True)
+            # bitcoind's chain leaves Gate's at the window's lowest header,
+            # below the lowest branch point Gate weighs: the feeder says so
+            # and sends nothing; Gate keeps its chain and serves it.
+            low = g3.stats()["header_low"]
+            deep = chain3.branch(chain3.path(late[-1], low)[0], tip3 + 10 - low + 5)
+            forks = g3.stats()["header_forks"]
+            node3.set_active(deep[-1])
+            until("below %d, the lowest branch point Gate weighs" % (low + 10))
+            # A few of the feeder's polls (POLL_MS 200).
+            time.sleep(3)
+            st, s3 = g3.chain_state(), g3.stats()
+            (on,) = g3.query("is_serving", [], [])
+            if st["tip"] != (tip3 + 10, late[-1]) or st["undo_to"] is not None or s3["header_tip"] != tip3 + 10 or s3["header_forks"] != forks or not on:
+                raise SystemExit("bitcoind's chain below Gate's window: %r, %r, serving %r" % (st, {k: s3[k] for k in ("header_tip", "header_forks")}, on))
+            print("the feeder: bitcoind's chain leaves Gate's below where Gate weighs a branch: it said so and sent nothing; Gate serves its chain", flush=True)
         finally:
             run.kill()
             run.communicate()

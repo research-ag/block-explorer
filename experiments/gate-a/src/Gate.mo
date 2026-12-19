@@ -5,7 +5,7 @@
 // - The UTXO set: UtxoPages, a salted table of 64 KiB pages in a Region.
 // - Headers: `push_headers`, each checked by Gate itself as block_explorer
 //   checks them (HeaderChain.mo): the heaviest chain it knows, over a
-//   trailing window of 4,096. The node that sends them is no source of
+//   trailing window of 6,144. The node that sends them is no source of
 //   truth: only what Gate can verify counts.
 // - Blocks: `push_block(header, txs)`, the transactions stripped of their
 //   witnesses: only the block of the heaviest chain's header at the tip's
@@ -97,7 +97,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // The headers Gate verified (HeaderChain.mo): the heaviest chain, over a
   // window, and the branches beside it. Seeded by `set_raw_headers`, at the
   // tip. They may run ahead of the blocks, by HEADERS_AHEAD at most, so
-  // that the tip and the 2,016 headers below it stay in the window.
+  // that the tip and the 2,016 headers below it stay in the window, and the
+  // checks of a branch 2,000 below the tip (HeaderChain.WINDOW's size).
   let hdrs = HeaderChain.new();
   transient let HEADERS_AHEAD : Nat = 2016;
   // `push_headers`' headers looked at, and their instructions, since the
@@ -397,12 +398,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   system func postupgrade() {
     syncChain();
     undoFailed := null;
-    if (offChain() and undoable()) ignore Timer.setTimer<system>(
-      #seconds 0,
-      func() : async () {
-        if (undoNeeded()) { undoing := true; await undoChain() };
-      },
-    );
+    if (offChain() and undoable()) undoLater<system>(0);
   };
 
   // What Mempool.mo reads of the chain (mempool/Chain.mo).
@@ -656,22 +652,53 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // heaviest chain and has an undo record. A header that brings its branch
   // back stops it between two blocks. A message that fails (a trap) stops
   // it too, and Gate stays out of service with the reason, until that
-  // branch comes back or an upgrade tries again. A failure is kept only
-  // while the tip is still off the chain: headers that brought the branch
-  // back while the failed message ran have cleared it already
-  // (`push_headers`), and a stale one would keep the next undo from
-  // starting (`undoNeeded`).
+  // branch comes back or an upgrade tries again. A failure counts for the
+  // block it was sent for, and only while that block is still the tip, off
+  // the chain: where the tip moved while the message or its answer was on
+  // its way (its branch came back, a block went on it, a header took that
+  // off again), the undo goes on with the tip as it is now. A stale failure
+  // would keep that tip's undo from starting (`undoNeeded`). A message that
+  // couldn't be sent at all (the canister's queue full, or its cycles at
+  // the freezing threshold) fails nothing: the undo tries again a minute
+  // later.
   func undoChain() : async () {
-    var at = tipHeight;
-    try {
-      while (offChain() and undoable()) {
-        at := tipHeight;
-        await undoStep();
+    label work while (offChain() and undoable()) {
+      let (height, hash) = (tipHeight, tipHash);
+      try { await undoStep() } catch (e) {
+        switch (e.code()) {
+          case (#call_error _) {
+            undoing := false;
+            undoLater<system>(60);
+            return;
+          };
+          case _ {};
+        };
+        if (tipHeight == height and tipHash == hash) {
+          if (offChain()) undoFailed := ?("the undo of block " # height.toText() # " failed: " # e.message());
+          break work;
+        };
       };
-    } catch (e) {
-      if (offChain()) undoFailed := ?("the undo of block " # at.toText() # " failed: " # e.message());
     };
     undoing := false;
+  };
+
+  // The undo, by a timer: after an upgrade (which cut it short, or found it
+  // failed), and where one of its messages couldn't be sent. Setting a
+  // timer sends nothing; where its message can't be sent either, or the
+  // undo's own, it tries again a minute later. `undoing` is never left set
+  // without an undo on its way: `undoNeeded` would wait for it forever.
+  func undoLater<system>(secs : Nat) {
+    ignore Timer.setTimer<system>(
+      #seconds secs,
+      func() : async () {
+        if (not undoNeeded()) return;
+        undoing := true;
+        try { await undoChain() } catch (_) {
+          undoing := false;
+          undoLater<system>(60);
+        };
+      },
+    );
   };
 
   // Started where the tip is off the heaviest chain: by the header that
@@ -1167,7 +1194,17 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       };
     };
     if (not offChain()) undoFailed := null;
-    if (undoNeeded()) { undoing := true; ignore undoChain() };
+    if (undoNeeded()) {
+      undoing := true;
+      // The undo's first message must go out with the switch: where it
+      // can't (the canister's queue full, or its cycles at the freezing
+      // threshold), the call fails as a whole, the headers and the switch
+      // with it, and the feeder sends them again. A call that threw instead
+      // would keep the switch, and `undoing` without an undo on its way.
+      try { ignore undoChain() } catch (e) {
+        Runtime.trap("the undo of the blocks off the heaviest chain couldn't start: " # e.message() # "; send the headers again");
+      };
+    };
     headersSeen += taken + known;
     headersInstructions += instructions();
     { taken; known; switched; refused; header_tip = hdrs.tip };

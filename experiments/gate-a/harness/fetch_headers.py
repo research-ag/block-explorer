@@ -24,7 +24,12 @@ def page(api, start):
 
 
 def raw_of(b):
-    return (struct.pack("<I", b["version"]) + bytes.fromhex(b["previousblockhash"])[::-1]
+    # Genesis has no parent (Esplora: null): 32 zero bytes in its header.
+    # Any other block without one is an error.
+    prev = b["previousblockhash"]
+    if prev is None and b["height"] != 0:
+        raise SystemExit("block %d: no previousblockhash" % b["height"])
+    return (struct.pack("<I", b["version"]) + (bytes(32) if prev is None else bytes.fromhex(prev)[::-1])
             + bytes.fromhex(b["merkle_root"])[::-1] + struct.pack("<III", b["timestamp"], b["bits"], b["nonce"]))
 
 
@@ -36,6 +41,10 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(4) as ex:
         for blocks in ex.map(lambda s: page(api, s), starts):
             for b in blocks:
+                # A page goes 10 down from its start: the lowest's may
+                # reach below FROM (genesis, from /blocks/9 down).
+                if not lo <= b["height"] <= hi:
+                    continue
                 raw = raw_of(b)
                 if hashlib.sha256(hashlib.sha256(raw).digest()).digest()[::-1].hex() != b["id"]:
                     raise SystemExit("block %d: the header doesn't hash to %s" % (b["height"], b["id"]))

@@ -10,17 +10,18 @@ step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
 |---|---|
 | `src/UtxoPages.mo` | the UTXO set: a salted SipHash-1-3-128 table of 64 KiB slotted pages in a Region, groups of up to 64 outputs of a transaction, compressed amounts and scripts, an arena for long scripts, overflow pages, lazy compaction; lookup, spend, create, restore, delete, and the bench's synthetic page fill |
 | `src/Gate.mo` | the actor (moc 1.16.x, `--legacy-persistence --incremental-gc`): `push_headers` and `set_raw_headers` (the headers Gate verifies, see *Headers and undos*), `push_block` (a stripped block under the heaviest chain's next header, checked against its merkle root, applied whole: spends, creations, an undo record, the mempool's events), its own undos (one block a message, when another branch is the heaviest), `chain_state`, `push_mempool` / `mempool_precheck` / `mempool_txids` as block_explorer has them, the bench's setup methods, `stats`, `bench_table` (a coin's hash, lookup and spend) and `mempool_digest` (the ranking, for comparing runs) |
-| `src/HeaderChain.mo` | the headers Gate verifies: block_explorer's checks (bitcoin-primitives' `Header`), the heaviest chain over a ring of 4,096 in a Region, the branches beside it in `heaviest-chain`'s fork store, the switch by its `Reorg` |
+| `src/HeaderChain.mo` | the headers Gate verifies: block_explorer's checks (bitcoin-primitives' `Header`), the heaviest chain over a ring of 6,144 in a Region, the branches beside it in `heaviest-chain`'s fork store, the switch by its `Reorg` |
 | `src/Pow.mo` | `EASY`: regtest's difficulty, `true` only in the tests' builds, `out/gate-easy.wasm` and `out/gate-forcegc.wasm` (never for mainnet) |
 | `src/mempool/` | block_explorer's Mempool.mo and its modules, from the hash-index branch (PR #121) with main's projected blocks (PR #127), cluster limits (PR #139) and the parent its child pays for (PR #143) since, with small edits marked "Gate A"; `Chain.mo`, `RawBlocks.mo`, `BlockEngine.mo` and `Esplora.mo` are shims with the names Mempool.mo uses |
 | `src/Prof.mo`, `src/PR.mo` | the profiler: instructions by structure ("bucket"), and Region pages touched and written per message; `PR.mo` routes Region accesses through it |
 | `src/VerifierStub.mo` | a verifier that says yes, with the verifier's Candid (`set_mode`: a no to the last check, a verdict too few or too many, or no answer) |
 | `src/TableTest.mo` | UtxoPages against a reference map, random operations on a few buckets (overflow, compaction, the arena); `table_test.py` runs 6 seeds, 3,000–20,000 operations on 1–64 buckets |
+| `src/RelayTest.mo` | for headers_test: two `push_headers` calls from a canister beside Gate, the second once Gate has undone a block (an ingress message can't land between two undo messages on PocketIC) |
 | `src/ClusterTest.mo` | the cluster limits, and the parent its child pays for, in Gate's copy of the mempool: block_explorer's cases (`test/MempoolCluster*.test.mo`, `test/MempoolPairs.test.mo`), Gate's own (a block settled once, one that takes a version that lost, an undo that evicts, stopped at each step; a block that takes such a pair or its parent alone, and its undo; the address index's sets through blocks, an undo and a replacement; a cap lowered under what the mempool holds, and caps of 0, 1 and 2^80), the address index held to a walk of the store after each step (`Mempool.checkScripts`), random transactions against the limits worked out from the definition, and random batches of such pairs |
 | `harness/capture.py` | reads the replay data from bitcoind's JSON-RPC (read-only), run over ssh on the node; `has` and `reorg` for a stale block |
 | `harness/easychain.py` | made-up header chains at regtest's difficulty for the tests: seeds, real blocks under made-up headers, branches that make Gate undo |
 | `harness/fetch_headers.py` | real mainnet headers from an Esplora API (block_explorer's, queries), each checked against its hash |
-| `harness/headers_test.py` | the headers and Gate's own undos (*Headers and undos*): made-up branches on `gate-easy`, real headers through a retarget and a real block on `gate`, and a real mainnet reorg (the stale block 974,400) |
+| `harness/headers_test.py` | the headers and Gate's own undos (*Headers and undos*): made-up branches on `gate-easy`, real headers through a retarget and a real block on `gate`, a real mainnet reorg (the stale block 974,400), and the window's reach (a branch header at a retarget, checked with the headers 2,016 ahead) |
 | `harness/replay.py` | the replay on a PocketIC server (on `gate-easy`: the blocks under made-up headers, the undos from mined branches), with its checks (coins after each block, an undo and redo of the last block, two blocks undone and applied again with each one's median time past, a push after the upgrade); `--heap --page-bench` times a sorted page of the mempool from the order maps and from one scan of the entries (`Gate.page_bench`, `Mempool.pageScan`) as the mempool grows |
 | `harness/report.py` | the replay's figures against the go criteria |
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
@@ -127,7 +128,7 @@ python3 harness/admit_test.py http://127.0.0.1:18080   # exits 1 unless both com
 ```
 
 ```bash
-python3 harness/headers_test.py http://127.0.0.1:18080 --real headers-977760-979810.json blocks-979189.json --reorg headers-973728-974401.json reorg-974400.json
+python3 harness/headers_test.py http://127.0.0.1:18080 --real headers-977760-979810.json blocks-979189.json --reorg headers-973728-974401.json reorg-974400.json --window headers-973728-977824.json
 ```
 
 headers_test's real parts take real headers (`fetch_headers.py FROM TO
@@ -187,12 +188,14 @@ after an upload:
   with their retargets, proof of work, the median time of the last 11, two
   hours in the future at most, BIP34/65/66's versions) and the rule against
   a header more than a year before the tip's. Gate keeps the heaviest
-  chain's last 4,096 in a ring Region (128 bytes each), the branches beside
+  chain's last 6,144 in a ring Region (128 bytes each), the branches beside
   it in `heaviest-chain`'s fork store, pruned 2,000 below the tip (below
   Gate's blocks where the headers run further ahead). A branch
   takes over only with strictly more work: the first seen keeps a tie.
   Work counts from the seed's first header. Headers run ahead of the
-  blocks by 2,016 at most.
+  blocks by 2,016 at most. The ring holds what a kept branch's checks
+  read: 2,016 ahead, 2,000 below the blocks, and the 2,015 below that a
+  branch's first retarget reads (6,032 heights).
 - **The seed** (`set_raw_headers`): the raw headers from the tip's
   difficulty period's first block to the tip, and deep enough for a
   branch that forks up to 100 below the tip (`HeaderChain.seedFrom`),
@@ -208,12 +211,22 @@ after an upload:
   switched the chain, and after an upgrade), down to the common block. It
   is out of service meanwhile (`out_of_service` says to which height), and
   takes no mempool push. If an undo traps, it stops there and says why;
-  an upgrade clears that and starts the undos again. With no undo record for the tip
+  an upgrade clears that and starts the undos again. A failure counts only
+  for the block it was for: if the tip moved meanwhile, the undo goes on
+  with the tip. A header push whose undo can't be sent (the canister's
+  queue full, its cycles at the freezing threshold) fails whole, the
+  switch with it, and the feeder sends it again; an undo message that
+  can't be sent later tries again a minute on. With no undo record for the tip
   (the seed's block), it stays out of service until that branch comes
   back. Nobody can undo a block by a call.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
   block Gate's tip shares with bitcoind's chain, then the block Gate asks
-  for, by hash, and waits if bitcoind doesn't have it.
+  for, by hash, and waits if bitcoind doesn't have it. Where bitcoind's
+  chain leaves Gate's below the lowest branch point Gate weighs (2,000
+  below its blocks, or its window's low end), it logs an error at every
+  new bitcoind tip and sends nothing: Gate serves its own chain, and a
+  controller must look. A `seed` cut short after `set_tip` sends the
+  header window's seed when run again.
 - **Tests**: `out/gate-easy.wasm` and `out/gate-forcegc.wasm` take
   headers at regtest's difficulty (`Pow.EASY`, set only by build.sh's
   copy; neither may go on mainnet), so the tests can mine
@@ -221,9 +234,10 @@ after an upload:
   (headers_test checks both). The replay and fill_test run on it.
 - **Measured** (headers_test): a real header 0.14M instructions to check
   and keep; a real one-block reorg (974,400) undone by Gate in 1.49G.
-- **Not covered:** a branch that leaves the chain below the window (its
-  parent is unknown, its headers refused); an undo that traps, and the
-  restart of undos after an upgrade, aren't exercised by a test.
+- **Not covered:** a branch that leaves the chain below the lowest branch
+  point Gate weighs (Gate refuses it and serves its own chain; the feeder
+  says so); an undo that traps, an undo message that can't be sent, and
+  the restart of undos after an upgrade, aren't exercised by a test.
 
 ## Page charges by structure
 

@@ -1213,7 +1213,8 @@ running uploaders, which stay unchanged. It follows bitcoind:
   bits with their retargets, proof of work, the median time of the last
   11, two hours in the future at most, BIP34/65/66's versions) and its
   rule against a header more than a year before the tip's. Gate keeps the
-  last 4,096 of the heaviest chain in a Region ring and the branches beside
+  last 6,144 of the heaviest chain in a Region ring (all that a kept
+  branch's checks read, its retarget too) and the branches beside
   it in `heaviest-chain`'s fork store (2,000 below the tip, or below
   Gate's blocks where the headers run further ahead); a branch takes over
   only with strictly more work, so the first seen keeps a tie. Work counts from the seed's first header: Gate trusts its seed
@@ -1230,17 +1231,23 @@ running uploaders, which stay unchanged. It follows bitcoind:
   that switched it, and again after an upgrade), down to the common
   block; the feeder then sends the branch's blocks. Gate is out of service
   while it undoes, and if an undo traps it stops there and says why (an
-  upgrade starts the undos again). No caller can undo a
+  upgrade starts the undos again). A header push whose undo can't be sent
+  fails whole, the switch with it. No caller can undo a
   block.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
   block Gate's tip shares with bitcoind's chain, then the block Gate asks
   for (`chain_state`'s `next`), by hash; it waits if bitcoind doesn't
-  have it. It never undoes.
+  have it. It never undoes. Where bitcoind's chain leaves Gate's deeper
+  than Gate weighs a branch, it says so as an error and sends nothing.
 - Only the controllers and the feeder's principal may call `push_block`
   and `push_headers` (a caller check).
-- **Not checked:** a branch that leaves the chain below Gate's window of
-  4,096 headers (its parent is unknown to Gate, so its headers are
-  refused).
+- **Not checked:** a branch that leaves the chain more than 2,000 below
+  Gate's blocks, or below its window of 6,144 headers (Gate can't weigh
+  it, and refuses its headers; Gate serves its own chain until a
+  controller steps in, and the feeder logs an error). A heavier branch
+  whose blocks never come (withheld, or invalid in a way Gate checks)
+  keeps Gate waiting below its old tip until another branch outweighs it:
+  the most-work rule, which only a majority of the hash rate can bend.
 
 ### Mempool transactions: a second uploader process
 
