@@ -317,8 +317,10 @@ module {
   // branch the heaviest: a branch that ties the canonical chain at
   // `maxHeight` still takes over with one header more (its work is read
   // from its bits before they are checked; the checks refuse a header
-  // whose bits are wrong). So the canonical tip goes one above
-  // `maxHeight` at most, and only with a switch.
+  // whose bits are wrong). Never further: two such branches that switch
+  // in turn (their bits differ after a retarget) could otherwise climb.
+  // So the canonical tip goes one above `maxHeight` at most, and only
+  // with a switch.
   // `applied` is the height of Gate's applied tip: competing headers stay
   // FORK_DEPTH below it even where the headers run further ahead of it, so
   // that a branch which replaces Gate's blocks can still be weighed.
@@ -332,7 +334,7 @@ module {
     let height = p.height + 1;
     let extends = p.canonical and p.height == s.tip;
     let work = p.work + Header.chainWork(parsed.bits);
-    if (height > maxHeight and (extends or work <= s.tipWork)) return #err("ahead of Gate's blocks: headers go at most to height " # maxHeight.toText() # " until more blocks are applied, unless they make a branch beside the heaviest chain the heaviest");
+    if (height > maxHeight + 1 or (height > maxHeight and (extends or work <= s.tipWork))) return #err("ahead of Gate's blocks: headers go at most to height " # maxHeight.toText() # " until more blocks are applied, or one above it where they make a branch beside the heaviest chain the heaviest");
     // block_explorer's one-year rule: not far below the tip in time.
     if (Prim.nat32ToNat(parsed.time) + ONE_YEAR_SECS < Prim.nat32ToNat(timeAt(s, s.tip))) return #err("the header's time is more than a year before the tip's");
     let expected : Nat32 = if easy EASY_BITS else if (height % RETARGET == 0 and height >= RETARGET) {

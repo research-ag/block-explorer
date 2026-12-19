@@ -73,9 +73,11 @@ const internal = (display: string) => Uint8Array.from(Buffer.from(display, "hex"
 // The longest BIP68 time lock, in seconds.
 const MAX_TIME_LOCK = 65_535 * 512;
 
-// Headers in one push_headers call (Gate takes 2,000 at most), and how far
-// Gate takes them ahead of its blocks (Gate.mo's HEADERS_AHEAD).
+// New headers in one push_headers call (Gate takes 2,000 at most, the last
+// one sent again first included), and how far Gate takes them ahead of its
+// blocks (Gate.mo's HEADERS_AHEAD).
 const PUSH_HEADERS = Number(process.env.PUSH_HEADERS ?? 500);
+const MAX_HEADERS = 2000;
 const HEADERS_AHEAD = 2016;
 // How far below its blocks Gate keeps a branch (HeaderChain.FORK_DEPTH).
 const FORK_DEPTH = 2000;
@@ -254,12 +256,15 @@ async function pushHeaders(
   }
   deepTold = "";
   let from = common;
+  let again = 0;
   if (sent !== null && sent.height > common) {
-    if (sent.height <= best && (await rpc.call<string>("getblockhash", [sent.height])) === sent.hash) from = sent.height - 1;
-    else sent = null;
+    if (sent.height <= best && (await rpc.call<string>("getblockhash", [sent.height])) === sent.hash) {
+      from = sent.height - 1;
+      again = 1;
+    } else sent = null;
   }
   const limit = Math.min(best, tip + HEADERS_AHEAD + (common < header.height ? 1 : 0));
-  const to = Math.min(limit, from + PUSH_HEADERS);
+  const to = Math.min(limit, from + Math.min(MAX_HEADERS, PUSH_HEADERS + again));
   if (to <= from) return false;
   const raws: Uint8Array[] = [];
   const hashes: string[] = [];

@@ -40,8 +40,8 @@ mempool. Last, a parent that pays no fee and the child that pays for it:
 both come in, in one push in that order, or neither does. And the
 signature checks (`set_signature_checks`), the controllers' switch: off,
 a push calls no verifier and its checks pass; an upgrade keeps it. Then
-`gate-feeder run` on a Gate of its own, from a made-up bitcoind, two
-headers a call: it seeds the headers' window, sends headers and blocks to
+`gate-feeder run` on a Gate of its own, from a made-up bitcoind, one
+new header a call: it seeds the headers' window, sends headers and blocks to
 the tip, and after bitcoind's reorg the new branch's headers, past those
 Gate holds beside its heaviest chain (a tie); Gate undoes 2 blocks by
 itself, the feeder sends the branch's blocks, and waits for one bitcoind
@@ -1118,9 +1118,10 @@ def main():
             ours.append(h)
         g3.call("set_tip", ["nat", "blob", ("vec", "nat32")], [tip3, base3, times3], "setup")
         node3 = FakeNode(chain3, ours[-1], bodies)
-        # Two headers a call: bitcoind's branch takes more than one, and
-        # its first call leaves a tie.
-        env3 = dict(seed_env, CANISTER_ID=pic.principal_text(c3), BTC_RPC_PORT=str(node3.port), POLL_MS="200", PUSH_HEADERS="2")
+        # One new header a call: bitcoind's branch takes more than one,
+        # and its calls leave a fork, then a tie, each call's after the
+        # first with the last header sent again first.
+        env3 = dict(seed_env, CANISTER_ID=pic.principal_text(c3), BTC_RPC_PORT=str(node3.port), POLL_MS="200", PUSH_HEADERS="1")
         p.post("/auto_progress", {"artificial_delay_ms": None})
         run = subprocess.Popen(["node", feeder_js, "run"], env=env3, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
