@@ -237,15 +237,19 @@ Caveats:
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
   block_explorer for the rest. The projected blocks are PR #127's (linear
   time on chains).
-- **The live version** is commit 34696a5 (module `0x27efa72c…`, PR #151:
-  the mempool's cap as a setting), since 2026-12-18 10:15 UTC, with the cap
-  at 150 MB, and 200 MB since 14:09 UTC. 7c8c7ea (`0x18dd2371…`) isn't a way back: moc refuses to drop
-  the stable variable 34696a5 adds (`mempoolCap`); setting 100 MB again is.
-  Before it, 7c8c7ea since 2026-12-17 15:02 UTC; 277d459, 4046466 and
-  0d0875f have its interface and stable variables. 3f40eb3 isn't one
-  either. The feeder and its tools on the node are still 0d0875f's; the
-  mempool uploader there is 7c8c7ea's (as `main`'s since #143), since 15:57
-  UTC on 2026-12-17.
+- **The live version** is commit 9d6fe00 (module `0x4b3d984c…`, #123's
+  branch with #151, #152, #157 and #160), since 2026-12-19 09:45 UTC: the
+  cap kept at 200 MB, the signature checks on. 34696a5 (`0x27efa72c…`)
+  isn't a way back: moc refuses to drop the stable variable #157 adds
+  (`signatureChecks`). Before it, 34696a5 since 2026-12-18 10:15 UTC (PR
+  #151, the cap as a setting: 150 MB, then 200 MB from 14:09 UTC); before
+  that 7c8c7ea since 2026-12-17 15:02 UTC, which moc wouldn't take back
+  either (34696a5's `mempoolCap`); 277d459, 4046466 and 0d0875f have
+  7c8c7ea's interface and stable variables. 3f40eb3 isn't one either. The
+  feeder and its tools on the node are 9d6fe00's since the same upgrade
+  (0d0875f's before, kept in `~/gate-b/bak-pre-9d6fe00`); the mempool
+  uploader there is 7c8c7ea's (as `main`'s since #143, the same as this
+  branch's), since 15:57 UTC on 2026-12-17.
 - **After 2026-12-15's reviews,** live since 0d0875f: the fill and the
   seed's headers are bound to one conversion and closed by the seed, no
   block goes in before it, the bench's made-up groups and a conversion
@@ -285,14 +289,20 @@ Caveats:
   390 MB live at most; wasm32 can't pass 4 GiB, and Gate's memory limit is
   3 GiB. Full at 150 MB (11:16-14:09, ~100K transactions), 1.24 GB, 369 MB
   live at most, the heap 0.33-1.01 GB, blocks 2.1-4.3B with no collection
-  under way at their end. 200 MB is as far as it goes on wasm32: a block
+  under way at their end. Full at 200 MB (14:09 to 09:12 the next day,
+  the node's whole mempool, 148-166 MB, up to 112K transactions), 1.275 GB,
+  451 MB live at most, the heap up to 1.14 GB; blocks up to 4.95B, and 5
+  of the 113 from 2026-12-18 10:15 ended while a collection was under way,
+  which took up to 3.66B at their end (8.6B in all at most). 200 MB is as far
+  as it goes on wasm32: a block
   that ends while one is pays up to 24 instructions a byte of the heap
   (f3ed5db), ~37B of the 40B there by those figures. Lowered under what the mempool holds, nothing goes for it in that
   message: an upload then needs room as when the mempool is full, from the
   200 lowest ranked below it (`ROOM_WALK`), else it's "mempool full"; and
   blocks take the mempool down under the cap (`ClusterTest`'s
   `capLowered`). Back to 100 MB is the quick way back from a larger cap.
-- **The signature checks,** a switch of the controllers', not live yet:
+- **The signature checks,** a switch of the controllers', live since
+  2026-12-19 09:45 UTC (9d6fe00) and on:
   `set_signature_checks(on)`, on until it's set, in a stable variable, so an
   upgrade keeps it; `stats` reads it (`signature_checks`). Off, for a
   trusted uploader, `push_mempool` makes no `verify_paid` call (none of its
