@@ -14,12 +14,25 @@ import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 
 export type BlockResult = { height: bigint; txs: bigint; inputs: bigint; outputs: bigint; mempool_removed: bigint };
 export type Coin = { value: bigint; script: Uint8Array; height: bigint; coinbase: boolean };
-// undo_block's reply: undone (the new tip), the tip wasn't the expected
-// one (it moved), or the tip is the seed's (nothing to undo).
-export type Undone =
-  | { undone: { height: bigint; hash: Uint8Array; evicted: bigint; instructions: bigint } }
-  | { moved: { height: bigint; hash: Uint8Array } }
-  | { exhausted: null };
+// push_headers's reply: the new headers Gate stored, those it held
+// already, how often the heaviest chain switched, the first it refused.
+export type HeadersResult = {
+  taken: bigint;
+  known: bigint;
+  switched: bigint;
+  refused: [] | [{ index: bigint; why: string }];
+  header_tip: bigint;
+};
+// chain_state's reply: the tip, the heaviest chain's (Gate's headers), the
+// block Gate takes next, and while the tip is off that chain the height
+// Gate undoes its blocks down to (by itself), or why that undo failed.
+export type ChainState = {
+  tip: { height: bigint; hash: Uint8Array };
+  header_tip: { height: bigint; hash: Uint8Array; low: bigint; ready: boolean };
+  next: [] | [{ height: bigint; hash: Uint8Array }];
+  undo_to: [] | [bigint];
+  undo_failed: [] | [string];
+};
 
 // The conversion that fills the table (Gate.mo's Fill): its payload's
 // sha256, the snapshot's block, the buckets and the salt its groups are
@@ -32,9 +45,10 @@ export interface GateService {
   fill_state(b: bigint): Promise<[boolean, bigint]>;
   tip(): Promise<[bigint, Uint8Array]>;
   push_block(header: Uint8Array, txs: Uint8Array[]): Promise<BlockResult>;
-  undo_block(expected: Uint8Array): Promise<Undone>;
-  set_serving(on: [] | [{ tip: Uint8Array; stop: bigint }]): Promise<[] | [string]>;
-  out_of_service(): Promise<[] | [{ why: string; tip: Uint8Array; stop: [] | [bigint] }]>;
+  push_headers(headers: Uint8Array[]): Promise<HeadersResult>;
+  set_raw_headers(headers: Uint8Array[]): Promise<void>;
+  chain_state(): Promise<ChainState>;
+  out_of_service(): Promise<[] | [{ why: string; tip: Uint8Array }]>;
   set_tip(height: bigint, hash: Uint8Array, times: number[]): Promise<void>;
   set_headers(sha256: Uint8Array, hs: [bigint, Uint8Array, number][]): Promise<void>;
   coin(txid: Uint8Array, vout: number): Promise<[] | [Coin]>;
@@ -60,10 +74,20 @@ export const gateIdl: IDL.InterfaceFactory = ({ IDL }) => {
   });
   const Blob = IDL.Vec(IDL.Nat8);
   const Fill = IDL.Record({ sha256: Blob, base: Blob, buckets: IDL.Nat, salt_check: Blob, filled: IDL.Nat });
-  const Undone = IDL.Variant({
-    undone: IDL.Record({ height: IDL.Nat, hash: Blob, evicted: IDL.Nat, instructions: IDL.Nat }),
-    moved: IDL.Record({ height: IDL.Nat, hash: Blob }),
-    exhausted: IDL.Null,
+  const HeadersResult = IDL.Record({
+    taken: IDL.Nat,
+    known: IDL.Nat,
+    switched: IDL.Nat,
+    refused: IDL.Opt(IDL.Record({ index: IDL.Nat, why: IDL.Text })),
+    header_tip: IDL.Nat,
+  });
+  const Point = IDL.Record({ height: IDL.Nat, hash: Blob });
+  const ChainState = IDL.Record({
+    tip: Point,
+    header_tip: IDL.Record({ height: IDL.Nat, hash: Blob, low: IDL.Nat, ready: IDL.Bool }),
+    next: IDL.Opt(Point),
+    undo_to: IDL.Opt(IDL.Nat),
+    undo_failed: IDL.Opt(IDL.Text),
   });
   return IDL.Service({
     fill_begin: IDL.Func([Fill], [Blob], []),
@@ -71,9 +95,10 @@ export const gateIdl: IDL.InterfaceFactory = ({ IDL }) => {
     fill_state: IDL.Func([IDL.Nat], [IDL.Bool, IDL.Nat], ["query"]),
     tip: IDL.Func([], [IDL.Nat, Blob], ["query"]),
     push_block: IDL.Func([Blob, IDL.Vec(Blob)], [BlockResult], []),
-    undo_block: IDL.Func([Blob], [Undone], []),
-    set_serving: IDL.Func([IDL.Opt(IDL.Record({ tip: Blob, stop: IDL.Int }))], [IDL.Opt(IDL.Text)], []),
-    out_of_service: IDL.Func([], [IDL.Opt(IDL.Record({ why: IDL.Text, tip: Blob, stop: IDL.Opt(IDL.Int) }))], ["query"]),
+    push_headers: IDL.Func([IDL.Vec(Blob)], [HeadersResult], []),
+    set_raw_headers: IDL.Func([IDL.Vec(Blob)], [], []),
+    chain_state: IDL.Func([], [ChainState], ["query"]),
+    out_of_service: IDL.Func([], [IDL.Opt(IDL.Record({ why: IDL.Text, tip: Blob }))], ["query"]),
     set_tip: IDL.Func([IDL.Nat, Blob, IDL.Vec(IDL.Nat32)], [], []),
     set_headers: IDL.Func([Blob, IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
     coin: IDL.Func([Blob, IDL.Nat32], [IDL.Opt(Coin)], ["query"]),

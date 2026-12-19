@@ -19,6 +19,12 @@ block H: block H's raw bytes (hex), and the coin each input spends
 blocks H N: blocks H to H+N-1 as `block` gives them, the tip before them
   (H-1: hash, the last 11 blocks' times), and the median time past at the
   heights their inputs' BIP68 time locks ask about.
+has HASH...: per block hash, its height, its confirmations (-1 off the
+  active chain) and whether bitcoind holds the block itself (a stale one
+  it never downloaded has a header only).
+reorg HASH: a one-block reorg, for headers_test.py: the stale block HASH
+  as `block` gives it, the two blocks of the active chain from its height
+  on, and the tip below them (its hash and the last 11 blocks' times).
 """
 import base64, decimal, json, os, sys, urllib.request
 
@@ -155,7 +161,28 @@ def blocks(first, count):
 
 
 def block(height):
-    h = rpc("getblockhash", height)
+    return block_by_hash(rpc("getblockhash", height), height)
+
+
+def has(hashes):
+    out = []
+    for h in hashes:
+        hdr = rpc("getblockheader", h)
+        r = post({"jsonrpc": "1.0", "id": 0, "method": "getblock", "params": [h, 1]})
+        out.append({"hash": h, "height": hdr["height"], "confirmations": hdr["confirmations"], "block": not r.get("error")})
+    return out
+
+
+def reorg(stale):
+    height = rpc("getblockheader", stale)["height"]
+    tip = height - 1
+    hashes = batch([("getblockhash", (h,)) for h in range(tip - 10, tip + 1)])
+    hdrs = batch([("getblockheader", (h,)) for h in hashes])
+    return {"tip": tip, "tip_hash": hashes[-1], "times": [h["time"] for h in hdrs],
+            "stale": [block_by_hash(stale, height)], "blocks": [block(height), block(height + 1)]}
+
+
+def block_by_hash(h, height):
     raw = rpc("getblock", h, 0)
     full = rpc("getblock", h, 3)
     prevouts = []
@@ -172,6 +199,10 @@ if __name__ == "__main__":
         out = mempool(int(sys.argv[2]))
     elif mode == "blocks":
         out = blocks(int(sys.argv[2]), int(sys.argv[3]))
+    elif mode == "has":
+        out = has(sys.argv[2:])
+    elif mode == "reorg":
+        out = reorg(sys.argv[2])
     else:
         out = block(int(sys.argv[2]))
     json.dump(out, sys.stdout, default=str)

@@ -15,7 +15,16 @@ gets every call again, and a conversion of another dump, for another salt
 or for another number of buckets is refused. So is a directory converted
 again while the upload opens it, or one without a summary (an interrupted
 conversion). The seed takes only the whole fill of its own conversion and
-closes it, and Gate serves from the first block after it. A verifier that
+closes it, and Gate serves from the first block after it, once it holds the
+window of headers (`set_raw_headers`, by the feeder's seed: refused unless
+each hashes to the header Gate holds at its height, and a second time from
+a feeder). The blocks are BLOCKS.json's under made-up headers at regtest's
+difficulty (easychain.py, on out/gate-easy), so that the test can mine the
+branches that make Gate undo blocks by itself: a branch beside the seed's
+block puts Gate out of service (nothing can undo that block) until the
+block comes back; the first block undone, and blocks refused off the
+heaviest chain or on another tip; a branch that comes while a push is
+admitted, so that nothing of the push is left. A verifier that
 answers a verdict too few or too many, or not at all, admits nothing. The
 mempool's cap (`set_mempool_cap`) is refused to a stranger and to a feeder,
 and takes any value (0, 1, 2^80); a reinstall starts from the default, and an upgrade and
@@ -30,15 +39,21 @@ they must come back after. `get` must then show the new tip and an empty
 mempool. Last, a parent that pays no fee and the child that pays for it:
 both come in, in one push in that order, or neither does. And the
 signature checks (`set_signature_checks`), the controllers' switch: off,
-a push calls no verifier and its checks pass; an upgrade keeps it.
+a push calls no verifier and its checks pass; an upgrade keeps it. Then
+`gate-feeder run` on a Gate of its own, from a made-up bitcoind: it seeds
+the headers' window, sends headers and blocks to the tip, and after
+bitcoind's reorg the new branch's headers; Gate undoes 2 blocks by itself,
+the feeder sends the branch's blocks, and waits for one bitcoind lacks.
 
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
 
-fills that wasm first and upgrades it to out/gate.opt.wasm, before the
-rest on a reinstalled canister: the upgrade must keep the set's counters
-and every made-up coin, and the same mempool must project the same blocks
-on both wasms (the old one gets it before the upgrade, which empties the
-mempool). The reinstall after out/gate.opt.wasm's own whole fill is then
+fills that wasm first and upgrades it to out/gate-easy.opt.wasm, before
+the rest on a reinstalled canister: the upgrade must keep the set's
+counters and every made-up coin, and the same mempool must project the same
+blocks on both wasms (the old one gets it before the upgrade, which empties
+the mempool). The upgraded Gate is out of service until the window's seed,
+which must reach down far enough, match the blocks Gate holds and link up.
+The reinstall after out/gate-easy.opt.wasm's own whole fill is then
 left out: to test everything, run it with OLD_GATE and without. What a run
 leaves out is named in its last line.
 
@@ -50,7 +65,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
 sys.path.insert(0, HERE)
 import pic  # noqa: E402
-from replay import COIN, GATE, HEADERS, KEY, OUTCOMES, STUB, Gate, dsha, install, parse_block, push_mempool, unhex_id  # noqa: E402
+from replay import COIN, GATE_EASY as GATE, HEADERS, KEY, OUTCOMES, STUB, Gate, dsha, install, parse_block, push_mempool, set_time_now, unhex_id  # noqa: E402
+import easychain  # noqa: E402
 
 TOOLS = os.path.join(HERE, "..", "..", "..", "scripts", "body-uploader", "dist")
 # The mempool's cap: Mempool.CAP_BYTES until `set_mempool_cap`, and the
@@ -183,37 +199,25 @@ H = pic.field_hash
 
 
 class FakeNode:
-    """A bitcoind for gate-feeder: `getblockcount`, and `getblockheader`
-    over the ancestry of `tip_hash` at `height` (off the active chain while
-    `handler.active` is False), whose last 11 times are `times`; the blocks
-    below are made up, 6,000 s apart (a time lock's window in ~5,600), down
-    to the genesis block, which has no parent."""
+    """A bitcoind for gate-feeder, over a made-up chain (easychain.Chain):
+    `getblockcount`, `getblockhash`, `getblockheader` (verbose, with the
+    confirmations of its active chain, or raw), and `getblock` (raw) for the
+    blocks in `bodies`. Its active chain ends at `active` (`set_active`)."""
 
-    def __init__(self, height, tip_hash, times):
-        base = height - len(times) + 1
-        name = lambda h: tip_hash if h == height else hashlib.sha256(b"header %d" % h).hexdigest()
-        when = lambda h: times[h - base] if h >= base else times[0] - 6000 * (base - h)
+    def __init__(self, chain, active, bodies=None):
+        node = self
+        self.chain, self.bodies = chain, dict(bodies or {})
+        self.set_active(active)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
-            heights = {tip_hash: height}
-            active = True
 
             def do_POST(self):
                 q = json.loads(self.rfile.read(int(self.headers["content-length"])))
-                h = self.heights.get(q["params"][0]) if q["method"] == "getblockheader" else None
-                if q["method"] == "getblockcount":
-                    body = {"error": None, "result": height}
-                elif h is None:
-                    body = {"result": None, "error": {"message": "no " + json.dumps(q["params"])}}
-                else:
-                    last = sorted(when(i) for i in range(max(0, h - 10), h + 1))
-                    body = {"error": None, "result": {
-                        "hash": name(h), "height": h, "confirmations": height - h + 1 if self.active else -1, "time": when(h),
-                        "mediantime": last[len(last) // 2]}}
-                    if h > 0:
-                        self.heights[name(h - 1)] = h - 1
-                        body["result"]["previousblockhash"] = name(h - 1)
+                try:
+                    body = {"error": None, "result": node.answer(q["method"], q["params"])}
+                except KeyError as e:
+                    body = {"result": None, "error": {"code": -5, "message": "not found: %s" % e}}
                 body = json.dumps(body).encode()
                 self.send_response(200)
                 self.send_header("content-length", str(len(body)))
@@ -223,10 +227,34 @@ class FakeNode:
             def log_message(self, *args):
                 pass
 
-        self.handler = Handler
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def set_active(self, tip):
+        chain, by_height, h = self.chain, {}, tip
+        while h in chain.by_hash:
+            by_height[chain.height(h)] = h
+            h = easychain.prev_of(chain.raw(h))
+        self.tip, self.by_height = tip, by_height
+
+    def answer(self, method, params):
+        chain = self.chain
+        if method == "getblockcount":
+            return chain.height(self.tip)
+        if method == "getblockhash":
+            return easychain.display(self.by_height[params[0]])
+        h = bytes.fromhex(params[0])[::-1]
+        if method == "getblock":
+            return self.bodies[h].hex()
+        if method != "getblockheader":
+            raise KeyError(method)
+        raw, height = chain.by_hash[h]
+        if len(params) > 1 and params[1] is False:
+            return raw.hex()
+        return {"hash": params[0], "height": height, "time": easychain.time_of(raw), "mediantime": chain.mtp(h),
+                "confirmations": chain.height(self.tip) - height + 1 if self.by_height.get(height) == h else -1,
+                "previousblockhash": easychain.display(easychain.prev_of(raw))}
 
     def close(self):
         self.server.shutdown()
@@ -328,6 +356,21 @@ def main():
     rng = random.Random(7)
     B = json.load(open(blocks_file))
     first = B["blocks"][0]["height"]
+    # Gate verifies every header (HeaderChain.mo): the blocks go under
+    # made-up headers at regtest's difficulty (out/gate-easy), on a made-up
+    # ancestry whose last 11 have the real times; 5,700 of them, 6,000 s
+    # apart, reach past the feeder's BIP68 walk (~5,600).
+    chain = easychain.Chain(b"fill")
+    _, tip_hash = chain.seed(first - 1, B["times"], n=5700, spacing=6000)
+    made = []
+    parent = tip_hash
+    for blk in B["blocks"]:
+        parent = chain.reheader(parent, bytes.fromhex(blk["raw"])[:80])
+        made.append(parent)
+    # The seed's parent: a branch on it leaves the seed's block, which
+    # nothing can undo.
+    seed_parent = chain.path(tip_hash, first - 2)[0]
+    seed_raws = [chain.raw(h) for h in chain.path(tip_hash, easychain.seed_from(first - 1, True))]
     coins = {}
     for blk in B["blocks"]:
         for t, v, val, script, h, cb in blk["prevouts"]:
@@ -338,7 +381,7 @@ def main():
         coins[(t, v)] = (val, s, h, cb)
     items = [(t, v, val, s, h, cb) for (t, v), (val, s, h, cb) in coins.items()]
     dump = os.path.join(work, "test.dump")
-    write_dump(dump, unhex_id(B["tip_hash"]), items, v2)
+    write_dump(dump, tip_hash, items, v2)
     salt = rng.randbytes(16)
     with open(os.path.join(work, "salt.hex"), "w") as f:
         f.write(salt.hex())
@@ -346,6 +389,7 @@ def main():
 
     p = pic.PocketIC(url=url)
     try:
+        set_time_now(p)
         stub = p.create_canister()
         install(p, stub, open(STUB, "rb").read(), pic.encode([], []))
         c = p.create_canister()
@@ -392,17 +436,28 @@ def main():
         fill("convert", dump, salt_file, str(buckets), out_dir)
         set_tip = lambda tip: g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, tip, B["times"]], "setup")
 
-        def stopped():
-            """Gate's tip and which stop it is in: what `set_serving` takes."""
-            ((off,),) = g.query("out_of_service", [], [])
-            return {"tip": off[H("tip")], "stop": off[H("stop")][0]}
+        def why_out():
+            """Why Gate doesn't serve ("" when it does)."""
+            (off,) = g.query("out_of_service", [], [])
+            return off[0][H("why")] if off else ""
+
+        def leave_seed(label):
+            """A branch beside the seed's block that outweighs Gate's header
+            tip: the tip, the seed's block, leaves the heaviest chain, and
+            nothing can undo it."""
+            branch = easychain.lift(chain, seed_parent, g.chain_state()["header_tip"][1])
+            return g.push_headers([chain.raw(h) for h in branch], label)
+
+        def back(label="the blocks' branch back"):
+            """Headers on the blocks' last that make their branch the heaviest
+            again: the last undo, if Gate made one."""
+            return g.reorg(chain, made[-1], label)[0]
 
         # What only a table without a conversion takes, and the headers.
         add_coin = lambda to: to.call("add_coins", [("vec", COIN)], [[(b"\x04" * 32, 0, 1, b"\x51", 1, False)]], "setup")
         synthetic = lambda to: to.call("fill_synthetic", [("vec", KEY), "nat", "nat64"], [[(b"\x04" * 32, 0)], 1, 7], "setup")
         set_headers = lambda sha: g.call("set_headers", ["blob", HEADERS], [sha, [(first - 2, b"\x02" * 32, 1)]], "setup")
-        turn_on = lambda off: g.call("set_serving", [("opt", ("record", [("tip", "blob"), ("stop", "int")]))], [[off]], "setup")
-        parsed = [parse_block(bytes.fromhex(blk["raw"])) for blk in B["blocks"]]
+        parsed = [(chain.raw(made[i]), parse_block(bytes.fromhex(blk["raw"]))[1]) for i, blk in enumerate(B["blocks"])]
         txs0 = parsed[0][1]
         if old:
             if b"fill_begin" in wasm:
@@ -420,10 +475,10 @@ def main():
             s = g.stats()
             # The old wasm's projected blocks of the mempool below, for the
             # new one to match.
-            set_tip(unhex_id(B["tip_hash"]))
+            set_tip(tip_hash)
             # In service from the feeder's first block on, where it waits for it.
             g.call("push_block", ["blob", ("vec", "blob")], [parsed[0][0], [t.stripped for t in txs0]], "block (old wasm)")
-            g.undo("undo (old wasm)")
+            g.call("undo_block", ["blob"], [made[0]], "undo (old wasm)")
             push_mempool(g, txs0[1:], 100, "mempool (old wasm)", lambda line: print(line, flush=True))
             old_blocks = ask_get(g)["blocks"]
             # The upgrade keeps the set: its counters and every made-up coin.
@@ -432,11 +487,19 @@ def main():
             again = sum(g.coin(t, v) == (val, sc, h, cb) for t, v, val, sc, h, cb in edges)
             if (s2["groups"], s2["outputs"]) != (s["groups"], s["outputs"]) or again != len(edges):
                 raise SystemExit("the upgrade lost part of the set: %r, %d of %d made-up coins" % (s2, again, len(edges)))
-            # And its service: it had its feeder already.
-            (on,) = g.query("is_serving", [], [])
-            if not on:
-                raise SystemExit("the upgrade ended the service")
-            print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back, serving"
+            # Its service: it had its feeder's first block already, but no
+            # headers. Their window's seed, from its tip's ancestry, brings
+            # the service back; another tip's is refused.
+            if "it has no headers yet" not in why_out():
+                raise SystemExit("the upgrade from a Gate without headers: %r" % why_out())
+            refused("the headers must reach down to height", lambda: g.call("set_raw_headers", [("vec", "blob")], [seed_raws[1:]], "setup"))
+            refused("isn't Gate's block at height %d" % (first - 1), lambda: g.call(
+                "set_raw_headers", [("vec", "blob")], [[chain.raw(h) for h in chain.path(made[0], first - 11)]], "setup"))
+            refused("isn't the child of the one before", lambda: g.call("set_raw_headers", [("vec", "blob")], [seed_raws[:5] + seed_raws[6:] + seed_raws[-1:]], "setup"))
+            g.call("set_raw_headers", [("vec", "blob")], [seed_raws], "setup")
+            if why_out():
+                raise SystemExit("the headers' seed after the upgrade: %r" % why_out())
+            print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back; out of service until its headers' seed, then serving"
                   % (s2["groups"], s2["outputs"], again, len(edges)), flush=True)
             # The mempool's cap, which the old wasm had no setting for: the
             # default.
@@ -469,6 +532,9 @@ def main():
         refused(NOT_TAKEN, lambda: as_stranger("fill_groups", ["blob", "blob"], [b"", b""]))
         refused(NOT_TAKEN, lambda: as_stranger("fill_begin", [FILL], [fill_record(out_dir)]))
         refused(NOT_TAKEN, lambda: as_stranger("push_block", ["blob", ("vec", "blob")], [b"", []]))
+        refused(NOT_TAKEN, lambda: as_stranger("push_headers", [("vec", "blob")], [[]]))
+        refused(NOT_TAKEN, lambda: as_stranger("set_raw_headers", [("vec", "blob")], [[]]))
+        as_stranger("chain_state", [], [])
         as_stranger("is_serving", [], [])
         # Nor do the bench's queries, which read the whole mempool, answer
         # anyone else.
@@ -498,7 +564,7 @@ def main():
         refused("Gate has no tip", push_first)
         # The seed (gate-feeder), from a made-up bitcoind: refused before
         # the fill, whole after it.
-        rpc = FakeNode(first - 1, B["tip_hash"], B["times"])
+        rpc = FakeNode(chain, tip_hash)
         seed_env = dict(env, BTC_RPC_HOST="127.0.0.1", BTC_RPC_PORT=str(rpc.port), BTC_RPC_USER="test", BTC_RPC_PASSWORD="test")
         seed = lambda fails=False: node([os.path.join(TOOLS, "gate-feeder.js"), "seed", os.path.join(out_dir, "summary.json")], seed_env, fails=fails)
         if "upload first" not in seed(fails=True):
@@ -517,7 +583,7 @@ def main():
         # A fill that has begun, with nothing in it yet: no seed, no block,
         # no other conversion's headers.
         g.call("fill_begin", [FILL], [fill_record(out_dir)], "setup")
-        refused("the fill isn't whole: 0 of", lambda: set_tip(unhex_id(B["tip_hash"])))
+        refused("the fill isn't whole: 0 of", lambda: set_tip(tip_hash))
         refused("another conversion fills this table", lambda: set_headers(b"\x03" * 32))
         refused("another conversion fills this table", lambda: set_headers(b""))
         # Nor the bench's made-up groups and coins.
@@ -561,7 +627,7 @@ def main():
         # Conversions that aren't this table's: another dump's, one for
         # another salt, one for another number of buckets.
         other, dump2, salt2 = (os.path.join(work, name) for name in ("other", "other.dump", "other.hex"))
-        write_dump(dump2, unhex_id(B["tip_hash"]), items[1:], v2)
+        write_dump(dump2, tip_hash, items[1:], v2)
         with open(salt2, "w") as f:
             f.write(rng.randbytes(16).hex())
         for a_dump, a_salt, n, want in ((dump2, salt_file, buckets, "another conversion fills this table"),
@@ -585,25 +651,32 @@ def main():
             fill("check", out_dir)
             buckets_filled(g, out_dir)
         refused("the tip isn't the block of the snapshot", lambda: set_tip(b"\x01" * 32))
-        if "the canister's tip: %d %s" % (first - 1, B["tip_hash"]) not in seed() or "seeded already" not in seed():
+        if "the canister's tip: %d %s" % (first - 1, easychain.display(tip_hash)) not in seed() or "seeded already" not in seed():
             raise SystemExit("the seed failed on a whole fill")
-        refused("Gate is seeded already", lambda: set_tip(unhex_id(B["tip_hash"])))
+        refused("Gate is seeded already", lambda: set_tip(tip_hash))
+        refused("the headers are seeded already", lambda: p.wait(p.submit(c, "set_raw_headers", pic.encode([("vec", "blob")], [seed_raws]), effective=c, sender=feeder)))
         if "the fill is closed" not in node([os.path.join(TOOLS, "gate-fill.js"), "upload", out_dir], env, fails=True):
             raise SystemExit("the seed left the fill open")
         # A call of it that comes after the seed.
         refused("the fill is closed", lambda: g.call("fill_groups", ["blob", "blob"], [sha_of(), b""], "setup"))
         refused("the fill is closed", lambda: set_headers(sha_of()))
         out_of_service("after the seed, before the feeder's first block")
-        # `gate-feeder serve` doesn't stand in for that block: there is no
-        # stop to end, and where there is (the seed's block left and came
-        # back), Gate still waits.
-        feeder_js = os.path.join(TOOLS, "gate-feeder.js")
-        if "there is no stop to end" not in node([feeder_js, "serve"], seed_env, fails=True):
-            raise SystemExit("gate-feeder serve took a Gate that was only seeded")
-        g.call("undo_block", ["blob"], [unhex_id(B["tip_hash"])], "undo of the seed, before the first block")
-        if "waits for its feeder's first block" not in node([feeder_js, "serve"], seed_env):
-            raise SystemExit("gate-feeder serve didn't say that Gate still waits")
-        out_of_service("after the seed, a stop and gate-feeder serve")
+        # The blocks' headers: Gate holds them, and asks for the first block,
+        # but they don't stand in for it.
+        g.push_headers([chain.raw(h) for h in made], "the blocks' headers")
+        nxt = g.chain_state()["next"]
+        if not nxt or nxt[0][H("hash")] != made[0]:
+            raise SystemExit("Gate doesn't ask for the first block: %r" % (nxt,))
+        out_of_service("with the blocks' headers, before the first block")
+        # Nor does a branch beside the seed's block that leaves and comes
+        # back.
+        leave_seed("a branch beside the seed's block, before the first block")
+        if "holds no undo record" not in why_out():
+            raise SystemExit("a branch beside the seed's block: %r" % why_out())
+        back()
+        if "waits for the first block after its seed" not in why_out():
+            raise SystemExit("after the seed's block came back: %r" % why_out())
+        out_of_service("after the seed's block left and came back")
         # A conversion that replaces the files while an upload opens them:
         # the index is a pipe, so the upload waits in its middle until the
         # summary is another's, and must refuse to mix the two.
@@ -687,72 +760,44 @@ def main():
             print("%s %d: %d inputs, %d outputs, %d out of the mempool"
                   % (label, B["blocks"][i]["height"], r[H("inputs")], r[H("outputs")], r[H("mempool_removed")]), flush=True)
 
-        # The feeder's first block starts the service, and its undo leaves
-        # it on.
+        # The first block after the seed starts the service, and its undo
+        # (Gate's own, for a heavier branch beside it) leaves it on.
         apply(0, "first block after the seed")
         on = [g.query("is_serving", [], [])[0]]
-        u, _ = g.undo("undo of the first block")
+        u, _, _ = g.reorg(chain, tip_hash, "a branch beside the first block")
         on.append(g.query("is_serving", [], [])[0])
-        if on != [True, True] or not serves(g) or u["height"] != first - 1:
-            raise SystemExit("the first block after the seed: serving %r, undone to %d" % (on, u["height"]))
-        print("the feeder's first block: in service", flush=True)
+        if on != [True, True] or not serves(g) or u is None or u["height"] != first - 1:
+            raise SystemExit("the first block after the seed: serving %r, undone to %r" % (on, u))
+        print("the first block after the seed: in service, also after Gate undid it", flush=True)
+        # Only the heaviest chain's next block goes in: not the first block
+        # while the branch beside it is the heaviest, nor a block on a tip
+        # that isn't Gate's.
+        refused("the block isn't the heaviest chain's next", lambda: apply(0, "the first block, off the heaviest chain"))
+        refused("the block's parent isn't the tip", lambda: apply(1, "the second block, on another tip"))
 
-        # The seed's block has no undo record: the undo says so, and Gate
-        # stops serving in the same call.
-        _, tip_hash = g.query("tip", [], [])
-        (r,), _ = g.call("undo_block", ["blob"], [tip_hash], "undo of the seed")
+        # A branch beside the seed's block: nothing can undo that block, and
+        # Gate is out of service until its branch comes back (which a block
+        # can't bring about: only headers).
+        back()
+        undos = g.stats()["undos"]
+        leave_seed("a branch beside the seed's block")
         (on,) = g.query("is_serving", [], [])
         (res,), _ = g.call("push_mempool", [("vec", "blob")], [[txs0[-1].raw]], "push out of service")
-        if r[0] != H("exhausted") or on or res[0] != H("err") or serves(g):
-            raise SystemExit("the seed's block undone: %r, serving %r, push %r, get answers %r" % (r, on, res, serves(g)))
-        print("undo of the seed's block: exhausted, and out of service", flush=True)
-        # A block sent before that undo and applied after it doesn't bring
-        # the service back: only `set_serving` does (or a reinstall), for
-        # the tip that was checked.
-        off = stopped()
-        apply(0, "a block on it, late")
-        (on,) = g.query("is_serving", [], [])
-        if on or serves(g):
-            raise SystemExit("a late block on the seed's brought the service back")
-        refused("Gate's tip is another block by now", lambda: turn_on(off))
-        g.undo("undo of it")
-        print("a late block on it: still out of service", flush=True)
-        # Nor does a `set_serving` for a stop before the last, at the same tip.
-        g.call("undo_block", ["blob"], [tip_hash], "undo of the seed, again")
-        refused("Gate was stopped again since", lambda: turn_on(off))
-        if stopped()["tip"] != off["tip"] or serves(g):
-            raise SystemExit("the second stop: %r after %r, serves %r" % (stopped(), off, serves(g)))
-        # The feeder, with that tip on the active chain, has nothing to
-        # undo, and says that Gate is out of service. `gate-feeder serve`
-        # turns it on, unless bitcoind has the tip off the active chain.
-        p.post("/auto_progress", {"artificial_delay_ms": None})
-        run = subprocess.Popen(["node", feeder_js, "run"], env=dict(seed_env, POLL_MS="200"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        late = threading.Timer(60, run.kill)
-        late.start()
-        said = next((line for line in run.stdout if "out of service" in line), None)
-        late.cancel()
-        run.kill()
-        run.communicate()
-        if said is None:
-            raise SystemExit("the feeder didn't say that Gate is out of service")
-        print("the feeder: " + said.strip(), flush=True)
-        rpc.handler.active = False
-        if "isn't on the active chain" not in node([feeder_js, "serve"], seed_env, fails=True) or serves(g):
-            raise SystemExit("the service came on for a tip off the active chain")
-        rpc.handler.active = True
-        node([feeder_js, "serve"], seed_env)
-        (on,) = g.query("is_serving", [], [])
-        if not on or not serves(g):
-            raise SystemExit("gate-feeder serve didn't bring the service back")
-        rpc.close()
-        p.post("/stop_progress")
-        print("gate-feeder serve: in service", flush=True)
+        if on or res[0] != H("err") or serves(g) or g.stats()["undos"] != undos or "holds no undo record" not in why_out():
+            raise SystemExit("the seed's block left the heaviest chain: serving %r, push %r, get answers %r, %r"
+                             % (on, res, serves(g), why_out()))
+        refused("the block's parent isn't the tip", lambda: apply(1, "a block on a tip off the heaviest chain"))
+        print("the seed's block off the heaviest chain: out of service, nothing undone", flush=True)
+        back()
+        if why_out() or not serves(g):
+            raise SystemExit("the seed's block back on the heaviest chain: %r" % why_out())
+        print("the seed's block back on the heaviest chain: in service", flush=True)
 
-        # The same undo while a push waits for the verifier: both come in
-        # one round, so the undo runs before the verifier's answer. The
-        # push began in service, and must admit nothing after it. Which of
-        # the two runs first isn't ours to say: again until it's the push
-        # (it called the verifier).
+        # The seed's block leaving while a push waits for the verifier: the
+        # push and the headers come in one round, so the headers go in
+        # before the verifier's answer. The push began in service, and must
+        # admit nothing after them. Which of the two runs first isn't ours to
+        # say: again until it's the push (it called the verifier).
         # Of the block's transactions, those the filter passes: the others
         # (with dust, say) never reach the verifier.
         part = []
@@ -784,23 +829,26 @@ def main():
         if admitted:
             # What it admitted goes with the block that holds it.
             apply(0, "to empty the mempool")
-            g.undo("undo of it")
+            g.reorg(chain, tip_hash, "undo of it")
+            back()
             if mempool_set(g):
                 raise SystemExit("the block left its own transactions in the mempool")
         if part:
             calls = g.stats()["verifier_calls"]
             for _ in range(30):
+                branch = easychain.lift(chain, seed_parent, g.chain_state()["header_tip"][1])
                 push = p.submit(c, "push_mempool", pic.encode([("vec", "blob")], [part]), effective=c)
-                undo = p.submit(c, "undo_block", pic.encode(["blob"], [tip_hash]), effective=c)
-                (r,), (res,) = pic.decode(p.wait(undo)), pic.decode(p.wait(push))
-                turn_on(stopped())
+                hdrs = p.submit(c, "push_headers", pic.encode([("vec", "blob")], [[chain.raw(h) for h in branch]]), effective=c)
+                (r,), (res,) = pic.decode(p.wait(hdrs)), pic.decode(p.wait(push))
+                left = "holds no undo record" in why_out()
+                back()
                 if g.stats()["verifier_calls"] > calls:
                     break
             else:
-                raise SystemExit("the undo ran before the push 30 times: nothing was tested")
-            if r[0] != H("exhausted") or res[0] != H("err") or mempool_set(g):
-                raise SystemExit("a push under the undo of the seed: %r, %d in the mempool" % (res[0] == H("ok"), len(mempool_set(g))))
-            print("the same undo under a push: nothing admitted", flush=True)
+                raise SystemExit("the headers went in before the push 30 times: nothing was tested")
+            if r[H("switched")] < 1 or not left or res[0] != H("err") or mempool_set(g):
+                raise SystemExit("a push while the seed's block left: %r, %d in the mempool" % (res[0] == H("ok"), len(mempool_set(g))))
+            print("the seed's block leaving under a push: nothing admitted", flush=True)
             # A verifier that answers wrong, or not at all: an error, and
             # nothing admitted.
             for mode, want in (("short", "the verifier answered"), ("long", "the verifier answered"), ("reject", "the verifier call failed")):
@@ -879,7 +927,8 @@ def main():
                 more = {t.txid for t in last if t.txid in held and t.txid not in gone and any(prev in gone for prev, *_ in t.inputs)}
                 grew = bool(more)
                 gone |= more
-            u, _ = g.undo("undo")
+            # (A heavier branch on the block before it: Gate undoes it.)
+            u, _, _ = g.reorg(chain, made[-3], "undo")
             after = mempool_set(g)
             print("undo of %d: tip %d, %d evicted (%d expected) of %d in the mempool, %d left"
                   % (B["blocks"][-2]["height"], u["height"], u["evicted"], len(gone), len(held), len(after)), flush=True)
@@ -888,6 +937,7 @@ def main():
             if not gone:
                 skipped.append("the evictions and their limit (none of the last block's transactions admitted to the mempool spends the undone block's outputs)")
             # Applied again, the block's outputs are back: so are they.
+            back()
             apply(len(parsed) - 2, "redo")
             m = push_mempool(g, last, 100, "mempool (again)", lambda line: print(line, flush=True))
             if mempool_set(g) != held:
@@ -898,10 +948,11 @@ def main():
                 # whole mempool goes; it fills again like after an upgrade.
                 stable = stable_bytes(g)
                 g.call("set_evict_limit", ["nat64"], [0], "setup")
-                u, _ = g.undo("undo past the limit")
+                u, _, _ = g.reorg(chain, made[-3], "undo past the limit")
                 if u["evicted"] != len(held) or mempool_set(g) or u["height"] != B["blocks"][-3]["height"]:
                     raise SystemExit("an undo past the evictions' limit: %r, %d left" % (u, len(mempool_set(g))))
                 g.call("set_evict_limit", ["nat64"], [20_000_000_000], "setup")
+                back()
                 apply(len(parsed) - 2, "redo 2")
                 push_mempool(g, last, 100, "mempool (refilled)", lambda line: print(line, flush=True))
                 if mempool_set(g) != held:
@@ -934,7 +985,8 @@ def main():
         switch(True)
         print("the mempool's cap kept by an upgrade: %d; the signature checks too (off)" % CAP, flush=True)
         stable = stable_bytes(g)
-        u, _ = g.undo("undo after an upgrade")
+        u, _, _ = g.reorg(chain, made[-2], "undo after an upgrade")
+        back()
         apply(len(parsed) - 1, "redo after an upgrade")
         q = ask_get(g)
         if u["height"] != first - 2 + len(B["blocks"]) or q["tip"] != first - 1 + len(B["blocks"]) or stable_bytes(g) != stable:
@@ -993,6 +1045,71 @@ def main():
         if on[0] != H("err") or "the verifier call failed" not in on[1] or great_id in mempool_set(g) or s2["verifier_calls"] != s1["verifier_calls"] + 1:
             raise SystemExit("a push with the signature checks on again: %r, %r" % (on, s2))
         print("the signature checks: refused to a stranger and a feeder; off, a push calls no verifier and its checks pass; on, it calls it again", flush=True)
+        rpc.close()
+
+        # The feeder (gate-feeder run), end to end, on a Gate of its own
+        # without a fill, from a made-up bitcoind of blocks of a coinbase
+        # alone: the header window's seed, then headers and blocks. Then
+        # bitcoind's active chain moves to a heavier branch beside the last
+        # two: the feeder sends its headers, Gate undoes the two by itself,
+        # and the feeder sends the branch's blocks, as far as bitcoind can
+        # give them.
+        feeder_js = os.path.join(TOOLS, "gate-feeder.js")
+        c3 = p.create_canister()
+        install(p, c3, open(GATE, "rb").read(), init)
+        g3 = Gate(p, c3)
+        g3.call("set_feeders", [("vec", "principal")], [[feeder]], "setup")
+        chain3, tip3 = easychain.Chain(b"feeder"), 900_000
+        times3 = [1_765_000_000 + 600 * i for i in range(11)]
+        # From the difficulty period's first block, as the feeder seeds it.
+        _, base3 = chain3.seed(tip3, times3, easy=False)
+        bodies, ours, h = {}, [], base3
+        for i in range(3):
+            h, bodies[h] = easychain.coinbase_block(chain3, h, b"ours %d" % i)
+            ours.append(h)
+        g3.call("set_tip", ["nat", "blob", ("vec", "nat32")], [tip3, base3, times3], "setup")
+        node3 = FakeNode(chain3, ours[-1], bodies)
+        env3 = dict(seed_env, CANISTER_ID=pic.principal_text(c3), BTC_RPC_PORT=str(node3.port), POLL_MS="200")
+        p.post("/auto_progress", {"artificial_delay_ms": None})
+        run = subprocess.Popen(["node", feeder_js, "run"], env=env3, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        def until(want, seconds=120):
+            """The feeder's output, printed, up to a line with `want`."""
+            late = threading.Timer(seconds, run.kill)
+            late.start()
+            try:
+                for line in run.stdout:
+                    print("  feeder: " + line.rstrip(), flush=True)
+                    if want in line:
+                        return line
+            finally:
+                late.cancel()
+            raise SystemExit("the feeder didn't say %r" % want)
+        try:
+            until("set_raw_headers")
+            until("at the tip %d" % (tip3 + 3))
+            st = g3.chain_state()
+            if st["tip"] != (tip3 + 3, ours[-1]) or g3.stats()["undos"] != 0:
+                raise SystemExit("the feeder's blocks: %r" % (st,))
+            theirs, h = [], ours[0]
+            for i in range(3):
+                h, bodies[h] = easychain.coinbase_block(chain3, h, b"theirs %d" % i)
+                theirs.append(h)
+            # One more on it, which bitcoind can't give.
+            missing = chain3.child(theirs[-1])
+            node3.bodies.update(bodies)
+            node3.set_active(missing)
+            until("the heaviest chain switched")
+            until("which bitcoind can't give")
+            st, s3 = g3.chain_state(), g3.stats()
+            if st["tip"] != (tip3 + 4, theirs[-1]) or s3["undos"] != 2 or st["next"][0][H("hash")] != missing:
+                raise SystemExit("after bitcoind's reorg: %r, %d undos" % (st, s3["undos"]))
+            print("the feeder: seeded the headers, sent headers and blocks; after bitcoind's reorg its headers, and Gate undid 2 blocks by itself; then the branch's blocks", flush=True)
+        finally:
+            run.kill()
+            run.communicate()
+            p.post("/stop_progress")
+            node3.close()
         if bad:
             raise SystemExit(1)
         print("ok, but not tested: " + "; ".join(skipped) if skipped else "ok, all of it")

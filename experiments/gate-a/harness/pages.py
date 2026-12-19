@@ -159,7 +159,7 @@ def main():
 
     uL = sub(L["undo"]["prof"]["undo"], L["pushes"][-1]["prof"]["undo"])
     uM = sub(M["undo"]["prof"]["undo"], M["pushes"][-1]["prof"]["undo"])
-    table("The undo of block %d (undo_block)" % L["blocks"][-1]["height"], rows(uL, uM, 1), lambda x: "%.3fG" % (x / 1e9))
+    table("The undo of block %d" % L["blocks"][-1]["height"], rows(uL, uM, 1), lambda x: "%.3fG" % (x / 1e9))
 
     print("\nPer block: page charges by group (G)")
     groups = {"table pages": [4, 5], "undo+headers": [6, 7], "records": [8, 9], "parse": [2], "table (heap)": [3],
