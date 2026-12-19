@@ -17,8 +17,8 @@ again while the upload opens it, or one without a summary (an interrupted
 conversion). The seed takes only the whole fill of its own conversion and
 closes it, and Gate serves from the first block after it. A verifier that
 answers a verdict too few or too many, or not at all, admits nothing. The
-mempool's cap (`set_mempool_cap`) is refused to a stranger, to a feeder and
-past its bounds; a reinstall starts from the default, and an upgrade and
+mempool's cap (`set_mempool_cap`) is refused to a stranger and to a feeder,
+and takes any value (0, 1, 2^80); a reinstall starts from the default, and an upgrade and
 the mempool that an undo makes anew keep what was set. Then
 the first block's transactions go in as the
 mempool, and `get` (the typed query's mempool parts) must count them; then
@@ -477,20 +477,18 @@ def main():
             refused(NOT_TAKEN, lambda: as_stranger(method, types, values))
             refused("only a controller or a feeder", lambda: p.query(c, method, pic.encode(types, values), sender=stranger))
         # The mempool's cap: the controllers' alone (a feeder's call passes
-        # `inspect`, and the update refuses it), from 1 MB to 300 MB.
+        # `inspect`, and the update refuses it), any value.
         set_cap = lambda n: g.call("set_mempool_cap", ["nat"], [n], "setup")
         refused(NOT_TAKEN, lambda: as_stranger("set_mempool_cap", ["nat"], [CAP]))
         refused("only a controller may set the mempool's cap",
                 lambda: p.wait(p.submit(c, "set_mempool_cap", pic.encode(["nat"], [CAP]), effective=c, sender=feeder)))
-        for n in (0, 999_999, 300_000_001):
-            refused("the mempool's cap is from 1000000 to 300000000 bytes", lambda: set_cap(n))
         if g.stats()["mempool_cap"] != CAP_DEFAULT:
             raise SystemExit("the mempool's cap before it was set: %r" % g.stats()["mempool_cap"])
-        for n in (1_000_000, 300_000_000, CAP):
+        for n in (0, 1, 2**80, CAP):
             set_cap(n)
             if g.stats()["mempool_cap"] != n:
                 raise SystemExit("the mempool's cap set to %d reads %r" % (n, g.stats()["mempool_cap"]))
-        print("the mempool's cap: refused to a stranger, a feeder and past its bounds; set to %d" % CAP, flush=True)
+        print("the mempool's cap: refused to a stranger and a feeder; 0, 1 and 2^80 taken; set to %d" % CAP, flush=True)
         # A call of an upload that began before a reinstall.
         refused("no fill has begun", lambda: g.call("fill_groups", ["blob", "blob"], [b"", b""], "setup"))
         # Nor the headers of its seed, or a block of its feeder.

@@ -144,20 +144,17 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public query func get_feeders() : async [Principal] { feeders };
 
   // The mempool's cap, in bytes of its transactions as uploaded: the
-  // controllers' alone, from MEMPOOL_CAP_MIN to MEMPOOL_CAP_MAX (wasm32's
-  // 4 GiB: a full mempool of 100 MB took a peak of 1.1 GB of memory).
-  // `stats` reads it (`mempool_cap`). Raised, the mempool takes more at
-  // once. Lowered under what it holds, nothing goes for it in this
-  // message: an upload then needs room as when the mempool is full, from
-  // the ROOM_WALK lowest ranked below it (Mempool.roomCheck), else it's
-  // "mempool full"; an undo's trim is bounded the same way; and blocks
-  // take the mempool down under the cap.
-  transient let MEMPOOL_CAP_MIN : Nat = 1_000_000;
-  transient let MEMPOOL_CAP_MAX : Nat = 300_000_000;
-
+  // controllers' alone, any Nat. They are trusted to choose it with care:
+  // memory is what it costs (wasm32 stops at 4 GiB, Gate's limit is 3 GiB;
+  // full at 200 MB, Gate's memory reached 1.275 GB). `stats` reads it
+  // (`mempool_cap`). Raised, the mempool takes more at once. Lowered under
+  // what it holds, nothing goes for it in this message: an upload then
+  // needs room as when the mempool is full, from the ROOM_WALK lowest
+  // ranked below it (Mempool.roomCheck), else it's "mempool full"; an
+  // undo's trim is bounded the same way; and blocks take the mempool down
+  // under the cap. At 0 nothing comes in.
   public shared ({ caller }) func set_mempool_cap(bytes : Nat) : async () {
     if (not Prim.isController(caller)) Runtime.trap("only a controller may set the mempool's cap");
-    if (bytes < MEMPOOL_CAP_MIN or bytes > MEMPOOL_CAP_MAX) Runtime.trap("the mempool's cap is from " # MEMPOOL_CAP_MIN.toText() # " to " # MEMPOOL_CAP_MAX.toText() # " bytes");
     mempoolCap := bytes;
     mempool.cap := bytes;
   };
