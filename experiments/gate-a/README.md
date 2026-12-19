@@ -239,18 +239,33 @@ after an upload:
   which writes on from there, would write over them and later read
   another block's bytes as their undo.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
-  block Gate's tip shares with bitcoind's chain, then the block Gate asks
-  for, by hash, and waits if bitcoind doesn't have it. While Gate holds
-  bitcoind's branch beside its heaviest chain, each call goes on from the
-  last header sent, that one sent again first: Gate's answer says it
-  still holds it (a controller may have seeded the window again). Where
-  Gate's heaviest chain leaves bitcoind's, it sends the one header past
-  the limit that a tie there needs. Where bitcoind's
-  chain leaves Gate's below the lowest branch point Gate weighs (2,000
-  below its blocks, or its window's low end), it logs an error at every
-  new bitcoind tip and sends nothing: Gate serves its own chain, and a
+  block Gate's tip shares with bitcoind's chain, and once each the other
+  branches bitcoind knows (`getchaintips`) that leave its chain inside
+  Gate's window; then the block Gate asks for, by hash, and waits if
+  bitcoind doesn't have it. While Gate holds bitcoind's branch beside its
+  heaviest chain, each call goes on from the last header sent, that one
+  sent again first: Gate's answer says it still holds it (a controller
+  may have seeded the window again). Where Gate's heaviest chain leaves
+  bitcoind's, it sends the one header past the limit that a tie there
+  needs. Where bitcoind's chain leaves Gate's below the lowest branch
+  point Gate weighs (2,000 below its blocks, or its window's low end), it
+  logs an error at every new bitcoind tip and sends none of that chain's
+  headers: Gate serves its own chain, and a
   controller must look. A `seed` cut short after `set_tip` sends the
   header window's seed when run again.
+- **Who may send what:** `push_headers` is open: nothing rests on the
+  sender. A stranger's call passes `inspect` (at no cost to Gate) only
+  with 1-100 headers of 80 bytes whose first is new and passes every check
+  (`HeaderChain.verify`, ~0.14M instructions), so each one that comes in
+  carries real proof of work; the call checks the rest and stops at the
+  first it refuses. The 100 bound keeps each call small (~8 KB of
+  ingress), since every copy of one sent in the same round passes
+  `inspect` until the first runs. `push_block` stays the feeders' and the
+  controllers': to refuse a junk body under the right header at no cost,
+  `inspect` would have to check the merkle root, ~150-270 instructions a
+  byte of hashing with the sha2 package on wasm32: 175-350M for recent
+  full blocks, over inspect's 200M. bitcoind can withhold a block from
+  Gate, not forge one; another feeder covers that.
 - **Tests**: `out/gate-easy.wasm` and `out/gate-forcegc.wasm` take
   headers at regtest's difficulty (`Pow.EASY`, set only by build.sh's
   copy; neither may go on mainnet), so the tests can mine

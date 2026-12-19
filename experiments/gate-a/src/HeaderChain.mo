@@ -309,22 +309,25 @@ module {
 
   func check(r : Result.Result<(), Text>) : ?Text = switch r { case (#err e) ?e; case (#ok) null };
 
-  // Header `raw` checked and stored: on the canonical chain, beside it, or
-  // in place of its tip and the blocks under it to a common ancestor (a
-  // heavier branch). `nowSecs` is the IC's clock. A header above
-  // `maxHeight` is refused, Gate keeps its applied blocks in the window,
-  // unless it is on a branch beside the canonical chain and makes that
-  // branch the heaviest: a branch that ties the canonical chain at
-  // `maxHeight` still takes over with one header more (its work is read
-  // from its bits before they are checked; the checks refuse a header
-  // whose bits are wrong). Never further: two such branches that switch
-  // in turn (their bits differ after a retarget) could otherwise climb.
-  // So the canonical tip goes one above `maxHeight` at most, and only
-  // with a switch.
-  // `applied` is the height of Gate's applied tip: competing headers stay
-  // FORK_DEPTH below it even where the headers run further ahead of it, so
-  // that a branch which replaces Gate's blocks can still be weighed.
-  public func push(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat, applied : Nat) : Result.Result<Pushed, Text> {
+  // What `verify` found: a header Gate holds, or a new one that passed,
+  // with its height and work, and whether it extends the canonical tip.
+  public type Checked = {
+    #known;
+    #new : { hash : Blob; prev : Blob; height : Nat; work : Nat; extends : Bool };
+  };
+
+  // Header `raw` checked against what Gate holds, nothing stored: for
+  // `push`, and for `inspect` (a stranger's first header). `nowSecs` is the
+  // IC's clock. A header above `maxHeight` is refused, Gate keeps its
+  // applied blocks in the window, unless it is on a branch beside the
+  // canonical chain and makes that branch the heaviest: a branch that ties
+  // the canonical chain at `maxHeight` still takes over with one header
+  // more (its work is read from its bits before they are checked; the
+  // checks refuse a header whose bits are wrong). Never further: two such
+  // branches that switch in turn (their bits differ after a retarget)
+  // could otherwise climb. So the canonical tip goes one above `maxHeight`
+  // at most, and only with a switch.
+  public func verify(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat) : Result.Result<Checked, Text> {
     if (not s.ready) return #err("Gate has no headers yet (to be seeded)");
     if (raw.size() != 80) return #err("a header is 80 bytes");
     let ?parsed = Header.parseHeader(raw) else return #err("the header doesn't parse");
@@ -362,15 +365,31 @@ module {
       };
     } else check(Header.validateParsed(parsed, hash, height, expected, p.hash, mtp, nowSecs));
     switch failed { case (?e) return #err e; case null {} };
-    if (extends) {
-      append(s, hash, raw, work);
-      prune(s, applied);
-      return #ok(#extended);
+    #ok(#new { hash; prev = parsed.prev_hash; height; work; extends });
+  };
+
+  // Header `raw` checked (`verify`) and stored: on the canonical chain,
+  // beside it, or in place of its tip and the blocks under it to a common
+  // ancestor (a heavier branch). `applied` is the height of Gate's applied
+  // tip: competing headers stay FORK_DEPTH below it even where the headers
+  // run further ahead of it, so that a branch which replaces Gate's blocks
+  // can still be weighed.
+  public func push(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat, applied : Nat) : Result.Result<Pushed, Text> {
+    switch (verify(s, sha, raw, nowSecs, easy, maxHeight)) {
+      case (#err e) #err e;
+      case (#ok(#known)) #ok(#known);
+      case (#ok(#new h)) {
+        if (h.extends) {
+          append(s, h.hash, raw, h.work);
+          prune(s, applied);
+          return #ok(#extended);
+        };
+        s.forks.add(h.hash, h.height, { hash = h.hash; prev = h.prev; raw; height = h.height; work = h.work });
+        let result = if (h.work > s.tipWork) switchTo(s, h.hash, h.work) else #fork;
+        prune(s, applied);
+        #ok(result);
+      };
     };
-    s.forks.add(hash, height, { hash; prev = parsed.prev_hash; raw; height; work });
-    let result = if (work > s.tipWork) switchTo(s, hash, work) else #fork;
-    prune(s, applied);
-    #ok(result);
   };
 
   // The chain switched to the branch ending at fork header `id`, heavier

@@ -37,14 +37,16 @@
  *     holds the branch beside its heaviest chain, that one sent again first
  *     so that Gate's answer says it still holds it, and no more than Gate
  *     takes ahead of its blocks: one more where bitcoind's branch ties
- *     Gate's heaviest chain there); and the block Gate asks for
+ *     Gate's heaviest chain there); the other branches bitcoind knows
+ *     (`getchaintips`) inside Gate's window, each once; and the block Gate
+ *     asks for
  *     (`chain_state`'s `next`), fetched by its hash, its transactions
  *     stripped of witnesses. While Gate undoes blocks, this waits. If
  *     bitcoind doesn't have the block Gate asks for, this waits too. Where
  *     bitcoind's chain leaves Gate's deeper than Gate weighs a branch
  *     (HeaderChain.FORK_DEPTH below its blocks, or the window's low end),
- *     this says so as an error at every new bitcoind tip, and sends no
- *     headers: Gate keeps its chain and serves it, and a controller must
+ *     this says so as an error at every new bitcoind tip, and sends none
+ *     of that chain's headers: Gate keeps its chain and serves it, and a controller must
  *     look (a reorg that deep, or bitcoind far behind: reinstall Gate, dump
  *     and fill again, if bitcoind is right).
  *
@@ -188,7 +190,9 @@ const unknownToNode = (e) => /"code":\s*-5\b/.test(String(e));
 // outweighs it, which may take more than one call (a tie keeps the first
 // seen): the next call goes on from this header, not from where Gate's
 // heaviest chain and bitcoind's meet, which would send the branch's first
-// headers again and again. That call sends it again first, so that Gate's
+// headers again and again. Nor is what Gate held already sent again at
+// every poll where Gate knows more than bitcoind (anyone may push headers),
+// but for this one: the next call sends it again first, so that Gate's
 // answer says whether Gate still holds it (a controller may have seeded
 // the header window again since): refused, it is forgotten, and the next
 // call goes from where the chains meet. Where Gate refuses a header after
@@ -278,6 +282,41 @@ async function pushHeaders(gate, tip, tipHash, header) {
     sent = { height: to, hash: hashes[hashes.length - 1] };
     return r.taken > 0n || to < limit;
 }
+// The branches beside bitcoind's active chain (`getchaintips`), so that Gate
+// sees every branch bitcoind knows: each one's headers from where it leaves
+// the active chain, once. Those that leave it below Gate's window (Gate
+// couldn't place them), are longer than a call, or that bitcoind found
+// invalid, are skipped; one that reaches past what Gate takes ahead of its
+// blocks waits.
+const tipsDone = new Set();
+async function pushTips(gate, low, tip) {
+    const tips = await rpc.call("getchaintips");
+    let taken = 0;
+    for (const t of tips) {
+        if (t.status === "active" || t.status === "invalid" || t.branchlen === 0 || tipsDone.has(t.hash))
+            continue;
+        const from = t.height - t.branchlen + 1;
+        if (from <= low || t.branchlen > 2000) {
+            tipsDone.add(t.hash);
+            continue;
+        }
+        if (t.height > tip + HEADERS_AHEAD)
+            continue;
+        const raws = [];
+        let h = t.hash;
+        for (let i = 0; i < t.branchlen; i++) {
+            raws.unshift(Buffer.from(await rpc.call("getblockheader", [h, false]), "hex"));
+            h = (await rpc.call("getblockheader", [h])).previousblockhash;
+        }
+        const r = await gate.push_headers(raws);
+        const [refused] = r.refused;
+        const what = `bitcoind's branch ${from}–${t.height} ${t.hash} (${t.status}): ${r.taken} new, ${r.known} known${r.switched > 0n ? `, the heaviest chain switched ${r.switched}×` : ""}; Gate's header tip ${r.header_tip}`;
+        log(refused !== undefined ? `${what}; refused at ${from + Number(refused.index)}: ${refused.why}` : what);
+        tipsDone.add(t.hash);
+        taken += Number(r.taken);
+    }
+    return taken;
+}
 async function run() {
     const gate = await gateActor(log);
     const poll = Number(process.env.POLL_MS ?? 5_000);
@@ -310,7 +349,7 @@ async function run() {
                 continue;
             }
             const header = { height: Number(st.header_tip.height), hash: displayHex(st.header_tip.hash), low: Number(st.header_tip.low) };
-            if (await pushHeaders(gate, height, displayHex(st.tip.hash), header)) {
+            if (await pushHeaders(gate, height, displayHex(st.tip.hash), header) || await pushTips(gate, header.low, height) > 0) {
                 told = "";
                 continue;
             }
