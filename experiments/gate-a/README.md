@@ -245,19 +245,30 @@ Caveats:
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
   block_explorer for the rest. The projected blocks are PR #127's (linear
   time on chains).
-- **The live version** is commit 9d6fe00 (module `0x4b3d984c…`, #123's
-  branch with #151, #152, #157 and #160), since 2026-12-19 09:45 UTC: the
-  cap kept at 200 MB, the signature checks on. 34696a5 (`0x27efa72c…`)
-  isn't a way back: moc refuses to drop the stable variable #157 adds
-  (`signatureChecks`). Before it, 34696a5 since 2026-12-18 10:15 UTC (PR
-  #151, the cap as a setting: 150 MB, then 200 MB from 14:09 UTC); before
-  that 7c8c7ea since 2026-12-17 15:02 UTC, which moc wouldn't take back
-  either (34696a5's `mempoolCap`); 277d459, 4046466 and 0d0875f have
+- **The live version** is commit 28857da (module `0x900ae0d1…`, #123's
+  branch with #163, #165 and #166, built with sha2 0.3.4), since
+  2026-12-19 17:43 UTC: the cap kept at 200 MB, the signature checks kept
+  off. Its way back is the snapshot `00000000000000000000000000c0caf60101`
+  (10.29 GiB, ≈0.28T cycles a day to keep at the 13-node storage price),
+  taken at 17:43:42 with the feeder and Gate stopped, right before the
+  install (17:43:54): see the next point. Built with `build.sh` and moc
+  1.16.2 from an export of the commit; 9d6fe00 rebuilt the same way gave
+  its installed module 0x4b3d984c's code, data and Candid byte for byte
+  (only the `motoko:stable-types` metadata differs, in path-dependent
+  type-name hashes). Before it, 9d6fe00 (`0x4b3d984c…`, #123's branch with #151,
+  #152, #157 and #160) since 09:45 UTC, the cap kept at 200 MB, the
+  signature checks on until 10:37 UTC. 34696a5 (`0x27efa72c…`) isn't a
+  way back from 9d6fe00: moc refuses to drop the stable variable #157 adds
+  (`signatureChecks`). Before 9d6fe00, 34696a5 since 2026-12-18 10:15 UTC
+  (PR #151, the cap as a setting: 150 MB, then 200 MB from 14:09 UTC);
+  before that 7c8c7ea since 2026-12-17 15:02 UTC, which moc wouldn't take
+  back either (34696a5's `mempoolCap`); 277d459, 4046466 and 0d0875f have
   7c8c7ea's interface and stable variables. 3f40eb3 isn't one either. The
-  feeder and its tools on the node are 9d6fe00's since the same upgrade
-  (0d0875f's before, kept in `~/gate-b/bak-pre-9d6fe00`); the mempool
-  uploader there is 7c8c7ea's (as `main`'s since #143, the same as this
-  branch's), since 15:57 UTC on 2026-12-17.
+  feeder and its tools on the node are 9d6fe00's since that upgrade
+  (0d0875f's before, kept in `~/gate-b/bak-pre-9d6fe00`; no feeder code
+  changed up to 28857da); the mempool uploader there is 7c8c7ea's (as
+  `main`'s since #143, the same as this branch's), since 15:57 UTC on
+  2026-12-17.
 - **The way back from the flat spend (#166) is a snapshot.** From the
   upgrade that brings #166 on, a spend marks its record in place and a
   group spent whole stays in its page, dropped. A wasm from before #166
@@ -325,7 +336,7 @@ Caveats:
   blocks take the mempool down under the cap (`ClusterTest`'s
   `capLowered`). Back to 100 MB is the quick way back from a larger cap.
 - **The signature checks,** a switch of the controllers', live since
-  2026-12-19 09:45 UTC (9d6fe00) and on:
+  2026-12-19 09:45 UTC (9d6fe00), on until 10:37 UTC and off since:
   `set_signature_checks(on)`, on until it's set, in a stable variable, so an
   upgrade keeps it; `stats` reads it (`signature_checks`). Off, for a
   trusted uploader, `push_mempool` makes no `verify_paid` call (none of its
