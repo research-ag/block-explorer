@@ -66,6 +66,14 @@ root:
 mops install
 ```
 
+All but one: sha2. block_explorer takes `sha2` (0.4.0, made for wasm64),
+Gate the root's `sha2@0.3` (0.3.4), which `build.sh` passes to moc as
+`sha2`. On wasm32 Motoko boxes large `Nat32` values, so 0.4 costs more
+there and allocates. 0.3.4 takes 10-14% fewer instructions to check a
+recent block's merkle root (txids included), and 16% fewer for a
+transaction's admission (34.4M to 29.0M on blocks 979,189-979,191).
+Gate's stable types are the same with either.
+
 Then here. The compiler is Gate's own, not the one `mops.toml` pins:
 
 ```bash

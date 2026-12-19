@@ -231,6 +231,10 @@ The only regression is 64-bit values in heap arrays.
     buddy-alloc, merkle, enumeration, esplora, promtracker and
     heaviest-chain;
   - every block_explorer module, UtxoKey through Esplora.
+  - Gate itself builds with `sha2` 0.3.4 (the root's `sha2@0.3`, which
+    `build.sh` passes as `sha2`): 0.4 is made for wasm64, and on wasm32
+    it boxes large `Nat32` values. 0.3.4 takes 10-14% fewer instructions
+    for a block's merkle root, 16% fewer for a transaction's admission.
 - **Mempool.mo needs one change:** line 2713, `do ? {...} != ? #fee_bump`,
   must be parenthesized on 1.x.
 - **block_explorer's `main.mo` doesn't compile on 1.x.** It uses contextual

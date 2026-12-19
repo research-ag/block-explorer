@@ -4,18 +4,27 @@
 #   MOC=/path/to/moc-1.16.2 ./build.sh [--check FILE]
 #
 # The packages are the repo's (`mops sources` at the repo root, after
-# `mops install`). Output: out/gate.wasm, out/stub.wasm (wasm-opt -O3 when
-# wasm-opt is on the PATH).
+# `mops install`), but for sha2: the root's `sha2@0.3` (0.3.4) as `sha2`,
+# since 0.4 is made for wasm64 (on wasm32 it boxes and allocates more).
+# Output: out/gate.wasm, out/stub.wasm (wasm-opt -O3 when wasm-opt is on
+# the PATH).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 : "${MOC:?set MOC to a moc 1.16.x binary}"
 pkgs=()
+sha2=""
 while read -r flag name path; do
   [ "$flag" = "--package" ] || continue
   case "$path" in /*) ;; *) path="$root/$path" ;; esac
-  pkgs+=(--package "$name" "$path")
+  case "$name" in
+    sha2) ;;
+    sha2@0.3) sha2=$path ;;
+    *) pkgs+=(--package "$name" "$path") ;;
+  esac
 done < <(cd "$root" && { mops sources 2>/dev/null | tr '\n' ' ' | sed 's/--package/\n--package/g'; echo; })
+case "$sha2" in */sha2@0.3.4/src) ;; *) echo "build.sh: no sha2 0.3.4 among the root's packages (sha2@0.3: '$sha2')" >&2; exit 1 ;; esac
+pkgs+=(--package sha2 "$sha2")
 flags=(--legacy-persistence --incremental-gc --max-stable-pages 4194304)
 if [ "${1:-}" = "--check" ]; then
   exec "$MOC" --check "${flags[@]}" "${pkgs[@]}" "$2"
