@@ -293,6 +293,32 @@ def part_easy(p, stub):
           "a fork at its tip and its child taken; one 2,000 below it kept, one 2,001 below pruned"
           % (per / 1e6, s["header_low"], forks), flush=True)
 
+    # A tie at the lead: another branch from Gate's tip (T + 10), as long
+    # as the heaviest chain's 2,016 ahead, doesn't switch (the first seen
+    # keeps a tie); its next header, one above the lead, makes it the
+    # heaviest, and Gate takes it. The old branch's next ties it there, and
+    # the new one's next would extend the heaviest chain: both refused.
+    lead = chain.branch(B[-1], 2016)
+    for i in range(0, len(lead), 1000):
+        r, _ = g.push_headers([chain.raw(h) for h in lead[i:i + 1000]], "a tie at the lead")
+        if r[H("switched")] or r[H("refused")]:
+            raise SystemExit("the tie at the lead: %r" % (r,))
+    if g.chain_state()["header_tip"] != (T + 2026, run[-1]):
+        raise SystemExit("the tie at the lead switched: %r" % (g.chain_state(),))
+    over = chain.child(lead[-1])
+    r, _ = g.push_headers([chain.raw(over)], "one above the lead")
+    st = g.chain_state()
+    if (r[H("switched")] != 1 or st["header_tip"] != (T + 2027, over) or st["undo_to"] is not None
+            or st["tip"] != (T + 10, B[-1]) or st["next"][0][H("hash")] != lead[0]):
+        raise SystemExit("one above the lead, beside the heaviest chain: %r, %r" % (r, st))
+    header_refused(g, [chain.raw(chain.child(run[-1]))], "ahead of Gate's blocks")
+    header_refused(g, [chain.raw(chain.child(over))], "ahead of Gate's blocks")
+    s = g.stats()
+    if s["header_low"] != s["header_tip"] - 6143:
+        raise SystemExit("the window after the lead's switch: %r" % ({k: s[k] for k in ("header_tip", "header_low")},))
+    print("  a branch tying the heaviest chain at the lead (2,016 ahead): no switch; its next header, one above the lead, "
+          "made it the heaviest; the old branch's next and the new tip's child refused", flush=True)
+
     # An upgrade keeps the headers.
     before = g.chain_state()
     install(p, g.c, open(GATE_EASY, "rb").read(), init, mode="upgrade")

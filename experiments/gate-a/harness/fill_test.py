@@ -50,11 +50,14 @@ Gate: the feeder goes on from Gate's tip instead of its header tip, and
 sends bitcoind's chain and blocks once that chain outweighs the branch.
 Then a controller seeds Gate's header window again while the feeder has
 sent headers above Gate's blocks (bitcoind withholding those): the feeder
-sends them again, and the blocks once bitcoind has them. Last, bitcoind's
+sends them again, and the blocks once bitcoind has them. Then bitcoind's
 chain leaves Gate's at the window's lowest header, below where Gate weighs
-a branch: the feeder says so and sends nothing, and Gate serves on. The
-seed (`gate-feeder seed`) cut short after `set_tip`, run again, sends the
-header window's seed alone.
+a branch: the feeder says so and sends nothing, and Gate serves on. Last,
+a tie at the lead: a branch bitcoind doesn't know, 2,016 ahead of Gate's
+blocks, and bitcoind's chain beside it, as long and one further; a new
+feeder sends the header above the lead, Gate switches, and takes
+bitcoind's next block. The seed (`gate-feeder seed`) cut short after
+`set_tip`, run again, sends the header window's seed alone.
 
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
 
@@ -1216,6 +1219,34 @@ def main():
             if st["tip"] != (tip3 + 10, late[-1]) or st["undo_to"] is not None or s3["header_tip"] != tip3 + 10 or s3["header_forks"] != forks or not on:
                 raise SystemExit("bitcoind's chain below Gate's window: %r, %r, serving %r" % (st, {k: s3[k] for k in ("header_tip", "header_forks")}, on))
             print("the feeder: bitcoind's chain leaves Gate's below where Gate weighs a branch: it said so and sent nothing; Gate serves its chain", flush=True)
+            # A tie at the lead: someone else sends Gate a branch bitcoind
+            # doesn't know, from Gate's tip to 2,016 ahead of its blocks;
+            # bitcoind's chain from Gate's tip ties it there and goes one
+            # further. A new feeder (500 headers a call) sends bitcoind's
+            # branch to the tie and the header above the lead, which makes
+            # it the heaviest: Gate switches, and asks for bitcoind's next
+            # block, not the other branch's, which bitcoind can't give.
+            run.kill()
+            run.communicate()
+            other = chain3.branch(late[-1], 2016)
+            node3.hidden.update(other)
+            for i in range(0, len(other), 1000):
+                g3.push_headers([chain3.raw(h) for h in other[i:i + 1000]], "a branch bitcoind doesn't know, to the lead")
+            if g3.chain_state()["header_tip"] != (tip3 + 2026, other[-1]):
+                raise SystemExit("the branch to the lead: %r" % (g3.chain_state(),))
+            first, body = easychain.coinbase_block(chain3, late[-1], b"lead 0")
+            node3.bodies[first] = body
+            ties = [first] + chain3.branch(first, 2016)
+            node3.set_active(ties[-1])
+            undos = g3.stats()["undos"]
+            run = subprocess.Popen(["node", feeder_js, "run"], env=dict(env3, PUSH_HEADERS="500"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            until("the heaviest chain switched")
+            # Its first block, then the next, which bitcoind can't give.
+            until("which bitcoind can't give")
+            st = g3.chain_state()
+            if st["tip"] != (tip3 + 11, first) or st["header_tip"] != (tip3 + 2027, ties[-1]) or g3.stats()["undos"] != undos:
+                raise SystemExit("bitcoind's chain past a tie at the lead: %r, %d undos" % (st, g3.stats()["undos"] - undos))
+            print("the feeder: bitcoind's chain tied a branch it doesn't know at the lead (2,016 ahead); it sent the header above the lead, Gate switched, then the block", flush=True)
         finally:
             run.kill()
             run.communicate()

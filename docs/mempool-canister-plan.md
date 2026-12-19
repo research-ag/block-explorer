@@ -1219,7 +1219,9 @@ running uploaders, which stay unchanged. It follows bitcoind:
   Gate's blocks where the headers run further ahead); a branch takes over
   only with strictly more work, so the first seen keeps a tie. Work counts from the seed's first header: Gate trusts its seed
   once, as it trusts its snapshot. Headers run ahead of the blocks by
-  2,016 at most.
+  2,016 at most, but for one more that makes a branch beside the
+  heaviest chain the heaviest (a tie at the limit can't hold Gate on the
+  first branch seen).
 - **The seed of the window** (`set_raw_headers`): the raw headers from the
   difficulty period's first block to the tip, and deep enough for a branch
   that forks up to 100 below the tip (its median times, and the period

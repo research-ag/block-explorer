@@ -47,10 +47,11 @@ import Reorg "mo:heaviest-chain/Reorg";
 
 module {
   // Canonical headers kept: those a kept branch's checks read. The headers
-  // run up to 2,016 ahead of Gate's blocks (Gate's HEADERS_AHEAD), branches
-  // are kept down to FORK_DEPTH below those blocks, and such a branch's
-  // first retarget reads the time of a header up to 2,015 below its
-  // parent: 2,016 + 2,000 + 2,015 + 1 = 6,032 heights, and some. Fixed when
+  // run up to 2,016 ahead of Gate's blocks (Gate's HEADERS_AHEAD; one more
+  // where a branch takes over there), branches are kept down to FORK_DEPTH
+  // below those blocks, and such a branch's first retarget reads the time
+  // of a header up to 2,015 below its parent: 2,017 + 2,000 + 2,015 + 1 =
+  // 6,033 heights, and some. Fixed when
   // the ring is made (`new`): another size needs a ring and a seed anew.
   public let WINDOW : Nat = 6144;
   // Competing headers kept this far below the tip, or below the applied
@@ -311,7 +312,13 @@ module {
   // Header `raw` checked and stored: on the canonical chain, beside it, or
   // in place of its tip and the blocks under it to a common ancestor (a
   // heavier branch). `nowSecs` is the IC's clock. A header above
-  // `maxHeight` is refused: Gate keeps its applied blocks in the window.
+  // `maxHeight` is refused, Gate keeps its applied blocks in the window,
+  // unless it is on a branch beside the canonical chain and makes that
+  // branch the heaviest: a branch that ties the canonical chain at
+  // `maxHeight` still takes over with one header more (its work is read
+  // from its bits before they are checked; the checks refuse a header
+  // whose bits are wrong). So the canonical tip goes one above
+  // `maxHeight` at most, and only with a switch.
   // `applied` is the height of Gate's applied tip: competing headers stay
   // FORK_DEPTH below it even where the headers run further ahead of it, so
   // that a branch which replaces Gate's blocks can still be weighed.
@@ -323,7 +330,9 @@ module {
     if (s.index.get(Blob.compare, hash) != null or s.forks.contains(hash)) return #ok(#known);
     let ?p = parentOf(s, parsed.prev_hash) else return #err("unknown parent: not in Gate's window of " # WINDOW.toText() # " headers, nor a branch it holds");
     let height = p.height + 1;
-    if (height > maxHeight) return #err("ahead of Gate's blocks: headers go at most to height " # maxHeight.toText() # " until more blocks are applied");
+    let extends = p.canonical and p.height == s.tip;
+    let work = p.work + Header.chainWork(parsed.bits);
+    if (height > maxHeight and (extends or work <= s.tipWork)) return #err("ahead of Gate's blocks: headers go at most to height " # maxHeight.toText() # " until more blocks are applied, unless they make a branch beside the heaviest chain the heaviest");
     // block_explorer's one-year rule: not far below the tip in time.
     if (Prim.nat32ToNat(parsed.time) + ONE_YEAR_SECS < Prim.nat32ToNat(timeAt(s, s.tip))) return #err("the header's time is more than a year before the tip's");
     let expected : Nat32 = if easy EASY_BITS else if (height % RETARGET == 0 and height >= RETARGET) {
@@ -351,8 +360,7 @@ module {
       };
     } else check(Header.validateParsed(parsed, hash, height, expected, p.hash, mtp, nowSecs));
     switch failed { case (?e) return #err e; case null {} };
-    let work = p.work + Header.chainWork(parsed.bits);
-    if (p.canonical and p.height == s.tip) {
+    if (extends) {
       append(s, hash, raw, work);
       prune(s, applied);
       return #ok(#extended);

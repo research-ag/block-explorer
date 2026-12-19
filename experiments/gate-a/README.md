@@ -193,9 +193,11 @@ after an upload:
   Gate's blocks where the headers run further ahead). A branch
   takes over only with strictly more work: the first seen keeps a tie.
   Work counts from the seed's first header. Headers run ahead of the
-  blocks by 2,016 at most. The ring holds what a kept branch's checks
-  read: 2,016 ahead, 2,000 below the blocks, and the 2,015 below that a
-  branch's first retarget reads (6,032 heights).
+  blocks by 2,016 at most, but for one more on a branch beside the
+  heaviest chain that makes it the heaviest: a branch that ties the
+  heaviest chain at the limit still takes over. The ring holds what a
+  kept branch's checks read: 2,017 ahead, 2,000 below the blocks, and the
+  2,015 below that a branch's first retarget reads (6,033 heights).
 - **The seed** (`set_raw_headers`): the raw headers from the tip's
   difficulty period's first block to the tip, and deep enough for a
   branch that forks up to 100 below the tip (`HeaderChain.seedFrom`),
@@ -221,7 +223,12 @@ after an upload:
   back. Nobody can undo a block by a call.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
   block Gate's tip shares with bitcoind's chain, then the block Gate asks
-  for, by hash, and waits if bitcoind doesn't have it. Where bitcoind's
+  for, by hash, and waits if bitcoind doesn't have it. While Gate holds
+  bitcoind's branch beside its heaviest chain, each call goes on from the
+  last header sent, that one sent again first: Gate's answer says it
+  still holds it (a controller may have seeded the window again). Where
+  Gate's heaviest chain leaves bitcoind's, it sends the one header past
+  the limit that a tie there needs. Where bitcoind's
   chain leaves Gate's below the lowest branch point Gate weighs (2,000
   below its blocks, or its window's low end), it logs an error at every
   new bitcoind tip and sends nothing: Gate serves its own chain, and a

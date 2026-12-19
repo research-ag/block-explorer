@@ -34,8 +34,10 @@
  *     active chain above where it meets Gate's heaviest chain (or Gate's
  *     tip, where bitcoind doesn't know Gate's header tip), as headers
  *     (PUSH_HEADERS a call, going on from the last one sent while Gate
- *     holds the branch beside its heaviest chain, and no more than Gate
- *     takes ahead of its blocks); and the block Gate asks for
+ *     holds the branch beside its heaviest chain, that one sent again first
+ *     so that Gate's answer says it still holds it, and no more than Gate
+ *     takes ahead of its blocks: one more where bitcoind's branch ties
+ *     Gate's heaviest chain there); and the block Gate asks for
  *     (`chain_state`'s `next`), fetched by its hash, its transactions
  *     stripped of witnesses. While Gate undoes blocks, this waits. If
  *     bitcoind doesn't have the block Gate asks for, this waits too. Where
@@ -190,16 +192,21 @@ async function commonWithNode(hash: string, floor = 0): Promise<number> {
 // in the error's JSON, after an HTTP 500 or in a reply.
 const unknownToNode = (e: unknown) => /"code":\s*-5\b/.test(String(e));
 
-// The last header sent, a header of bitcoind's active chain. Gate holds a
-// branch beside its heaviest chain until it outweighs it, which may take
-// more than one call (a tie keeps the first seen): the next call goes on
-// from this header, not from where Gate's heaviest chain and bitcoind's
-// meet, which would send the branch's first headers again and again. It is
-// forgotten where bitcoind's chain no longer holds it, where it is above
-// Gate's header tip (a controller seeded the header window again, and Gate
-// holds it no more: with nothing above it to send, no refusal would say
-// so), and when Gate refuses a header.
+// The last header sent that Gate took or held, a header of bitcoind's
+// active chain. Gate holds a branch beside its heaviest chain until it
+// outweighs it, which may take more than one call (a tie keeps the first
+// seen): the next call goes on from this header, not from where Gate's
+// heaviest chain and bitcoind's meet, which would send the branch's first
+// headers again and again. That call sends it again first, so that Gate's
+// answer says whether Gate still holds it (a controller may have seeded
+// the header window again since): refused, it is forgotten, and the next
+// call goes from where the chains meet. Where Gate refuses a header after
+// it, the last one before that is kept. It is forgotten too where
+// bitcoind's chain no longer holds it.
 let sent: { height: number; hash: string } | null = null;
+
+// The last refusal said: said again only when another comes.
+let refusedTold = "";
 
 // The last error said of a fork too deep for Gate: said again at bitcoind's
 // next tip.
@@ -212,9 +219,13 @@ let deepTold = "";
 // Gate's tip, whose block came from bitcoind. Where they meet below the
 // lowest branch point Gate weighs (FORK_DEPTH below its blocks, or its
 // window's low end with the 10 times a header's median reads), nothing:
-// an error says so. Whether there is more to send at once: Gate took new
-// headers, or bitcoind's chain goes on above those Gate held already. Not
-// after a refusal: the same headers would come again at once.
+// an error says so. Gate takes headers HEADERS_AHEAD above its blocks, and
+// one more where it makes a branch beside its heaviest chain the heaviest:
+// where Gate's heaviest chain leaves bitcoind's, bitcoind's branch may tie
+// it there, and that header takes it over. Whether there is more to send
+// at once: Gate took new headers, or bitcoind's chain goes on above those
+// Gate held already. Not after a refusal: the same headers would come
+// again at once.
 async function pushHeaders(
   gate: ActorSubclass<GateService>,
   tip: number,
@@ -223,8 +234,9 @@ async function pushHeaders(
 ): Promise<boolean> {
   // A branch's first header is kept FORK_DEPTH below Gate's blocks (or
   // its header tip, where that is lower), and its median reads 10 headers
-  // below its parent. The walk down goes no further.
-  const lowest = Math.max(header.low + 10, Math.min(header.height, tip) - FORK_DEPTH - 1);
+  // below its parent, or fewer where the window starts at genesis. The
+  // walk down goes no further.
+  const lowest = Math.max(header.low === 0 ? 0 : header.low + 10, Math.min(header.height, tip) - FORK_DEPTH - 1);
   let common: number;
   try {
     common = await commonWithNode(header.hash, lowest);
@@ -243,28 +255,34 @@ async function pushHeaders(
   deepTold = "";
   let from = common;
   if (sent !== null && sent.height > common) {
-    if (sent.height <= header.height && sent.height <= best && (await rpc.call<string>("getblockhash", [sent.height])) === sent.hash) from = sent.height;
+    if (sent.height <= best && (await rpc.call<string>("getblockhash", [sent.height])) === sent.hash) from = sent.height - 1;
     else sent = null;
   }
-  const limit = Math.min(best, tip + HEADERS_AHEAD);
+  const limit = Math.min(best, tip + HEADERS_AHEAD + (common < header.height ? 1 : 0));
   const to = Math.min(limit, from + PUSH_HEADERS);
   if (to <= from) return false;
   const raws: Uint8Array[] = [];
-  let last = "";
+  const hashes: string[] = [];
   for (let h = from + 1; h <= to; h++) {
-    last = await rpc.call<string>("getblockhash", [h]);
-    raws.push(Buffer.from(await rpc.call<string>("getblockheader", [last, false]), "hex"));
+    const hash = await rpc.call<string>("getblockhash", [h]);
+    hashes.push(hash);
+    raws.push(Buffer.from(await rpc.call<string>("getblockheader", [hash, false]), "hex"));
   }
   const r = await gate.push_headers(raws);
   const [refused] = r.refused;
   const what = `headers ${from + 1}–${to}: ${r.taken} new, ${r.known} known${r.switched > 0n ? `, the heaviest chain switched ${r.switched}×` : ""}; Gate's header tip ${r.header_tip}`;
   if (refused !== undefined) {
-    log(`${what}; refused at ${from + 1 + Number(refused.index)}: ${refused.why}`);
-    sent = null;
+    const i = Number(refused.index);
+    const m = `${what}; refused at ${from + 1 + i}: ${refused.why}`;
+    if (m !== refusedTold) log(m);
+    refusedTold = m;
+    // Gate holds the headers before the one it refused.
+    sent = i > 0 ? { height: from + i, hash: hashes[i - 1] } : null;
     return false;
   }
+  refusedTold = "";
   log(what);
-  sent = { height: to, hash: last };
+  sent = { height: to, hash: hashes[hashes.length - 1] };
   return r.taken > 0n || to < limit;
 }
 

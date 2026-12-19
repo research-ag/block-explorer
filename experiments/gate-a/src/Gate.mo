@@ -96,9 +96,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   // The headers Gate verified (HeaderChain.mo): the heaviest chain, over a
   // window, and the branches beside it. Seeded by `set_raw_headers`, at the
-  // tip. They may run ahead of the blocks, by HEADERS_AHEAD at most, so
-  // that the tip and the 2,016 headers below it stay in the window, and the
-  // checks of a branch 2,000 below the tip (HeaderChain.WINDOW's size).
+  // tip. They may run ahead of the blocks, by HEADERS_AHEAD at most (one
+  // more for a header that makes a branch beside the heaviest chain the
+  // heaviest: a tie at the limit can't hold Gate on the first branch seen),
+  // so that the tip and the 2,016 headers below it stay in the window, and
+  // the checks of a branch 2,000 below the tip (HeaderChain.WINDOW's size).
   let hdrs = HeaderChain.new();
   transient let HEADERS_AHEAD : Nat = 2016;
   // `push_headers`' headers looked at, and their instructions, since the
