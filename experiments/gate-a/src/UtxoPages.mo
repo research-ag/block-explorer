@@ -963,7 +963,7 @@ module {
   // The bench's synthetic fill.
   // ------------------------------------------------------------------
 
-  // Page `p` (a bucket never written) filled with `n` groups of made-up
+  // Page `p` (one `isEmpty` takes) written whole with `n` groups of made-up
   // outputs whose sizes and script types follow the set's mix (P2TR
   // 32.4%, P2WPKH 30.6%, P2PKH 26.6%, P2SH 7.1%, P2WSH 1.7%, bare
   // multisig 1.6%), with random fingerprints no key will ask for.
@@ -1152,7 +1152,14 @@ module {
     (n64toNat(n), n64toNat(PAGE - start - deadOf(t, base) + HDR + 4 * n));
   };
 
-  public func isEmpty(t : Table, p : Nat64) : Bool = groupsOf(t, p * PAGE) == 0;
+  // Whether `fillSynthetic` may write page `p` whole: none of its groups
+  // has an unspent output, and no overflow page follows it. Its dropped
+  // groups are written over: an undo of their spends makes the outputs a
+  // group anew, as after a compaction.
+  public func isEmpty(t : Table, p : Nat64) : Bool {
+    let base = p * PAGE;
+    groupsOf(t, base) == droppedOf(t, base) and PR.loadNat32(t.prof, Prof.TABLE_R, t.region, base + H_NEXT) == 0;
+  };
 
   // The table's operations, each in the profiler's TABLE bucket.
   // ------------------------------------------------------------------

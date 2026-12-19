@@ -861,7 +861,9 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   // The buckets of outpoints `keys` (txid, vout), each filled with `per`
-  // made-up groups unless filled before. The pages filled.
+  // made-up groups unless filled before, or in use: a page with an
+  // unspent output or an overflow page is left as it is
+  // (`UtxoPages.isEmpty`). The pages filled.
   public shared ({ caller }) func fill_synthetic(keys : [(Blob, Nat32)], per : Nat, seed : Nat64) : async Nat {
     admin(caller);
     fixture();
