@@ -55,9 +55,9 @@ transactions 1.504B (node: 1.499B, +0.4%), inputs 3.627B, outputs 4.070B, with a
   seq                   3.9 |    3.9
   headers               0.1 |    0.1
   coinbase_ss           0.1 |    0.1
-  wit_size              0.0 |    1.3
   stripped_size         0.0 |    3.0
   block_size_weight     0.0 |    0.0
+  wit_size              0.0 |    1.3
   sum                 375.9 |   63.9
 script table before dedup: records 84.4; revealed data lossless 129.8, pruned 75.7
 pruned input classes: count, body GB, per-script GB before dedup

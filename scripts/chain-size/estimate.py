@@ -35,10 +35,10 @@ def model(lC, lB, lK, pC, pK, pOT, pOTB, sc, r):
     n_tx, n_in, n_out, n_ref = (lC[k] * sc for k in ("txs", "ins", "outs", "outs_ref"))
     n_spend = n_in - lC["blocks"] * sc          # inputs less one coinbase a block
     n_scripts = (1 - r) * n_ref
-    full = {k: v * sc for k, v in lK.items() if not ps(k)}
+    full = Counter({k: v * sc for k, v in lK.items() if not ps(k)})  # a part a small sample lacks is 0
     full["headers"] = 80 * lC["blocks"] * sc
     full["input_body"] -= n_spend               # the input class goes into the sequence byte
-    pr = {k: v * sc for k, v in pK.items() if not ps(k)}
+    pr = Counter({k: v * sc for k, v in pK.items() if not ps(k)})
     pr["headers"] = 80 * pC["blocks"] * sc
     pr["input_body"] -= 65 * pC["sig_ecdsa"] * sc + n_spend   # signatures dropped; class into the sequence byte
     pr["out_inline"] -= pOTB["op_return"] * sc  # OP_RETURN: its data goes, its type byte and length stay
@@ -83,7 +83,8 @@ print(f"\n## Raw chain: {g(lB['block_total']):.1f} GB (blk + rev on disk {ON_DIS
 for k in ("prevout", "sequence", "scriptsig_len", "scriptsig", "witness", "marker_flag", "value", "spk_len", "spk", "version", "counts", "locktime", "header"):
     print(f"  {k:14s} {g(lB[k]):6.1f} GB {lB[k]/lB['block_total']:6.1%}")
 print(f"  ECDSA signatures {lC['sig_ecdsa']*sc/1e9:.2f}B ({g(lB['sig_ecdsa_raw']):.1f} GB raw); in scriptSigs {pC['sig_ecdsa']*sc/1e9:.2f}B")
-print(f"  inscriptions {lC['insc']*sc/1e6:.0f}M reveals, {g(lB['insc_tapscript']):.1f} GB of tapscripts, zlib to {lB['insc_z_out']/lB['insc_z_in']:.0%}")
+zr = f"{lB['insc_z_out']/lB['insc_z_in']:.0%}" if lB["insc_z_in"] else "n/a (no compression sample)"
+print(f"  inscriptions {lC['insc']*sc/1e6:.0f}M reveals, {g(lB['insc_tapscript']):.1f} GB of tapscripts, zlib to {zr}")
 print("\n## Input classes (lossless run): count, raw scriptSig + witness")
 for k, v in sorted(L["CLS"].items(), key=lambda kv: -L["CLSB"].get(kv[0], 0)):
     print(f"  {k:17s} {v*sc/1e6:6.0f}M {g(L['CLSB'].get(k, 0)):6.1f} GB")

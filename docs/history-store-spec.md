@@ -91,17 +91,23 @@ The fields, in order:
 | Code | 1 | the sequence class (0xffffffff, 0xfffffffe, 0xfffffffd, 0, or other with 4 bytes following) and the input's class |
 | Body | varies | by class and variant, below |
 
-**Input classes** are recognized from the scriptSig and witness shapes
-alone; anything else is "other" and kept raw. A scriptSig that isn't
-minimal pushes is "other" too, so every class re-encodes byte for byte.
+**Input classes** come from the spent output's script, which the store
+knows when it applies the input (through its O). An input is P2PKH only
+if it spends a P2PKH output and its pubkey hashes to that output's hash;
+P2SH only if its last push hashes to the P2SH hash; a witness class only
+if its pubkey or witness script matches the program. Anything else is
+"other" and kept raw, and so is a scriptSig that isn't minimal pushes.
+So every class re-encodes byte for byte, and a script's record shares
+only what the script commits to. (sample.py reads no prevouts and goes
+by the shapes alone, which can misplace nonstandard spends.)
 
 | Class | Lossless body | Pruned body | Once per script |
 |---|---|---|---|
 | P2PKH | signature | none | pubkey |
 | P2PK | signature | none | |
 | P2SH | signatures, other pushes raw | other pushes raw (e.g. multisig's OP_0) | redeem script |
-| P2WPKH, nested or not | signature | none | pubkey (nested: also its program) |
-| P2WSH, nested or not | signatures, other items raw | none | witness script (nested: also its program) |
+| P2WPKH, nested or not | signature | none | pubkey (lossless only); nested: its program |
+| P2WSH, nested or not | signatures, other items raw | none | witness script (lossless only); nested: its program |
 | P2TR key path | the 64- or 65-byte signature | none | |
 | P2TR script path, inscriptions | every witness item raw, an annex too | none | |
 | Coinbase | scriptSig and witness raw | scriptSig raw | |
@@ -116,9 +122,13 @@ minimal pushes is "other" too, so every class re-encodes byte for byte.
   the script's record, at the first spend that reveals them. Later
   spends of the same script carry none. An uncompressed pubkey is stored
   compressed, its form in a flag, and re-expands exactly.
-- **The pruned variants keep what's once per script.** Esplora shows it
-  in `scriptsig_asm` and `inner_redeemscript_asm`. Dropping it too saves
-  about 34 GB more, but those fields would then be empty.
+- **The pruned variants keep what the scriptSig reveals once per
+  script:** P2PKH pubkeys, P2SH redeem scripts and nested segwit's
+  programs. A witness's pubkey or witness script goes with the witness;
+  keeping those would add about 31 GB at 55% reuse. Esplora shows the
+  kept ones in `scriptsig_asm` and `inner_redeemscript_asm`. Dropping
+  them too saves about 34 GB more, but those fields would then be
+  empty.
 
 ### Outputs
 

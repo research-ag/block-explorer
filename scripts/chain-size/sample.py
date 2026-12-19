@@ -17,8 +17,12 @@ Usage:  sample.py {lossless|pruned} STEP OFFSET OUT.json [TIP]
 TIP, the last height sampled, defaults to the node's tip; the spec's runs used 980664.
 The node is reached with BTC_RPC_HOST (127.0.0.1), BTC_RPC_PORT (8332),
 BTC_RPC_USER and BTC_RPC_PASSWORD from the environment. The RPC is plain HTTP with
-Basic authentication, so another host is refused unless BTC_RPC_ALLOW_REMOTE=1:
-reach a remote node through an SSH tunnel to a local port instead.
+Basic authentication, so only a loopback host is accepted: reach a remote node
+through an SSH tunnel to a local port.
+Input classes go by the scriptSig and witness shapes alone (no prevouts are read);
+the spec's store classifies by the spent output instead, which only nonstandard
+spends can tell apart. The pruned mode drops the witness, its pubkeys and witness
+scripts included, as the spec's pruned variants do.
 Every 100th block (STEP 100) of 980,664 took under 5 minutes on the node.
 """
 import base64, http.client, json, os, sys, time, zlib
@@ -29,9 +33,9 @@ TIP = int(sys.argv[5]) if len(sys.argv) > 5 else None
 assert MODE in ("lossless", "pruned"), MODE
 PRUNED = MODE == "pruned"
 HOST = os.environ.get("BTC_RPC_HOST", "127.0.0.1")
-if HOST not in ("127.0.0.1", "localhost", "::1") and os.environ.get("BTC_RPC_ALLOW_REMOTE") != "1":
+if HOST not in ("127.0.0.1", "localhost", "::1"):
     sys.exit(f"BTC_RPC_HOST={HOST}: the RPC credentials would cross the network in the clear; "
-             "use an SSH tunnel to a local port, or set BTC_RPC_ALLOW_REMOTE=1")
+             "use an SSH tunnel to a local port")
 AUTH = base64.b64encode(f"{os.environ.get('BTC_RPC_USER', '')}:{os.environ.get('BTC_RPC_PASSWORD', '')}".encode()).decode()
 conn = http.client.HTTPConnection(HOST, int(os.environ.get("BTC_RPC_PORT", "8332")), timeout=120)
 
