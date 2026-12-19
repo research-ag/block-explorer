@@ -34,7 +34,9 @@
  *     tip, where bitcoind doesn't know Gate's header tip), as headers
  *     (PUSH_HEADERS a call, going on from the last one sent while Gate
  *     holds the branch beside its heaviest chain, and no more than Gate
- *     takes ahead of its blocks); and the block Gate asks for
+ *     takes ahead of its blocks); the other branches bitcoind knows
+ *     (`getchaintips`) inside Gate's window, each once; and the block Gate
+ *     asks for
  *     (`chain_state`'s `next`), fetched by its hash, its transactions
  *     stripped of witnesses. While Gate undoes blocks, this waits. If
  *     bitcoind doesn't have the block Gate asks for, this waits too.
@@ -178,9 +180,10 @@ const unknownToNode = (e: unknown) => /"code":\s*-5\b/.test(String(e));
 // branch beside its heaviest chain until it outweighs it, which may take
 // more than one call (a tie keeps the first seen): the next call goes on
 // from this header, not from where Gate's heaviest chain and bitcoind's
-// meet, which would send the branch's first headers again and again. It is
-// forgotten where bitcoind's chain no longer holds it, and when Gate
-// refuses a header.
+// meet, which would send the branch's first headers again and again. Nor
+// is what Gate held already sent again at every poll where Gate knows more
+// than bitcoind (anyone may push headers). It is forgotten where
+// bitcoind's chain no longer holds it, and when Gate refuses a header.
 let sent: { height: number; hash: string } | null = null;
 
 // bitcoind's active chain above where it meets Gate's heaviest chain (or
@@ -226,6 +229,41 @@ async function pushHeaders(gate: ActorSubclass<GateService>, tip: number, tipHas
   return r.taken > 0n || to < limit;
 }
 
+// The branches beside bitcoind's active chain (`getchaintips`), so that Gate
+// sees every branch bitcoind knows: each one's headers from where it leaves
+// the active chain, once. Those that leave it below Gate's window (Gate
+// couldn't place them), are longer than a call, or that bitcoind found
+// invalid, are skipped; one that reaches past what Gate takes ahead of its
+// blocks waits.
+const tipsDone = new Set<string>();
+
+async function pushTips(gate: ActorSubclass<GateService>, low: number, tip: number): Promise<number> {
+  const tips = await rpc.call<{ height: number; hash: string; branchlen: number; status: string }[]>("getchaintips");
+  let taken = 0;
+  for (const t of tips) {
+    if (t.status === "active" || t.status === "invalid" || t.branchlen === 0 || tipsDone.has(t.hash)) continue;
+    const from = t.height - t.branchlen + 1;
+    if (from <= low || t.branchlen > 2000) {
+      tipsDone.add(t.hash);
+      continue;
+    }
+    if (t.height > tip + HEADERS_AHEAD) continue;
+    const raws: Uint8Array[] = [];
+    let h = t.hash;
+    for (let i = 0; i < t.branchlen; i++) {
+      raws.unshift(Buffer.from(await rpc.call<string>("getblockheader", [h, false]), "hex"));
+      h = (await rpc.call<{ previousblockhash: string }>("getblockheader", [h])).previousblockhash;
+    }
+    const r = await gate.push_headers(raws);
+    const [refused] = r.refused;
+    const what = `bitcoind's branch ${from}–${t.height} ${t.hash} (${t.status}): ${r.taken} new, ${r.known} known${r.switched > 0n ? `, the heaviest chain switched ${r.switched}×` : ""}; Gate's header tip ${r.header_tip}`;
+    log(refused !== undefined ? `${what}; refused at ${from + Number(refused.index)}: ${refused.why}` : what);
+    tipsDone.add(t.hash);
+    taken += Number(r.taken);
+  }
+  return taken;
+}
+
 async function run(): Promise<void> {
   const gate = await gateActor(log);
   const poll = Number(process.env.POLL_MS ?? 5_000);
@@ -255,7 +293,7 @@ async function run(): Promise<void> {
         await seedHeaders(gate, height, displayHex(st.tip.hash));
         continue;
       }
-      if (await pushHeaders(gate, height, displayHex(st.tip.hash), displayHex(st.header_tip.hash))) {
+      if (await pushHeaders(gate, height, displayHex(st.tip.hash), displayHex(st.header_tip.hash)) || await pushTips(gate, Number(st.header_tip.low), height) > 0) {
         told = "";
         continue;
       }

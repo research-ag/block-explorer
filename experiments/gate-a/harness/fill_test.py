@@ -45,8 +45,9 @@ headers a call: it seeds the headers' window, sends headers and blocks to
 the tip, and after bitcoind's reorg the new branch's headers, past those
 Gate holds beside its heaviest chain (a tie); Gate undoes 2 blocks by
 itself, the feeder sends the branch's blocks, and waits for one bitcoind
-lacks. Then a branch bitcoind doesn't know, which someone else sends to
-Gate: the feeder goes on from Gate's tip instead of its header tip, and
+lacks; a lighter branch beside bitcoind's chain (`getchaintips`) goes to
+Gate too, and stays beside its chain. Then a branch bitcoind doesn't
+know, which someone else sends to Gate: the feeder goes on from Gate's tip instead of its header tip, and
 sends bitcoind's chain and blocks once that chain outweighs the branch.
 
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
@@ -208,8 +209,10 @@ H = pic.field_hash
 class FakeNode:
     """A bitcoind for gate-feeder, over a made-up chain (easychain.Chain):
     `getblockcount`, `getblockhash`, `getblockheader` (verbose, with the
-    confirmations of its active chain, or raw), and `getblock` (raw) for the
-    blocks in `bodies`. Its active chain ends at `active` (`set_active`).
+    confirmations of its active chain, or raw), `getblock` (raw) for the
+    blocks in `bodies`, and `getchaintips` (every header without a child:
+    the active tip, and the others as valid forks, or headers only where a
+    body is missing). Its active chain ends at `active` (`set_active`).
     It doesn't know the headers in `hidden`."""
 
     def __init__(self, chain, active, bodies=None):
@@ -252,6 +255,20 @@ class FakeNode:
             return chain.height(self.tip)
         if method == "getblockhash":
             return easychain.display(self.by_height[params[0]])
+        if method == "getchaintips":
+            parents = {easychain.prev_of(r) for r, _ in chain.by_hash.values()}
+            active = set(self.by_height.values())
+            tips = []
+            for h, (raw, height) in chain.by_hash.items():
+                if h in parents or h in self.hidden:
+                    continue
+                n, x, bodied = 0, h, True
+                while x not in active and x in chain.by_hash:
+                    bodied = bodied and x in self.bodies
+                    n, x = n + 1, easychain.prev_of(chain.raw(x))
+                status = "active" if h == self.tip else "valid-fork" if bodied else "headers-only"
+                tips.append({"height": height, "hash": easychain.display(h), "branchlen": n, "status": status})
+            return tips
         h = bytes.fromhex(params[0])[::-1]
         if h in self.hidden:
             raise KeyError(params[0])
@@ -1137,6 +1154,14 @@ def main():
             if st["tip"] != (tip3 + 4, theirs[-1]) or s3["undos"] != 2 or st["next"][0][H("hash")] != missing:
                 raise SystemExit("after bitcoind's reorg: %r, %d undos" % (st, s3["undos"]))
             print("the feeder: seeded the headers, sent headers and blocks; after bitcoind's reorg its headers past a tie, and Gate undid 2 blocks by itself; then the branch's blocks", flush=True)
+            # A branch bitcoind holds beside its active chain (getchaintips),
+            # lighter: Gate gets its headers, and keeps them beside its chain.
+            forks = g3.stats()["header_forks"]
+            stale = chain3.child(theirs[0])
+            until(easychain.display(stale))
+            if g3.stats()["header_forks"] != forks + 1 or g3.chain_state()["header_tip"][1] != missing:
+                raise SystemExit("bitcoind's other branch: %d forks, %d before, %r" % (g3.stats()["header_forks"], forks, g3.chain_state()))
+            print("the feeder: a branch beside bitcoind's chain (getchaintips), held beside Gate's", flush=True)
             # A branch that bitcoind doesn't know, sent by someone else,
             # outweighs bitcoind's: the feeder can't walk down from Gate's
             # header tip, and goes on from Gate's tip. bitcoind's chain then
