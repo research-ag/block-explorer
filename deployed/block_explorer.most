@@ -301,6 +301,7 @@ actor {
       txs : Map__708614415<Blob, DoubleSpent__836356689>
     };
   stable var engine : ?State__517055984;
+  stable var mempoolCap : Nat;
   stable var ratesFrom : ?Nat;
   stable raw :
     {
@@ -331,6 +332,7 @@ actor {
       var top : ?Nat;
       txs : Map__708614415<Blob, Confirmed__572035481>
     };
+  stable var signatureChecks : Bool;
   stable var spentIndex : ?State__315104457;
   stable txRecords :
     {
