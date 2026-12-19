@@ -89,10 +89,19 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   var timesDropped : [Nat32] = [];
   var fCount : Nat = 0; // transactions applied, block_explorer's F
 
-  // Undo records, appended: per block (height, hash, offset, bytes).
+  // Undo records: per block (height, hash, offset, bytes), the newest
+  // last, at most `undoBlocks` of them, in a ring of `undoRing` bytes: a
+  // block's record starts at 0 again once the one before it ended past the
+  // ring, and the records it writes over go, with all older ones. (A record
+  // is written whole after the one before it, so the Region may pass the
+  // ring by one record.) A reorg deeper than the records held puts Gate
+  // out of service.
   let undo = Region.new();
   var undoEnd : Nat64 = 0;
   var undoIndex : [(Nat, Blob, Nat64, Nat64)] = [];
+  // Lowered by `set_undo_ring` for the tests; an upgrade restores them.
+  transient var undoBlocks : Nat = 100;
+  transient var undoRing : Nat64 = 268_435_456;
 
   // The headers Gate verified (HeaderChain.mo): the heaviest chain, over a
   // window, and the branches beside it. Seeded by `set_raw_headers`, at the
@@ -254,7 +263,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
         case (?e) return ?("Gate is out of service: its tip " # tipHeight.toText() # " left the heaviest chain, and the undo failed: " # e);
         case null {};
       };
-      if (not undoable()) return ?("Gate is out of service: its tip " # tipHeight.toText() # " left the heaviest chain (which meets it at " # to.toText() # "), and Gate holds no undo record for it (the seed's block, or below the records): reinstall it, dump and fill again, unless that branch comes back");
+      if (not undoable()) return ?("Gate is out of service: its tip " # tipHeight.toText() # " left the heaviest chain (which meets it at " # to.toText() # "), and Gate holds no undo record for it (the seed's block, or a reorg deeper than its undo records, at most " # undoBlocks.toText() # " blocks): reinstall it, dump and fill again, unless that branch comes back");
       return ?("Gate is out of service: its tip " # tipHeight.toText() # " left the heaviest chain, and Gate undoes its blocks down to " # to.toText());
     };
     if (not serving) return ?"Gate is out of service: an earlier version stopped it (its seed's block left the chain, or set_serving), and it serves again from the next block it applies on the heaviest chain";
@@ -459,6 +468,21 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // Blocks.
   // ------------------------------------------------------------------
 
+  // Before a new record [start, end) goes in: the records it wrote over go,
+  // with all older ones (an undo goes down the newest first, so those
+  // below a gap could never be reached), and the oldest past
+  // `undoBlocks` - 1.
+  func keepUndo(start : Nat64, end : Nat64) {
+    var first = 0;
+    for (i in undoIndex.keys()) {
+      let (_, _, s, n) = undoIndex[i];
+      if (s < end and s + n > start) first := i + 1;
+    };
+    let max = if (undoBlocks > 0) undoBlocks - 1 else 0;
+    if (undoIndex.size() > first + max) first := undoIndex.size() - max;
+    if (first > 0) undoIndex := Array.tabulate<(Nat, Blob, Nat64, Nat64)>(undoIndex.size() - first, func j = undoIndex[first + j]);
+  };
+
   // Undo bytes, appended at `undoEnd`.
   func putUndo(b : Blob) {
     let need = undoEnd + Prim.natToNat64(b.size());
@@ -526,6 +550,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     let seen = nowSeconds();
     chain.applying := ?{ hash; height; first = fCount; txids; seen };
     raw.applying := ?{ hash; raws = txs };
+    if (undoEnd >= undoRing) undoEnd := 0;
     let undoStart = undoEnd;
     putUndo32(Prim.natToNat32(txs.size()));
     var inputs = 0;
@@ -571,10 +596,14 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     };
     applied(#finish);
     Prof.stamp(prof, Prof.G_LOOP);
+    keepUndo(undoStart, undoEnd);
     undoIndex := undoIndex.concat([(height, hash, undoStart, undoEnd - undoStart)]);
     // The new tip.
     let time = le32(header, 68);
     timesDropped := timesDropped.concat([if (times.size() < 11) (0 : Nat32) else times[0]]);
+    // One a block, as the records: as many as they are, the newest.
+    let nd = timesDropped.size();
+    if (nd > undoIndex.size()) timesDropped := Array.tabulate<Nat32>(undoIndex.size(), func j = timesDropped[nd - undoIndex.size() + j]);
     times := if (times.size() < 11) times.concat([time]) else Array.tabulate<Nat32>(11, func i = if (i < 10) times[i + 1] else time);
     tipMtp := median(times);
     tipHeight := height;
@@ -930,6 +959,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       #push_mempool : () -> (txs : [Blob]);
       #reset_counts : Any;
       #set_evict_limit : Any;
+      #set_undo_ring : Any;
       #set_feeders : Any;
       #set_headers : Any;
       #set_mempool_cap : Any;
@@ -951,7 +981,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
           case (#err _) false;
         };
       };
-      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #push_headers _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_mempool_cap _ or #set_profile _ or #set_raw_headers _ or #set_settle_each_input _ or #set_signature_checks _ or #set_tip _) false;
+      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #push_headers _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_mempool_cap _ or #set_profile _ or #set_raw_headers _ or #set_settle_each_input _ or #set_signature_checks _ or #set_tip _ or #set_undo_ring _) false;
       case _ true;
     };
   };
@@ -1254,6 +1284,14 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // restores it).
   public shared ({ caller }) func set_evict_limit(n : Nat64) : async () { admin(caller); evictLimit := n };
 
+  // For headers_test: a smaller ring of undo records, in blocks and bytes
+  // (an upgrade restores 100 and 256 MiB). Taken at the next block.
+  public shared ({ caller }) func set_undo_ring(blocks : Nat, bytes : Nat64) : async () {
+    if (not Prim.isController(caller)) Runtime.trap("only a controller may change the undo ring");
+    undoBlocks := blocks;
+    undoRing := bytes;
+  };
+
   // Gate A's variant: settle the mempool once a block (Mempool.spent).
   public shared ({ caller }) func set_settle_each_input(b : Bool) : async () { admin(caller); mempool.settleEachInput := b };
 
@@ -1345,6 +1383,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     headers_instructions : Nat;
     undos : Nat;
     undoing : Bool;
+    undo_records : Nat;
+    undo_low : Nat;
+    undo_bytes : Nat;
+    undo_end : Nat;
+    undo_region : Nat;
     rejections : [Text];
   };
 
@@ -1396,6 +1439,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       headers_instructions = headersInstructions;
       undos;
       undoing;
+      undo_records = undoIndex.size();
+      undo_low = if (undoIndex.size() > 0) undoIndex[0].0 else 0;
+      undo_bytes = undoIndex.foldLeft<(Nat, Blob, Nat64, Nat64), Nat>(0, func(a, r) = a + Prim.nat64ToNat(r.3));
+      undo_end = Prim.nat64ToNat(undoEnd);
+      undo_region = Prim.nat64ToNat(Region.size(undo)) * Prim.nat64ToNat(UtxoPages.PAGE);
       rejections = m.rejections;
     };
   };
