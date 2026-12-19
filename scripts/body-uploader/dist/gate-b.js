@@ -27,10 +27,20 @@ export const gateIdl = ({ IDL }) => {
     });
     const Blob = IDL.Vec(IDL.Nat8);
     const Fill = IDL.Record({ sha256: Blob, base: Blob, buckets: IDL.Nat, salt_check: Blob, filled: IDL.Nat });
-    const Undone = IDL.Variant({
-        undone: IDL.Record({ height: IDL.Nat, hash: Blob, evicted: IDL.Nat, instructions: IDL.Nat }),
-        moved: IDL.Record({ height: IDL.Nat, hash: Blob }),
-        exhausted: IDL.Null,
+    const HeadersResult = IDL.Record({
+        taken: IDL.Nat,
+        known: IDL.Nat,
+        switched: IDL.Nat,
+        refused: IDL.Opt(IDL.Record({ index: IDL.Nat, why: IDL.Text })),
+        header_tip: IDL.Nat,
+    });
+    const Point = IDL.Record({ height: IDL.Nat, hash: Blob });
+    const ChainState = IDL.Record({
+        tip: Point,
+        header_tip: IDL.Record({ height: IDL.Nat, hash: Blob, low: IDL.Nat, ready: IDL.Bool }),
+        next: IDL.Opt(Point),
+        undo_to: IDL.Opt(IDL.Nat),
+        undo_failed: IDL.Opt(IDL.Text),
     });
     return IDL.Service({
         fill_begin: IDL.Func([Fill], [Blob], []),
@@ -38,9 +48,10 @@ export const gateIdl = ({ IDL }) => {
         fill_state: IDL.Func([IDL.Nat], [IDL.Bool, IDL.Nat], ["query"]),
         tip: IDL.Func([], [IDL.Nat, Blob], ["query"]),
         push_block: IDL.Func([Blob, IDL.Vec(Blob)], [BlockResult], []),
-        undo_block: IDL.Func([Blob], [Undone], []),
-        set_serving: IDL.Func([IDL.Opt(IDL.Record({ tip: Blob, stop: IDL.Int }))], [IDL.Opt(IDL.Text)], []),
-        out_of_service: IDL.Func([], [IDL.Opt(IDL.Record({ why: IDL.Text, tip: Blob, stop: IDL.Opt(IDL.Int) }))], ["query"]),
+        push_headers: IDL.Func([IDL.Vec(Blob)], [HeadersResult], []),
+        set_raw_headers: IDL.Func([IDL.Vec(Blob)], [], []),
+        chain_state: IDL.Func([], [ChainState], ["query"]),
+        out_of_service: IDL.Func([], [IDL.Opt(IDL.Record({ why: IDL.Text, tip: Blob }))], ["query"]),
         set_tip: IDL.Func([IDL.Nat, Blob, IDL.Vec(IDL.Nat32)], [], []),
         set_headers: IDL.Func([Blob, IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
         coin: IDL.Func([Blob, IDL.Nat32], [IDL.Opt(Coin)], ["query"]),

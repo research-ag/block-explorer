@@ -58,7 +58,7 @@ module {
   public let FIRST = 0; // push_mempool's first message
   public let CALLBACK = 1; // its callback
   public let BLOCK = 2; // push_block
-  public let UNDO = 3; // undo_block
+  public let UNDO = 3; // an undo (Gate's undoStep)
   let SOURCES = 4;
 
   // Gate's instruction counters.

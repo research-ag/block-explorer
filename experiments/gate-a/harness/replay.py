@@ -23,9 +23,16 @@ BLOCKS.json and MEMPOOL.json come from capture.py (`blocks H N`, and
 8. checks lookups, spends and creations against the data, undoes the
    last block and applies it again, and upgrades the canister.
 
+Gate takes a block only under a header it verified (HeaderChain.mo), and
+undoes blocks by itself when another branch's headers are heavier. So the
+blocks go under made-up headers at regtest's difficulty (easychain.py), on
+a made-up seed with the real times, and `--wasm` is an easy build
+(gate-easy, the default): the undos come from mined branches.
+
 With `--old-wasm W` steps 1-7 run on W (the live build, say), which is
 then upgraded to `--wasm` before step 8: the upgrade must keep the set's
 counters and coins, and step 8's undos and redos run on the pages W wrote.
+A W without headers gets its window's seed after the upgrade.
 
 It measures each call's cycles (the canister's balance, PocketIC prices a
 13-node subnet) and the canister's own counters (instructions by part,
@@ -37,6 +44,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
 import pic  # noqa: E402
 
+sys.path.insert(0, HERE)
+import easychain  # noqa: E402
+
 
 def built(name):
     """build.sh's wasm `name`: the optimized one if there is one (it makes
@@ -46,6 +56,7 @@ def built(name):
 
 
 GATE = built("gate")
+GATE_EASY = built("gate-easy")
 STUB = built("stub")
 
 # ---------------------------------------------------------------------------
@@ -174,7 +185,9 @@ STATS = ["push_calls", "push_txs", "admitted", "known", "rejected", "first_instr
          "checks_trusted", "block_calls",
          "block_instructions", "block_txs", "block_inputs", "block_outputs", "last_first", "last_callback",
          "last_block", "heap", "max_live", "memory", "allocated", "groups", "outputs", "pages", "overflow_pages",
-         "compactions", "collisions", "mempool_txs", "mempool_bytes", "mempool_cap", "tip", "tip_mtp", "rejections"]
+         "compactions", "collisions", "mempool_txs", "mempool_bytes", "mempool_cap", "tip", "tip_mtp",
+         "header_tip", "header_low", "header_switches", "header_forks", "headers_seen", "headers_instructions",
+         "undos", "undoing", "rejections"]
 
 
 GC_KEYS = ("gc_first", "gc_callback", "gc_block", "gc_other")
@@ -209,6 +222,12 @@ def install(p, canister, wasm, arg, mode="install"):
     p.wait(p.submit(pic.MGMT, "install_code", a, effective=canister))
 
 
+def set_time_now(p):
+    """PocketIC's clock starts in May 2021: the wall clock instead, so that
+    real headers' times aren't in its future (Gate checks them)."""
+    p.post("/update/set_time", {"nanos_since_epoch": time.time_ns()})
+
+
 def started(p):
     """Rounds enough for what a canister's start leaves in flight: Gate asks
     `raw_rand` for its indexes' seed, and until the answer some 126G cycles
@@ -239,14 +258,52 @@ class Gate:
         (r,) = self.query("stats", [], [])
         return {k: r.get(H(k)) for k in STATS}
 
-    def undo(self, label=None):
-        """undo_block at the tip it reads first: the #undone record (new
-        tip height and hash, evicted, instructions) and the call's record."""
-        _, tip_hash = self.query("tip", [], [])
-        (r,), rec = self.call("undo_block", ["blob"], [tip_hash], label)
-        if r[0] != H("undone"):
-            raise SystemExit("undo_block at the tip: %r" % (r,))
-        return {k: r[1][H(k)] for k in ("height", "hash", "evicted", "instructions")}, rec
+    def chain_state(self):
+        (r,) = self.query("chain_state", [], [])
+        tip, ht = r[H("tip")], r[H("header_tip")]
+        return {"tip": (tip[H("height")], tip[H("hash")]), "header_tip": (ht[H("height")], ht[H("hash")]),
+                "next": r[H("next")], "undo_to": r[H("undo_to")], "undo_failed": r[H("undo_failed")]}
+
+    def push_headers(self, raws, label=None):
+        """`push_headers`, which must take them all: its reply."""
+        (r,), rec = self.call("push_headers", [("vec", "blob")], [raws], label)
+        if r[H("refused")]:
+            raise SystemExit("push_headers refused header %d: %s" % (r[H("refused")][0][H("index")], r[H("refused")][0][H("why")]))
+        return r, rec
+
+    def wait_undos(self, rounds=200):
+        """Rounds until Gate's undo, which runs in messages of its own, has
+        ended: its stats then."""
+        for _ in range(rounds):
+            s = self.stats()
+            if not s["undoing"]:
+                return s
+            self.p.tick()
+        raise SystemExit("the undo didn't end in %d rounds" % rounds)
+
+    def reorg(self, chain, onto, label=None):
+        """A branch on header `onto` (easychain) that outweighs Gate's
+        header tip, pushed: where Gate's tip is off that branch, Gate undoes
+        its blocks by itself, down to the common ancestor. The last undo
+        (new tip height and hash, evicted, instructions; None if there was
+        none), and a record of the reorg: the cycles of the header call and
+        of the undos together, which the balance can't tell apart."""
+        tip = self.chain_state()["header_tip"][1]
+        branch = easychain.lift(chain, onto, tip)
+        undos = self.stats()["undos"]
+        before = self.p.cycles(self.c)
+        r, _ = self.push_headers([chain.raw(h) for h in branch], label)
+        if r[H("switched")] < 1:
+            raise SystemExit("the branch didn't switch the chain: %r" % (r,))
+        s = self.wait_undos()
+        st = self.chain_state()
+        if st["undo_to"] is not None or st["undo_failed"]:
+            raise SystemExit("the undo stopped off the chain: %r" % (st,))
+        rec = {"method": "reorg", "label": label, "cycles": before - self.p.cycles(self.c), "undos": s["undos"] - undos}
+        self.calls.append(rec)
+        (lu,) = self.query("last_undo", [], [])
+        u = {k: lu[0][H(k)] for k in ("height", "hash", "evicted", "instructions")} if lu and rec["undos"] else None
+        return u, rec, branch
 
     def prof(self):
         """The profiler's sums so far (Prof.mo), by source: per bucket the
@@ -379,7 +436,7 @@ def main():
                          "of the blocks and the live mempool pushed at the last block's height, no blocks applied")
     ap.add_argument("--page-bench", action="store_true",
                     help="with --heap: after each push, a page of the mempool from the order maps and from one scan (Gate.page_bench)")
-    ap.add_argument("--wasm", default=GATE)
+    ap.add_argument("--wasm", default=GATE_EASY, help="an easy build (gate-easy): the undos come from mined branches")
     ap.add_argument("--old-wasm", help="steps 1-7 on this wasm, then an upgrade to --wasm for step 8")
     ap.add_argument("--no-profile", action="store_true", help="the profiler (Prof.mo) off")
     ap.add_argument("--parts-out", help="write the batches each push was sent in (JSON)")
@@ -414,6 +471,17 @@ def main():
     last = B["blocks"][-1]["height"]
     assert M["tip"] == last, "the mempool wasn't taken at the last block"
     assert M["tip_hash"] == B["blocks"][-1]["hash"], "the mempool was taken at another block of that height"
+    # The blocks under made-up headers (see above), on a seed whose last 11
+    # have the real times: each block's time keeps its median time past.
+    chain = easychain.Chain()
+    seed_raws, seed_tip = chain.seed(first - 1, B["times"])
+    made = {}
+    parent = seed_tip
+    for i, (blk, hdr, txs) in enumerate(blocks):
+        parent = chain.reheader(parent, hdr)
+        made[blk["height"]] = parent
+        blocks[i] = (blk, chain.raw(parent), txs)
+    last_hash = parent
     mtxs = [Tx(bytes.fromhex(t["hex"])) for t in M["txs"]]
     log("blocks %d..%d: %s txs; mempool %d txs" % (first, last, [len(t) for _, _, t in blocks], len(mtxs)))
 
@@ -458,6 +526,7 @@ def main():
     p = pic.PocketIC(url=a.url)
     out = {"args": vars(a), "first": first, "last": last}
     try:
+        set_time_now(p)
         stub = p.create_canister()
         install(p, stub, open(STUB, "rb").read(), pic.encode([], []))
         c = p.create_canister()
@@ -473,11 +542,16 @@ def main():
             g.call("set_settle_each_input", ["bool"], [True], "setup")
         if a.no_profile:
             g.call("set_profile", ["bool"], [False], "setup")
-        g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, unhex_id(B["tip_hash"]), B["times"]], "setup")
+        g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [first - 1, seed_tip, B["times"]], "setup")
+        # The real hashes, but the made-up ones where the seed and the
+        # blocks have them: Gate matches the seed's against them.
+        made.update({first - len(seed_raws) + i: dsha(r) for i, r in enumerate(seed_raws)})
         mt = B.get("mtps", []) + M.get("mtps", [])
         if mt:
             g.call("set_headers", ["blob", HEADERS],
-                   [b"", [(h, unhex_id(x), m) for h, x, m in mt]], "setup")
+                   [b"", [(h, made.get(h, unhex_id(x)), m) for h, x, m in mt]], "setup")
+        if not a.old_wasm:
+            g.call("set_raw_headers", [("vec", "blob")], [seed_raws], "setup")
 
         # 3. The synthetic fill.
         if not a.no_fill:
@@ -525,7 +599,8 @@ def main():
             # The coins stay those before the first block (and the few
             # above), the tip moves to the last: the blocks' transactions
             # are all final, and their chains are mempool chains.
-            g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [last, unhex_id(M["tip_hash"]), M["times"]], "setup")
+            g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [last, last_hash, M["times"]], "setup")
+            g.call("set_raw_headers", [("vec", "blob")], [[chain.raw(h) for h in chain.path(last_hash, easychain.seed_from(last, True))]], "setup")
             out["nonstandard_dropped"] = nongo
             out["pushes"], out["heap_points"] = [], []
             for blk, push in list(zip([b[0]["height"] for b in blocks], pending)) + [("mempool", mtxs)]:
@@ -559,6 +634,22 @@ def main():
         out["blocks"] = []
         out["pushes"] = []
         out["prof_start"] = g.prof()
+        # Their headers first: Gate takes a block only under one it holds,
+        # 2,000 headers a call at most, and 2,016 above its tip.
+        out["headers"] = {"n": 0, "cycles": 0}
+        hsent = [0]
+
+        def headers_for(i):
+            """Headers up to block i's at least, before it is applied."""
+            while not a.old_wasm and hsent[0] <= i:
+                j = hsent[0]
+                part = [hdr for _, hdr, _ in blocks[j:min(len(blocks), j + 2000, i + 2016)]]
+                _, rec = g.push_headers(part, "headers")
+                out["headers"]["n"] += len(part)
+                out["headers"]["cycles"] += rec["cycles"]
+                hsent[0] += len(part)
+                log("headers of blocks %d..%d: %.2fM cycles each" % (first + j, first + j + len(part) - 1, rec["cycles"] / len(part) / 1e6))
+        headers_for(0)
         for i, ((blk, hdr, txs), push) in enumerate(zip(blocks, pending)):
             if a.lookahead and i + 1 < len(pending):
                 push = push + pending[i + 1]
@@ -567,6 +658,7 @@ def main():
             out["pushes"].append(dict(res, height=blk["height"], label="push %d" % blk["height"], end=s0, prof=g.prof()))
             log("before block %d: mempool %d txs, %d bytes, heap %.1f MB, memory %.1f MB"
                 % (blk["height"], s0["mempool_txs"], s0["mempool_bytes"], s0["heap"] / 1e6, s0["memory"] / 1e6))
+            headers_for(i)
             (r,), rec = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "block")
             (lb,) = g.query("last_block", [], [])
             # The collection at its end shows in the next message (its
@@ -630,6 +722,11 @@ def main():
             # switch is stable).
             if a.settle_each_input:
                 g.call("set_settle_each_input", ["bool"], [True], "setup")
+            # The window's seed, which W didn't have: the made-up chain
+            # below the tip, as far down as Gate wants it
+            # (HeaderChain.seedFrom), so that the undos' branches find
+            # their 11 headers of median time.
+            g.call("set_raw_headers", [("vec", "blob")], [[chain.raw(h) for h in chain.path(last_hash, easychain.seed_from(last, True))]], "setup")
             s1 = g.stats()
             now = [g.coin(k, v) for k, v in sample]
             bad = sum(x != y for x, y in zip(was, now))
@@ -644,7 +741,10 @@ def main():
         # 8. Undo the last block and apply it again; then upgrade.
         blk, hdr, txs = blocks[-1]
         before = g.stats()
-        u, rec = g.undo("undo")
+        # A heavier branch on the block before: Gate undoes the last block.
+        u, rec, _ = g.reorg(chain, made[last - 1], "undo")
+        if u is None or u["height"] != last - 1:
+            raise SystemExit("the reorg undid %r, not block %d" % (u, last))
         ui = u["instructions"]
         after = g.stats()
         # What it spent is back as it was, an earlier replayed block's
@@ -658,11 +758,15 @@ def main():
                     bad += 1
             if g.coin(t.txid, 0) is not None:
                 bad += 1
-        out["undo"] = {"instructions": ui, "cycles": rec["cycles"], "check_bad": bad, "prof": g.prof(),
+        out["undo"] = {"instructions": ui, "reorg_cycles": rec["cycles"], "check_bad": bad, "prof": g.prof(),
                        "groups": (before["groups"], after["groups"]), "outputs": (before["outputs"], after["outputs"]),
                        "mempool_txs": after["mempool_txs"]}
-        log("undo: %.2fG instr, %.2fG cycles, %d bad, groups %d -> %d, mempool %d"
+        log("undo: %.2fG instr; the reorg (its header call and the undo) %.2fG cycles; %d bad, groups %d -> %d, mempool %d"
             % (ui / 1e9, rec["cycles"] / 1e9, bad, before["groups"], after["groups"], after["mempool_txs"]))
+        # Its own branch heavier again: Gate takes it back.
+        u, _, ext = g.reorg(chain, last_hash, "back")
+        if u is not None and g.stats()["undos"] != before["undos"] + 1:
+            raise SystemExit("the switch back undid a block")
         _, rec = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "redo")
         (lb,) = g.query("last_block", [], [])
         again = g.stats()
@@ -674,8 +778,11 @@ def main():
         # window dropped; with one block applied of the two, the window
         # is short without them), and the same set.
         if len(blocks) >= 2:
-            for _ in range(2):
-                g.undo("undo 2")
+            undos = g.stats()["undos"]
+            g.reorg(chain, made[last - 2], "undo 2")
+            if g.stats()["undos"] != undos + 2 or g.stats()["tip"] != last - 2:
+                raise SystemExit("the reorg below two blocks undid %d, to %d" % (g.stats()["undos"] - undos, g.stats()["tip"]))
+            g.reorg(chain, ext[-1], "back 2")
             mtps = []
             for blk, hdr, txs in blocks[-2:]:
                 g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], "redo 2")

@@ -3,17 +3,26 @@
 // --legacy-persistence --incremental-gc.
 //
 // - The UTXO set: UtxoPages, a salted table of 64 KiB pages in a Region.
+// - Headers: `push_headers`, each checked by Gate itself as block_explorer
+//   checks them (HeaderChain.mo): the heaviest chain it knows, over a
+//   trailing window of 4,096. The node that sends them is no source of
+//   truth: only what Gate can verify counts.
 // - Blocks: `push_block(header, txs)`, the transactions stripped of their
-//   witnesses, checked against the header's parent (the tip) and merkle
+//   witnesses: only the block of the heaviest chain's header at the tip's
+//   height + 1 (`chain_state` says which), checked against its merkle
 //   root, and applied whole in one message: spends, new groups, an undo
 //   record, and the mempool's events (Mempool.applied), as block_explorer's
 //   block engine sends them.
+// - Undos: when a header makes another branch the heaviest, Gate undoes
+//   its blocks down to the branches' common ancestor by itself, one block
+//   per message (self-calls), and serves nothing meanwhile.
 // - The mempool: block_explorer's Mempool.mo (PR #121's hash indexes),
 //   with `push_mempool`, `mempool_precheck` and `mempool_txids` as
 //   block_explorer has them. The verifier is a stub that says yes.
 // - The bench's setup: `fill_synthetic` (made-up groups in every page the
 //   replay touches), `add_coins` (the replay's real prevouts), `set_tip`
-//   and `set_headers` (the tip and the heights BIP68 asks about).
+//   and `set_headers` (the tip and the heights BIP68 asks about), then
+//   `set_raw_headers` (the header window's seed).
 // - `stats`: instructions by part, the garbage collector's, heap, table.
 // - `set_mempool_cap`: the mempool's cap, the controllers' (stable).
 // - `set_signature_checks`: whether uploads' signatures go to the verifier,
@@ -41,6 +50,8 @@ import BitcoinTx "mo:bitcoin-primitives/Tx";
 
 import Prim "mo:⛔";
 
+import HeaderChain "HeaderChain";
+import Pow "Pow";
 import PR "PR";
 import Prof "Prof";
 import UtxoPages "UtxoPages";
@@ -83,6 +94,19 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   var undoEnd : Nat64 = 0;
   var undoIndex : [(Nat, Blob, Nat64, Nat64)] = [];
 
+  // The headers Gate verified (HeaderChain.mo): the heaviest chain, over a
+  // window, and the branches beside it. Seeded by `set_raw_headers`, at the
+  // tip. They may run ahead of the blocks, by HEADERS_AHEAD at most, so
+  // that the tip and the 2,016 headers below it stay in the window.
+  let hdrs = HeaderChain.new();
+  transient let HEADERS_AHEAD : Nat = 2016;
+  // `push_headers`' headers looked at, and their instructions, since the
+  // start (for `stats`).
+  transient var headersSeen = 0;
+  transient var headersInstructions = 0;
+  // Headers in one `push_headers` call, at most.
+  transient let MAX_HEADERS : Nat = 2000;
+
   // The buckets the synthetic fill wrote.
   let filled = VarArray.repeat<Nat8>(0, init.buckets / 8 + 1);
 
@@ -90,7 +114,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   transient let sha = Sha256.new(#sha256);
   transient let raw = RawBlocks.new();
   // The per-transaction records (step 2f), stable as block_explorer's:
-  // they outlive the mempool, at an upgrade and where `undo_block` drops
+  // they outlive the mempool, at an upgrade and where an undo drops
   // it whole. New ones would each leave a Region that nothing reclaims.
   let records = TxRecords.newIn(prof);
   // The mempool's cap (Mempool.State.cap): its transactions' bytes, as
@@ -106,7 +130,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // Every start: the mempool's hash indexes get a secret seed from
   // `raw_rand`, as block_explorer's do, so that nobody can choose txids
   // that pile into one run of a table (Mempool.SEED until then; the
-  // mempool starts empty). Kept for the mempool that `undo_block` starts
+  // mempool starts empty). Kept for the mempool that an undo starts
   // afresh.
   transient var indexSeed : ?Nat64 = null;
   func reseed() = switch indexSeed { case (?s) Mempool.reseed(mempool, s); case null {} };
@@ -174,73 +198,104 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     signatureChecks := on;
   };
 
-  // Whether Gate serves (`get`, the mempool's uploads): `undo_block` turns
-  // it off when Gate can't follow the chain any more (the snapshot's own
-  // block left it), as Gate's set and mempool are then another branch's.
-  // That holds until someone says otherwise: a reinstall, for a new fill
-  // and seed, or `set_serving` if the block came back. No block does: one
-  // sent before the undo may come after it, with no feeder left to undo
-  // it. Until the seed (`set_tip`) there is no tip, and Gate doesn't serve
-  // either: its empty mempool is no answer.
+  // The service's switch and its stops before Gate verified headers. No
+  // call sets them any more: the service follows from the state
+  // (`outOfService`). A Gate that an earlier version stopped (its seed's
+  // block left the chain, which nothing could undo, or `set_serving`)
+  // comes out of an upgrade with `serving` false, and stays out of service
+  // until it applies a block on the heaviest chain (`push_block`), as after
+  // a seed: its tip may be off a chain it can't see. `stop` is no longer
+  // read; it stays because an upgrade drops a stable variable only by a
+  // migration.
   var serving = true;
+  var stop : Int = 0;
+  ignore stop;
 
-  // Seeded from a fill, and no block applied since. The snapshot's block
-  // may have left the active chain between the seed's last look and its
-  // `set_tip`, so Gate serves only once the feeder has taken over: its
-  // first block says the tip under it was on that chain, and where it
-  // wasn't, the feeder's undo ends the service (`serving`). Without a
-  // feeder, Gate stays out of service.
+  // Seeded from a fill, and no block applied since: Gate serves from the
+  // first block after its seed on. The snapshot's block may have left the
+  // chain between the seed's last look and `set_tip`, and that first
+  // block, on a verified header, says the chain goes on from it.
   var awaitingFeeder = false;
 
-  // When the service was last turned off: which stop it is, for
-  // `set_serving`. The undo that finds no record leaves the tip as it is,
-  // so the tip alone doesn't tell a stop from a later one, nor this
-  // installation from the one before it. Two stops never share a number,
-  // whatever the clock says.
-  var stop : Int = 0;
+  // The undo of blocks that left the heaviest chain (`undoChain`): whether
+  // it runs, and why it stopped if one of its messages failed (a trap).
+  // A failure stays until the tip is on the heaviest chain again, or an
+  // upgrade (which tries again).
+  transient var undoing = false;
+  var undoFailed : ?Text = null;
 
-  func turnOff() {
-    serving := false;
-    let now = Time.now();
-    stop := if (now > stop) now else stop + 1;
+  // The tip is off the heaviest chain Gate knows: its blocks down to the
+  // common ancestor are to be undone.
+  func offChain() : Bool = hdrs.ready and tipHash != "" and HeaderChain.hashAt(hdrs, tipHeight) != ?tipHash;
+
+  // The highest height at which the tip's chain and the heaviest one meet.
+  func commonHeight() : Nat {
+    var h = tipHeight;
+    label down while (h > hdrs.low) {
+      if (HeaderChain.hashAt(hdrs, h) == hashAt(h)) break down;
+      h -= 1;
+    };
+    h;
   };
+
+  // The tip has an undo record (the seed's block has none).
+  func undoable() : Bool = undoIndex.size() > 0 and undoIndex[undoIndex.size() - 1].0 == tipHeight;
 
   // Why Gate doesn't serve; null when it does.
   func outOfService() : ?Text {
-    if (not serving) return ?"Gate is out of service: its seed's block left the active chain, which nothing can undo, or it was turned off (set_serving)";
     if (tipHash == "") return ?"Gate is out of service: it has no tip yet (to be filled and seeded)";
-    if (awaitingFeeder) return ?"Gate is out of service: it was seeded, and waits for its feeder's first block";
-    null;
-  };
-
-  // Off: null. On: the tip and the stop that `out_of_service` gave before
-  // the caller saw that tip's block on the active chain (`gate-feeder
-  // serve` does both). Both must still be Gate's: a block sent earlier may
-  // have moved the tip since, and the tip may have left the chain again,
-  // which is another stop. It ends that stop only: after a seed, Gate
-  // still waits for the feeder's first block. The reply says why Gate
-  // doesn't serve yet; null when it does.
-  public shared ({ caller }) func set_serving(on : ?{ tip : Blob; stop : Int }) : async ?Text {
-    admin(caller);
-    switch on {
-      case (?checked) {
-        if (checked.tip != tipHash) Runtime.trap("not turned on: Gate's tip is another block by now");
-        if (checked.stop != stop) Runtime.trap("not turned on: Gate was stopped again since");
-        serving := true;
+    if (not hdrs.ready) return ?"Gate is out of service: it has no headers yet (set_raw_headers, from the tip's ancestry)";
+    if (offChain()) {
+      let to = commonHeight();
+      switch undoFailed {
+        case (?e) return ?("Gate is out of service: its tip " # tipHeight.toText() # " left the heaviest chain, and the undo failed: " # e);
+        case null {};
       };
-      case null turnOff();
+      if (not undoable()) return ?("Gate is out of service: its tip " # tipHeight.toText() # " left the heaviest chain (which meets it at " # to.toText() # "), and Gate holds no undo record for it (the seed's block, or below the records): reinstall it, dump and fill again, unless that branch comes back");
+      return ?("Gate is out of service: its tip " # tipHeight.toText() # " left the heaviest chain, and Gate undoes its blocks down to " # to.toText());
     };
-    outOfService();
+    if (not serving) return ?"Gate is out of service: an earlier version stopped it (its seed's block left the chain, or set_serving), and it serves again from the next block it applies on the heaviest chain";
+    if (awaitingFeeder) return ?"Gate is out of service: it was seeded, and waits for the first block after its seed";
+    null;
   };
 
   public query func is_serving() : async Bool { outOfService() == null };
 
-  // Why not, at which tip, and the stop `set_serving` can end (null: there
-  // is none to end); null when it serves.
-  public query func out_of_service() : async ?{ why : Text; tip : Blob; stop : ?Int } {
+  // Why not, and at which tip; null when it serves.
+  public query func out_of_service() : async ?{ why : Text; tip : Blob } {
     switch (outOfService()) {
-      case (?why) ?{ why; tip = tipHash; stop = if serving null else ?stop };
+      case (?why) ?{ why; tip = tipHash };
       case null null;
+    };
+  };
+
+  // What a feeder needs: the tip, the heaviest chain's tip (its headers),
+  // and the block Gate takes next (by hash), or the height its undo goes
+  // down to while the tip is off that chain.
+  public type ChainState = {
+    tip : { height : Nat; hash : Blob };
+    header_tip : { height : Nat; hash : Blob; low : Nat; ready : Bool };
+    next : ?{ height : Nat; hash : Blob };
+    undo_to : ?Nat;
+    undo_failed : ?Text;
+  };
+
+  public query func chain_state() : async ChainState {
+    let off = offChain();
+    {
+      tip = { height = tipHeight; hash = tipHash };
+      header_tip = {
+        height = hdrs.tip;
+        hash = switch (HeaderChain.hashAt(hdrs, hdrs.tip)) { case (?h) h; case null "" };
+        low = hdrs.low;
+        ready = hdrs.ready;
+      };
+      next = if (off or not hdrs.ready) null else switch (HeaderChain.hashAt(hdrs, tipHeight + 1)) {
+        case (?h) ?{ height = tipHeight + 1; hash = h };
+        case null null;
+      };
+      undo_to = if off ?commonHeight() else null;
+      undo_failed = undoFailed;
     };
   };
 
@@ -337,8 +392,18 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     ?PR.loadNat32(prof, Prof.HEADERS_R, headers, at + 32);
   };
 
-  // An upgrade makes `raw` and `chain` anew: the tip again.
-  system func postupgrade() { syncChain() };
+  // An upgrade makes `raw` and `chain` anew: the tip again. An undo that
+  // failed, or that the upgrade cut short, starts again.
+  system func postupgrade() {
+    syncChain();
+    undoFailed := null;
+    if (offChain() and undoable()) ignore Timer.setTimer<system>(
+      #seconds 0,
+      func() : async () {
+        if (undoNeeded()) { undoing := true; await undoChain() };
+      },
+    );
+  };
 
   // What Mempool.mo reads of the chain (mempool/Chain.mo).
   transient let chain = Chain.new(hashAt, mtpAt, seenAt, func(txid : Blob) : ?Nat = UtxoPages.hasTx(table, txid));
@@ -427,6 +492,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   public type BlockResult = { height : Nat; txs : Nat; inputs : Nat; outputs : Nat; mempool_removed : Nat };
 
   // A block on the tip: its header and its transactions without witnesses.
+  // Only the block of the heaviest chain's header at the tip's height + 1
+  // (`chain_state`'s `next`), and only while the tip is on that chain.
   public shared ({ caller }) func push_block(header : Blob, txs : [Blob]) : async BlockResult {
     admin(caller);
     seeGc();
@@ -438,8 +505,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     if (header.size() != 80) Runtime.trap("a header is 80 bytes");
     if (tipHash == "") Runtime.trap("Gate has no tip: fill and seed it first");
     if (slice(header, 4, 32) != tipHash) Runtime.trap("the block's parent isn't the tip");
-    Prof.enter(prof, Prof.PARSE);
+    if (not hdrs.ready) Runtime.trap("Gate has no headers yet: set_raw_headers first");
     let hash = sha256d(header);
+    if (HeaderChain.hashAt(hdrs, tipHeight + 1) != ?hash) Runtime.trap("the block isn't the heaviest chain's next: push its header first (chain_state says which block Gate takes)");
+    Prof.enter(prof, Prof.PARSE);
     let parsed = txs.map<Blob, BitcoinTx.Tx>(func r = switch (BitcoinTx.parse(r)) { case (#ok t) t; case (#err e) Runtime.trap("a transaction doesn't parse: " # e) });
     let txids = Array.tabulate<Blob>(txs.size(), func k = BitcoinTx.txid(sha, txs[k], parsed[k]));
     if (merkleRoot(txids) != slice(header, 36, 32)) Runtime.trap("the merkle root doesn't match");
@@ -513,6 +582,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     tipHeight := height;
     tipHash := hash;
     awaitingFeeder := false;
+    serving := true;
     storeHeader(height, hash, tipMtp, time, seen);
     fCount += txs.size();
     chain.applying := null;
@@ -550,7 +620,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     };
   };
 
-  // `undo_block`'s evictions, and the ranking's settling after them, stop
+  // An undo's evictions, and the ranking's settling after them, stop
   // past this many instructions of the message's 40B. The 20B left are a
   // fixed reserve for the last of them, the undo's end and the collector's
   // increment at the message's end.
@@ -573,29 +643,47 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
 
   func undoIsLong() : Bool = Prim.performanceCounter(0) > evictLimit;
 
-  // What `undo_block` did.
-  public type Undone = {
-    // The tip was `expected`, and is undone: the new tip, the mempool's
-    // transactions it evicted (`Mempool.orphaned`; all of them when those
-    // were too many for the message), the instructions.
-    #undone : { height : Nat; hash : Blob; evicted : Nat; instructions : Nat };
-    // The tip isn't `expected` (it changed since the caller read it, or
-    // the caller's last undo did go through): nothing undone.
-    #moved : { height : Nat; hash : Blob };
-    // The tip is `expected`, and has no undo record: the seed's, which
-    // nothing can undo. Gate stops serving in the same message, so that a
-    // caller that ends here leaves no answers for a branch that's gone.
-    #exhausted;
+  // The last undo: the new tip, the mempool's transactions it evicted
+  // (`Mempool.orphaned`; all of them when those were too many for the
+  // message), the instructions.
+  public type Undone = { height : Nat; hash : Blob; evicted : Nat; instructions : Nat };
+  transient var lastUndo : ?Undone = null;
+  transient var undos = 0;
+
+  public query func last_undo() : async ?Undone { lastUndo };
+
+  // Undoes the tip's block, one per message, while the tip is off the
+  // heaviest chain and has an undo record. A header that brings its branch
+  // back stops it between two blocks. A message that fails (a trap) stops
+  // it too, and Gate stays out of service with the reason, until that
+  // branch comes back or an upgrade tries again. A failure is kept only
+  // while the tip is still off the chain: headers that brought the branch
+  // back while the failed message ran have cleared it already
+  // (`push_headers`), and a stale one would keep the next undo from
+  // starting (`undoNeeded`).
+  func undoChain() : async () {
+    var at = tipHeight;
+    try {
+      while (offChain() and undoable()) {
+        at := tipHeight;
+        await undoStep();
+      };
+    } catch (e) {
+      if (offChain()) undoFailed := ?("the undo of block " # at.toText() # " failed: " # e.message());
+    };
+    undoing := false;
   };
 
-  // The newest block undone, if it's still `expected`: its groups
-  // deleted, its spends restored, and the mempool told as block_explorer's
-  // engine tells it (#undo, then #undone); then the mempool's spenders of
-  // the outputs the block made, which lost an input, evicted.
-  public shared ({ caller }) func undo_block(expected : Blob) : async Undone {
-    admin(caller);
-    if (expected != tipHash) return #moved { height = tipHeight; hash = tipHash };
-    if (undoIndex.size() == 0) { turnOff(); return #exhausted };
+  // Started where the tip is off the heaviest chain: by the header that
+  // made another branch the heaviest, or after an upgrade.
+  func undoNeeded() : Bool = offChain() and undoable() and undoFailed == null and not undoing;
+
+  // The newest block undone, in a message of its own: its groups deleted,
+  // its spends restored, and the mempool told as block_explorer's engine
+  // tells it (#undo, then #undone); then the mempool's spenders of the
+  // outputs the block made, which lost an input, evicted.
+  func undoStep() : async () {
+    if (not offChain() or not undoable()) return;
     seeGc();
     Prof.begin(prof);
     let (height, hash, start, _) = undoIndex[undoIndex.size() - 1];
@@ -676,7 +764,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     syncChain();
     lastSource := #block;
     Prof.endInto(prof, Prof.UNDO);
-    #undone { height = tipHeight; hash = tipHash; evicted; instructions = instructions() };
+    undos += 1;
+    lastUndo := ?{ height = tipHeight; hash = tipHash; evicted; instructions = instructions() };
   };
 
   // ------------------------------------------------------------------
@@ -795,7 +884,9 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       #fill_synthetic : Any;
       #get : Any;
       #get_feeders : Any;
+      #chain_state : Any;
       #is_serving : Any;
+      #last_undo : Any;
       #last_block : Any;
       #mempool_digest : Any;
       #mempool_precheck : Any;
@@ -806,6 +897,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       #page_use : Any;
       #prof_sums : Any;
       #push_block : Any;
+      #push_headers : Any;
       #push_mempool : () -> (txs : [Blob]);
       #reset_counts : Any;
       #set_evict_limit : Any;
@@ -813,13 +905,12 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       #set_headers : Any;
       #set_mempool_cap : Any;
       #set_profile : Any;
-      #set_serving : Any;
       #set_settle_each_input : Any;
       #set_signature_checks : Any;
+      #set_raw_headers : Any;
       #set_tip : Any;
       #stats : Any;
       #tip : Any;
-      #undo_block : Any;
     };
   }) : Bool {
     if (trusted(caller)) return true;
@@ -831,7 +922,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
           case (#err _) false;
         };
       };
-      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_mempool_cap _ or #set_profile _ or #set_serving _ or #set_settle_each_input _ or #set_signature_checks _ or #set_tip _ or #undo_block _) false;
+      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #push_headers _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_mempool_cap _ or #set_profile _ or #set_raw_headers _ or #set_settle_each_input _ or #set_signature_checks _ or #set_tip _) false;
       case _ true;
     };
   };
@@ -1019,7 +1110,67 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     timesDropped := [];
     tipMtp := median(lastTimes);
     storeHeader(height, hash, tipMtp, lastTimes[lastTimes.size() - 1], 0);
+    // The header window is the old tip's: seeded anew (set_raw_headers).
+    hdrs.ready := false;
     syncChain();
+  };
+
+  // The header window's seed: the raw headers of the tip's ancestry, ending
+  // at the tip, from far enough back for the next header's checks and a
+  // branch's that forks up to 100 below the tip (HeaderChain.seedFrom: the
+  // current difficulty period's first block, and that branch's median
+  // times and retarget). Each must link to the one before, the
+  // last must be the tip, and each must hash to the block Gate holds at its
+  // height: nothing rests on the sender. Once, after `set_tip` or after an
+  // upgrade from a Gate without headers; a controller may seed again.
+  public shared ({ caller }) func set_raw_headers(raws : [Blob]) : async () {
+    admin(caller);
+    if (hdrs.ready and not Prim.isController(caller)) Runtime.trap("the headers are seeded already");
+    if (tipHash == "") Runtime.trap("Gate has no tip: seed it first (set_tip)");
+    switch (HeaderChain.seed(hdrs, sha, raws, tipHeight, tipHash, hashAt, Pow.EASY)) {
+      case (#err e) Runtime.trap(e);
+      case (#ok) {};
+    };
+    undoFailed := null;
+  };
+
+  // What `push_headers` did: the new headers it stored, those it held
+  // already, how often the heaviest chain switched to another branch, and
+  // the first header it refused (by its index in the call; those after it
+  // aren't looked at).
+  public type HeadersResult = {
+    taken : Nat;
+    known : Nat;
+    switched : Nat;
+    refused : ?{ index : Nat; why : Text };
+    header_tip : Nat;
+  };
+
+  // Headers, in order, each checked by Gate (HeaderChain.push): on the
+  // heaviest chain or beside it. One that makes another branch the
+  // heaviest, with the tip off it, starts the undo of the tip's blocks.
+  public shared ({ caller }) func push_headers(raws : [Blob]) : async HeadersResult {
+    admin(caller);
+    if (raws.size() > MAX_HEADERS) Runtime.trap("over " # MAX_HEADERS.toText() # " headers");
+    if (not hdrs.ready) Runtime.trap("Gate has no headers yet: set_raw_headers first");
+    let now = Time.now() / 1_000_000_000;
+    var taken = 0;
+    var known = 0;
+    var switched = 0;
+    var refused : ?{ index : Nat; why : Text } = null;
+    label each for (i in raws.keys()) {
+      switch (HeaderChain.push(hdrs, sha, raws[i], now, Pow.EASY, tipHeight + HEADERS_AHEAD, tipHeight)) {
+        case (#ok(#known)) known += 1;
+        case (#ok(#switched _)) { taken += 1; switched += 1 };
+        case (#ok _) taken += 1;
+        case (#err e) { refused := ?{ index = i; why = e }; break each };
+      };
+    };
+    if (not offChain()) undoFailed := null;
+    if (undoNeeded()) { undoing := true; ignore undoChain() };
+    headersSeen += taken + known;
+    headersInstructions += instructions();
+    { taken; known; switched; refused; header_tip = hdrs.tip };
   };
 
   // Heights' hashes and median times past, for BIP68: after a fill, the
@@ -1060,7 +1211,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     (c1 - c0 : Nat, c2 - c1 : Nat, instructions() - c2 : Nat);
   };
 
-  // For fill_test: another limit of `undo_block`'s evictions (an upgrade
+  // For fill_test: another limit of an undo's evictions (an upgrade
   // restores it).
   public shared ({ caller }) func set_evict_limit(n : Nat64) : async () { admin(caller); evictLimit := n };
 
@@ -1147,6 +1298,14 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     mempool_cap : Nat;
     tip : Nat;
     tip_mtp : Nat32;
+    header_tip : Nat;
+    header_low : Nat;
+    header_switches : Nat;
+    header_forks : Nat;
+    headers_seen : Nat;
+    headers_instructions : Nat;
+    undos : Nat;
+    undoing : Bool;
     rejections : [Text];
   };
 
@@ -1190,6 +1349,14 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       mempool_cap = mempool.cap;
       tip = tipHeight;
       tip_mtp = tipMtp;
+      header_tip = hdrs.tip;
+      header_low = hdrs.low;
+      header_switches = hdrs.switches;
+      header_forks = HeaderChain.forkCount(hdrs);
+      headers_seen = headersSeen;
+      headers_instructions = headersInstructions;
+      undos;
+      undoing;
       rejections = m.rejections;
     };
   };

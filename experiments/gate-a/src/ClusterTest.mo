@@ -205,7 +205,7 @@ persistent actor {
       sync();
     };
 
-    // The newest block undone, as Gate.undo_block does: the transactions
+    // The newest block undone, as Gate's undo does: the transactions
     // evicted, or null where `stop` said so.
     public func undo(stop : () -> Bool) : ?Nat {
       let ?all = undos.removeLast() else Runtime.trap("nothing to undo");

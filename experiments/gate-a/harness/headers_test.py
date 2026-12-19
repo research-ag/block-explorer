@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Gate's headers (HeaderChain.mo) and its own undos, on a PocketIC server.
+
+  python3 headers_test.py URL [--real HEADERS.json BLOCKS.json] [--reorg HEADERS.json REORG.json]
+
+1. On out/gate-easy (regtest's difficulty, easychain.py's made-up headers),
+   with blocks of a coinbase alone:
+   - the seed (`set_raw_headers`), headers and blocks on it, and what
+     `chain_state` asks for next;
+   - a competitor at the tip's height doesn't switch the chain (the first
+     seen keeps a tie); the header on top of it does, and Gate undoes the
+     old tip by itself, then takes the new branch's blocks;
+   - a branch that comes back while Gate undoes (A, B, A): the undo stops
+     where the tip is on the heaviest chain again;
+   - headers refused: an unknown parent, proof of work, bits, the median
+     time, the future, the year before the tip, the version; a refusal in
+     a batch keeps the headers before it; over 2,000 in a call;
+   - blocks refused: one whose header isn't the heaviest chain's next, one
+     whose transactions don't match the merkle root, one on another tip;
+   - headers ahead of the blocks, to 2,016 above the tip and no further;
+     the window trimmed to 4,096, and a header below it refused; competing
+     headers kept 2,000 below Gate's blocks, not the header tip (a fork at
+     the tip and its child taken), and pruned below that;
+   - an upgrade keeps the headers;
+   - the shortest seed (HeaderChain.seedFrom): a branch that forks 100
+     below its tip is checked, a deeper one refused; that branch replaces
+     the seed's block, and Gate, with no undo record for it, goes out of
+     service.
+2. --real: on out/gate (Bitcoin's own checks), real mainnet headers
+   (fetch_headers.py; HEADERS.json from 977760 on), the seed from the
+   difficulty period's first block, the headers through the retarget at
+   979776, and the first block of blocks-979189.json (capture.py) applied
+   under its verified header. Real headers with their bits or nonce
+   changed, and a made-up easy one, are refused.
+3. --reorg: on out/gate, a real one-block reorg (capture.py's `reorg` of the
+   stale block 974400; HEADERS.json from 973728 to 974401): the stale block
+   first, applied; the winner at its height beside it doesn't switch; the
+   winner's child does, Gate undoes the stale block by itself, and the two
+   winners apply.
+
+Each part's costs are printed: cycles per header pushed, the undos'
+instructions.
+"""
+import argparse, json, os, struct, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "page-cost"))
+sys.path.insert(0, HERE)
+import pic  # noqa: E402
+import easychain  # noqa: E402
+from easychain import EASY_BITS, dsha  # noqa: E402
+from replay import COIN, GATE, GATE_EASY, STUB, Gate, install, parse_block, set_time_now, started, unhex_id  # noqa: E402
+
+H = pic.field_hash
+TIP_TYPES = ["nat", "blob", ("vec", "nat32")]
+
+
+def refused(want, f):
+    """`f()` must be refused by the canister, for the reason `want`."""
+    try:
+        f()
+    except pic.Rejected as e:
+        if want not in str(e):
+            raise SystemExit("refused, but not for %r: %s" % (want, e))
+        print("  refused: " + want, flush=True)
+        return
+    raise SystemExit("not refused: " + want)
+
+
+def header_refused(g, raws, want, taken=0):
+    """`push_headers` refuses the last of `raws` for `want`, after taking
+    `taken` of those before it."""
+    (r,), _ = g.call("push_headers", [("vec", "blob")], [raws], "refused")
+    ref = r[H("refused")]
+    if not ref or ref[0][H("index")] != len(raws) - 1 or want not in ref[0][H("why")] or r[H("taken")] != taken:
+        raise SystemExit("a header that should be refused for %r: %r" % (want, r))
+    print("  header refused: " + ref[0][H("why")], flush=True)
+
+
+def new_gate(p, stub, wasm):
+    c = p.create_canister()
+    init = pic.encode([("record", [("salt", "blob"), ("buckets", "nat"), ("verifier", "principal")])],
+                      [{"salt": b"\x05" * 16, "buckets": 64, "verifier": stub}])
+    install(p, c, open(wasm, "rb").read(), init)
+    started(p)
+    return Gate(p, c), init
+
+
+def apply(g, raw_block, label="block"):
+    hdr, txs = parse_block(raw_block)
+    (r,), rec = g.call("push_block", ["blob", ("vec", "blob")], [hdr, [t.stripped for t in txs]], label)
+    return r, rec
+
+
+def catch_up(g, bodies):
+    """The blocks Gate asks for (chain_state's next), from `bodies`, while
+    it has them: how many."""
+    n = 0
+    while True:
+        nxt = g.chain_state()["next"]
+        if not nxt or nxt[0][H("hash")] not in bodies:
+            return n
+        apply(g, bodies[nxt[0][H("hash")]])
+        n += 1
+
+
+def now_secs(g):
+    """The canister's clock (get's state_time)."""
+    (r,) = g.query("get", [("record", [])], [{}])
+    return r[H("state_time")] // 1_000_000_000
+
+
+def part_easy(p, stub):
+    print("1. made-up headers on gate-easy", flush=True)
+    g, init = new_gate(p, stub, GATE_EASY)
+    chain = easychain.Chain(b"headers")
+    T = 900_000
+    times = [int(time.time()) - 30 * 86400 + 600 * i for i in range(11)]
+    # 4,000 seed headers: the window's trim comes sooner.
+    raws, base = chain.seed(T, times, n=4000)
+    g.call("set_tip", TIP_TYPES, [T, base, times], "setup")
+    refused("Gate has no headers yet", lambda: g.call("push_headers", [("vec", "blob")], [[]], "setup"))
+    g.call("set_raw_headers", [("vec", "blob")], [raws], "seed")
+    s = g.stats()
+    if (s["header_tip"], s["header_low"]) != (T, T - 3999):
+        raise SystemExit("the seed: %r" % ((s["header_tip"], s["header_low"]),))
+    bodies = {}
+
+    def blocks_on(parent, n, tag):
+        out = []
+        for i in range(n):
+            parent, bodies[parent] = easychain.coinbase_block(chain, parent, b"%s %d" % (tag, i))
+            out.append(parent)
+        return out
+
+    # Headers, then the blocks Gate asks for.
+    A = blocks_on(base, 5, b"A")
+    g.push_headers([chain.raw(h) for h in A], "A")
+    st = g.chain_state()
+    if st["header_tip"] != (T + 5, A[-1]) or st["next"][0][H("hash")] != A[0] or st["tip"] != (T, base):
+        raise SystemExit("after A's headers: %r" % (st,))
+    if catch_up(g, bodies) != 5 or g.chain_state()["tip"] != (T + 5, A[-1]):
+        raise SystemExit("A's blocks: %r" % (g.chain_state(),))
+    print("  seed of 4,000; 5 headers, then their blocks", flush=True)
+
+    # A competitor at the tip's height: a fork, no switch.
+    B = blocks_on(A[3], 1, b"B")
+    r, _ = g.push_headers([chain.raw(B[0])], "B5")
+    st = g.chain_state()
+    if r[H("switched")] or st["header_tip"] != (T + 5, A[-1]) or st["undo_to"] is not None or g.stats()["header_forks"] != 1:
+        raise SystemExit("a competitor at the tip's height switched: %r %r" % (r, st))
+    print("  a competitor at the tip's height: held beside it, no switch", flush=True)
+    # The header on top of it switches, and Gate undoes A5 by itself.
+    B += blocks_on(B[0], 1, b"B")
+    r, _ = g.push_headers([chain.raw(B[1])], "B6")
+    seen = g.chain_state()["undo_to"]
+    serving = g.query("is_serving", [], [])[0]
+    s = g.wait_undos()
+    st = g.chain_state()
+    if r[H("switched")] != 1 or s["undos"] != 1 or st["tip"] != (T + 4, A[3]) or st["next"][0][H("hash")] != B[0]:
+        raise SystemExit("the switch to B: %r %r" % (r, st))
+    print("  its child: the switch; Gate undid A5 by itself%s" % (
+        " (seen marked, out of service, undoing down to %d)" % seen[0] if seen and not serving else ""), flush=True)
+    if catch_up(g, bodies) != 2 or g.chain_state()["tip"] != (T + 6, B[1]):
+        raise SystemExit("B's blocks: %r" % (g.chain_state(),))
+
+    # A, B, A: B deeper, then A's branch heavier (Gate undoes B's four),
+    # and B's heavier again while it undoes.
+    B += blocks_on(B[1], 2, b"B")
+    g.push_headers([chain.raw(h) for h in B[2:]], "B7-8")
+    catch_up(g, bodies)
+    A += blocks_on(A[4], 4, b"A")  # A5..A9 above A4: 5 against B's 4
+    undos = g.stats()["undos"]
+    g.push_headers([chain.raw(h) for h in A[5:]], "A6-9")
+    # Until Gate has undone one of B's (it undoes one a message).
+    for _ in range(20):
+        if g.stats()["undos"] > undos:
+            break
+        p.tick()
+    mid = g.stats()["undos"] - undos
+    B += blocks_on(B[-1], 2, b"B")  # B5..B10: 6 against A's 5
+    g.push_headers([chain.raw(h) for h in B[4:]], "B9-10")
+    # B is the heaviest again: no undo after this one.
+    at_switch = g.stats()["undos"] - undos
+    s = g.wait_undos()
+    k = s["undos"] - undos
+    st = g.chain_state()
+    if not 1 <= k <= 4 or k != at_switch or st["undo_to"] is not None or st["tip"][0] != T + 8 - k:
+        raise SystemExit("A, B, A: %d undone, %d when B came back, %r" % (k, at_switch, st))
+    catch_up(g, bodies)
+    if g.chain_state()["tip"] != (T + 10, B[-1]):
+        raise SystemExit("B's blocks again: %r" % (g.chain_state(),))
+    print("  A, B, A: %d of B's 4 blocks undone (%d before B came back), then B's blocks to %d" % (k, mid, T + 10), flush=True)
+    # Again, the two pushes in one round: A heavier (Gate starts undoing
+    # B's 6), B heavier again right after, before or between the undos.
+    A += blocks_on(A[-1], 2, b"A")  # A5..A11: 7 against B's 6
+    B += blocks_on(B[-1], 2, b"B")  # B5..B12: 8 against A's 7
+    undos = g.stats()["undos"]
+    pa = p.submit(g.c, "push_headers", pic.encode([("vec", "blob")], [[chain.raw(h) for h in A[-2:]]]), effective=g.c)
+    pb = p.submit(g.c, "push_headers", pic.encode([("vec", "blob")], [[chain.raw(h) for h in B[-2:]]]), effective=g.c)
+    (ra,), (rb,) = pic.decode(p.wait(pa)), pic.decode(p.wait(pb))
+    s = g.wait_undos()
+    k = s["undos"] - undos
+    st = g.chain_state()
+    # The round may run them in either order: A then B (each switches),
+    # or B then A (B extends the chain, A stays beside it).
+    order = {(1, 1): "A then B", (0, 0): "B then A"}.get((ra[H("switched")], rb[H("switched")]))
+    if order is None or st["undo_to"] is not None or st["tip"][0] != T + 10 - k or (order == "B then A" and k != 0):
+        raise SystemExit("A, B, A in one round: switched %d and %d, %d undone, %r" % (ra[H("switched")], rb[H("switched")], k, st))
+    catch_up(g, bodies)
+    if g.chain_state()["tip"] != (T + 12, B[-1]):
+        raise SystemExit("B's blocks after one round: %r" % (g.chain_state(),))
+    print("  A, B, A in one round (%s): %d of B's 6 blocks undone, then B's blocks to %d" % (order, k, T + 12), flush=True)
+
+    # Headers refused.
+    T += 2
+    tip = B[-1]
+    t = chain.next_time(tip)
+    bad = lambda **kw: easychain.header(kw.get("version", 0x20000000), kw.get("prev", tip), dsha(b"bad"),
+                                        kw.get("time", t), kw.get("bits", EASY_BITS), kw.get("nonce", 0))
+    header_refused(g, [bad(prev=dsha(b"nowhere"))], "unknown parent")
+    nonce = 0
+    while int.from_bytes(dsha(bad(nonce=nonce)), "little") <= easychain.EASY_TARGET:
+        nonce += 1
+    header_refused(g, [bad(nonce=nonce)], "proof-of-work failed")
+    header_refused(g, [bad(bits=0x1D00FFFF)], "nBits mismatch")
+
+    def mined(**kw):
+        raw, _ = easychain.mine(kw.get("version", 0x20000000), tip, dsha(b"mined"), kw["time"])
+        return raw
+    header_refused(g, [mined(time=chain.mtp(tip))], "timestamp <= median-time-past")
+    header_refused(g, [mined(time=now_secs(g) + 3 * 3600)], "timestamp too far in the future")
+    header_refused(g, [mined(time=t - 400 * 86400)], "more than a year before the tip's")
+    raw3, _ = easychain.mine(3, tip, dsha(b"v3"), t)
+    header_refused(g, [raw3], "bad-version")
+    good = chain.child(tip)
+    header_refused(g, [chain.raw(good), bad(prev=dsha(b"nowhere"))], "unknown parent", taken=1)
+    refused("over 2000 headers", lambda: g.call("push_headers", [("vec", "blob")], [[b""] * 2001], "setup"))
+
+    # Blocks refused.
+    stray, stray_body = easychain.coinbase_block(chain, B[-1], b"stray")
+    refused("the block isn't the heaviest chain's next", lambda: apply(g, stray_body))
+    other, other_body = easychain.coinbase_block(chain, B[-1], b"other")
+    refused("the merkle root doesn't match", lambda: apply(g, chain.raw(good) + other_body[80:]))
+    refused("the block's parent isn't the tip", lambda: apply(g, bodies[A[-1]]))
+
+    # Headers ahead of the blocks: to 2,016 above the tip; the window
+    # trims to 4,096; a header below it is refused. Competing ones stay
+    # 2,000 below Gate's blocks, however far the headers run ahead: a
+    # branch that replaces Gate's tip can still take over.
+    forks = g.stats()["header_forks"]
+    run = chain.branch(good, T + 10 + 2016 - (T + 11))
+    s0 = g.stats()
+    for i in range(0, len(run), 1000):
+        g.push_headers([chain.raw(h) for h in run[i:i + 1000]], "ahead")
+    s = g.stats()
+    per = (s["headers_instructions"] - s0["headers_instructions"]) / (s["headers_seen"] - s0["headers_seen"])
+    if s["header_tip"] != T + 10 + 2016 or s["header_low"] != s["header_tip"] - 4095 or s["header_forks"] != forks or forks == 0:
+        raise SystemExit("2,016 ahead: %r, forks %d before" % ({k: s[k] for k in ("header_tip", "header_low", "header_forks")}, forks))
+    header_refused(g, [chain.raw(chain.child(run[-1]))], "ahead of Gate's blocks")
+    below = chain.path(base, T - 3000)[0]
+    header_refused(g, [chain.raw(chain.child(below))], "unknown parent")
+    # A header beside Gate's tip (T + 10), and its child: both held.
+    rival = chain.branch(B[-2], 2)
+    r, _ = g.push_headers([chain.raw(h) for h in rival], "beside the tip")
+    if r[H("taken")] != 2 or r[H("refused")] or g.stats()["header_forks"] != forks + 2:
+        raise SystemExit("a fork at Gate's tip, 2,016 headers behind the header tip: %r, forks %d" % (r, g.stats()["header_forks"]))
+    # 2,000 below Gate's tip a competing header stays, one lower goes at
+    # once, and its child finds no parent.
+    at = lambda h: chain.path(run[-1], h)[0]
+    kept, gone = chain.child(at(T + 10 - 2001)), chain.child(at(T + 10 - 2002))
+    g.push_headers([chain.raw(kept)], "2,000 below the tip")
+    r, _ = g.push_headers([chain.raw(gone)], "2,001 below the tip")
+    if r[H("taken")] != 1 or g.stats()["header_forks"] != forks + 3:
+        raise SystemExit("competing headers 2,000 and 2,001 below Gate's tip: %r, forks %d" % (r, g.stats()["header_forks"]))
+    header_refused(g, [chain.raw(chain.child(gone))], "unknown parent")
+    print("  2,016 headers ahead of the blocks, %.2fM instructions each; the window from %d (4,096); the %d competing headers below Gate's tip kept, "
+          "a fork at its tip and its child taken; one 2,000 below it kept, one 2,001 below pruned"
+          % (per / 1e6, s["header_low"], forks), flush=True)
+
+    # An upgrade keeps the headers.
+    before = g.chain_state()
+    install(p, g.c, open(GATE_EASY, "rb").read(), init, mode="upgrade")
+    started(p)
+    if g.chain_state() != before:
+        raise SystemExit("the upgrade changed the headers: %r, %r" % (g.chain_state(), before))
+    print("  an upgrade keeps the headers", flush=True)
+
+    # The shortest seed: from the median times of a parent 100 below the
+    # tip. A branch from there is checked, and replaces the seed's block,
+    # which Gate can't undo: out of service. One from 101 below is refused.
+    g, _ = new_gate(p, stub, GATE_EASY)
+    chain = easychain.Chain(b"shortest seed")
+    T = 900_000
+    raws, base = chain.seed(T, times)
+    g.call("set_tip", TIP_TYPES, [T, base, times], "setup")
+    g.call("set_raw_headers", [("vec", "blob")], [raws], "seed")
+    deep = easychain.SEED_FORK_DEPTH
+    if len(raws) != deep + 11 or g.stats()["header_low"] != T - deep - 10:
+        raise SystemExit("the shortest seed: %d headers, from %d" % (len(raws), g.stats()["header_low"]))
+    at = lambda h: chain.path(base, h)[0]
+    header_refused(g, [chain.raw(chain.child(at(T - deep - 1)))], "its median time reads headers below the window")
+    branch = chain.branch(at(T - deep), deep + 1)
+    r, _ = g.push_headers([chain.raw(h) for h in branch], "a branch from %d below" % deep)
+    st = g.chain_state()
+    (off,) = g.query("out_of_service", [], [])
+    if r[H("switched")] != 1 or st["header_tip"] != (T + 1, branch[-1]) or not off or "holds no undo record" not in off[0][H("why")]:
+        raise SystemExit("a branch from %d below the seed's tip: %r %r %r" % (deep, r, st, off))
+    print("  the shortest seed, %d headers: a branch from %d below its tip replaces the seed's block, and Gate is out of service; from %d below, refused"
+          % (len(raws), deep, deep + 1), flush=True)
+
+
+def coins_of(blocks, below):
+    """The coins `blocks` spend that were made below height `below`."""
+    return [(unhex_id(t), v, val, bytes.fromhex(s), h, cb) for b in blocks
+            for t, v, val, s, h, cb in b["prevouts"] if h < below]
+
+
+def part_real(p, stub, headers_file, blocks_file):
+    print("2. real headers on gate (from 977760, through the retarget at 979776)", flush=True)
+    hd = json.load(open(headers_file))
+    lo, hs = hd["from"], [bytes.fromhex(x) for x in hd["headers"]]
+    at = lambda h: hs[h - lo]
+    B = json.load(open(blocks_file))
+    tip = B["tip"]
+    g, _ = new_gate(p, stub, GATE)
+    g.call("set_tip", TIP_TYPES, [tip, unhex_id(B["tip_hash"]), B["times"]], "setup")
+    period = tip - tip % 2016
+    refused("the headers must reach down to height %d" % period,
+            lambda: g.call("set_raw_headers", [("vec", "blob")], [[at(h) for h in range(period + 1, tip + 1)]], "setup"))
+    g.call("set_raw_headers", [("vec", "blob")], [[at(h) for h in range(period, tip + 1)]], "seed")
+    part = range(tip + 1, 979776)
+    _, rec = g.push_headers([at(h) for h in part], "to the retarget")
+    s = g.stats()
+    per = s["headers_instructions"] / s["headers_seen"]
+    # The retarget: the old period's bits refused, then the real header.
+    old = bytearray(at(979776))
+    struct.pack_into("<I", old, 72, struct.unpack_from("<I", at(979775), 72)[0])
+    header_refused(g, [bytes(old)], "nBits mismatch")
+    g.push_headers([at(979776)], "the retarget")
+    nonce = bytearray(at(979777))
+    struct.pack_into("<I", nonce, 76, struct.unpack_from("<I", nonce, 76)[0] ^ 1)
+    header_refused(g, [bytes(nonce)], "proof-of-work failed")
+    easy, _ = easychain.mine(0x20000000, dsha(at(979776)), dsha(b"easy"), struct.unpack_from("<I", at(979776), 68)[0] + 1)
+    header_refused(g, [easy], "nBits mismatch")
+    g.push_headers([at(h) for h in range(979777, lo + len(hs))], "after the retarget")
+    if g.stats()["header_tip"] != lo + len(hs) - 1:
+        raise SystemExit("the real headers: header tip %d" % g.stats()["header_tip"])
+    print("  %d real headers, %.2fM instructions each (%.2fM cycles a header in a call of %d); the retarget's bits checked; bits, nonce and easy headers refused"
+          % (lo + len(hs) - 1 - tip, per / 1e6, rec["cycles"] / len(part) / 1e6, len(part)), flush=True)
+    # The first block, under its verified header.
+    blk = B["blocks"][0]
+    coins = coins_of([blk], blk["height"])
+    for i in range(0, len(coins), 3000):
+        g.call("add_coins", [("vec", COIN)], [coins[i:i + 3000]], "coins")
+    refused("the block's parent isn't the tip", lambda: apply(g, bytes.fromhex(B["blocks"][1]["raw"])))
+    r, _ = apply(g, bytes.fromhex(blk["raw"]))
+    if g.chain_state()["tip"] != (blk["height"], unhex_id(blk["hash"])):
+        raise SystemExit("the real block: %r" % (g.chain_state(),))
+    print("  block %d applied under its verified header: %d inputs, %d outputs" % (blk["height"], r[H("inputs")], r[H("outputs")]), flush=True)
+
+
+def part_reorg(p, stub, headers_file, reorg_file):
+    R = json.load(open(reorg_file))
+    S, W, W1 = R["stale"][0], R["blocks"][0], R["blocks"][1]
+    print("3. the real reorg at %d on gate: stale %s, then %s and %s" % (S["height"], S["hash"][:20], W["hash"][:20], W1["hash"][:20]), flush=True)
+    hd = json.load(open(headers_file))
+    lo, hs = hd["from"], [bytes.fromhex(x) for x in hd["headers"]]
+    tip = R["tip"]
+    g, _ = new_gate(p, stub, GATE)
+    g.call("set_tip", TIP_TYPES, [tip, unhex_id(R["tip_hash"]), R["times"]], "setup")
+    g.call("set_raw_headers", [("vec", "blob")], [hs[tip - tip % 2016 - lo:tip + 1 - lo]], "seed")
+    seen = set()
+    coins = []
+    for c in coins_of([S, W, W1], S["height"]):
+        if c[:2] not in seen:
+            seen.add(c[:2])
+            coins.append(c)
+    for i in range(0, len(coins), 3000):
+        g.call("add_coins", [("vec", COIN)], [coins[i:i + 3000]], "coins")
+    raw = {b["hash"]: bytes.fromhex(b["raw"]) for b in (S, W, W1)}
+    g.push_headers([raw[S["hash"]][:80]], "the stale block's header")
+    r, _ = apply(g, raw[S["hash"]], "the stale block")
+    print("  the stale block applied: %d inputs, %d outputs" % (r[H("inputs")], r[H("outputs")]), flush=True)
+    r, _ = g.push_headers([raw[W["hash"]][:80]], "the winner")
+    if r[H("switched")] or g.chain_state()["tip"][1] != unhex_id(S["hash"]):
+        raise SystemExit("the winner at the same height switched: %r" % (r,))
+    r, _ = g.push_headers([raw[W1["hash"]][:80]], "the winner's child")
+    s = g.wait_undos()
+    st = g.chain_state()
+    if r[H("switched")] != 1 or s["undos"] != 1 or st["tip"] != (tip, unhex_id(R["tip_hash"])) or st["next"][0][H("hash")] != unhex_id(W["hash"]):
+        raise SystemExit("the reorg: %r, %r" % (r, st))
+    (lu,) = g.query("last_undo", [], [])
+    u = lu[0]
+    apply(g, raw[W["hash"]], "the winner")
+    apply(g, raw[W1["hash"]], "the winner's child")
+    st = g.chain_state()
+    if st["tip"] != (W1["height"], unhex_id(W1["hash"])):
+        raise SystemExit("after the reorg: %r" % (st,))
+    # What only the stale block made is gone; the winners' outputs are in.
+    _, stxs = parse_block(raw[S["hash"]])
+    _, wtxs = parse_block(raw[W["hash"]])
+    _, w1txs = parse_block(raw[W1["hash"]])
+    wids = {t.txid for t in wtxs + w1txs}
+    only = [t for t in stxs[1:] if t.txid not in wids][:20]
+    gone = sum(g.coin(t.txid, 0) is None for t in only)
+    have = sum(g.coin(t.txid, 0) is not None for t in wtxs[:20])
+    print("  the winner's child switched the chain; Gate undid the stale block by itself (%.2fG instructions, %d evicted), then took both winners; "
+          "of the stale block's transactions in neither winner, %d of %d gone" % (u[H("instructions")] / 1e9, u[H("evicted")], gone, len(only)), flush=True)
+    if gone != len(only) or have == 0:
+        raise SystemExit("after the reorg: %d of %d stale-only outputs gone, %d winner outputs" % (gone, len(only), have))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("url")
+    ap.add_argument("--real", nargs=2, metavar=("HEADERS", "BLOCKS"))
+    ap.add_argument("--reorg", nargs=2, metavar=("HEADERS", "REORG"))
+    a = ap.parse_args()
+    p = pic.PocketIC(url=a.url)
+    try:
+        set_time_now(p)
+        stub = p.create_canister()
+        install(p, stub, open(STUB, "rb").read(), pic.encode([], []))
+        part_easy(p, stub)
+        if a.real:
+            part_real(p, stub, *a.real)
+        if a.reorg:
+            part_reorg(p, stub, *a.reorg)
+        print("ok" + ("" if a.real and a.reorg else ", without " + " and ".join(x for x, y in (("--real", a.real), ("--reorg", a.reorg)) if not y)))
+    finally:
+        p.close()
+
+
+if __name__ == "__main__":
+    main()
