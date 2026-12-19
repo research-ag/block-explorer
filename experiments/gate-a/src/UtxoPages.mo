@@ -265,7 +265,7 @@ module {
     var i = GROUP_HDR;
     var dead = 0;
     while (i < g.size()) {
-      let (_, afterAmount) = readLeb(g, i + 1);
+      let afterAmount = skipLeb(g, i + 1);
       let e = scriptEnd(g, afterAmount);
       if (g[i] >= SPENT) dead += e - i;
       i := e;
@@ -365,6 +365,13 @@ module {
     } else putRange(b, script, from, len);
   };
 
+  // Where the LEB128 number at `i` ends (its value not read).
+  func skipLeb(g : Blob, i0 : Nat) : Nat {
+    var i = i0;
+    while (g[i] >= 0x80) i += 1;
+    i + 1;
+  };
+
   func readLeb(g : Blob, i0 : Nat) : (Nat64, Nat) {
     var i = i0;
     var x : Nat64 = 0;
@@ -428,7 +435,7 @@ module {
     while (i < g.size()) {
       let start = i;
       let v = g[i];
-      let (_, afterAmount) = readLeb(g, i + 1);
+      let afterAmount = skipLeb(g, i + 1);
       let end = scriptEnd(g, afterAmount);
       if (v == vlo) return ?(start, end, afterAmount);
       i := end;
@@ -604,7 +611,7 @@ module {
           var spent = 0;
           var j = rel + GROUP_HDR;
           while (j < rel + len) {
-            let (_, afterAmount) = readLeb(data, j + 1);
+            let afterAmount = skipLeb(data, j + 1);
             let e = scriptEnd(data, afterAmount);
             if (data[j] >= SPENT) spent += e - j;
             j := e;
@@ -616,7 +623,7 @@ module {
             var to = o + GROUP_HDR;
             j := rel + GROUP_HDR;
             while (j < rel + len) {
-              let (_, afterAmount) = readLeb(data, j + 1);
+              let afterAmount = skipLeb(data, j + 1);
               let e = scriptEnd(data, afterAmount);
               if (data[j] < SPENT) {
                 if (s + j == to) to := s + e else {
