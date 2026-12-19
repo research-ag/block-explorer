@@ -1695,6 +1695,8 @@ measured); the verifier is Wasm32 (1). 1T cycles = 1 XDR ≈ $1.37; a
   explorer, all of it. It pays the verifier's share through
   `verify_paid`, plus 5% (see "Paid calls" above): about 2.2 to 2.6T
   cycles a day at the mempool's rate of 2026-12-11, besides its own.
+  With the signature checks switched off (`set_signature_checks`, see
+  2c's "The signature checks' switch"), no one: no call is made.
 - **Comparison:** verifying the same signatures in Motoko in the update
   (Wasm64, 2 cycles per instruction) would add about 115T cycles ($155)
   a day.
@@ -3769,6 +3771,20 @@ upload to admission, with a simpler store.
   order, a transaction with a failed check is rejected
   (`mandatory-script-verify-flag-failed (a signature check failed)`),
   and so is a child of a rejected parent.
+- **The signature checks' switch:** the controllers can switch the
+  verifier calls off (`set_signature_checks`, on until it's set, kept
+  across upgrades; `status`'s `mempool.signature_checks` and `/metrics`'
+  `mempool_signature_checks` read it). Off, for a trusted uploader,
+  `push_mempool` and the re-entry (2f) make no verifier call and take
+  every check to pass (`Mempool.verification`), so admission runs in the
+  upload's own message, its 1.8B stop (`Mempool.ADMIT_LIMIT`) counted
+  from where it starts, as in a callback; `mempool.checks_trusted` and
+  `mempool_checks_trusted` count those checks since the last upgrade. A
+  batch takes the switch as it begins. The scripts still run (one that
+  fails is rejected), and so does the filter. Uploads are open, so while
+  it's off anyone's transaction with a bad signature is admitted as a
+  good one would be, a spend of another's coin included: off is for
+  measurements, or while only trusted uploaders push.
 - **The script flags:** Core's standard flags (`Mempool.FLAGS`, one
   line). Which ones admission applies is open: 2b's window had one mined
   input that only CONST_SCRIPTCODE and CLEANSTACK reject.
