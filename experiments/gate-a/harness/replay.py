@@ -23,6 +23,10 @@ BLOCKS.json and MEMPOOL.json come from capture.py (`blocks H N`, and
 8. checks lookups, spends and creations against the data, undoes the
    last block and applies it again, and upgrades the canister.
 
+With `--old-wasm W` steps 1-7 run on W (the live build, say), which is
+then upgraded to `--wasm` before step 8: the upgrade must keep the set's
+counters and coins, and step 8's undos and redos run on the pages W wrote.
+
 It measures each call's cycles (the canister's balance, PocketIC prices a
 13-node subnet) and the canister's own counters (instructions by part,
 the garbage collector's, heap), and writes them to OUT.json.
@@ -376,6 +380,7 @@ def main():
     ap.add_argument("--page-bench", action="store_true",
                     help="with --heap: after each push, a page of the mempool from the order maps and from one scan (Gate.page_bench)")
     ap.add_argument("--wasm", default=GATE)
+    ap.add_argument("--old-wasm", help="steps 1-7 on this wasm, then an upgrade to --wasm for step 8")
     ap.add_argument("--no-profile", action="store_true", help="the profiler (Prof.mo) off")
     ap.add_argument("--parts-out", help="write the batches each push was sent in (JSON)")
     ap.add_argument("--parts-in", help="send each push in these batches (from --parts-out), never splitting: "
@@ -456,7 +461,7 @@ def main():
         init = pic.encode([("record", [("salt", "blob"), ("buckets", "nat"), ("verifier", "principal")])],
                           [{"salt": salt, "buckets": a.buckets, "verifier": stub}])
         before = p.cycles(c)
-        install(p, c, open(a.wasm, "rb").read(), init)
+        install(p, c, open(a.old_wasm or a.wasm, "rb").read(), init)
         started(p)
         out["install_cycles"] = before - p.cycles(c)
         g = Gate(p, c)
@@ -607,6 +612,26 @@ def main():
         out["after_mempool"] = s
         log("mempool in: %d txs, %d bytes, heap %d, memory %d, rejections %r"
             % (s["mempool_txs"], s["mempool_bytes"], s["heap"], s["memory"], s["rejections"][:5]))
+
+        if a.old_wasm:
+            # The old wasm's pages, upgraded: the same counters, and the
+            # same coins (a sample of the keys, and the last block's outputs).
+            sample = random.Random(4).sample(keys, min(400, len(keys)))
+            sample += [(t.txid, v) for t in blocks[-1][2][:100] for v in range(min(3, len(t.outputs)))]
+            was = [g.coin(k, v) for k, v in sample]
+            s0 = g.stats()
+            install(p, c, open(a.wasm, "rb").read(), init, mode="upgrade")
+            started(p)
+            s1 = g.stats()
+            now = [g.coin(k, v) for k, v in sample]
+            bad = sum(x != y for x, y in zip(was, now))
+            same = all(s0[k] == s1[k] for k in ("groups", "outputs", "pages", "overflow_pages", "compactions", "collisions", "tip"))
+            out["from_old"] = {"same_counters": same, "coins_checked": len(sample), "coins_bad": bad,
+                               "live": sum(x is not None for x in was)}
+            log("upgraded from %s: same counters %s; %d coins (%d unspent), %d differ"
+                % (os.path.basename(a.old_wasm), same, len(sample), out["from_old"]["live"], bad))
+            if not same or bad:
+                raise SystemExit("the upgrade from the old wasm changed the set")
 
         # 8. Undo the last block and apply it again; then upgrade.
         blk, hdr, txs = blocks[-1]
