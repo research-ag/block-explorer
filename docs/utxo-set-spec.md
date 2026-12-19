@@ -3810,11 +3810,12 @@ upload to admission, with a simpler store.
 - **The global cap:** 100 MB of raw transactions (`Mempool.CAP_BYTES`),
   open. Full, its heap (a few times the raw bytes) costs under 0.01T
   cycles a day in storage, at 318K cycles a GiB a second. The
-  controllers can set another, 1 MB to 300 MB (`set_mempool_cap`, kept
-  across upgrades; past about 150 MB the canister's `wasm_memory_limit`,
-  3 GiB, must be raised first); lowered under what the mempool holds, it
-  evicts nothing at once: uploads need room as when it's full, and
-  blocks take it down.
+  controllers can set any other (`set_mempool_cap`, kept across
+  upgrades, without bounds: they are trusted with it; past about 150 MB
+  the canister's `wasm_memory_limit`, 3 GiB, has to be raised first);
+  lowered under what the mempool holds, it evicts nothing at once:
+  uploads need room as when it's full, and blocks take it down. At 0
+  nothing comes in.
 - **The sync:**
   - **Confirmed** isn't a stored mark: a mempool transaction whose txid
     the chain's txid index has is confirmed, and the routes answer it

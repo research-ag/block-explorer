@@ -1421,8 +1421,7 @@ actor BlockExplorer {
   //                                    chunk.
   //   push_coinbases_backfill        — Chain.validatePushCoinbasesBackfillFirst.
   //   push_fork_coinbase             — Chain.validatePushForkCoinbase.
-  //   set_mempool_cap                — a controller's call, within the
-  //                                    bounds (MEMPOOL_CAP_MIN, _MAX).
+  //   set_mempool_cap                — a controller's call.
   //   set_signature_checks           — a controller's call.
   //   http_request, plus all queries — accept (nothing to validate).
   //
@@ -1545,7 +1544,7 @@ actor BlockExplorer {
         let (hash, cb) = fetch();
         isOk(chain.validatePushForkCoinbase(hash, cb));
       };
-      case (#set_mempool_cap fetch) Prim.isController(caller) and mempoolCapAllowed(fetch());
+      case (#set_mempool_cap _) Prim.isController(caller);
       case (#set_signature_checks _) Prim.isController(caller);
       case (_) true;
     };
@@ -2136,33 +2135,27 @@ actor BlockExplorer {
 
   // The mempool's cap, in bytes of its transactions as uploaded: the
   // controllers' alone (with `set_signature_checks`, the canister's only
-  // methods that aren't open), from MEMPOOL_CAP_MIN to MEMPOOL_CAP_MAX.
-  // `status` (`mempool.cap`) and `/metrics` (`mempool_cap`) read it.
-  // Raised, the mempool takes more at once. Lowered under what it holds,
-  // nothing goes for it in this message: an upload then needs room as
-  // when the mempool is full, from the ROOM_WALK lowest ranked below it
-  // (Mempool.roomCheck), else it's "mempool full", in `inspect` too; an
-  // undo's trim (Mempool.trimToCap) is bounded the same way; the lost
-  // versions kept (step 2d), which only use the cap's slack, go at the
-  // next upload or block (Mempool.expire); and blocks take the mempool
-  // down under the cap.
+  // methods that aren't open), any value, without bounds: the controllers
+  // are trusted with it (the user, 2026-12-19). `status` (`mempool.cap`)
+  // and `/metrics` (`mempool_cap`) read it. Raised, the mempool takes
+  // more at once. Lowered under what it holds, nothing goes for it in
+  // this message: an upload then needs room as when the mempool is full,
+  // from the ROOM_WALK lowest ranked below it (Mempool.roomCheck), else
+  // it's "mempool full", in `inspect` too; an undo's trim
+  // (Mempool.trimToCap) is bounded the same way; the lost versions kept
+  // (step 2d), which only use the cap's slack, go at the next upload or
+  // block (Mempool.expire); and blocks take the mempool down under the
+  // cap. At 0 (or under a transaction's size) nothing comes in.
   //
-  // MEMPOOL_CAP_MAX: 300 MB, as Gate's (the user, 2026-12-18). The memory
-  // a mempool byte takes, read on the live canister (2026-12-18): full at
-  // 100 MB, it had 0.78 GB live at most and 2.35 GB of Wasm memory, 0.45
-  // GB and 1.2 GB more than with a near-empty mempool. So 300 MB comes to
-  // some 4.8 GB of Wasm memory, within Wasm64's 6 GiB. Past about 150 MB
-  // the canister's `wasm_memory_limit` (3 GiB) must be raised first: at
-  // it, the messages that grow memory trap (`push_mempool`, the apply
-  // chain's steps).
-  transient let MEMPOOL_CAP_MIN : Nat = 1_000_000;
-  transient let MEMPOOL_CAP_MAX : Nat = 300_000_000;
-
-  func mempoolCapAllowed(bytes : Nat) : Bool = bytes >= MEMPOOL_CAP_MIN and bytes <= MEMPOOL_CAP_MAX;
-
+  // For the controllers, the memory a mempool byte takes, read on the
+  // live canister (2026-12-18): full at 100 MB, it had 0.78 GB live at
+  // most and 2.35 GB of Wasm memory, 0.45 GB and 1.2 GB more than with a
+  // near-empty mempool. Past about 150 MB the canister's
+  // `wasm_memory_limit` (3 GiB) has to be raised first: at it, the
+  // messages that grow memory trap (`push_mempool`, the apply chain's
+  // steps). Wasm64's 6 GiB comes, by the same measure, at about 440 MB.
   public shared ({ caller }) func set_mempool_cap(bytes : Nat) : async () {
     if (not Prim.isController(caller)) Runtime.trap("only a controller may set the mempool's cap");
-    if (not mempoolCapAllowed(bytes)) Runtime.trap("the mempool's cap is from " # MEMPOOL_CAP_MIN.toText() # " to " # MEMPOOL_CAP_MAX.toText() # " bytes");
     mempoolCap := bytes;
     mempool.cap := bytes;
   };
