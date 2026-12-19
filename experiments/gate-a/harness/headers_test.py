@@ -195,12 +195,15 @@ def part_easy(p, stub):
     s = g.wait_undos()
     k = s["undos"] - undos
     st = g.chain_state()
-    if ra[H("switched")] != 1 or rb[H("switched")] != 1 or st["undo_to"] is not None or st["tip"][0] != T + 10 - k:
-        raise SystemExit("A, B, A in one round: %d undone, %r" % (k, st))
+    # The round may run them in either order: A then B (each switches),
+    # or B then A (B extends the chain, A stays beside it).
+    order = {(1, 1): "A then B", (0, 0): "B then A"}.get((ra[H("switched")], rb[H("switched")]))
+    if order is None or st["undo_to"] is not None or st["tip"][0] != T + 10 - k or (order == "B then A" and k != 0):
+        raise SystemExit("A, B, A in one round: switched %d and %d, %d undone, %r" % (ra[H("switched")], rb[H("switched")], k, st))
     catch_up(g, bodies)
     if g.chain_state()["tip"] != (T + 12, B[-1]):
         raise SystemExit("B's blocks after one round: %r" % (g.chain_state(),))
-    print("  A, B, A in one round: %d of B's 6 blocks undone, then B's blocks to %d" % (k, T + 12), flush=True)
+    print("  A, B, A in one round (%s): %d of B's 6 blocks undone, then B's blocks to %d" % (order, k, T + 12), flush=True)
 
     # Headers refused.
     T += 2
