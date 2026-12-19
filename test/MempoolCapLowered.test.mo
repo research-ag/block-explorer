@@ -5,10 +5,11 @@
 // ROOM_WALK lowest ranked below it (Mempool.roomCheck), else it's "mempool
 // full"; an undo's trim (Mempool.trimToCap) is bounded the same way; and
 // blocks take the mempool down under the cap. Gate's case `capLowered`
-// (#151, experiments/gate-a/src/ClusterTest.mo) is the first test here.
+// (#151, experiments/gate-a/src/ClusterTest.mo) is the first test here;
+// the last sets the cap to 0, 1 and 2^64 (the setter has no bounds).
 //
 // On synthetic worlds (support/World) whose coins are P2WPKH outputs of
-// one key, spent by transactions signed for real (support/Sign); four
+// one key, spent by transactions signed for real (support/Sign); seven
 // worlds, see support/MempoolHarness for why the mempool's tests are
 // files of a few.
 
@@ -35,6 +36,7 @@ let {
   expectOutcomes;
   has;
   inspect;
+  expectRoute;
 } = H.Harness();
 
 func raws(ts : [B.Tx]) : [Blob] = ts.map<B.Tx, Blob>(func t = t.full);
@@ -161,6 +163,38 @@ suite(
             for (t in low.values()) assert has(s, t.txid);
             assert st.count == 6 and st.trimmed == 0 and st.bytes == held;
           };
+        };
+      },
+    );
+    test(
+      "any value (`set_mempool_cap` has no bounds): at 0 or 1 nothing comes in, at 2^64 everything does; blocks, undos and the routes go on",
+      func() {
+        for ((cap, open) in [(0, false), (1, false), (2 ** 64, true)].values()) {
+          let s = setup(5);
+          let ts = Array.tabulate<B.Tx>(3, func i = pay([inOf(s.coins[i])], 1_000 + 100 * i));
+          expectOutcomes(upload(s, raws(ts)), admitted(3));
+          s.pool.cap := cap;
+          let st0 = s.pool.status();
+          assert st0.cap == cap and st0.count == 3 and st0.trimmed == 0;
+          // One that pays more than all: under a transaction's size it
+          // can't find room, whatever the others free; nothing goes for it.
+          let high = pay([inOf(s.coins[3])], 90_000);
+          assert inspect(s, [high.full]) == open;
+          expectOutcomes(upload(s, [high.full]), [if open "admitted" else "mempool full"]);
+          let n : Nat = if open 4 else 3;
+          assert s.pool.status().count == n and s.pool.status().trimmed == 0;
+          expectRoute(s, "/api/mempool", 200, "{\"count\":" # n.toText() # ",");
+          // A block of the lowest, paused before its end, then undone:
+          // the lowest comes back. Under 0 or 1 the undo's trim then takes
+          // what the walk finds (all three here); under 2^64 nothing.
+          let parent = (s.w.tip, s.w.height);
+          let fan = pay([inOf(s.coins[4])], 1_000);
+          pauseIn(s, [paid(ts[0], 1_000), paid(fan, 1_000)], 5, 2);
+          assert not has(s, ts[0].txid);
+          undoBy(s, parent, 960);
+          let st = s.pool.status();
+          if (open) assert st.count == 4 and st.trimmed == 0 and has(s, ts[0].txid) else assert st.count == 0 and st.trimmed == 3;
+          expectRoute(s, "/api/mempool", 200, "{\"count\":" # st.count.toText() # ",");
         };
       },
     );
