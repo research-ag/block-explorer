@@ -7,6 +7,19 @@ import Prof "Prof";
 module {
   type R = Region.Region;
 
+  public func loadNat8(p : Prof.Prof, b : Nat, r : R, off : Nat64) : Nat8 {
+    Prof.touch(p, b, r, off, 1, false);
+    let v = Region.loadNat8(r, off);
+    Prof.leave(p);
+    v;
+  };
+
+  public func storeNat8(p : Prof.Prof, b : Nat, r : R, off : Nat64, x : Nat8) {
+    Prof.touch(p, b, r, off, 1, true);
+    Region.storeNat8(r, off, x);
+    Prof.leave(p);
+  };
+
   public func loadNat16(p : Prof.Prof, b : Nat, r : R, off : Nat64) : Nat16 {
     Prof.touch(p, b, r, off, 2, false);
     let v = Region.loadNat16(r, off);

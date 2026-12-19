@@ -66,6 +66,14 @@ root:
 mops install
 ```
 
+All but one: sha2. block_explorer takes `sha2` (0.4.0, made for wasm64),
+Gate the root's `sha2@0.3` (0.3.4), which `build.sh` passes to moc as
+`sha2`. On wasm32 Motoko boxes large `Nat32` values, so 0.4 costs more
+there and allocates. 0.3.4 takes 10-14% fewer instructions to check a
+recent block's merkle root (txids included), and 16% fewer for a
+transaction's admission (34.4M to 29.0M on blocks 979,189-979,191).
+Gate's stable types are the same with either.
+
 Then here. The compiler is Gate's own, not the one `mops.toml` pins:
 
 ```bash
@@ -250,6 +258,18 @@ Caveats:
   (0d0875f's before, kept in `~/gate-b/bak-pre-9d6fe00`); the mempool
   uploader there is 7c8c7ea's (as `main`'s since #143, the same as this
   branch's), since 15:57 UTC on 2026-12-17.
+- **The way back from the flat spend (#166) is a snapshot.** From the
+  upgrade that brings #166 on, a spend marks its record in place and a
+  group spent whole stays in its page, dropped. A wasm from before #166
+  installs on that state (its stable variables are the same) but reads it
+  wrong: it walks a group's records only up to its live count, so the
+  outputs behind a marked record go missing, and it takes a dropped group
+  for a known transaction. A valid block that spends a missing output then
+  traps on every retry. Its compaction also copies marked records while
+  clearing the page's dead bytes, so installing the newer wasm again
+  afterwards doesn't repair the table. So take a canister snapshot right
+  before that upgrade, and back out by loading it (code and state
+  together). Never install the older wasm on the state #166 has written.
 - **After 2026-12-15's reviews,** live since 0d0875f: the fill and the
   seed's headers are bound to one conversion and closed by the seed, no
   block goes in before it, the bench's made-up groups and a conversion
