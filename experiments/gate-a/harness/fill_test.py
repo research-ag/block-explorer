@@ -901,7 +901,7 @@ def main():
                 u, _ = g.undo("undo past the limit")
                 if u["evicted"] != len(held) or mempool_set(g) or u["height"] != B["blocks"][-3]["height"]:
                     raise SystemExit("an undo past the evictions' limit: %r, %d left" % (u, len(mempool_set(g))))
-                g.call("set_evict_limit", ["nat64"], [35_000_000_000], "setup")
+                g.call("set_evict_limit", ["nat64"], [20_000_000_000], "setup")
                 apply(len(parsed) - 2, "redo 2")
                 push_mempool(g, last, 100, "mempool (refilled)", lambda line: print(line, flush=True))
                 if mempool_set(g) != held:

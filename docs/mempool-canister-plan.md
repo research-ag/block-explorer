@@ -628,16 +628,25 @@ mempool.
 - **Depth 1:** undo one block (~11K page writes) and apply the new one,
   ~9G cycles.
 - **The undo must fit one message** (40B instructions), its evictions
-  and the ranking's settling with it. Past 35B (the user, 2026-12-15) the
-  whole mempool goes instead, and the uploader fills it again.
-  - **The collector's increment counts too, after the body.** With no
-    collection under way it is 0.3-0.7B, and 35B leaves room for it.
-  - **With one under way it can be all that's left of it:** up to 24
-    instructions a byte of the heap, measured on a synthetic heap of
-    15-55 MB. That is ~3B at 100 MB of heap, and more than 5B from ~200 MB.
-    So Gate then keeps 30 a byte for it, and stops earlier: at ~22B from
-    a heap of 100 MB, as evictions allocate ~20 MB per 1B (extrapolated
-    from small undos).
+  and the ranking's settling with it. Past 20B (the user, 2026-12-19; 35B
+  before) the whole mempool goes instead, and the uploader fills it again.
+  - **The collector's increment counts too, after the body,** and moc's
+    incremental collector ignores the 40B limit. At the end of each update
+    message it runs min(5M + 50 x the objects allocated during the
+    collection since the last increment, the rest of the collection)
+    steps, and checks no instructions. With no collection under way it is
+    0.3-0.7B. A message that allocates heavily while one is under way
+    gets, at worst, the whole rest of it.
+  - **So the 20B left are a fixed reserve** for it and the undo's end.
+    Measured on macOS PocketIC 15.0.0 (mainnet may cost up to 2x), a whole
+    collection takes ~22 instructions a byte of small-object live data on
+    wasm32, and a message that stopped at 35B trapped from a 6.4B
+    increment on a 194 MB heap. 20B covers up to ~0.7-0.8 GB of live
+    data; Gate's live peak at the 200 MB cap was 451 MB.
+  - **Gate kept a reserve that grew with the heap** from 2026-12-15 to
+    2026-12-19: 30 instructions a byte of it, past 35B. It went for the
+    fixed one: it would have stopped an undo's evictions at once, while a
+    collection was under way, from a heap of ~1.27 GB.
 - **What re-admits the disconnected transactions:** bitcoind puts those
   that are still valid back in its mempool, and the second uploader's txid
   diff pushes them again.

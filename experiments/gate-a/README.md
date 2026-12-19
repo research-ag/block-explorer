@@ -293,10 +293,13 @@ Caveats:
   the node's whole mempool, 148-166 MB, up to 112K transactions), 1.275 GB,
   451 MB live at most, the heap up to 1.14 GB; blocks up to 4.95B, and 5
   of the 113 from 2026-12-18 10:15 ended while a collection was under way,
-  which took up to 3.66B at their end (8.6B in all at most). 200 MB is as far
-  as it goes on wasm32: a block
-  that ends while one is pays up to 24 instructions a byte of the heap
-  (f3ed5db), ~37B of the 40B there by those figures. Lowered under what the mempool holds, nothing goes for it in that
+  which took up to 3.66B at their end (8.6B in all at most). A much
+  higher cap needs two things checked again. One is memory: 1.275 GB of
+  Gate's 3 GiB at 200 MB, and wasm32 can't pass 4 GiB. The other is the
+  collector: its increment at a message's end ignores the 40B limit and
+  can be the whole rest of a collection, ~22 instructions a byte of live
+  data (macOS PocketIC). `undo_block` stops its evictions at 20B and keeps
+  the other 20B for it, enough for ~0.7-0.8 GB of live data. Lowered under what the mempool holds, nothing goes for it in that
   message: an upload then needs room as when the mempool is full, from the
   200 lowest ranked below it (`ROOM_WALK`), else it's "mempool full"; and
   blocks take the mempool down under the cap (`ClusterTest`'s
