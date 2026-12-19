@@ -751,8 +751,9 @@ module {
 
   // A script's unspent outputs, as the mempool's live transactions leave
   // them (Mempool.outputsIn): the ones the ranking counts, and those a
-  // block the set hasn't applied yet holds. `spends`: whether one of them
-  // spends an output, of the set or of the mempool. `unspent`: the outputs
+  // block the set hasn't applied yet holds. `spender`: the one of them that
+  // spends an output, of the set or of the mempool, and its input (one a
+  // block holds first); null if none does. `unspent`: the outputs
   // they pay the script that none of them spends, newest first (the
   // unconfirmed ones, the last admitted first, then those such a block
   // holds, the last in the chain first; a transaction's highest vout
@@ -761,7 +762,7 @@ module {
   // it's spent or counted now or not. Null if `after` isn't one.
   public type ScriptOutputs = {
     unspent : (after : ?(Blob, Nat), max : Nat) -> ?[PoolOutput];
-    spends : (txid : Blob, vout : Nat) -> Bool;
+    spender : (txid : Blob, vout : Nat) -> ?(Blob, Nat);
   };
 
   public type PoolOutput = { txid : Blob; vout : Nat; value : Nat };
@@ -1312,7 +1313,7 @@ module {
             case (?x) x;
             case null return ?{ txid = ""; vout = u.vout; status = #unconfirmed; value = u.amount }; // unreachable while the set can be read
           };
-          let spent = switch mp { case (?m) m.spends(txid, u.vout); case null false };
+          let spent = switch mp { case (?m) m.spender(txid, u.vout) != null; case null false };
           if (stopped()) return null;
           if (not spent) {
             n += 1;

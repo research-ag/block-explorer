@@ -70,6 +70,7 @@ type Verdict =
 type Utxo = 
  record {
    height: nat;
+   spender: opt Spender;
    txid: blob;
    value: nat64;
    vout: nat32;
@@ -342,10 +343,12 @@ type ScriptMempool =
  record {
    funded_count: nat;
    funded_sum: nat;
+   more: bool;
    spent_count: nat;
    spent_sum: nat;
    tx_count: nat;
    txids: vec blob;
+   utxos: vec MempoolUtxo;
  };
 type Row = 
  record {
@@ -555,7 +558,10 @@ type QueryRequest =
                  from: opt nat;
                };
    chain: opt null;
-   double_spends: opt record {after: opt blob;};
+   double_spends: opt record {
+                        after: opt blob;
+                        reorged: opt bool;
+                      };
    mempool: opt null;
    mempool_blocks: opt null;
    mempool_page:
@@ -644,6 +650,13 @@ type Minute =
    start: int;
    vsize: nat;
  };
+type MempoolUtxo = 
+ record {
+   height: opt nat;
+   txid: blob;
+   value: nat64;
+   vout: nat32;
+ };
 type MempoolStatus = 
  record {
    admitted: nat;
@@ -654,6 +667,7 @@ type MempoolStatus =
    double_spends: nat;
    double_spends_bytes: nat;
    double_spends_dropped: nat;
+   double_spends_reorged: nat;
    dropped: nat;
    evicted: nat;
    expired: nat;
@@ -821,6 +835,7 @@ type DoubleSpend =
    txid: blob;
    value: nat;
    vsize: nat;
+   was_confirmed: opt Confirmed;
  };
 type Cursor = 
  record {
@@ -834,6 +849,7 @@ type Conflicts =
    replaces: vec blob;
    status: ConflictStatus;
    versions: vec Version;
+   was_confirmed: opt Confirmed;
  };
 type ConflictStatus = 
  variant {
@@ -841,6 +857,12 @@ type ConflictStatus =
    double_spent: Loss;
    pending;
    replaced: Loss;
+ };
+type Confirmed = 
+ record {
+   confirmations: nat;
+   hash: blob;
+   height: nat;
  };
 type CoinbaseBackfillStatus = 
  record {
