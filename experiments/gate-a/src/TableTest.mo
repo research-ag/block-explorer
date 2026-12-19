@@ -254,7 +254,9 @@ persistent actor {
   // whole and restored (in a page, and kept apart); restores after a
   // compaction took their records; the page's newest group spent whole
   // (removed at once); a dropped group's transaction created again and an
-  // output put back at another height; an `add` over a spent record.
+  // output put back at another height; an `add` over a spent record; one
+  // output spent and added again, and spent and restored, hundreds of
+  // times in one group.
   public func scenarios(seed : Nat64) : async Text {
     let r = Gen(seed);
     let t = UtxoPages.new(r.bytes(16), 1, Prof.off());
@@ -481,7 +483,7 @@ persistent actor {
     if (met == 0) Runtime.trap("case 4 met no dropped group");
 
     // 5. An `add` of an output whose record is marked spent: the coin
-    // added, the record retired; its next spend and undo find the coin.
+    // added, the record left behind; its next spend and undo find the coin.
     round := 0;
     while (round < 4) {
       let what = "add over a spent record";
@@ -501,6 +503,33 @@ persistent actor {
       check(txid, v, what);
       audit(t, what # ", restored");
       round += 1;
+    };
+    ignore await ignoreNat(5);
+
+    // 6. One output of a two-output group spent and added again 300 times,
+    // then spent and restored 300 times (every third time after a
+    // compaction took its record): the group's length stays what it was,
+    // as the same coin goes back each time.
+    do {
+      let (txid, _) = tx(2, false);
+      ignore tx(1, false);
+      let len0 = UtxoPages.groupLength(t, txid, 0);
+      var k = 0;
+      while (k < 600) {
+        let what = if (k < 300) "spent and added again" else "spent and restored";
+        let taken = spendAll(txid, [var 0], what);
+        if (k < 300) UtxoPages.add(t, txid, 0, taken[0]) else {
+          if (k % 3 == 0) UtxoPages.compactAll(t);
+          UtxoPages.restore(t, txid, 0, taken[0]);
+        };
+        ref.add(Blob.compare, keyOf(txid, 0), taken[0]);
+        check(txid, 0, what);
+        check(txid, 1, what);
+        let len = UtxoPages.groupLength(t, txid, 0);
+        if (len != len0) Runtime.trap(what # ": the group's length " # debug_show len # ", not " # debug_show len0 # ", after " # (k + 1).toText() # " cycles");
+        if (k % 100 == 99) audit(t, what # ", " # (k + 1).toText() # " cycles");
+        k += 1;
+      };
     };
 
     for ((key, _) in ref.entries()) {

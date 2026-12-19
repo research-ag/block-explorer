@@ -64,10 +64,8 @@ module {
   let H_NEXT : Nat64 = 12;
   let GROUP_HDR : Nat = 14;
   let GROUP_HDR64 : Nat64 = 14;
-  // A spent record's first byte has this bit (vout & 63 never has it); a
-  // record replaced by an `add` of its output has RETIRED's two.
+  // A spent record's first byte has this bit (vout & 63 never has it).
   let SPENT : Nat8 = 0x80;
-  let RETIRED : Nat8 = 0xc0;
   public let MAX_INLINE : Nat = 128;
   let REGION_BLOCK : Nat64 = 128; // a Region grows in blocks of 128 pages
 
@@ -469,11 +467,12 @@ module {
     Prim.arrayMutToBlob(b.a);
   };
 
-  // Group `g` without its record [from, to): the header's length and
-  // count updated, the other records copied.
-  func without(g : Blob, from : Nat, to : Nat) : Blob {
+  // Group `g` without its record [from, to): the header's length updated
+  // and its count lowered by `fewer` (1 for an unspent record, 0 for one
+  // marked spent), the other records copied.
+  func without(g : Blob, from : Nat, to : Nat, fewer : Nat) : Blob {
     let size = g.size() - (to - from) : Nat;
-    let n = Prim.nat8ToNat(g[13]) - 1 : Nat;
+    let n = Prim.nat8ToNat(g[13]) - fewer : Nat;
     let lenLo = Prim.natToNat8(size % 256);
     let lenHi = Prim.natToNat8(size / 256);
     Prim.arrayToBlob(Prim.Array_tabulate<Nat8>(size, func i = if (i == 8) lenLo else if (i == 9) lenHi else if (i == 13) Prim.natToNat8(n) else if (i < from) g[i] else g[i + (to - from)]));
@@ -734,7 +733,7 @@ module {
           // The last output spent leaves the group's header (no outputs):
           // its key keeps resolving here, never to the page's group that
           // shares its fingerprint.
-          t.collided.add(Blob.compare, key, without(g, s, e));
+          t.collided.add(Blob.compare, key, without(g, s, e, 1));
           if (g[13] == 1) t.groups -= 1;
           t.outputs -= 1;
           t.spends += 1;
@@ -853,7 +852,7 @@ module {
   // Output `vout` of `txid` added to its group, or as a new group. For an
   // undo (`undo`), a record of it marked spent in its group is the coin,
   // as the spend left it: the mark cleared. Otherwise such a record is
-  // retired (RETIRED: no undo finds it) and the coin added.
+  // left out of the group (no undo may find it) and the coin added.
   func add0(t : Table, txid : Blob, vout : Nat32, c : Coin, undo : Bool) {
     let chunk = vout >> 6;
     let vlo = vloOf(vout);
@@ -917,30 +916,29 @@ module {
           t.outputs += 1;
           return;
         };
-        // Not an undo: a record of the output marked spent is retired.
-        let old = if undo b else switch (findOut(b, vlo | SPENT)) {
-          case (?(s, _, _)) {
-            PR.storeNat8(t.prof, Prof.TABLE_R, t.region, g + natTo64(s), vlo | RETIRED);
-            PR.loadBlob(t.prof, Prof.TABLE_R, t.region, g, n64toNat(len));
-          };
-          case null b;
-        };
         // The record gone (a compaction took it, its group's last spend
         // removed the group, or it is a new output): the group moved
         // whole, the record after it. Its spent records move along, dead
-        // where they land too.
-        let counted = deadIn(old);
+        // where they land too, but for the output's own when it is not an
+        // undo: that one stays behind, so that no undo finds it, and an
+        // output replaced again and again doesn't grow its group.
+        let counted = deadIn(b);
+        let (old, dead) = if undo (b, counted) else switch (findOut(b, vlo | SPENT)) {
+          case (?(s, e, _)) (without(b, s, e, 0), counted - natTo64(e - s));
+          case null (b, counted);
+        };
         removeAt(t, p, i, off, len, counted);
         let one = recordBytes(t, vlo, c.value, c.script);
-        let size = len + natTo64(one.size());
+        let m = natTo64(old.size());
+        let size = m + natTo64(one.size());
         if (size > 0xffff) Runtime.trap("a group over 65535 bytes");
         let (q, at) = reserve(t, p0, fp, size);
         let qb = q * PAGE;
         PR.storeBlob(t.prof, Prof.TABLE_R, t.region, qb + at, old);
-        PR.storeBlob(t.prof, Prof.TABLE_R, t.region, qb + at + len, one);
+        PR.storeBlob(t.prof, Prof.TABLE_R, t.region, qb + at + m, one);
         PR.storeNat16(t.prof, Prof.TABLE_R, t.region, qb + at + 8, n64to16(size));
         PR.storeNat8(t.prof, Prof.TABLE_R, t.region, qb + at + 13, n + 1);
-        if (counted > 0) setDead(t, qb, deadOf(t, qb) + counted);
+        if (dead > 0) setDead(t, qb, deadOf(t, qb) + dead);
         t.outputs += 1;
       };
       case null {
@@ -1160,6 +1158,18 @@ module {
   // ------------------------------------------------------------------
   // For the tests: every page checked against what the operations rely on.
   // ------------------------------------------------------------------
+
+  // The length of `txid`'s group `chunk` (a group kept apart: its blob's),
+  // or null if there's none.
+  public func groupLength(t : Table, txid : Blob, chunk : Nat32) : ?Nat {
+    switch (t.collided.get(Blob.compare, keyOf(txid, chunk))) {
+      case (?g) return ?g.size();
+      case null {};
+    };
+    let (lo, fp) = hash(t, txid, chunk);
+    let ?(p, _, off) = find(t, bucketOf(t, lo), fp) else return null;
+    ?n64toNat(headerAt(t, p * PAGE + off).0);
+  };
 
   // Every page with dead bytes or dropped groups compacted.
   public func compactAll(t : Table) {
