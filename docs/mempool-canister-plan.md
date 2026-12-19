@@ -630,14 +630,16 @@ mempool.
 - **The undo must fit one message** (40B instructions), its evictions
   and the ranking's settling with it. Past 35B (the user, 2026-12-15) the
   whole mempool goes instead, and the uploader fills it again.
-  - **The collector's increment counts too, after the body.** With no
-    collection under way it is 0.3-0.7B, and 35B leaves room for it.
-  - **With one under way it can be all that's left of it:** up to 24
-    instructions a byte of the heap, measured on a synthetic heap of
-    15-55 MB. That is ~3B at 100 MB of heap, and more than 5B from ~200 MB.
-    So Gate then keeps 30 a byte for it, and stops earlier: at ~22B from
-    a heap of 100 MB, as evictions allocate ~20 MB per 1B (extrapolated
-    from small undos).
+  - **The collector's increment counts too, after the body,** in the 5B
+    that 35B leaves. With no collection under way it is 0.3-0.7B.
+  - **No reserve is kept for it** (the user, 2026-12-19). A whole
+    collection's work grows with the heap, but the collector is
+    incremental: one message's increment grows with what that message
+    allocated (moc's limit: 5M steps, and 50 more for each object
+    allocated while a collection is under way), not with the heap. Gate
+    kept 30 instructions a byte of the heap for it from 2026-12-15, which
+    would have stopped an undo's evictions at once, while a collection was
+    under way, from a heap of ~1.27 GB.
 - **What re-admits the disconnected transactions:** bitcoind puts those
   that are still valid back in its mempool, and the second uploader's txid
   diff pushes them again.
