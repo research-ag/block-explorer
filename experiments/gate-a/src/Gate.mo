@@ -1,0 +1,1283 @@
+// Gate A: the wasm32 mempool canister's prototype, for the bench only
+// (docs/mempool-canister-plan.md, "Go/no-go"). moc 1.16.x,
+// --legacy-persistence --incremental-gc.
+//
+// - The UTXO set: UtxoPages, a salted table of 64 KiB pages in a Region.
+// - Blocks: `push_block(header, txs)`, the transactions stripped of their
+//   witnesses, checked against the header's parent (the tip) and merkle
+//   root, and applied whole in one message: spends, new groups, an undo
+//   record, and the mempool's events (Mempool.applied), as block_explorer's
+//   block engine sends them.
+// - The mempool: block_explorer's Mempool.mo (PR #121's hash indexes),
+//   with `push_mempool`, `mempool_precheck` and `mempool_txids` as
+//   block_explorer has them. The verifier is a stub that says yes.
+// - The bench's setup: `fill_synthetic` (made-up groups in every page the
+//   replay touches), `add_coins` (the replay's real prevouts), `set_tip`
+//   and `set_headers` (the tip and the heights BIP68 asks about).
+// - `stats`: instructions by part, the garbage collector's, heap, table.
+// - `set_mempool_cap`: the mempool's cap, the controllers' (stable).
+// - `set_signature_checks`: whether uploads' signatures go to the verifier,
+//   the controllers' switch (stable).
+import Array "mo:core/Array";
+import Blob "mo:core/Blob";
+import Error "mo:core/Error";
+import List "mo:core/List";
+import Map "mo:core/Map";
+import Nat "mo:core/Nat";
+import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
+import Principal "mo:core/Principal";
+import Random "mo:core/Random";
+import Region "mo:core/Region";
+import Result "mo:core/Result";
+import Runtime "mo:core/Runtime";
+import Text "mo:core/Text";
+import Time "mo:core/Time";
+import Timer "mo:core/Timer";
+import VarArray "mo:core/VarArray";
+
+import Sha256 "mo:sha2/Sha256";
+import BitcoinTx "mo:bitcoin-primitives/Tx";
+
+import Prim "mo:⛔";
+
+import PR "PR";
+import Prof "Prof";
+import UtxoPages "UtxoPages";
+import Chain "mempool/Chain";
+import Checks "mempool/Checks";
+import Mempool "mempool/Mempool";
+import RawBlocks "mempool/RawBlocks";
+import TxRecords "mempool/TxRecords";
+import BlockEngine "mempool/BlockEngine";
+import Esplora "mempool/Esplora";
+
+persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Principal }) {
+  // ------------------------------------------------------------------
+  // State: the table, the headers, the undo log (Regions); the tip.
+  // ------------------------------------------------------------------
+
+  // Gate A's profiler (Prof.mo): the table, the records and the mempool
+  // share it.
+  let prof = Prof.new();
+
+  let table = UtxoPages.new(init.salt, init.buckets, prof);
+
+  // Per height: hash 32, median time past 4, time 4, first seen 4 (s).
+  // A constant, so `transient`: a plain `let` in a persistent actor is
+  // stable, and an upgrade would keep its old value. Every Gate installed
+  // has this layout (it took 44 bytes before Gate B's first install).
+  transient let HEADER_BYTES : Nat64 = 44;
+  let headers = Region.new();
+  var tipHeight : Nat = 0;
+  var tipHash : Blob = "";
+  var tipMtp : Nat32 = 0;
+  var times : [Nat32] = []; // the last 11 blocks' times, oldest first
+  // Per applied block, the time it pushed out of `times` (0 for none), so
+  // that an undo puts it back.
+  var timesDropped : [Nat32] = [];
+  var fCount : Nat = 0; // transactions applied, block_explorer's F
+
+  // Undo records, appended: per block (height, hash, offset, bytes).
+  let undo = Region.new();
+  var undoEnd : Nat64 = 0;
+  var undoIndex : [(Nat, Blob, Nat64, Nat64)] = [];
+
+  // The buckets the synthetic fill wrote.
+  let filled = VarArray.repeat<Nat8>(0, init.buckets / 8 + 1);
+
+  transient let zero32 : Blob = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00";
+  transient let sha = Sha256.new(#sha256);
+  transient let raw = RawBlocks.new();
+  // The per-transaction records (step 2f), stable as block_explorer's:
+  // they outlive the mempool, at an upgrade and where `undo_block` drops
+  // it whole. New ones would each leave a Region that nothing reclaims.
+  let records = TxRecords.newIn(prof);
+  // The mempool's cap (Mempool.State.cap): its transactions' bytes, as
+  // uploaded. Stable, so that an upgrade keeps what `set_mempool_cap` set;
+  // Mempool.CAP_BYTES until then. Every mempool Gate builds takes it.
+  var mempoolCap : Nat = Mempool.CAP_BYTES;
+  func newMempool() : Mempool.State {
+    let p = Mempool.keeping(Mempool.newLog(), records);
+    p.cap := mempoolCap;
+    p;
+  };
+  transient var mempool = newMempool();
+  // Every start: the mempool's hash indexes get a secret seed from
+  // `raw_rand`, as block_explorer's do, so that nobody can choose txids
+  // that pile into one run of a table (Mempool.SEED until then; the
+  // mempool starts empty). Kept for the mempool that `undo_block` starts
+  // afresh.
+  transient var indexSeed : ?Nat64 = null;
+  func reseed() = switch indexSeed { case (?s) Mempool.reseed(mempool, s); case null {} };
+  ignore Timer.setTimer<system>(#seconds 0, func() : async () { indexSeed := ?(await Random.nat64()); reseed() });
+  transient let verifier = actor (Principal.toText(init.verifier)) : actor {
+    verify_paid : [Checks.Check] -> async [Bool];
+  };
+  // What a `verify_paid` call carries (the verifier's DEPOSIT): it keeps
+  // the price of the call's instructions, and the rest comes back.
+  transient let VERIFIER_DEPOSIT = 5_000_000_000;
+
+  // ------------------------------------------------------------------
+  // Who may change the state (Gate B): the controllers, and the
+  // principals they name (the block feeder and the fill). Anyone may push
+  // mempool transactions, as to block_explorer.
+  // ------------------------------------------------------------------
+
+  var feeders : [Principal] = [];
+
+  func trusted(caller : Principal) : Bool {
+    if (Prim.isController(caller)) return true;
+    for (p in feeders.values()) if (p == caller) return true;
+    false;
+  };
+
+  func admin(caller : Principal) {
+    if (not trusted(caller)) Runtime.trap("only a controller or a feeder may call this");
+  };
+
+  public shared ({ caller }) func set_feeders(ps : [Principal]) : async () {
+    if (not Prim.isController(caller)) Runtime.trap("only a controller may name the feeders");
+    feeders := ps;
+  };
+
+  public query func get_feeders() : async [Principal] { feeders };
+
+  // The mempool's cap, in bytes of its transactions as uploaded: the
+  // controllers' alone, any Nat. They are trusted to choose it with care:
+  // memory is what it costs (wasm32 stops at 4 GiB, Gate's limit is 3 GiB;
+  // full at 200 MB, Gate's memory reached 1.275 GB). `stats` reads it
+  // (`mempool_cap`). Raised, the mempool takes more at once. Lowered under
+  // what it holds, nothing goes for it in this message: an upload then
+  // needs room as when the mempool is full, from the ROOM_WALK lowest
+  // ranked below it (Mempool.roomCheck), else it's "mempool full"; an
+  // undo's trim is bounded the same way; and blocks take the mempool down
+  // under the cap. At 0 nothing comes in.
+  public shared ({ caller }) func set_mempool_cap(bytes : Nat) : async () {
+    if (not Prim.isController(caller)) Runtime.trap("only a controller may set the mempool's cap");
+    mempoolCap := bytes;
+    mempool.cap := bytes;
+  };
+
+  // Whether an upload's signatures go to the verifier (`verify_paid`): the
+  // controllers' switch, on until it's set, in a stable variable. Off, for
+  // a trusted uploader, no verifier call is made and every check is taken
+  // to pass: a transaction with a bad signature is admitted as a good one
+  // would be. From anyone, since uploads are open to all. The other checks
+  // (the coins, the fee, the scripts' standardness, the limits) stay as
+  // they are. `stats` reads it (`signature_checks`) and counts the checks
+  // taken on trust (`checks_trusted`).
+  var signatureChecks : Bool = true;
+
+  public shared ({ caller }) func set_signature_checks(on : Bool) : async () {
+    if (not Prim.isController(caller)) Runtime.trap("only a controller may switch the signature checks");
+    signatureChecks := on;
+  };
+
+  // Whether Gate serves (`get`, the mempool's uploads): `undo_block` turns
+  // it off when Gate can't follow the chain any more (the snapshot's own
+  // block left it), as Gate's set and mempool are then another branch's.
+  // That holds until someone says otherwise: a reinstall, for a new fill
+  // and seed, or `set_serving` if the block came back. No block does: one
+  // sent before the undo may come after it, with no feeder left to undo
+  // it. Until the seed (`set_tip`) there is no tip, and Gate doesn't serve
+  // either: its empty mempool is no answer.
+  var serving = true;
+
+  // Seeded from a fill, and no block applied since. The snapshot's block
+  // may have left the active chain between the seed's last look and its
+  // `set_tip`, so Gate serves only once the feeder has taken over: its
+  // first block says the tip under it was on that chain, and where it
+  // wasn't, the feeder's undo ends the service (`serving`). Without a
+  // feeder, Gate stays out of service.
+  var awaitingFeeder = false;
+
+  // When the service was last turned off: which stop it is, for
+  // `set_serving`. The undo that finds no record leaves the tip as it is,
+  // so the tip alone doesn't tell a stop from a later one, nor this
+  // installation from the one before it. Two stops never share a number,
+  // whatever the clock says.
+  var stop : Int = 0;
+
+  func turnOff() {
+    serving := false;
+    let now = Time.now();
+    stop := if (now > stop) now else stop + 1;
+  };
+
+  // Why Gate doesn't serve; null when it does.
+  func outOfService() : ?Text {
+    if (not serving) return ?"Gate is out of service: its seed's block left the active chain, which nothing can undo, or it was turned off (set_serving)";
+    if (tipHash == "") return ?"Gate is out of service: it has no tip yet (to be filled and seeded)";
+    if (awaitingFeeder) return ?"Gate is out of service: it was seeded, and waits for its feeder's first block";
+    null;
+  };
+
+  // Off: null. On: the tip and the stop that `out_of_service` gave before
+  // the caller saw that tip's block on the active chain (`gate-feeder
+  // serve` does both). Both must still be Gate's: a block sent earlier may
+  // have moved the tip since, and the tip may have left the chain again,
+  // which is another stop. It ends that stop only: after a seed, Gate
+  // still waits for the feeder's first block. The reply says why Gate
+  // doesn't serve yet; null when it does.
+  public shared ({ caller }) func set_serving(on : ?{ tip : Blob; stop : Int }) : async ?Text {
+    admin(caller);
+    switch on {
+      case (?checked) {
+        if (checked.tip != tipHash) Runtime.trap("not turned on: Gate's tip is another block by now");
+        if (checked.stop != stop) Runtime.trap("not turned on: Gate was stopped again since");
+        serving := true;
+      };
+      case null turnOff();
+    };
+    outOfService();
+  };
+
+  public query func is_serving() : async Bool { outOfService() == null };
+
+  // Why not, at which tip, and the stop `set_serving` can end (null: there
+  // is none to end); null when it serves.
+  public query func out_of_service() : async ?{ why : Text; tip : Blob; stop : ?Int } {
+    switch (outOfService()) {
+      case (?why) ?{ why; tip = tipHash; stop = if serving null else ?stop };
+      case null null;
+    };
+  };
+
+  // The tip: its height and hash ("" before `set_tip`).
+  public query func tip() : async (Nat, Blob) { (tipHeight, tipHash) };
+
+  // ------------------------------------------------------------------
+  // Measures.
+  // ------------------------------------------------------------------
+
+  // Instruction counts are the profiler's counters (Prof.mo, `G_*`): a
+  // count stored on the heap would box, and allocate more on Linux.
+  type Source = { #first; #callback; #block; #other };
+  transient var lastSource : Source = #other;
+  transient let m = {
+    var pushCalls = 0;
+    var pushTxs = 0;
+    var admitted = 0;
+    var known = 0;
+    var rejected = 0;
+    var verifierCalls = 0;
+    var checks = 0;
+    var checksTrusted = 0;
+    var blockCalls = 0;
+    var blockTxs = 0;
+    var blockInputs = 0;
+    var blockOutputs = 0;
+    var rejections : [Text] = [];
+  };
+
+  func instructions() : Nat = Prim.nat64ToNat(Prim.performanceCounter(0));
+
+  // The garbage collection at this message's start, for the last
+  // part's source (as block_explorer's Cost.mo reads it). Once a message:
+  // the collector's count is this message's.
+  //
+  // Not read with the profiler on: the count is a Nat, a bignum on wasm32
+  // from 2^30, so a collection over 2^30 on Linux and under it on macOS
+  // would allocate on Linux alone. GC comes from the runs without the
+  // profiler, where that can still happen (40 bytes, now and then).
+  func seeGc() {
+    if (prof.enabled) return;
+    let slot = switch lastSource {
+      case (#first) Prof.G_GC_FIRST;
+      case (#callback) Prof.G_GC_CALLBACK;
+      case (#block) Prof.G_GC_BLOCK;
+      case (#other) Prof.G_GC_OTHER;
+    };
+    Prof.addNat(prof, slot, Prim.rts_collector_instructions());
+  };
+
+  // ------------------------------------------------------------------
+  // Headers.
+  // ------------------------------------------------------------------
+
+  func ensureHeaders(height : Nat) {
+    let need = (Prim.natToNat64(height) + 1) * HEADER_BYTES;
+    let have = Region.size(headers) * UtxoPages.PAGE;
+    if (need > have) ignore Region.grow(headers, (need - have + UtxoPages.PAGE - 1) / UtxoPages.PAGE + 16);
+  };
+
+  func storeHeader(height : Nat, hash : Blob, mtp : Nat32, time : Nat32, seen : Nat32) {
+    ensureHeaders(height);
+    let at = Prim.natToNat64(height) * HEADER_BYTES;
+    PR.storeBlob(prof, Prof.HEADERS_R, headers, at, hash);
+    PR.storeNat32(prof, Prof.HEADERS_R, headers, at + 32, mtp);
+    PR.storeNat32(prof, Prof.HEADERS_R, headers, at + 36, time);
+    PR.storeNat32(prof, Prof.HEADERS_R, headers, at + 40, seen);
+  };
+
+  // When the canister first saw block `height` (s), 0 if unknown.
+  func seenAt(height : Nat) : ?Nat32 {
+    if (height > tipHeight) return null;
+    let at = Prim.natToNat64(height) * HEADER_BYTES;
+    if (at + HEADER_BYTES > Region.size(headers) * UtxoPages.PAGE) return null;
+    ?PR.loadNat32(prof, Prof.HEADERS_R, headers, at + 40);
+  };
+
+  // Now, in seconds.
+  func nowSeconds() : Nat32 = Prim.nat64ToNat32(Prim.intToNat64Wrap(Time.now()) / 1_000_000_000);
+
+  func hashAt(height : Nat) : ?Blob {
+    if (height > tipHeight) return null;
+    let at = Prim.natToNat64(height) * HEADER_BYTES;
+    if (at + HEADER_BYTES > Region.size(headers) * UtxoPages.PAGE) return null;
+    let h = PR.loadBlob(prof, Prof.HEADERS_R, headers, at, 32);
+    if (h == zero32) null else ?h;
+  };
+
+  func mtpAt(height : Nat) : ?Nat32 {
+    if (height > tipHeight) return null;
+    let at = Prim.natToNat64(height) * HEADER_BYTES;
+    if (at + HEADER_BYTES > Region.size(headers) * UtxoPages.PAGE) return null;
+    ?PR.loadNat32(prof, Prof.HEADERS_R, headers, at + 32);
+  };
+
+  // An upgrade makes `raw` and `chain` anew: the tip again.
+  system func postupgrade() { syncChain() };
+
+  // What Mempool.mo reads of the chain (mempool/Chain.mo).
+  transient let chain = Chain.new(hashAt, mtpAt, seenAt, func(txid : Blob) : ?Nat = UtxoPages.hasTx(table, txid));
+
+  func median(ts : [Nat32]) : Nat32 {
+    let s = ts.sort(Nat32.compare);
+    s[s.size() / 2];
+  };
+
+  func le32(b : Blob, i : Nat) : Nat32 {
+    Prim.natToNat32(Prim.nat8ToNat(b[i]) + 256 * Prim.nat8ToNat(b[i + 1]) + 65536 * Prim.nat8ToNat(b[i + 2]) + 16777216 * Prim.nat8ToNat(b[i + 3]));
+  };
+
+  func slice(b : Blob, from : Nat, n : Nat) : Blob = Prim.arrayToBlob(Prim.Array_tabulate<Nat8>(n, func i = b[from + i]));
+
+  func sha256d(b : Blob) : Blob {
+    sha.reset();
+    sha.writeBlob(b);
+    sha.sumDouble();
+  };
+
+  func merkleRoot(txids : [Blob]) : Blob {
+    var level = txids;
+    while (level.size() > 1) {
+      let n = level.size();
+      level := Array.tabulate<Blob>(
+        (n + 1) / 2,
+        func i {
+          let a = level[2 * i];
+          let b = if (2 * i + 1 < n) level[2 * i + 1] else a;
+          sha.reset();
+          sha.writeBlob(a);
+          sha.writeBlob(b);
+          sha.sumDouble();
+        },
+      );
+    };
+    level[0];
+  };
+
+  // ------------------------------------------------------------------
+  // The base the mempool reads.
+  // ------------------------------------------------------------------
+
+  func base() : Result.Result<Mempool.Base, Text> {
+    Mempool.base(chain, raw, func(txid : Blob, vout : Nat32) : ?Mempool.SetCoin = UtxoPages.get(table, txid, vout), Prim.nat32ToNat(tipMtp), (table.spends, table.creates, table.undone));
+  };
+
+  func syncChain() {
+    raw.newest := if (tipHash == "") null else ?(tipHash, tipHeight);
+    chain.bodiesNextHeight := tipHeight + 1;
+  };
+
+  // ------------------------------------------------------------------
+  // Blocks.
+  // ------------------------------------------------------------------
+
+  // Undo bytes, appended at `undoEnd`.
+  func putUndo(b : Blob) {
+    let need = undoEnd + Prim.natToNat64(b.size());
+    let have = Region.size(undo) * UtxoPages.PAGE;
+    if (need > have) ignore Region.grow(undo, (need - have + UtxoPages.PAGE - 1) / UtxoPages.PAGE + 16);
+    PR.storeBlob(prof, Prof.UNDO_R, undo, undoEnd, b);
+    undoEnd := need;
+  };
+  func putUndo32(x : Nat32) {
+    let need = undoEnd + 4;
+    let have = Region.size(undo) * UtxoPages.PAGE;
+    if (need > have) ignore Region.grow(undo, 16);
+    PR.storeNat32(prof, Prof.UNDO_R, undo, undoEnd, x);
+    undoEnd := need;
+  };
+  func putUndo64(x : Nat64) {
+    let need = undoEnd + 8;
+    let have = Region.size(undo) * UtxoPages.PAGE;
+    if (need > have) ignore Region.grow(undo, 16);
+    PR.storeNat64(prof, Prof.UNDO_R, undo, undoEnd, x);
+    undoEnd := need;
+  };
+
+  func spendable(script : Blob) : Bool = script.size() <= 10_000 and not (script.size() > 0 and script[0] == 0x6a);
+
+  // `parse`: parsing, txids and the merkle root; `table`: spends,
+  // creations and the undo record; `mempool`: Mempool.applied.
+  // The instructions are `last_block`'s: a count in the reply would box.
+  public type BlockResult = { height : Nat; txs : Nat; inputs : Nat; outputs : Nat; mempool_removed : Nat };
+
+  // A block on the tip: its header and its transactions without witnesses.
+  public shared ({ caller }) func push_block(header : Blob, txs : [Blob]) : async BlockResult {
+    admin(caller);
+    seeGc();
+    Prof.begin(prof);
+    Prof.zero(prof, Prof.G_MEMPOOL);
+    Prof.zero(prof, Prof.G_EVENT);
+    Prof.zero(prof, Prof.G_EVENT + 1);
+    Prof.zero(prof, Prof.G_EVENT + 2);
+    if (header.size() != 80) Runtime.trap("a header is 80 bytes");
+    if (tipHash == "") Runtime.trap("Gate has no tip: fill and seed it first");
+    if (slice(header, 4, 32) != tipHash) Runtime.trap("the block's parent isn't the tip");
+    Prof.enter(prof, Prof.PARSE);
+    let hash = sha256d(header);
+    let parsed = txs.map<Blob, BitcoinTx.Tx>(func r = switch (BitcoinTx.parse(r)) { case (#ok t) t; case (#err e) Runtime.trap("a transaction doesn't parse: " # e) });
+    let txids = Array.tabulate<Blob>(txs.size(), func k = BitcoinTx.txid(sha, txs[k], parsed[k]));
+    if (merkleRoot(txids) != slice(header, 36, 32)) Runtime.trap("the merkle root doesn't match");
+    Prof.leave(prof);
+    Prof.stamp(prof, Prof.G_PARSE);
+    func applied(a : BlockEngine.Apply) {
+      Prof.stamp(prof, Prof.G_STAMP);
+      Prof.enter(prof, Prof.MEMPOOL);
+      Mempool.applied(mempool, chain, raw, a, now);
+      Prof.leave(prof);
+      let i = switch a { case (#spend _) 0; case (#tx _) 1; case _ 2 };
+      Prof.addSince(prof, Prof.G_MEMPOOL, Prof.G_EVENT + i, Prof.G_STAMP);
+    };
+    let height = tipHeight + 1;
+    let now = Time.now();
+    let mempoolBefore = mempool.txs.size;
+    let seen = nowSeconds();
+    chain.applying := ?{ hash; height; first = fCount; txids; seen };
+    raw.applying := ?{ hash; raws = txs };
+    let undoStart = undoEnd;
+    putUndo32(Prim.natToNat32(txs.size()));
+    var inputs = 0;
+    var outputs = 0;
+    for (k in parsed.keys()) {
+      let tx = parsed[k];
+      let txid = txids[k];
+      // The txid, its output count (for the undo of its groups) and its
+      // input count, then each input's outpoint and coin.
+      putUndo(txid);
+      putUndo32(Prim.natToNat32(tx.outputs.size()));
+      putUndo32(Prim.natToNat32(if (k > 0) tx.inputs.size() else 0));
+      if (k > 0) for (input in tx.inputs.values()) {
+        let ?c = UtxoPages.spend(table, input.prevTxid, input.prevVout) else Runtime.trap("a spent output isn't in the set");
+        putUndo(input.prevTxid);
+        putUndo32(input.prevVout);
+        putUndo64(c.value);
+        putUndo32(Prim.natToNat32(c.height * 2 + (if (c.coinbase) 1 else 0)));
+        putUndo32(Prim.natToNat32(c.script.size()));
+        putUndo(c.script);
+        applied(#spend(fCount + k, input.prevTxid, Prim.nat32ToNat(input.prevVout)));
+        inputs += 1;
+      };
+      // Its outputs, by chunk of 64.
+      let outs = tx.outputs;
+      var chunk = 0;
+      while (chunk * 64 < outs.size()) {
+        let group = List.empty<UtxoPages.Out>();
+        var v = chunk * 64;
+        while (v < outs.size() and v < (chunk + 1) * 64) {
+          let o = outs[v];
+          if (spendable(o.script)) group.add((Prim.natToNat8(v % 64), o.value, o.script));
+          v += 1;
+        };
+        if (group.size() > 0) {
+          UtxoPages.create(table, txid, Prim.natToNat32(chunk), height, k == 0, group.toArray());
+          outputs += group.size();
+        };
+        chunk += 1;
+      };
+      let rbf = k > 0 and tx.inputs.any(func(i : { prevTxid : Blob; prevVout : Nat32; scriptSig : Blob; sequence : Nat32 }) : Bool = i.sequence < 0xffff_fffe);
+      applied(#tx { f = fCount + k; pos = k; hash; height; rbf });
+    };
+    applied(#finish);
+    Prof.stamp(prof, Prof.G_LOOP);
+    undoIndex := undoIndex.concat([(height, hash, undoStart, undoEnd - undoStart)]);
+    // The new tip.
+    let time = le32(header, 68);
+    timesDropped := timesDropped.concat([if (times.size() < 11) (0 : Nat32) else times[0]]);
+    times := if (times.size() < 11) times.concat([time]) else Array.tabulate<Nat32>(11, func i = if (i < 10) times[i + 1] else time);
+    tipMtp := median(times);
+    tipHeight := height;
+    tipHash := hash;
+    awaitingFeeder := false;
+    storeHeader(height, hash, tipMtp, time, seen);
+    fCount += txs.size();
+    chain.applying := null;
+    raw.applying := null;
+    syncChain();
+    Prof.stamp(prof, Prof.G_LAST_BLOCK);
+    Prof.addSlot(prof, Prof.G_BLOCK, Prof.G_LAST_BLOCK);
+    m.blockCalls += 1;
+    m.blockTxs += txs.size();
+    m.blockInputs += inputs;
+    m.blockOutputs += outputs;
+    lastSource := #block;
+    Prof.endInto(prof, Prof.BLOCK);
+    {
+      height;
+      txs = txs.size();
+      inputs;
+      outputs;
+      mempool_removed = mempoolBefore - Nat.min(mempoolBefore, mempool.txs.size);
+    };
+  };
+
+  // The last push_block's instructions: in all; at the end of parsing;
+  // in the table (its loop, less the mempool's part); in the mempool, in
+  // all and by event (#spend, #tx, #finish).
+  public query func last_block() : async { instructions : Nat; parse : Nat; table : Nat; mempool : Nat; mempool_by_event : [Nat] } {
+    let parse = Prof.get(prof, Prof.G_PARSE);
+    let mem = Prof.get(prof, Prof.G_MEMPOOL);
+    {
+      instructions = Prof.get(prof, Prof.G_LAST_BLOCK);
+      parse;
+      table = Prof.get(prof, Prof.G_LOOP) - parse - mem : Nat;
+      mempool = mem;
+      mempool_by_event = [Prof.get(prof, Prof.G_EVENT), Prof.get(prof, Prof.G_EVENT + 1), Prof.get(prof, Prof.G_EVENT + 2)];
+    };
+  };
+
+  // `undo_block`'s evictions, and the ranking's settling after them, stop
+  // past this many instructions of the message's 40B. The 20B left are a
+  // fixed reserve for the last of them, the undo's end and the collector's
+  // increment at the message's end.
+  // - moc's incremental collector ignores the 40B limit. At the end of
+  //   each update message it runs an increment of min(5M + 50 x the objects
+  //   allocated during the collection since the last increment, the rest
+  //   of the collection) steps, and checks no instructions
+  //   (rts/motoko-rts/src/gc/incremental.rs, `instance()`, moc 1.16.2 and
+  //   2.3.1).
+  // - So a long message needs a reserve: one that allocates heavily while
+  //   a collection is under way gets, at worst, the whole rest of it.
+  // - Measured on macOS PocketIC 15.0.0 (mainnet may cost up to 2x): a
+  //   whole collection takes ~22 instructions a byte of small-object live
+  //   data on wasm32, and a message that stopped at 35B trapped from a
+  //   6.4B increment on a 194 MB heap.
+  // - So 20B covers a whole collection of up to ~0.7-0.8 GB of live data.
+  //   Gate's live peak at the 200 MB cap was 451 MB; a much higher cap
+  //   needs this checked again.
+  transient var evictLimit : Nat64 = 20_000_000_000;
+
+  func undoIsLong() : Bool = Prim.performanceCounter(0) > evictLimit;
+
+  // What `undo_block` did.
+  public type Undone = {
+    // The tip was `expected`, and is undone: the new tip, the mempool's
+    // transactions it evicted (`Mempool.orphaned`; all of them when those
+    // were too many for the message), the instructions.
+    #undone : { height : Nat; hash : Blob; evicted : Nat; instructions : Nat };
+    // The tip isn't `expected` (it changed since the caller read it, or
+    // the caller's last undo did go through): nothing undone.
+    #moved : { height : Nat; hash : Blob };
+    // The tip is `expected`, and has no undo record: the seed's, which
+    // nothing can undo. Gate stops serving in the same message, so that a
+    // caller that ends here leaves no answers for a branch that's gone.
+    #exhausted;
+  };
+
+  // The newest block undone, if it's still `expected`: its groups
+  // deleted, its spends restored, and the mempool told as block_explorer's
+  // engine tells it (#undo, then #undone); then the mempool's spenders of
+  // the outputs the block made, which lost an input, evicted.
+  public shared ({ caller }) func undo_block(expected : Blob) : async Undone {
+    admin(caller);
+    if (expected != tipHash) return #moved { height = tipHeight; hash = tipHash };
+    if (undoIndex.size() == 0) { turnOff(); return #exhausted };
+    seeGc();
+    Prof.begin(prof);
+    let (height, hash, start, _) = undoIndex[undoIndex.size() - 1];
+    if (height != tipHeight) Runtime.trap("the undo log isn't at the tip");
+    var at = start;
+    let n = Prim.nat32ToNat(PR.loadNat32(prof, Prof.UNDO_R, undo, at));
+    at += 4;
+    let txs = List.empty<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)])>();
+    var k = 0;
+    while (k < n) {
+      let txid = PR.loadBlob(prof, Prof.UNDO_R, undo, at, 32);
+      let nOut = Prim.nat32ToNat(PR.loadNat32(prof, Prof.UNDO_R, undo, at + 32));
+      let nIn = Prim.nat32ToNat(PR.loadNat32(prof, Prof.UNDO_R, undo, at + 36));
+      at += 40;
+      let ins = Array.tabulate<(Blob, Nat32, UtxoPages.Coin)>(
+        nIn,
+        func _ {
+          let prev = PR.loadBlob(prof, Prof.UNDO_R, undo, at, 32);
+          let vout = PR.loadNat32(prof, Prof.UNDO_R, undo, at + 32);
+          let value = PR.loadNat64(prof, Prof.UNDO_R, undo, at + 36);
+          let hc = Prim.nat32ToNat(PR.loadNat32(prof, Prof.UNDO_R, undo, at + 44));
+          let len = Prim.nat32ToNat(PR.loadNat32(prof, Prof.UNDO_R, undo, at + 48));
+          let script = PR.loadBlob(prof, Prof.UNDO_R, undo, at + 52, len);
+          at += 52 + Prim.natToNat64(len);
+          (prev, vout, { value; script; height = hc / 2; coinbase = hc % 2 == 1 });
+        },
+      );
+      txs.add((txid, nOut, ins));
+      k += 1;
+    };
+    let all = txs.toArray();
+    let seen : Nat32 = switch (seenAt(height)) { case (?s) s; case null 0 };
+    chain.applying := ?{ hash; height; first = fCount - n; txids = all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0); seen };
+    Prof.enter(prof, Prof.MEMPOOL);
+    Mempool.applied(mempool, chain, raw, #undo, Time.now());
+    Prof.leave(prof);
+    var i = all.size();
+    while (i > 0) {
+      i -= 1;
+      let (txid, nOut, ins) = all[i];
+      var chunk = 0;
+      while (chunk * 64 < nOut) { UtxoPages.removeGroup(table, txid, Prim.natToNat32(chunk)); chunk += 1 };
+      var j = ins.size();
+      while (j > 0) {
+        j -= 1;
+        let (prev, vout, c) = ins[j];
+        UtxoPages.restore(table, prev, vout, c);
+      };
+    };
+    Prof.enter(prof, Prof.MEMPOOL);
+    Mempool.applied(mempool, chain, raw, #undone { hash; height; txCount = n; inProgress = null }, Time.now());
+    let held = mempool.txs.size;
+    let evicted = switch (Mempool.orphaned(mempool, all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0), undoIsLong)) {
+      case (?n) n;
+      // Too many for this message, which must end for the undo to hold:
+      // the whole mempool goes instead, as at an upgrade, and the uploader
+      // fills it again.
+      case null {
+        let settleEachInput = mempool.settleEachInput;
+        mempool := newMempool();
+        mempool.settleEachInput := settleEachInput;
+        reseed();
+        held;
+      };
+    };
+    Prof.leave(prof);
+    chain.applying := null;
+    undoIndex := Array.tabulate<(Nat, Blob, Nat64, Nat64)>(undoIndex.size() - 1, func j = undoIndex[j]);
+    undoEnd := start;
+    fCount -= n;
+    tipHeight -= 1;
+    tipHash := switch (hashAt(tipHeight)) { case (?h) h; case null "" };
+    let shorter = if (times.size() > 1) Array.tabulate<Nat32>(times.size() - 1, func j = times[j]) else times;
+    let nd = timesDropped.size();
+    times := if (nd > 0 and timesDropped[nd - 1] != 0) [timesDropped[nd - 1]].concat(shorter) else shorter;
+    if (nd > 0) timesDropped := Array.tabulate<Nat32>(nd - 1, func j = timesDropped[j]);
+    tipMtp := switch (mtpAt(tipHeight)) { case (?x) x; case null tipMtp };
+    syncChain();
+    lastSource := #block;
+    Prof.endInto(prof, Prof.UNDO);
+    #undone { height = tipHeight; hash = tipHash; evicted; instructions = instructions() };
+  };
+
+  // ------------------------------------------------------------------
+  // The mempool, as block_explorer's push_mempool and checkAndAdmit.
+  // ------------------------------------------------------------------
+
+  // An upload's argument, at most, as block_explorer's MEMPOOL_ARG_LIMIT.
+  transient let MEMPOOL_ARG_LIMIT : Nat = 1_900_000;
+
+  // A call from a canister has no `inspect`: its count and bytes are
+  // checked here, before the filter's work.
+  public func push_mempool(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
+    switch (outOfService()) { case (?e) return #err e; case null {} };
+    seeGc();
+    Prof.begin(prof);
+    if (txs.size() > Mempool.MAX_BATCH) { Prof.abort(prof); return #err("over " # Mempool.MAX_BATCH.toText() # " transactions") };
+    var bytes = 0;
+    for (t in txs.values()) bytes += t.size();
+    if (bytes > MEMPOOL_ARG_LIMIT) { Prof.abort(prof); return #err("over " # MEMPOOL_ARG_LIMIT.toText() # " bytes") };
+    let b = switch (base()) { case (#ok b) b; case (#err e) { Prof.abort(prof); return #err e } };
+    Prof.enter(prof, Prof.MEMPOOL);
+    let items = Mempool.filter(mempool, b, sha, txs, true, func() = Prim.performanceCounter(0) > Mempool.FILTER_LIMIT.toNat64());
+    Prof.leave(prof);
+    switch (Mempool.sizeError(items, instructions())) { case (?e) { Prof.abort(prof); return #err e }; case null {} };
+    Prof.enter(prof, Prof.MEMPOOL);
+    let col = Mempool.collect(items);
+    // The switch as this upload began: off, no call, every check passes.
+    let verify = signatureChecks;
+    let groups = if verify Mempool.groups(col.checks) else [];
+    Prof.leave(prof);
+    if (not verify) m.checksTrusted += col.checks.size();
+    let calls = List.empty<async [Bool]>();
+    for (g in groups.values()) {
+      calls.add((with cycles = VERIFIER_DEPOSIT) verifier.verify_paid(g));
+      m.verifierCalls += 1;
+      m.checks += g.size();
+    };
+    Prof.stamp(prof, Prof.G_FIRST_STAMP);
+    m.pushCalls += 1;
+    m.pushTxs += txs.size();
+    Prof.addSlot(prof, Prof.G_FIRST, Prof.G_FIRST_STAMP);
+    Prof.copySlot(prof, Prof.G_LAST_FIRST, Prof.G_FIRST_STAMP);
+    lastSource := #first;
+    Prof.endInto(prof, Prof.FIRST);
+    // Each group's verdicts, one per check, or nothing is admitted: a
+    // reply of another length would move the later groups' verdicts onto
+    // other checks. After a failure the other calls, sent already, are
+    // still awaited, their answers dropped.
+    let verdicts = List.empty<Bool>();
+    if (not verify) for (_ in col.checks.values()) verdicts.add(true);
+    var failure : ?Text = null;
+    for (i in groups.keys()) {
+      try {
+        let r = await calls.at(i);
+        if (r.size() != groups[i].size()) failure := ?("the verifier answered " # r.size().toText() # " verdicts for " # groups[i].size().toText() # " checks");
+        for (v in r.values()) verdicts.add(v);
+      } catch (e) failure := ?("the verifier call failed: " # e.message());
+      // The collection at the end of the message before.
+      seeGc();
+    };
+    switch failure { case (?e) return #err e; case null {} };
+    // Without a verifier call, the admission runs in the first message.
+    if (calls.size() > 0) Prof.begin(prof) else Prof.resume(prof);
+    // Again: an undo may have ended the service while the verifier ran,
+    // and nothing may be admitted to a mempool that's given up.
+    switch (outOfService()) { case (?e) { Prof.abort(prof); return #err e }; case null {} };
+    let b2 = switch (base()) { case (#ok b) b; case (#err e) { Prof.abort(prof); return #err e } };
+    Prof.enter(prof, Prof.MEMPOOL);
+    // ADMIT_LIMIT counts admission's own instructions, from here: with the
+    // signature checks off, it runs in this first message, after the
+    // filter and the scripts, 5B for a legacy transaction of 100 kB.
+    let from = Prim.performanceCounter(0);
+    let out = Mempool.admit(mempool, b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) - from > Mempool.ADMIT_LIMIT.toNat64());
+    Prof.leave(prof);
+    for (v in out.values()) switch (v.outcome) {
+      case (#admitted) m.admitted += 1;
+      case (#known) m.known += 1;
+      case (#rejected r) {
+        m.rejected += 1;
+        if (m.rejections.size() < 50) m.rejections := m.rejections.concat([r]);
+      };
+      case (#ok _) {};
+    };
+    if (calls.size() == 0) Prof.setSince(prof, Prof.G_LAST_CALLBACK, Prof.G_FIRST_STAMP) else Prof.stamp(prof, Prof.G_LAST_CALLBACK);
+    Prof.addSlot(prof, Prof.G_CALLBACK, Prof.G_LAST_CALLBACK);
+    lastSource := #callback;
+    Prof.endInto(prof, Prof.CALLBACK);
+    #ok out;
+  };
+
+  // Gate pays for an ingress call whatever comes of it, some 2,000 cycles a
+  // byte. What `inspect` refuses costs it nothing. From strangers, that is:
+  // - `push_mempool`, as block_explorer's `inspect` has it (Mempool.inspect):
+  //   a batch over its limit, or in which any transaction fails the filter
+  //   or none is new; `mempool_precheck` says which. No signature is
+  //   verified. A batch that takes more than the IC's 200M instructions
+  //   for `inspect` is refused too: send a smaller one. A transaction of
+  //   more than INSPECT_INPUTS inputs that comes alone is only sampled: the
+  //   checks that read no coin, and that its first INSPECT_INPUTS inputs'
+  //   coins are there. The rest, its fee too, is the update's, at Gate's
+  //   cost.
+  // - What only the controllers and the feeders may call. Their own calls all
+  //   pass: a push of theirs gets the update's verdict on each transaction,
+  //   as the harness's measurements need.
+  // Other queries pass, called as updates, as block_explorer's do.
+  system func inspect({
+    caller : Principal;
+    arg : Blob;
+    msg : {
+      #add_coins : Any;
+      #bench_table : Any;
+      #coin : Any;
+      #fill_begin : Any;
+      #fill_groups : Any;
+      #fill_state : Any;
+      #fill_synthetic : Any;
+      #get : Any;
+      #get_feeders : Any;
+      #is_serving : Any;
+      #last_block : Any;
+      #mempool_digest : Any;
+      #mempool_precheck : Any;
+      #mempool_txids : Any;
+      #noop : Any;
+      #out_of_service : Any;
+      #page_bench : Any;
+      #page_use : Any;
+      #prof_sums : Any;
+      #push_block : Any;
+      #push_mempool : () -> (txs : [Blob]);
+      #reset_counts : Any;
+      #set_evict_limit : Any;
+      #set_feeders : Any;
+      #set_headers : Any;
+      #set_mempool_cap : Any;
+      #set_profile : Any;
+      #set_serving : Any;
+      #set_settle_each_input : Any;
+      #set_signature_checks : Any;
+      #set_tip : Any;
+      #stats : Any;
+      #tip : Any;
+      #undo_block : Any;
+    };
+  }) : Bool {
+    if (trusted(caller)) return true;
+    switch msg {
+      case (#push_mempool txs) {
+        if (arg.size() > MEMPOOL_ARG_LIMIT or outOfService() != null) return false;
+        switch (base()) {
+          case (#ok b) Mempool.inspect(mempool, b, sha, txs());
+          case (#err _) false;
+        };
+      };
+      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_mempool_cap _ or #set_profile _ or #set_serving _ or #set_settle_each_input _ or #set_signature_checks _ or #set_tip _ or #undo_block _) false;
+      case _ true;
+    };
+  };
+
+  public query func mempool_precheck(txs : [Blob]) : async Result.Result<[Mempool.Verdict], Text> {
+    switch (outOfService()) { case (?e) return #err e; case null {} };
+    let b = switch (base()) { case (#ok b) b; case (#err e) return #err e };
+    #ok(Mempool.verdicts(Mempool.filter(mempool, b, sha, txs, true, func() = false)));
+  };
+
+  public query func mempool_txids(start : ?Blob, max : Nat) : async { txids : [Blob]; next : ?Blob } {
+    Mempool.txids(mempool, start, Nat.min(max, 10_000));
+  };
+
+  // ------------------------------------------------------------------
+  // The bench's setup.
+  // ------------------------------------------------------------------
+
+  // The bench wrote made-up groups or single coins into the table: no
+  // conversion may fill it then (`fill_begin`), nor the bench write into
+  // one that a conversion fills (`fixture`).
+  var fixtures = false;
+
+  func fixture() {
+    if (converted()) Runtime.trap("a conversion fills this table: no made-up groups or single coins in it");
+    fixtures := true;
+  };
+
+  // The buckets of outpoints `keys` (txid, vout), each filled with `per`
+  // made-up groups unless filled before, or in use: a page with an
+  // unspent output or an overflow page is left as it is
+  // (`UtxoPages.isEmpty`). The pages filled.
+  public shared ({ caller }) func fill_synthetic(keys : [(Blob, Nat32)], per : Nat, seed : Nat64) : async Nat {
+    admin(caller);
+    fixture();
+    var n = 0;
+    for ((txid, vout) in keys.values()) {
+      let (lo, _) = UtxoPages.hash(table, txid, vout >> 6);
+      let p = UtxoPages.bucketOf(table, lo);
+      let i = Prim.nat64ToNat(p);
+      let bit = Prim.natToNat8(1) << Prim.natToNat8(i % 8);
+      if (filled[i / 8] & bit == 0) {
+        filled[i / 8] |= bit;
+        if (UtxoPages.isEmpty(table, p)) {
+          ignore UtxoPages.fillSynthetic(table, p, per, seed);
+          n += 1;
+        };
+      };
+    };
+    n;
+  };
+
+  // The fill (Gate B): groups the offline tool (gate-fill) encoded from
+  // `dumptxoutset`. One conversion fills the table, `fill`: the first
+  // `fill_begin` names it, and nothing else goes in until a reinstall.
+  public type Fill = {
+    sha256 : Blob; // of the whole payload, however it's cut into calls
+    base : Blob; // the snapshot's block
+    // What the groups are laid out for: the table's buckets, and the salt
+    // (`saltCheck`).
+    buckets : Nat;
+    salt_check : Blob;
+    filled : Nat; // the buckets with groups: what a whole fill writes
+  };
+  var fill : ?Fill = null;
+  var fillBuckets : Nat = 0; // the buckets it wrote so far
+
+  // Says which salt it is without giving it away: the salt is 16 random
+  // bytes.
+  func saltCheck() : Blob {
+    let d = Sha256.new(#sha256);
+    d.writeBlob(Text.encodeUtf8("gate-fill salt"));
+    d.writeBlob(init.salt);
+    d.sum();
+  };
+
+  func openFill() {
+    if (tipHash != "") Runtime.trap("the fill is closed, Gate is seeded: reinstall it for another fill");
+  };
+
+  // Whether the table holds a conversion, or takes one: also one from
+  // before conversions had names (its canister upgraded since).
+  func converted() : Bool = fill != null or fillBuckets > 0;
+
+  // Whether a call is of the conversion that fills the table, which is
+  // still open.
+  func ofFill(sha256 : Blob) {
+    openFill();
+    switch fill {
+      case (?f) if (f.sha256 != sha256) Runtime.trap("another conversion fills this table: reinstall Gate for this one");
+      case null Runtime.trap("no fill has begun (fill_begin): start the upload again");
+    };
+  };
+
+  // Names the conversion that fills the table, again by a restart or
+  // another cut of its calls. Which buckets have it: bit b % 8 of byte
+  // b / 8 (140,000 buckets, 17.5 KB), so that the canister, not a local
+  // checkpoint, says what's left. An update, as a query's answer may be a
+  // replica's from before a reinstall.
+  public shared ({ caller }) func fill_begin(f : Fill) : async Blob {
+    admin(caller);
+    openFill();
+    if (f.buckets != init.buckets) Runtime.trap("the conversion is for " # f.buckets.toText() # " buckets, the table has " # init.buckets.toText());
+    if (f.salt_check != saltCheck()) Runtime.trap("the conversion is for another salt");
+    switch fill {
+      case (?g) if (f != g) Runtime.trap("another conversion fills this table: reinstall Gate for this one");
+      case null {
+        if (fillBuckets > 0) Runtime.trap("the table holds buckets of an unnamed conversion: reinstall Gate");
+        if (fixtures) Runtime.trap("the table holds the bench's groups or coins: reinstall Gate");
+        fill := ?f;
+      };
+    };
+    Blob.fromVarArray(filled);
+  };
+
+  // Buckets of the conversion whose payload is `sha256`: per bucket
+  // `bucket u32 | groups u32 | bytes u32` (LE), then its groups
+  // (UtxoPages.fillGroup). A bucket filled before (a call sent again, or
+  // in parallel) is skipped. The buckets filled so far.
+  public shared ({ caller }) func fill_groups(sha256 : Blob, data : Blob) : async Nat {
+    admin(caller);
+    ofFill(sha256);
+    func u32(i : Nat) : Nat = Prim.nat8ToNat(data[i]) + 256 * (Prim.nat8ToNat(data[i + 1]) + 256 * (Prim.nat8ToNat(data[i + 2]) + 256 * Prim.nat8ToNat(data[i + 3])));
+    let size = data.size();
+    var i = 0;
+    while (i + 12 <= size) {
+      let b = u32(i);
+      let n = u32(i + 4);
+      let bytes = u32(i + 8);
+      i += 12;
+      if (b >= init.buckets) Runtime.trap("no bucket " # b.toText());
+      let bit = Prim.natToNat8(1) << Prim.natToNat8(b % 8);
+      if (filled[b / 8] & bit == 0) {
+        let gs = VarArray.repeat<UtxoPages.Src>(("", 0, 0), n);
+        var at = i;
+        var k = 0;
+        while (k < n) {
+          let (src, next) = UtxoPages.fillGroup(table, data, at);
+          gs[k] := src;
+          at := next;
+          k += 1;
+        };
+        if (at != i + bytes) Runtime.trap("bucket " # b.toText() # ": its groups take " # Nat.toText(at - i : Nat) # " bytes, not " # bytes.toText());
+        UtxoPages.fillPage(table, Prim.natToNat64(b), VarArray.toArray(gs));
+        filled[b / 8] |= bit;
+        fillBuckets += 1;
+      };
+      i += bytes;
+    };
+    if (i != size) Runtime.trap("the data ends inside a bucket");
+    fillBuckets;
+  };
+
+  // Whether the fill wrote bucket `b`, and the buckets it wrote.
+  public query func fill_state(b : Nat) : async (Bool, Nat) {
+    (b < init.buckets and filled[b / 8] & (Prim.natToNat8(1) << Prim.natToNat8(b % 8)) != 0, fillBuckets);
+  };
+
+  // Real outputs: (txid, vout, value, script, height, coinbase).
+  public shared ({ caller }) func add_coins(coins : [(Blob, Nat32, Nat64, Blob, Nat32, Bool)]) : async () {
+    admin(caller);
+    fixture();
+    for ((txid, vout, value, script, height, coinbase) in coins.values()) {
+      UtxoPages.add(table, txid, vout, { value; script; height = Prim.nat32ToNat(height); coinbase });
+    };
+  };
+
+  // The tip the replay starts from, with the last 11 blocks' times. After
+  // a fill: its seed, which must be the conversion's own block, on a whole
+  // fill, once. It closes the fill.
+  public shared ({ caller }) func set_tip(height : Nat, hash : Blob, lastTimes : [Nat32]) : async () {
+    admin(caller);
+    switch fill {
+      case (?f) {
+        if (tipHash != "") Runtime.trap("Gate is seeded already");
+        if (hash != f.base) Runtime.trap("the tip isn't the block of the snapshot that fills the table");
+        if (fillBuckets != f.filled) Runtime.trap("the fill isn't whole: " # fillBuckets.toText() # " of " # f.filled.toText() # " buckets");
+        awaitingFeeder := true;
+      };
+      case null if (converted()) Runtime.trap(if (tipHash != "") "Gate is seeded already" else "the table holds buckets of an unnamed conversion: reinstall Gate");
+    };
+    tipHeight := height;
+    tipHash := hash;
+    times := lastTimes;
+    timesDropped := [];
+    tipMtp := median(lastTimes);
+    storeHeader(height, hash, tipMtp, lastTimes[lastTimes.size() - 1], 0);
+    syncChain();
+  };
+
+  // Heights' hashes and median times past, for BIP68: after a fill, the
+  // ancestry of its snapshot's block, sent with the conversion's `sha256`
+  // before the seed closes the fill, so that another branch's can't come
+  // in. The bench, without a fill, sends "".
+  public shared ({ caller }) func set_headers(sha256 : Blob, hs : [(Nat, Blob, Nat32)]) : async () {
+    admin(caller);
+    if (converted() or sha256 != "") ofFill(sha256);
+    for ((h, hash, mtp) in hs.values()) storeHeader(h, hash, mtp, mtp, 0);
+  };
+
+  // The set's counters back to 0 after the setup (the mempool's version).
+  // The profiler on or off (on by default): off, its calls cost a branch.
+  public shared ({ caller }) func set_profile(b : Bool) : async () { admin(caller); prof.enabled := b };
+
+  public shared ({ caller }) func reset_counts() : async () {
+    admin(caller);
+    Prof.clearSums(prof);
+    table.spends := 0;
+    table.creates := 0;
+    table.undone := 0;
+  };
+
+  // The table's operations on `keys` (coins in the set), each part's
+  // instructions: hashing, lookups, spends each restored.
+  public shared ({ caller }) func bench_table(keys : [(Blob, Nat32)]) : async (Nat, Nat, Nat) {
+    admin(caller);
+    let c0 = instructions();
+    for ((t, v) in keys.values()) ignore UtxoPages.hash(table, t, v >> 6);
+    let c1 = instructions();
+    for ((t, v) in keys.values()) ignore UtxoPages.get(table, t, v);
+    let c2 = instructions();
+    for ((t, v) in keys.values()) switch (UtxoPages.spend(table, t, v)) {
+      case (?c) { UtxoPages.restore(table, t, v, c); table.undone -= 1 };
+      case null {};
+    };
+    (c1 - c0 : Nat, c2 - c1 : Nat, instructions() - c2 : Nat);
+  };
+
+  // For fill_test: another limit of `undo_block`'s evictions (an upgrade
+  // restores it).
+  public shared ({ caller }) func set_evict_limit(n : Nat64) : async () { admin(caller); evictLimit := n };
+
+  // Gate A's variant: settle the mempool once a block (Mempool.spent).
+  public shared ({ caller }) func set_settle_each_input(b : Bool) : async () { admin(caller); mempool.settleEachInput := b };
+
+  // A digest of the mempool's ranking (keys and txids, in order), to
+  // compare two runs. It reads the whole mempool, as `page_bench` can: for
+  // the bench only, so not for strangers.
+  public shared query ({ caller }) func mempool_digest() : async (Nat, Blob) {
+    admin(caller);
+    let d = Sha256.new(#sha256);
+    var n = 0;
+    for ((k, r) in mempool.ranking.entries()) {
+      d.writeBlob(Text.encodeUtf8(debug_show (k, r.1, r.2)));
+      d.writeBlob(r.0);
+      n += 1;
+    };
+    (n, d.sum());
+  };
+
+  // A page of the mempool (sort 0 first seen, 1 fee rate, 2 vsize), from
+  // the order maps (`scan` false: Mempool.page) or from one scan of the
+  // entries (`scan` true: Mempool.pageScan): its instructions and txids.
+  // One query each, so neither finds pages the other touched.
+  public shared query ({ caller }) func page_bench(scan : Bool, sort : Nat, descending : Bool, offset : Nat, limit : Nat) : async (Nat64, [Blob]) {
+    admin(caller);
+    let s : Mempool.Sort = if (sort == 1) #fee_rate else if (sort == 2) #vsize else #first_seen;
+    let c0 = Prim.performanceCounter(0);
+    let p = if scan Mempool.pageScan(mempool, chain, s, descending, offset, limit) else Mempool.page(mempool, chain, s, descending, offset, limit);
+    let c1 = Prim.performanceCounter(0);
+    (c1 - c0, p.rows.map<Mempool.Row, Blob>(func r = r.txid));
+  };
+
+  // A message that does nothing with its argument: the fixed costs. It
+  // reads the collection of the message before it, as every update does,
+  // for the source that last ran: a collection's reading is replaced by
+  // the next message's own.
+  public shared ({ caller }) func noop(_ : [Blob]) : async () { admin(caller); seeGc() };
+
+  // The profiler's sums since `reset_counts` (Prof.mo): by bucket, the
+  // instructions, and the Region pages first touched and first written.
+  public query func prof_sums() : async { first : P; callback : P; block : P; undo : P } {
+    { first = Prof.sums(prof, Prof.FIRST); callback = Prof.sums(prof, Prof.CALLBACK); block = Prof.sums(prof, Prof.BLOCK); undo = Prof.sums(prof, Prof.UNDO) };
+  };
+  type P = { acc : [Nat]; touched : [Nat]; dirtied : [Nat] };
+
+  public type Stats = {
+    push_calls : Nat;
+    push_txs : Nat;
+    admitted : Nat;
+    known : Nat;
+    rejected : Nat;
+    first_instructions : Nat;
+    callback_instructions : Nat;
+    gc_first : Nat;
+    gc_callback : Nat;
+    gc_block : Nat;
+    gc_other : Nat;
+    verifier_calls : Nat;
+    checks : Nat;
+    signature_checks : Bool;
+    checks_trusted : Nat;
+    block_calls : Nat;
+    block_instructions : Nat;
+    block_txs : Nat;
+    block_inputs : Nat;
+    block_outputs : Nat;
+    last_first : Nat;
+    last_callback : Nat;
+    last_block : Nat;
+    heap : Nat;
+    max_live : Nat;
+    memory : Nat;
+    allocated : Nat;
+    groups : Nat;
+    outputs : Nat;
+    pages : Nat;
+    overflow_pages : Nat;
+    compactions : Nat;
+    collisions : Nat;
+    mempool_txs : Nat;
+    mempool_bytes : Nat;
+    mempool_cap : Nat;
+    tip : Nat;
+    tip_mtp : Nat32;
+    rejections : [Text];
+  };
+
+  public query func stats() : async Stats {
+    {
+      push_calls = m.pushCalls;
+      push_txs = m.pushTxs;
+      admitted = m.admitted;
+      known = m.known;
+      rejected = m.rejected;
+      first_instructions = Prof.get(prof, Prof.G_FIRST);
+      callback_instructions = Prof.get(prof, Prof.G_CALLBACK);
+      gc_first = Prof.get(prof, Prof.G_GC_FIRST);
+      gc_callback = Prof.get(prof, Prof.G_GC_CALLBACK);
+      gc_block = Prof.get(prof, Prof.G_GC_BLOCK);
+      gc_other = Prof.get(prof, Prof.G_GC_OTHER);
+      verifier_calls = m.verifierCalls;
+      checks = m.checks;
+      signature_checks = signatureChecks;
+      checks_trusted = m.checksTrusted;
+      block_calls = m.blockCalls;
+      block_instructions = Prof.get(prof, Prof.G_BLOCK);
+      block_txs = m.blockTxs;
+      block_inputs = m.blockInputs;
+      block_outputs = m.blockOutputs;
+      last_first = Prof.get(prof, Prof.G_LAST_FIRST);
+      last_callback = Prof.get(prof, Prof.G_LAST_CALLBACK);
+      last_block = Prof.get(prof, Prof.G_LAST_BLOCK);
+      heap = Prim.rts_heap_size();
+      max_live = Prim.rts_max_live_size();
+      memory = Prim.rts_memory_size();
+      allocated = Prim.rts_total_allocation();
+      groups = table.groups;
+      outputs = table.outputs;
+      pages = Prim.nat64ToNat(table.pages);
+      overflow_pages = table.overflowPages;
+      compactions = table.compactions;
+      collisions = table.collisions;
+      mempool_txs = mempool.txs.size;
+      mempool_bytes = mempool.bytes;
+      mempool_cap = mempool.cap;
+      tip = tipHeight;
+      tip_mtp = tipMtp;
+      rejections = m.rejections;
+    };
+  };
+
+  // Page `p`'s groups and bytes, for checking the fill.
+  public query func page_use(p : Nat) : async (Nat, Nat) = async UtxoPages.pageUse(table, Prim.natToNat64(p));
+
+  public query func coin(txid : Blob, vout : Nat32) : async ?UtxoPages.Coin = async UtxoPages.get(table, txid, vout);
+
+  // ------------------------------------------------------------------
+  // block_explorer's typed query, for the parts Gate holds: the mempool's
+  // (its count and last admitted, the summary, a page, the projected
+  // blocks and fee estimates, the double-spends), answered as
+  // block_explorer's `get` answers them, in its Candid types. The
+  // frontend asks Gate for these parts when its backend choice is Gate,
+  // and block_explorer for the rest. A request's other fields (chain,
+  // blocks, txs, script, ...) are ignored: the reply leaves them out,
+  // which a client of block_explorer's type reads as null.
+  // ------------------------------------------------------------------
+
+  public type QueryError = {
+    #not_found : Text;
+    #unavailable : Text;
+    #too_large : Text;
+    #invalid : Text;
+    #internal : Text;
+  };
+
+  public type QueryRequest = {
+    mempool : ?();
+    mempool_summary : ?();
+    mempool_page : ?{ sort : Mempool.Sort; descending : Bool; offset : Nat; limit : Nat };
+    mempool_blocks : ?();
+    double_spends : ?{ after : ?Blob };
+  };
+
+  public type QueryResponse = {
+    state_time : Nat64;
+    tip : { height : Nat; hash : Blob; time : Nat32 };
+    mempool : ?{ count : Nat; recent : [Esplora.PoolRecent] };
+    mempool_summary : ?Mempool.Summary;
+    mempool_page : ?Mempool.Page;
+    mempool_blocks : ?{ blocks : [Esplora.ProjectedBlock]; estimates : [Esplora.Estimate] };
+    double_spends : ?{ #ok : [Esplora.DoubleSpend]; #err : QueryError };
+  };
+
+  // block_explorer's budget for the typed query (Query.INSTRUCTIONS): the
+  // projection's reads stop there, and its part is then null.
+  transient let QUERY_INSTRUCTIONS : Nat64 = 4_000_000_000;
+
+  public query func get(req : QueryRequest) : async QueryResponse {
+    switch (outOfService()) { case (?e) Runtime.trap(e); case null {} };
+    let now = Time.now();
+    let pool = Mempool.pool(mempool, chain, raw, now, func() = Prim.performanceCounter(0) >= QUERY_INSTRUCTIONS);
+    let mempoolPart = do ? {
+      req.mempool!;
+      { count = Mempool.status(mempool).count; recent = pool.recent() };
+    };
+    let summary = do ? { req.mempool_summary!; Mempool.summary(mempool, now) };
+    let page = do ? {
+      let q = req.mempool_page!;
+      Mempool.page(mempool, chain, q.sort, q.descending, q.offset, q.limit);
+    };
+    // Unavailable on Gate: a row's status (double-spent while a block holds
+    // its winner, at that block's height) reads which block holds a
+    // transaction, and Gate keeps no txid index (Chain.mo's
+    // `indexedTxLocation` is always null), so every row would read
+    // pending.
+    let doubleSpends : ?{ #ok : [Esplora.DoubleSpend]; #err : QueryError } = do ? {
+      ignore req.double_spends!;
+      #err(#unavailable("Gate keeps no txid index, so it can't tell which block holds a double-spend's winner"));
+    };
+    // Last, as block_explorer: the projection, from what the rest left.
+    let blocks = do ? {
+      req.mempool_blocks!;
+      let bs = pool.blocks();
+      let es = pool.estimates();
+      if (pool.stopped()) null!;
+      { blocks = bs; estimates = es };
+    };
+    {
+      state_time = Prim.time();
+      tip = { height = tipHeight; hash = tipHash; time = if (times.size() == 0) 0 else times[times.size() - 1] };
+      mempool = mempoolPart;
+      mempool_summary = summary;
+      mempool_page = page;
+      mempool_blocks = blocks;
+      double_spends = doubleSpends;
+    };
+  };
+};

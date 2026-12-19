@@ -22,6 +22,12 @@ args = ["--max-stable-pages", "2097152"]
 [dependencies]
 core = "2.7.2"
 sha2 = "0.4.0"
+# For Gate (experiments/gate-a, legacy wasm32 persistence) only: its
+# build.sh passes this one to moc as `sha2`. sha2 0.4 is made for wasm64;
+# on the 32-bit heap it costs more and allocates, since Motoko boxes large
+# Nat32 values there, so wasm32 projects stay on 0.3.4 (sha2's README).
+# Nothing imports `mo:sha2@0.3`.
+"sha2@0.3" = "0.3.4"
 # Merkle trees as Merkle mountain ranges (Bitcoin roots, chunk verification).
 # Not on mops yet: the initial-package branch, pinned to a commit. The
 # package is now named merkle; its repository is still research-ag/mmr.
