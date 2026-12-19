@@ -220,7 +220,8 @@ after an upload:
   switch with it, and the feeder sends it again; an undo message that
   can't be sent later tries again a minute on. With no undo record for the tip
   (the seed's block, or a reorg deeper than the records), it stays out of
-  service until that branch comes back. Nobody can undo a block by a call.
+  service until that branch comes back (the feeder says why, in
+  `out_of_service`'s words). Nobody can undo a block by a call.
 - **Undo records**: the last 100 blocks', in a ring of 256 MiB in the undo
   Region. A block's record starts at 0 again once the one before it ended
   past 256 MiB, and the records it writes over go, with all older ones,
@@ -231,7 +232,12 @@ after an upload:
   `undo_bytes`, `undo_end`, `undo_region`); `set_undo_ring`, the
   controllers' alone, makes the ring smaller for the tests (an upgrade
   restores it). An upgrade from a build without the ring keeps the
-  records: the first block after it drops all but the newest 99.
+  records: the first block after it drops all but the newest 99. The way
+  back to a build without the ring is a snapshot taken before the upgrade,
+  not that build's wasm alone: once the ring has started at 0 again,
+  records it still holds lie past where it writes, and the older build,
+  which writes on from there, would write over them and later read
+  another block's bytes as their undo.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
   block Gate's tip shares with bitcoind's chain, then the block Gate asks
   for, by hash, and waits if bitcoind doesn't have it. While Gate holds

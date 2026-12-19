@@ -1237,7 +1237,9 @@ running uploaders, which stay unchanged. It follows bitcoind:
   fails whole, the switch with it. No caller can undo a
   block. Gate keeps the last 100 blocks' undo records, in a ring of
   256 MiB; a deeper reorg puts it out of service until its branch comes
-  back.
+  back, and the feeder says so. Going back to a build without the ring
+  takes a snapshot from before the upgrade: the older build would write
+  over records the ring holds past its write position.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
   block Gate's tip shares with bitcoind's chain, then the block Gate asks
   for (`chain_state`'s `next`), by hash; it waits if bitcoind doesn't
