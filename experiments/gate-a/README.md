@@ -21,6 +21,7 @@ step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
 | `harness/table_test.py` | runs TableTest.mo |
 | `harness/cluster_test.py` | runs ClusterTest.mo, each case on a PocketIC instance of its own: under 0.6 GB of memory, server included |
+| `harness/admit_test.py` | a legacy transaction of 675 P2PKH inputs (99.9 kB) pushed alone, with the signature checks off and on: some 5.1B instructions of scripts before admission, past `ADMIT_LIMIT`; both must come in, so admission counts only its own instructions when it runs in the push's own message. Under 0.5 GB of memory, server included |
 | `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, conversions the table must refuse (another dump's, for another salt or bucket count), an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind and the service from the first block after it, a verifier that answers wrong or not at all, a stranger's pushes (`inspect`), the mempool's cap (`set_mempool_cap`: refused to a stranger, a feeder and past its bounds, the default after the upgrade from `OLD_GATE` and after a reinstall, kept by an upgrade and by the mempool an undo makes anew), `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit), and last a parent without a fee, alone and with the child that pays for it, and the signature checks (`set_signature_checks`: refused to a stranger and a feeder, kept by an upgrade; off, a push calls no verifier and its checks pass, on again it calls it). Run it with few buckets (8) and with many, so that some are empty. Mainnet's blocks 525140-525142 with 8 and with 1000 buckets stay under 0.9 GB of memory, server included; full recent blocks, or 4000 buckets, pass 1 GB. The upgrade needs `OLD_GATE` set (that wasm's path), and the reinstall after this wasm's own whole fill needs it unset, so a full test is two runs, one each way; the last line names what a run left out; the undos of blocks need a capture of at least 3 blocks; the evictions and their limit also need a transaction of the last block, admitted to the mempool, that spends an output of the block before it. The last line is `ok, all of it`, or `ok, but not tested:` and what was left out |
 
 The edits to Mempool.mo:
@@ -106,6 +107,10 @@ python3 harness/table_test.py http://127.0.0.1:18080   # exits 1 if a seed fails
 
 ```bash
 python3 harness/cluster_test.py http://127.0.0.1:18080   # exits 1 if a case fails
+```
+
+```bash
+python3 harness/admit_test.py http://127.0.0.1:18080   # exits 1 unless both come in
 ```
 
 The data stays out of the repository (tens of MB). From the node, read-only.
@@ -295,7 +300,11 @@ Caveats:
   with a bad signature goes in as a good one would. Uploads are open to
   anyone, so that holds for everyone's while it's off; the other checks
   (coins, fee, standardness, the limits) stay. `checks_trusted` counts the
-  checks taken on trust.
+  checks taken on trust. Off, admission runs in the push's own message,
+  after the filter and the scripts: `ADMIT_LIMIT` counts from admission's
+  start, as it does in the reply, or a large legacy transaction (5.1B of
+  scripts at 100 kB, quadratic in its size) would be refused off and
+  admitted on (`admit_test.py`).
 - **A parent its child pays for,** live since 7c8c7ea, ported from PR #143
   (the rule is in `docs/utxo-set-spec.md`). A transaction below the min relay
   fee comes in only with the child right after it in the same push, if the

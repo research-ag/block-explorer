@@ -752,7 +752,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     switch (outOfService()) { case (?e) { Prof.abort(prof); return #err e }; case null {} };
     let b2 = switch (base()) { case (#ok b) b; case (#err e) { Prof.abort(prof); return #err e } };
     Prof.enter(prof, Prof.MEMPOOL);
-    let out = Mempool.admit(mempool, b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) > Mempool.ADMIT_LIMIT.toNat64());
+    // ADMIT_LIMIT counts admission's own instructions, from here: with the
+    // signature checks off, it runs in this first message, after the
+    // filter and the scripts, 5B for a legacy transaction of 100 kB.
+    let from = Prim.performanceCounter(0);
+    let out = Mempool.admit(mempool, b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) - from > Mempool.ADMIT_LIMIT.toNat64());
     Prof.leave(prof);
     for (v in out.values()) switch (v.outcome) {
       case (#admitted) m.admitted += 1;
