@@ -259,7 +259,9 @@ module {
 
   // Where the update stops its filter, and the callback its admission:
   // the rest of the batch is rejected (OVER_UPDATE). The batch's estimate
-  // (`sizeError`) counts the filter's instructions too.
+  // (`sizeError`) counts the filter's instructions too. ADMIT_LIMIT is
+  // admission's own, counted from its start: without a verifier call
+  // (Gate's signature checks off) it runs in the update's message.
   public let FILTER_LIMIT : Nat = 900_000_000;
   public let ADMIT_LIMIT : Nat = 1_800_000_000;
 
