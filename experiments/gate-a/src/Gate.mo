@@ -551,30 +551,27 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   // `undo_block`'s evictions, and the ranking's settling after them, stop
-  // past this many instructions of the message's 40B: the rest is for the
-  // last of them, the undo's end and the collector's increment.
-  transient var evictLimit : Nat64 = 35_000_000_000;
+  // past this many instructions of the message's 40B. The 20B left are a
+  // fixed reserve for the last of them, the undo's end and the collector's
+  // increment at the message's end.
+  // - moc's incremental collector ignores the 40B limit. At the end of
+  //   each update message it runs an increment of min(5M + 50 x the objects
+  //   allocated during the collection since the last increment, the rest
+  //   of the collection) steps, and checks no instructions
+  //   (rts/motoko-rts/src/gc/incremental.rs, `instance()`, moc 1.16.2 and
+  //   2.3.1).
+  // - So a long message needs a reserve: one that allocates heavily while
+  //   a collection is under way gets, at worst, the whole rest of it.
+  // - Measured on macOS PocketIC 15.0.0 (mainnet may cost up to 2x): a
+  //   whole collection takes ~22 instructions a byte of small-object live
+  //   data on wasm32, and a message that stopped at 35B trapped from a
+  //   6.4B increment on a 194 MB heap.
+  // - So 20B covers a whole collection of up to ~0.7-0.8 GB of live data.
+  //   Gate's live peak at the 200 MB cap was 451 MB; a much higher cap
+  //   needs this checked again.
+  transient var evictLimit : Nat64 = 20_000_000_000;
 
-  // That increment comes at the message's end, and its size depends on
-  // whether a collection was under way when the message began:
-  // - If not, it takes the base limit's 5M steps: 0.3-0.7B instructions.
-  // - If so, it takes 50 steps more for each object the message allocated,
-  //   till the collection ends. What's left of one took up to 24
-  //   instructions a byte of the heap (a heap of small objects, moc
-  //   1.16.2): 3B at 100 MB, more than the limit leaves at 200 MB. So the
-  //   evictions then stop earlier, with 30 a byte kept for it.
-  // A collection that's under way took all its steps in the message
-  // before, an instruction each at the least, so fewer say there's none.
-  transient let COLLECTOR_STEPS : Nat = 5_000_000;
-  transient let COLLECTOR_PER_BYTE : Nat64 = 30;
-  // How far past `evictLimit` the evictions and that reserve may go
-  // together: 2B of the 40B are left.
-  transient let COLLECTOR_ROOM : Nat64 = 3_000_000_000;
-
-  func undoIsLong(collecting : Bool) : Bool {
-    let used = Prim.performanceCounter(0);
-    used > evictLimit or collecting and used + COLLECTOR_PER_BYTE * Prim.natToNat64(Prim.rts_heap_size()) > evictLimit + COLLECTOR_ROOM;
-  };
+  func undoIsLong() : Bool = Prim.performanceCounter(0) > evictLimit;
 
   // What `undo_block` did.
   public type Undone = {
@@ -600,7 +597,6 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     if (expected != tipHash) return #moved { height = tipHeight; hash = tipHash };
     if (undoIndex.size() == 0) { turnOff(); return #exhausted };
     seeGc();
-    let collecting = Prim.rts_collector_instructions() >= COLLECTOR_STEPS;
     Prof.begin(prof);
     let (height, hash, start, _) = undoIndex[undoIndex.size() - 1];
     if (height != tipHeight) Runtime.trap("the undo log isn't at the tip");
@@ -652,7 +648,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     Prof.enter(prof, Prof.MEMPOOL);
     Mempool.applied(mempool, chain, raw, #undone { hash; height; txCount = n; inProgress = null }, Time.now());
     let held = mempool.txs.size;
-    let evicted = switch (Mempool.orphaned(mempool, all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0), func() = undoIsLong(collecting))) {
+    let evicted = switch (Mempool.orphaned(mempool, all.map<(Blob, Nat, [(Blob, Nat32, UtxoPages.Coin)]), Blob>(func x = x.0), undoIsLong)) {
       case (?n) n;
       // Too many for this message, which must end for the undo to hold:
       // the whole mempool goes instead, as at an upgrade, and the uploader
