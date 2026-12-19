@@ -264,9 +264,22 @@ module {
 
   // Where the update stops its filter, and the callback its admission:
   // the rest of the batch is rejected (OVER_UPDATE). The batch's estimate
-  // (`sizeError`) counts the filter's instructions too.
+  // (`sizeError`) counts the filter's instructions too. ADMIT_LIMIT is
+  // admission's own, counted from its start (`admitStop`): without a
+  // verifier call (main.mo's signature checks off, or no checks) it runs
+  // in the update's message, after the filter and the scripts, which take
+  // some 5B for a legacy transaction of 100 kB alone
+  // (bench/mempool-admit.bench.mo).
   public let FILTER_LIMIT : Nat = 900_000_000;
   public let ADMIT_LIMIT : Nat = 1_800_000_000;
+
+  // The stop `admit` takes: past ADMIT_LIMIT of admission's own
+  // instructions, counted from this call, made where admission starts.
+  // `counter`: the message's instruction counter (performanceCounter(0)).
+  public func admitStop(counter : () -> Nat64) : () -> Bool {
+    let from = counter();
+    func() = counter() - from > ADMIT_LIMIT.toNat64();
+  };
 
   // Core's cluster limits (v31.0 on, in place of its limits of 25
   // ancestors and 25 descendants): the transactions linked to one another,

@@ -2075,12 +2075,12 @@ actor BlockExplorer {
       case (#err e) return #err("after the verifier call: " # e);
     };
     // The admission's stop counts its own instructions, ADMIT_LIMIT of
-    // them: in the callback, or with no verifier call (the switch off, or
-    // no checks) in this message, after the filter's and the scripts'. A
-    // transaction alone may take more than a batch in those
-    // (Mempool.sizeError), and the switch shouldn't refuse it.
-    let from = Prim.performanceCounter(0);
-    #ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now(), func() = Prim.performanceCounter(0) - from > Mempool.ADMIT_LIMIT.toNat64()));
+    // them (Mempool.admitStop): in the callback, or with no verifier call
+    // (the switch off, or no checks) in this message, after the filter's
+    // and the scripts'. A transaction alone may take more than a batch in
+    // those (Mempool.sizeError), and the switch shouldn't refuse it
+    // (bench/mempool-admit.bench.mo).
+    #ok(mempool.admit(b, b2, sha, items, col, verdicts.toArray(), Time.now(), Mempool.admitStop(func() = Prim.performanceCounter(0))));
   };
 
   // What `push_mempool` would make of a batch now, without the signatures:
