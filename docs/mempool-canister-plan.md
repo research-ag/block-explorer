@@ -1173,6 +1173,11 @@ get in before the seed (`push_block` refuses without a tip).
 
 **Catching up:** blocks that come during the fill (~1 h) queue in the
 feeder and are applied from the snapshot's height + 1 on.
+- **First the header window's seed** (`set_raw_headers`, below): after
+  `set_tip` Gate has no headers, and takes no header and no block until
+  that seed. `gate-feeder seed` sends it after `set_tip`, and
+  `gate-feeder run` sends it where Gate has none; an operator who
+  uploads by hand must send it before any header or block.
 - **Gate serves from the feeder's first block on,** not from the seed.
   The snapshot's block can leave the heaviest chain after the seeder last
   looked.
@@ -1184,7 +1189,8 @@ feeder and are applied from the snapshot's height + 1 on.
   it again (~15T).
 - (Before the verified headers, the feeder undid blocks itself, and
   `set_serving`, from `gate-feeder serve`, ended a stop: live until
-  Gate's next upgrade.)
+  Gate's next upgrade. A Gate stopped then stays out of service after
+  the upgrade until it applies a block on the heaviest chain.)
 
 **Rejected:**
 - **HTTPS outcalls:** ~800 × 13 cycles a byte, 5× ingress.
@@ -1208,15 +1214,17 @@ running uploaders, which stay unchanged. It follows bitcoind:
   11, two hours in the future at most, BIP34/65/66's versions) and its
   rule against a header more than a year before the tip's. Gate keeps the
   last 4,096 of the heaviest chain in a Region ring and the branches beside
-  it in `heaviest-chain`'s fork store (2,000 below the tip at most); a
-  branch takes over only with strictly more work, so the first seen keeps
-  a tie. Work counts from the seed's first header: Gate trusts its seed
+  it in `heaviest-chain`'s fork store (2,000 below the tip, or below
+  Gate's blocks where the headers run further ahead); a branch takes over
+  only with strictly more work, so the first seen keeps a tie. Work counts from the seed's first header: Gate trusts its seed
   once, as it trusts its snapshot. Headers run ahead of the blocks by
   2,016 at most.
 - **The seed of the window** (`set_raw_headers`): the raw headers from the
-  difficulty period's first block (or the median time's 11, if that's
-  lower) to the tip; each must hash to the header Gate already holds at
-  its height. Once for a feeder, any time for a controller.
+  difficulty period's first block to the tip, and deep enough for a branch
+  that forks up to 100 below the tip (its median times, and the period
+  before's first block if it crosses a retarget), whichever is lower;
+  each must hash to the header Gate already holds at its height. Once for
+  a feeder, any time for a controller.
 - **Undos:** when the heaviest chain leaves Gate's tip, Gate undoes its
   blocks itself, one a message (self-calls, started by the header push
   that switched it, and again after an upgrade), down to the common

@@ -26,7 +26,7 @@ reorg HASH: a one-block reorg, for headers_test.py: the stale block HASH
   as `block` gives it, the two blocks of the active chain from its height
   on, and the tip below them (its hash and the last 11 blocks' times).
 """
-import base64, decimal, json, os, sys, urllib.request
+import base64, decimal, json, os, sys, urllib.error, urllib.request
 
 # The RPC's credentials go over plain HTTP: only to the loopback address,
 # unless BTC_RPC_ALLOW_PLAIN_HTTP=1 says the host is on this machine too
@@ -51,8 +51,20 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect
 
 def post(body):
     req = urllib.request.Request(URL, data=json.dumps(body).encode(), headers={"Authorization": "Basic " + AUTH, "Content-Type": "application/json"})
-    with OPENER.open(req, timeout=300) as r:
-        return json.loads(r.read(), parse_float=decimal.Decimal)
+    try:
+        with OPENER.open(req, timeout=300) as r:
+            return json.loads(r.read(), parse_float=decimal.Decimal)
+    except urllib.error.HTTPError as e:
+        # A JSON-RPC 1.0 call that fails comes back as HTTP 500 with the
+        # error in its body: that reply. Anything else (no JSON reply:
+        # authentication, a proxy) stays an error.
+        try:
+            r = json.loads(e.read(), parse_float=decimal.Decimal)
+        except ValueError:
+            raise e
+        if not isinstance(r, dict) or not r.get("error"):
+            raise e
+        return r
 
 
 def rpc(method, *params):
@@ -169,17 +181,38 @@ def has(hashes):
     for h in hashes:
         hdr = rpc("getblockheader", h)
         r = post({"jsonrpc": "1.0", "id": 0, "method": "getblock", "params": [h, 1]})
-        out.append({"hash": h, "height": hdr["height"], "confirmations": hdr["confirmations"], "block": not r.get("error")})
+        err = r.get("error")
+        # A header without its block: RPC_MISC_ERROR, "Block not available
+        # (...)" or "Block not found on disk". Any other error stops.
+        if err and not (err.get("code") == -1 and str(err.get("message", "")).startswith("Block not")):
+            raise SystemExit(f"getblock {h}: {err}")
+        out.append({"hash": h, "height": hdr["height"], "confirmations": hdr["confirmations"], "block": not err})
     return out
 
 
 def reorg(stale):
-    height = rpc("getblockheader", stale)["height"]
+    s = rpc("getblockheader", stale)
+    if s["confirmations"] != -1:
+        raise SystemExit(f"{stale} is on the active chain: not a stale block")
+    height, tip_hash = s["height"], s["previousblockhash"]
     tip = height - 1
-    hashes = batch([("getblockhash", (h,)) for h in range(tip - 10, tip + 1)])
-    hdrs = batch([("getblockheader", (h,)) for h in hashes])
-    return {"tip": tip, "tip_hash": hashes[-1], "times": [h["time"] for h in hdrs],
-            "stale": [block_by_hash(stale, height)], "blocks": [block(height), block(height + 1)]}
+    # The tip's last 11 times, down its own links.
+    hdrs, h = [], tip_hash
+    for _ in range(11):
+        hdrs.append(rpc("getblockheader", h))
+        h = hdrs[-1].get("previousblockhash")
+    hdrs.reverse()
+    if hdrs[-1]["confirmations"] < 0:
+        raise SystemExit(f"the stale block's parent {tip_hash} left the active chain too: not a one-block reorg")
+    stale_block, w, w1 = block_by_hash(stale, height), block(height), block(height + 1)
+    parent = lambda b: bytes.fromhex(b["raw"][8:72])[::-1].hex()
+    # Two children of the tip, and the second active block on the first:
+    # bitcoind's chain didn't move between the reads.
+    if parent(stale_block) != tip_hash or w["hash"] == stale or parent(w) != tip_hash or parent(w1) != w["hash"]:
+        raise SystemExit("the capture doesn't make a one-block reorg on %s (the active chain moved meanwhile?): stale %s, active %s and %s"
+                         % (tip_hash, stale, w["hash"], w1["hash"]))
+    return {"tip": tip, "tip_hash": tip_hash, "times": [h["time"] for h in hdrs],
+            "stale": [stale_block], "blocks": [w, w1]}
 
 
 def block_by_hash(h, height):

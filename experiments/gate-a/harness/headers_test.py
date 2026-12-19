@@ -19,8 +19,13 @@
      whose transactions don't match the merkle root, one on another tip;
    - headers ahead of the blocks, to 2,016 above the tip and no further;
      the window trimmed to 4,096, and a header below it refused; competing
-     headers pruned 2,000 below the tip;
-   - an upgrade keeps the headers.
+     headers kept 2,000 below Gate's blocks, not the header tip (a fork at
+     the tip and its child taken), and pruned below that;
+   - an upgrade keeps the headers;
+   - the shortest seed (HeaderChain.seedFrom): a branch that forks 100
+     below its tip is checked, a deeper one refused; that branch replaces
+     the seed's block, and Gate, with no undo record for it, goes out of
+     service.
 2. --real: on out/gate (Bitcoin's own checks), real mainnet headers
    (fetch_headers.py; HEADERS.json from 977760 on), the seed from the
    difficulty period's first block, the headers through the retarget at
@@ -175,11 +180,13 @@ def part_easy(p, stub):
     mid = g.stats()["undos"] - undos
     B += blocks_on(B[-1], 2, b"B")  # B5..B10: 6 against A's 5
     g.push_headers([chain.raw(h) for h in B[4:]], "B9-10")
+    # B is the heaviest again: no undo after this one.
+    at_switch = g.stats()["undos"] - undos
     s = g.wait_undos()
     k = s["undos"] - undos
     st = g.chain_state()
-    if not 1 <= k <= 4 or st["undo_to"] is not None or st["tip"][0] != T + 8 - k:
-        raise SystemExit("A, B, A: %d undone, %r" % (k, st))
+    if not 1 <= k <= 4 or k != at_switch or st["undo_to"] is not None or st["tip"][0] != T + 8 - k:
+        raise SystemExit("A, B, A: %d undone, %d when B came back, %r" % (k, at_switch, st))
     catch_up(g, bodies)
     if g.chain_state()["tip"] != (T + 10, B[-1]):
         raise SystemExit("B's blocks again: %r" % (g.chain_state(),))
@@ -238,8 +245,9 @@ def part_easy(p, stub):
     refused("the block's parent isn't the tip", lambda: apply(g, bodies[A[-1]]))
 
     # Headers ahead of the blocks: to 2,016 above the tip; the window
-    # trims to 4,096; a header below it is refused, competing ones go
-    # 2,000 below the tip.
+    # trims to 4,096; a header below it is refused. Competing ones stay
+    # 2,000 below Gate's blocks, however far the headers run ahead: a
+    # branch that replaces Gate's tip can still take over.
     forks = g.stats()["header_forks"]
     run = chain.branch(good, T + 10 + 2016 - (T + 11))
     s0 = g.stats()
@@ -247,13 +255,27 @@ def part_easy(p, stub):
         g.push_headers([chain.raw(h) for h in run[i:i + 1000]], "ahead")
     s = g.stats()
     per = (s["headers_instructions"] - s0["headers_instructions"]) / (s["headers_seen"] - s0["headers_seen"])
-    if s["header_tip"] != T + 10 + 2016 or s["header_low"] != s["header_tip"] - 4095 or s["header_forks"] != 0 or forks == 0:
+    if s["header_tip"] != T + 10 + 2016 or s["header_low"] != s["header_tip"] - 4095 or s["header_forks"] != forks or forks == 0:
         raise SystemExit("2,016 ahead: %r, forks %d before" % ({k: s[k] for k in ("header_tip", "header_low", "header_forks")}, forks))
     header_refused(g, [chain.raw(chain.child(run[-1]))], "ahead of Gate's blocks")
     below = chain.path(base, T - 3000)[0]
     header_refused(g, [chain.raw(chain.child(below))], "unknown parent")
-    header_refused(g, [chain.raw(chain.child(A[-1]))], "unknown parent")
-    print("  2,016 headers ahead of the blocks, %.2fM instructions each; the window from %d (4,096), %d competing headers pruned"
+    # A header beside Gate's tip (T + 10), and its child: both held.
+    rival = chain.branch(B[-2], 2)
+    r, _ = g.push_headers([chain.raw(h) for h in rival], "beside the tip")
+    if r[H("taken")] != 2 or r[H("refused")] or g.stats()["header_forks"] != forks + 2:
+        raise SystemExit("a fork at Gate's tip, 2,016 headers behind the header tip: %r, forks %d" % (r, g.stats()["header_forks"]))
+    # 2,000 below Gate's tip a competing header stays, one lower goes at
+    # once, and its child finds no parent.
+    at = lambda h: chain.path(run[-1], h)[0]
+    kept, gone = chain.child(at(T + 10 - 2001)), chain.child(at(T + 10 - 2002))
+    g.push_headers([chain.raw(kept)], "2,000 below the tip")
+    r, _ = g.push_headers([chain.raw(gone)], "2,001 below the tip")
+    if r[H("taken")] != 1 or g.stats()["header_forks"] != forks + 3:
+        raise SystemExit("competing headers 2,000 and 2,001 below Gate's tip: %r, forks %d" % (r, g.stats()["header_forks"]))
+    header_refused(g, [chain.raw(chain.child(gone))], "unknown parent")
+    print("  2,016 headers ahead of the blocks, %.2fM instructions each; the window from %d (4,096); the %d competing headers below Gate's tip kept, "
+          "a fork at its tip and its child taken; one 2,000 below it kept, one 2,001 below pruned"
           % (per / 1e6, s["header_low"], forks), flush=True)
 
     # An upgrade keeps the headers.
@@ -263,6 +285,29 @@ def part_easy(p, stub):
     if g.chain_state() != before:
         raise SystemExit("the upgrade changed the headers: %r, %r" % (g.chain_state(), before))
     print("  an upgrade keeps the headers", flush=True)
+
+    # The shortest seed: from the median times of a parent 100 below the
+    # tip. A branch from there is checked, and replaces the seed's block,
+    # which Gate can't undo: out of service. One from 101 below is refused.
+    g, _ = new_gate(p, stub, GATE_EASY)
+    chain = easychain.Chain(b"shortest seed")
+    T = 900_000
+    raws, base = chain.seed(T, times)
+    g.call("set_tip", TIP_TYPES, [T, base, times], "setup")
+    g.call("set_raw_headers", [("vec", "blob")], [raws], "seed")
+    deep = easychain.SEED_FORK_DEPTH
+    if len(raws) != deep + 11 or g.stats()["header_low"] != T - deep - 10:
+        raise SystemExit("the shortest seed: %d headers, from %d" % (len(raws), g.stats()["header_low"]))
+    at = lambda h: chain.path(base, h)[0]
+    header_refused(g, [chain.raw(chain.child(at(T - deep - 1)))], "its median time reads headers below the window")
+    branch = chain.branch(at(T - deep), deep + 1)
+    r, _ = g.push_headers([chain.raw(h) for h in branch], "a branch from %d below" % deep)
+    st = g.chain_state()
+    (off,) = g.query("out_of_service", [], [])
+    if r[H("switched")] != 1 or st["header_tip"] != (T + 1, branch[-1]) or not off or "holds no undo record" not in off[0][H("why")]:
+        raise SystemExit("a branch from %d below the seed's tip: %r %r %r" % (deep, r, st, off))
+    print("  the shortest seed, %d headers: a branch from %d below its tip replaces the seed's block, and Gate is out of service; from %d below, refused"
+          % (len(raws), deep, deep + 1), flush=True)
 
 
 def coins_of(blocks, below):

@@ -43,6 +43,11 @@ def main():
     missing = [h for h in range(lo, hi + 1) if h not in got]
     if missing:
         raise SystemExit("missing heights: %r" % missing[:10])
+    # Each its parent's child: pages read while a reorg crossed them may
+    # come from two branches.
+    for h in range(lo + 1, hi + 1):
+        if bytes.fromhex(got[h])[4:36] != hashlib.sha256(hashlib.sha256(bytes.fromhex(got[h - 1])).digest()).digest():
+            raise SystemExit("heights %d and %d aren't linked (a reorg while the pages were read?): fetch again" % (h - 1, h))
     json.dump({"from": lo, "headers": [got[h] for h in range(lo, hi + 1)]}, open(out, "w"))
     print("%d headers, %d..%d" % (hi - lo + 1, lo, hi))
 

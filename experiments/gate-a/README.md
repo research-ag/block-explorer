@@ -11,7 +11,7 @@ step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
 | `src/UtxoPages.mo` | the UTXO set: a salted SipHash-1-3-128 table of 64 KiB slotted pages in a Region, groups of up to 64 outputs of a transaction, compressed amounts and scripts, an arena for long scripts, overflow pages, lazy compaction; lookup, spend, create, restore, delete, and the bench's synthetic page fill |
 | `src/Gate.mo` | the actor (moc 1.16.x, `--legacy-persistence --incremental-gc`): `push_headers` and `set_raw_headers` (the headers Gate verifies, see *Headers and undos*), `push_block` (a stripped block under the heaviest chain's next header, checked against its merkle root, applied whole: spends, creations, an undo record, the mempool's events), its own undos (one block a message, when another branch is the heaviest), `chain_state`, `push_mempool` / `mempool_precheck` / `mempool_txids` as block_explorer has them, the bench's setup methods, `stats`, `bench_table` (a coin's hash, lookup and spend) and `mempool_digest` (the ranking, for comparing runs) |
 | `src/HeaderChain.mo` | the headers Gate verifies: block_explorer's checks (bitcoin-primitives' `Header`), the heaviest chain over a ring of 4,096 in a Region, the branches beside it in `heaviest-chain`'s fork store, the switch by its `Reorg` |
-| `src/Pow.mo` | `EASY`: regtest's difficulty, `true` only in `out/gate-easy.wasm`, the tests' build |
+| `src/Pow.mo` | `EASY`: regtest's difficulty, `true` only in the tests' builds, `out/gate-easy.wasm` and `out/gate-forcegc.wasm` (never for mainnet) |
 | `src/mempool/` | block_explorer's Mempool.mo and its modules, from the hash-index branch (PR #121) with main's projected blocks (PR #127), cluster limits (PR #139) and the parent its child pays for (PR #143) since, with small edits marked "Gate A"; `Chain.mo`, `RawBlocks.mo`, `BlockEngine.mo` and `Esplora.mo` are shims with the names Mempool.mo uses |
 | `src/Prof.mo`, `src/PR.mo` | the profiler: instructions by structure ("bucket"), and Region pages touched and written per message; `PR.mo` routes Region accesses through it |
 | `src/VerifierStub.mo` | a verifier that says yes, with the verifier's Candid (`set_mode`: a no to the last check, a verdict too few or too many, or no answer) |
@@ -83,7 +83,7 @@ Then here. The compiler is Gate's own, not the one `mops.toml` pins:
 
 ```bash
 # moc 1.16.2 (legacy persistence): any 1.16.x from the motoko releases
-MOC=/path/to/moc ./build.sh                    # out/gate.wasm, out/stub.wasm, out/tabletest.wasm, out/clustertest.wasm, out/gate-forcegc.wasm
+MOC=/path/to/moc ./build.sh                    # out/gate.wasm, out/stub.wasm, out/tabletest.wasm, out/clustertest.wasm; for tests only, at regtest's difficulty: out/gate-easy.wasm, out/gate-forcegc.wasm
 ```
 
 With `wasm-opt` on the PATH it also writes an optimized `.opt.wasm` of each,
@@ -188,13 +188,15 @@ after an upload:
   hours in the future at most, BIP34/65/66's versions) and the rule against
   a header more than a year before the tip's. Gate keeps the heaviest
   chain's last 4,096 in a ring Region (128 bytes each), the branches beside
-  it in `heaviest-chain`'s fork store, pruned 2,000 below the tip. A branch
+  it in `heaviest-chain`'s fork store, pruned 2,000 below the tip (below
+  Gate's blocks where the headers run further ahead). A branch
   takes over only with strictly more work: the first seen keeps a tie.
   Work counts from the seed's first header. Headers run ahead of the
   blocks by 2,016 at most.
 - **The seed** (`set_raw_headers`): the raw headers from the tip's
-  difficulty period's first block (the median time's 11 if lower) to the
-  tip, each hashing to the header Gate holds at its height, so it takes
+  difficulty period's first block to the tip, and deep enough for a
+  branch that forks up to 100 below the tip (`HeaderChain.seedFrom`),
+  each hashing to the header Gate holds at its height, so it takes
   nothing on trust but the tip it was filled for. A feeder may send it
   once (the feeder's `seed` does), a controller any time. Without it Gate
   takes no header and no block and is out of service; an upgrade from a
@@ -212,8 +214,9 @@ after an upload:
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
   block Gate's tip shares with bitcoind's chain, then the block Gate asks
   for, by hash, and waits if bitcoind doesn't have it.
-- **Tests**: `out/gate-easy.wasm` takes headers at regtest's difficulty
-  (`Pow.EASY`, set only by build.sh's copy), so the tests can mine
+- **Tests**: `out/gate-easy.wasm` and `out/gate-forcegc.wasm` take
+  headers at regtest's difficulty (`Pow.EASY`, set only by build.sh's
+  copy; neither may go on mainnet), so the tests can mine
   branches over real blocks; the production build refuses such headers
   (headers_test checks both). The replay and fill_test run on it.
 - **Measured** (headers_test): a real header 0.14M instructions to check

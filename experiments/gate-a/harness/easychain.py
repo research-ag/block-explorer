@@ -22,10 +22,18 @@ def dsha(b):
     return hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
 
+SEED_FORK_DEPTH = 100
+
+
 def seed_from(tip, easy):
     """HeaderChain.seedFrom: the lowest height a seed at `tip` reaches."""
-    mtp = max(0, tip - 10)
-    return mtp if easy else min(mtp, tip // RETARGET * RETARGET)
+    fork = max(0, tip - SEED_FORK_DEPTH)
+    mtp = max(0, fork - 10)
+    if easy:
+        return mtp
+    period = tip // RETARGET * RETARGET
+    low = min(mtp, period)
+    return min(low, period - RETARGET) if period > fork and period >= RETARGET else low
 
 
 def header(version, prev, merkle, time, bits=EASY_BITS, nonce=0):

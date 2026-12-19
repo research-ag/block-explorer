@@ -102,8 +102,11 @@ def main(path):
     if "undo" in d:
         u = d["undo"]
         print()
-        print("undo of the last block: %.2fG instructions, %.2fG cycles, %d bad checks, groups %s; redo %.2fG, same set: %s"
-              % (u["instructions"] / 1e9, u["cycles"] / 1e9, u["check_bad"], u["groups"], d["redo"]["instructions"] / 1e9, d["redo"]["same"]))
+        # Since Gate undoes by itself, the cycles are the reorg's: the
+        # header call that switched the chain and the undo together.
+        cyc, what = (u["reorg_cycles"], "the reorg (header call and undo)") if "reorg_cycles" in u else (u["cycles"], "the undo call")
+        print("undo of the last block: %.2fG instructions; %s %.2fG cycles; %d bad checks, groups %s; redo %.2fG, same set: %s"
+              % (u["instructions"] / 1e9, what, cyc / 1e9, u["check_bad"], u["groups"], d["redo"]["instructions"] / 1e9, d["redo"]["same"]))
     if "upgrade_cycles" in d:
         print("upgrade: %.3fG cycles (criterion 5: <= 30B instructions)" % (d["upgrade_cycles"] / 1e9))
     if "bench_table" in d:

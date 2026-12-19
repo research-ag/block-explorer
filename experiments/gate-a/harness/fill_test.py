@@ -40,10 +40,14 @@ mempool. Last, a parent that pays no fee and the child that pays for it:
 both come in, in one push in that order, or neither does. And the
 signature checks (`set_signature_checks`), the controllers' switch: off,
 a push calls no verifier and its checks pass; an upgrade keeps it. Then
-`gate-feeder run` on a Gate of its own, from a made-up bitcoind: it seeds
-the headers' window, sends headers and blocks to the tip, and after
-bitcoind's reorg the new branch's headers; Gate undoes 2 blocks by itself,
-the feeder sends the branch's blocks, and waits for one bitcoind lacks.
+`gate-feeder run` on a Gate of its own, from a made-up bitcoind, two
+headers a call: it seeds the headers' window, sends headers and blocks to
+the tip, and after bitcoind's reorg the new branch's headers, past those
+Gate holds beside its heaviest chain (a tie); Gate undoes 2 blocks by
+itself, the feeder sends the branch's blocks, and waits for one bitcoind
+lacks. Then a branch bitcoind doesn't know, which someone else sends to
+Gate: the feeder goes on from Gate's tip instead of its header tip, and
+sends bitcoind's chain and blocks once that chain outweighs the branch.
 
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
 
@@ -51,8 +55,11 @@ fills that wasm first and upgrades it to out/gate-easy.opt.wasm, before
 the rest on a reinstalled canister: the upgrade must keep the set's
 counters and every made-up coin, and the same mempool must project the same
 blocks on both wasms (the old one gets it before the upgrade, which empties
-the mempool). The upgraded Gate is out of service until the window's seed,
-which must reach down far enough, match the blocks Gate holds and link up.
+the mempool). The old wasm is stopped first (an undo with no record, as
+when its seed's block left the chain). The upgraded Gate is out of
+service until the window's seed, which must reach down far enough, match
+the blocks Gate holds and link up, and then, stopped, until its next
+block on the heaviest chain (which a branch beside it then undoes).
 The reinstall after out/gate-easy.opt.wasm's own whole fill is then
 left out: to test everything, run it with OLD_GATE and without. What a run
 leaves out is named in its last line.
@@ -202,11 +209,12 @@ class FakeNode:
     """A bitcoind for gate-feeder, over a made-up chain (easychain.Chain):
     `getblockcount`, `getblockhash`, `getblockheader` (verbose, with the
     confirmations of its active chain, or raw), and `getblock` (raw) for the
-    blocks in `bodies`. Its active chain ends at `active` (`set_active`)."""
+    blocks in `bodies`. Its active chain ends at `active` (`set_active`).
+    It doesn't know the headers in `hidden`."""
 
     def __init__(self, chain, active, bodies=None):
         node = self
-        self.chain, self.bodies = chain, dict(bodies or {})
+        self.chain, self.bodies, self.hidden = chain, dict(bodies or {}), set()
         self.set_active(active)
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -245,6 +253,8 @@ class FakeNode:
         if method == "getblockhash":
             return easychain.display(self.by_height[params[0]])
         h = bytes.fromhex(params[0])[::-1]
+        if h in self.hidden:
+            raise KeyError(params[0])
         if method == "getblock":
             return self.bodies[h].hex()
         if method != "getblockheader":
@@ -481,6 +491,11 @@ def main():
             g.call("undo_block", ["blob"], [made[0]], "undo (old wasm)")
             push_mempool(g, txs0[1:], 100, "mempool (old wasm)", lambda line: print(line, flush=True))
             old_blocks = ask_get(g)["blocks"]
+            # Stopped, as the old wasm stops when its seed's block leaves the
+            # chain: an undo of the tip that finds no record.
+            (r,), _ = g.call("undo_block", ["blob"], [tip_hash], "stop (old wasm)")
+            if r[0] != H("exhausted"):
+                raise SystemExit("the old wasm's undo of its seed's block: %r" % (r,))
             # The upgrade keeps the set: its counters and every made-up coin.
             install(p, c, open(GATE, "rb").read(), init, mode="upgrade")
             s2 = g.stats()
@@ -494,13 +509,24 @@ def main():
                 raise SystemExit("the upgrade from a Gate without headers: %r" % why_out())
             refused("the headers must reach down to height", lambda: g.call("set_raw_headers", [("vec", "blob")], [seed_raws[1:]], "setup"))
             refused("isn't Gate's block at height %d" % (first - 1), lambda: g.call(
-                "set_raw_headers", [("vec", "blob")], [[chain.raw(h) for h in chain.path(made[0], first - 11)]], "setup"))
+                "set_raw_headers", [("vec", "blob")], [[chain.raw(h) for h in chain.path(made[0], easychain.seed_from(first - 1, True) + 1)]], "setup"))
             refused("isn't the child of the one before", lambda: g.call("set_raw_headers", [("vec", "blob")], [seed_raws[:5] + seed_raws[6:] + seed_raws[-1:]], "setup"))
             g.call("set_raw_headers", [("vec", "blob")], [seed_raws], "setup")
+            # The old wasm's stop holds: its tip may be off a chain that the
+            # seed doesn't show. Its next block on the heaviest chain ends
+            # it; a branch beside that block then takes Gate back to the
+            # old wasm's tip, which Gate undoes by itself.
+            if "an earlier version stopped it" not in why_out():
+                raise SystemExit("the headers' seed after the upgrade of a stopped Gate: %r" % why_out())
+            g.push_headers([chain.raw(made[0])], "the first block's header")
+            g.call("push_block", ["blob", ("vec", "blob")], [parsed[0][0], [t.stripped for t in txs0]], "block (upgraded)")
             if why_out():
-                raise SystemExit("the headers' seed after the upgrade: %r" % why_out())
-            print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back; out of service until its headers' seed, then serving"
-                  % (s2["groups"], s2["outputs"], again, len(edges)), flush=True)
+                raise SystemExit("the stopped Gate after its next block: %r" % why_out())
+            g.reorg(chain, tip_hash, "a branch beside the first block")
+            if g.chain_state()["tip"] != (first - 1, tip_hash) or why_out():
+                raise SystemExit("after the undo of the first block: %r, %r" % (g.chain_state()["tip"], why_out()))
+            print("upgraded: groups %d, outputs %d, %d of %d made-up coins read back; out of service until its headers' seed and, "
+                  "stopped by the old wasm, its next block; then serving" % (s2["groups"], s2["outputs"], again, len(edges)), flush=True)
             # The mempool's cap, which the old wasm had no setting for: the
             # default.
             if s2["mempool_cap"] != CAP_DEFAULT:
@@ -1069,16 +1095,22 @@ def main():
             ours.append(h)
         g3.call("set_tip", ["nat", "blob", ("vec", "nat32")], [tip3, base3, times3], "setup")
         node3 = FakeNode(chain3, ours[-1], bodies)
-        env3 = dict(seed_env, CANISTER_ID=pic.principal_text(c3), BTC_RPC_PORT=str(node3.port), POLL_MS="200")
+        # Two headers a call: bitcoind's branch takes more than one, and
+        # its first call leaves a tie.
+        env3 = dict(seed_env, CANISTER_ID=pic.principal_text(c3), BTC_RPC_PORT=str(node3.port), POLL_MS="200", PUSH_HEADERS="2")
         p.post("/auto_progress", {"artificial_delay_ms": None})
         run = subprocess.Popen(["node", feeder_js, "run"], env=env3, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
+        lines = []
+
         def until(want, seconds=120):
-            """The feeder's output, printed, up to a line with `want`."""
+            """The feeder's output, printed and kept, up to a line with
+            `want`."""
             late = threading.Timer(seconds, run.kill)
             late.start()
             try:
                 for line in run.stdout:
+                    lines.append(line)
                     print("  feeder: " + line.rstrip(), flush=True)
                     if want in line:
                         return line
@@ -1104,7 +1136,29 @@ def main():
             st, s3 = g3.chain_state(), g3.stats()
             if st["tip"] != (tip3 + 4, theirs[-1]) or s3["undos"] != 2 or st["next"][0][H("hash")] != missing:
                 raise SystemExit("after bitcoind's reorg: %r, %d undos" % (st, s3["undos"]))
-            print("the feeder: seeded the headers, sent headers and blocks; after bitcoind's reorg its headers, and Gate undid 2 blocks by itself; then the branch's blocks", flush=True)
+            print("the feeder: seeded the headers, sent headers and blocks; after bitcoind's reorg its headers past a tie, and Gate undid 2 blocks by itself; then the branch's blocks", flush=True)
+            # A branch that bitcoind doesn't know, sent by someone else,
+            # outweighs bitcoind's: the feeder can't walk down from Gate's
+            # header tip, and goes on from Gate's tip. bitcoind's chain then
+            # grows past that branch, and the feeder sends it.
+            mark = len(lines)
+            stray = chain3.branch(theirs[-1], 2)
+            node3.hidden.update(stray)
+            r, _ = g3.push_headers([chain3.raw(h) for h in stray], "a branch bitcoind doesn't know")
+            if r[H("switched")] != 1:
+                raise SystemExit("the branch bitcoind doesn't know: %r" % (r,))
+            more, h = [], theirs[-1]
+            for i in range(3):
+                h, bodies[h] = easychain.coinbase_block(chain3, h, b"more %d" % i)
+                more.append(h)
+            node3.bodies.update(bodies)
+            node3.set_active(more[-1])
+            until("at the tip %d" % (tip3 + 7))
+            st = g3.chain_state()
+            failed = [line for line in lines[mark:] if "] error: " in line]
+            if st["tip"] != (tip3 + 7, more[-1]) or g3.stats()["undos"] != 2 or failed:
+                raise SystemExit("past a branch bitcoind doesn't know: %r, %d undos, %r" % (st, g3.stats()["undos"], failed))
+            print("the feeder: past a header tip bitcoind doesn't know, from Gate's tip; bitcoind's heavier chain, then its blocks", flush=True)
         finally:
             run.kill()
             run.communicate()

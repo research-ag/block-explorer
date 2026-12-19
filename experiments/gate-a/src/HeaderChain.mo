@@ -6,8 +6,9 @@
 //   (the chain's work from the seed, LE). `index` maps a slot's hash to its
 //   height, for a new header's parent.
 // - Competing headers: the `heaviest-chain` package's fork store, pruned
-//   FORK_DEPTH below the tip; its `Reorg.maybeReorg` switches the chain to
-//   a heavier branch (strictly more work: the first seen keeps a tie).
+//   FORK_DEPTH below the tip or below the caller's applied blocks, the
+//   lower; its `Reorg.maybeReorg` switches the chain to a heavier branch
+//   (strictly more work: the first seen keeps a tie).
 // - Each header gets block_explorer's checks (Chain.mo's `push`), with
 //   bitcoin-primitives' Header: the parent known, the one-year rule, the
 //   expected bits (a retarget every 2016 blocks), proof of work, a time
@@ -24,7 +25,8 @@
 //
 // The seed (`seed`) is the only trust: raw headers ending at a tip whose
 // hash Gate holds already, each linked to the one before, from far enough
-// back for the next header's checks.
+// back for the checks of the next header and of a branch that forks up to
+// SEED_FORK_DEPTH below the tip.
 import Blob "mo:core/Blob";
 import Iter "mo:core/Iter";
 import Map "mo:core/Map";
@@ -45,8 +47,16 @@ import Reorg "mo:heaviest-chain/Reorg";
 module {
   // Canonical headers kept: two difficulty periods and some.
   public let WINDOW : Nat = 4096;
-  // Competing headers kept this far below the tip.
+  // Competing headers kept this far below the tip, or below the applied
+  // blocks (`push`'s `applied`) where those are lower.
   public let FORK_DEPTH : Nat = 2000;
+  // A seed reaches far enough below its tip for a branch forking this deep
+  // to be checked (its headers' median times and retarget): one that
+  // replaces the seed's block is seen, and Gate, which holds no undo
+  // record for that block, goes out of service. A deeper one is refused
+  // (unknown parent's median, below the window) until the window holds it.
+  // Coinbase maturity's depth.
+  public let SEED_FORK_DEPTH : Nat = 100;
   // Regtest's bits: the easy difficulty of tests.
   public let EASY_BITS : Nat32 = 0x207fffff;
   // A header may be at most a year older than the tip (block_explorer's).
@@ -151,12 +161,19 @@ module {
   // The seed.
   // ------------------------------------------------------------------
 
-  // The first height a seed at `tip` must reach down to: 11 times for the
-  // next header's median, and the current difficulty period's first
-  // block, whose time the next retarget reads (not with `easy`).
+  // The first height a seed at `tip` must reach down to: for a branch
+  // whose first header's parent is SEED_FORK_DEPTH below the tip, that
+  // parent's 10 ancestors (its median time); then, not with `easy`, the
+  // current difficulty period's first block, whose time the next retarget
+  // reads, and where such a branch's headers reach that first block (a
+  // retarget of their own), the first block of the period before.
   public func seedFrom(tip : Nat, easy : Bool) : Nat {
-    let mtp = if (tip >= 10) tip - 10 else 0; // MTP_WINDOW - 1 below the tip
-    if (easy) mtp else Nat.min(mtp, (tip / RETARGET) * RETARGET);
+    let fork = if (tip >= SEED_FORK_DEPTH) tip - SEED_FORK_DEPTH : Nat else 0;
+    let mtp = if (fork >= 10) fork - 10 : Nat else 0; // MTP_WINDOW - 1 below the parent
+    if (easy) return mtp;
+    let period = (tip / RETARGET) * RETARGET;
+    let low = Nat.min(mtp, period);
+    if (period > fork and period >= RETARGET) Nat.min(low, period - RETARGET : Nat) else low;
   };
 
   // The window anew: `raws`, the headers of heights `tip - raws.size() + 1`
@@ -289,7 +306,10 @@ module {
   // in place of its tip and the blocks under it to a common ancestor (a
   // heavier branch). `nowSecs` is the IC's clock. A header above
   // `maxHeight` is refused: Gate keeps its applied blocks in the window.
-  public func push(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat) : Result.Result<Pushed, Text> {
+  // `applied` is the height of Gate's applied tip: competing headers stay
+  // FORK_DEPTH below it even where the headers run further ahead of it, so
+  // that a branch which replaces Gate's blocks can still be weighed.
+  public func push(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat, applied : Nat) : Result.Result<Pushed, Text> {
     if (not s.ready) return #err("Gate has no headers yet (to be seeded)");
     if (raw.size() != 80) return #err("a header is 80 bytes");
     let ?parsed = Header.parseHeader(raw) else return #err("the header doesn't parse");
@@ -328,12 +348,12 @@ module {
     let work = p.work + Header.chainWork(parsed.bits);
     if (p.canonical and p.height == s.tip) {
       append(s, hash, raw, work);
-      prune(s);
+      prune(s, applied);
       return #ok(#extended);
     };
     s.forks.add(hash, height, { hash; prev = parsed.prev_hash; raw; height; work });
     let result = if (work > s.tipWork) switchTo(s, hash, work) else #fork;
-    prune(s);
+    prune(s, applied);
     #ok(result);
   };
 
@@ -361,13 +381,16 @@ module {
     };
   };
 
-  // Competing headers more than FORK_DEPTH below the tip go, and with them
-  // the rest of their branches: every header in the fork store keeps a
-  // parent there or on the canonical chain, which `Reorg` walks down to.
-  // FORK_DEPTH is under WINDOW, so the canonical parent is in the window.
-  func prune(s : State) {
-    if (s.tip < FORK_DEPTH) return;
-    let cut = s.tip - FORK_DEPTH : Nat;
+  // Competing headers more than FORK_DEPTH below the tip, and below the
+  // applied tip `applied`, go, and with them the rest of their branches:
+  // every header in the fork store keeps a parent there or on the
+  // canonical chain, which `Reorg` walks down to. So do those whose
+  // canonical parent left the window (`low`). Gate's headers run at most
+  // 2016 ahead of its blocks (`push`'s maxHeight), so the cut is above the
+  // window's low end unless Gate has undone blocks since.
+  func prune(s : State, applied : Nat) {
+    let below = Nat.min(s.tip, applied);
+    let cut = Nat.max(s.low + 1, if (below >= FORK_DEPTH) below - FORK_DEPTH : Nat else 0);
     var dropped = false;
     label drop loop {
       let ?(h, ids) = s.forks.byHeight.minEntry() else break drop;

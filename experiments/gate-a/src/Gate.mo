@@ -198,12 +198,18 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     signatureChecks := on;
   };
 
-  // The service's switch and its stops before Gate verified headers: no
-  // longer read (the service follows from the state, `outOfService`). Kept
-  // because an upgrade drops a stable variable only by a migration.
+  // The service's switch and its stops before Gate verified headers. No
+  // call sets them any more: the service follows from the state
+  // (`outOfService`). A Gate that an earlier version stopped (its seed's
+  // block left the chain, which nothing could undo, or `set_serving`)
+  // comes out of an upgrade with `serving` false, and stays out of service
+  // until it applies a block on the heaviest chain (`push_block`), as after
+  // a seed: its tip may be off a chain it can't see. `stop` is no longer
+  // read; it stays because an upgrade drops a stable variable only by a
+  // migration.
   var serving = true;
   var stop : Int = 0;
-  ignore (serving, stop);
+  ignore stop;
 
   // Seeded from a fill, and no block applied since: Gate serves from the
   // first block after its seed on. The snapshot's block may have left the
@@ -248,6 +254,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       if (not undoable()) return ?("Gate is out of service: its tip " # tipHeight.toText() # " left the heaviest chain (which meets it at " # to.toText() # "), and Gate holds no undo record for it (the seed's block, or below the records): reinstall it, dump and fill again, unless that branch comes back");
       return ?("Gate is out of service: its tip " # tipHeight.toText() # " left the heaviest chain, and Gate undoes its blocks down to " # to.toText());
     };
+    if (not serving) return ?"Gate is out of service: an earlier version stopped it (its seed's block left the chain, or set_serving), and it serves again from the next block it applies on the heaviest chain";
     if (awaitingFeeder) return ?"Gate is out of service: it was seeded, and waits for the first block after its seed";
     null;
   };
@@ -575,6 +582,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     tipHeight := height;
     tipHash := hash;
     awaitingFeeder := false;
+    serving := true;
     storeHeader(height, hash, tipMtp, time, seen);
     fCount += txs.size();
     chain.applying := null;
@@ -648,7 +656,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // heaviest chain and has an undo record. A header that brings its branch
   // back stops it between two blocks. A message that fails (a trap) stops
   // it too, and Gate stays out of service with the reason, until that
-  // branch comes back or an upgrade tries again.
+  // branch comes back or an upgrade tries again. A failure is kept only
+  // while the tip is still off the chain: headers that brought the branch
+  // back while the failed message ran have cleared it already
+  // (`push_headers`), and a stale one would keep the next undo from
+  // starting (`undoNeeded`).
   func undoChain() : async () {
     var at = tipHeight;
     try {
@@ -657,7 +669,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
         await undoStep();
       };
     } catch (e) {
-      undoFailed := ?("the undo of block " # at.toText() # " failed: " # e.message());
+      if (offChain()) undoFailed := ?("the undo of block " # at.toText() # " failed: " # e.message());
     };
     undoing := false;
   };
@@ -1104,9 +1116,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   };
 
   // The header window's seed: the raw headers of the tip's ancestry, ending
-  // at the tip, from far enough back for the next header's checks
-  // (HeaderChain.seedFrom: the current difficulty period's first block,
-  // and 11 for the median time). Each must link to the one before, the
+  // at the tip, from far enough back for the next header's checks and a
+  // branch's that forks up to 100 below the tip (HeaderChain.seedFrom: the
+  // current difficulty period's first block, and that branch's median
+  // times and retarget). Each must link to the one before, the
   // last must be the tip, and each must hash to the block Gate holds at its
   // height: nothing rests on the sender. Once, after `set_tip` or after an
   // upgrade from a Gate without headers; a controller may seed again.
@@ -1146,7 +1159,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     var switched = 0;
     var refused : ?{ index : Nat; why : Text } = null;
     label each for (i in raws.keys()) {
-      switch (HeaderChain.push(hdrs, sha, raws[i], now, Pow.EASY, tipHeight + HEADERS_AHEAD)) {
+      switch (HeaderChain.push(hdrs, sha, raws[i], now, Pow.EASY, tipHeight + HEADERS_AHEAD, tipHeight)) {
         case (#ok(#known)) known += 1;
         case (#ok(#switched _)) { taken += 1; switched += 1 };
         case (#ok _) taken += 1;

@@ -27,11 +27,14 @@
  *   node dist/gate-feeder.js run
  *     Seeds the header window if the canister has none yet (after an
  *     upgrade from a Gate without headers, say): the raw headers of its
- *     tip's ancestry, from the current difficulty period's first block,
- *     each of which Gate matches against the blocks it holds. Then, every
- *     POLL_MS (5,000): bitcoind's active chain above where it meets
- *     Gate's heaviest chain, as headers (PUSH_HEADERS a call, and no more
- *     than Gate takes ahead of its blocks); and the block Gate asks for
+ *     tip's ancestry, from the current difficulty period's first block
+ *     (or deeper: HeaderChain.seedFrom), each of which Gate matches
+ *     against the blocks it holds. Then, every POLL_MS (5,000): bitcoind's
+ *     active chain above where it meets Gate's heaviest chain (or Gate's
+ *     tip, where bitcoind doesn't know Gate's header tip), as headers
+ *     (PUSH_HEADERS a call, going on from the last one sent while Gate
+ *     holds the branch beside its heaviest chain, and no more than Gate
+ *     takes ahead of its blocks); and the block Gate asks for
  *     (`chain_state`'s `next`), fetched by its hash, its transactions
  *     stripped of witnesses. While Gate undoes blocks, this waits. If
  *     bitcoind doesn't have the block Gate asks for, this waits too.
@@ -56,10 +59,18 @@ const MAX_TIME_LOCK = 65_535 * 512;
 // Gate takes them ahead of its blocks (Gate.mo's HEADERS_AHEAD).
 const PUSH_HEADERS = Number(process.env.PUSH_HEADERS ?? 500);
 const HEADERS_AHEAD = 2016;
-// The lowest height of the header window's seed at `tip`: the current
-// difficulty period's first block, and the 11 for the median time
-// (HeaderChain.seedFrom).
-const seedFrom = (tip) => Math.min(Math.max(0, tip - 10), tip - (tip % 2016));
+// The lowest height of the header window's seed at `tip`
+// (HeaderChain.seedFrom): the current difficulty period's first block, and
+// far enough down for a branch that forks SEED_FORK_DEPTH below the tip
+// (its parent's 10 ancestors, and the period before's first block where
+// the branch reaches the period's first).
+const SEED_FORK_DEPTH = 100;
+const seedFrom = (tip) => {
+    const fork = Math.max(0, tip - SEED_FORK_DEPTH);
+    const period = tip - (tip % 2016);
+    const low = Math.min(Math.max(0, fork - 10), period);
+    return period > fork && period >= 2016 ? Math.min(low, period - 2016) : low;
+};
 // The raw headers of `tipHash`'s ancestry from height `from` up to it.
 async function rawAncestry(tipHash, from) {
     const out = [];
@@ -137,9 +148,8 @@ async function seed(summaryFile) {
     // that hasn't got there.
     log(`the canister's tip: ${height} ${base}; it serves from the first block after it on`);
 }
-// Where bitcoind's active chain leaves Gate's heaviest chain: the height
-// of their last common header, walked down from Gate's header tip (which
-// Gate had from bitcoind, unless someone else sent it).
+// Where bitcoind's active chain leaves the chain of header `hash`: the
+// height of their last common header, walked down from it.
 async function commonWithNode(hash) {
     for (;;) {
         const hdr = await rpc.call("getblockheader", [hash]);
@@ -150,27 +160,63 @@ async function commonWithNode(hash) {
         hash = hdr.previousblockhash;
     }
 }
-// bitcoind's active chain above Gate's header tip, as far as Gate takes it
-// now: the number of headers Gate took (0 when it had them all).
-async function pushHeaders(gate, tip, headerTip) {
-    const common = await commonWithNode(headerTip);
+// bitcoind's error for a hash it doesn't know (RPC_INVALID_ADDRESS_OR_KEY),
+// in the error's JSON, after an HTTP 500 or in a reply.
+const unknownToNode = (e) => /"code":\s*-5\b/.test(String(e));
+// The last header sent, a header of bitcoind's active chain. Gate holds a
+// branch beside its heaviest chain until it outweighs it, which may take
+// more than one call (a tie keeps the first seen): the next call goes on
+// from this header, not from where Gate's heaviest chain and bitcoind's
+// meet, which would send the branch's first headers again and again. It is
+// forgotten where bitcoind's chain no longer holds it, and when Gate
+// refuses a header.
+let sent = null;
+// bitcoind's active chain above where it meets Gate's heaviest chain (or
+// above the last header sent), as far as Gate takes it now. Where they
+// meet: walked down from Gate's header tip, which Gate had from bitcoind
+// unless someone else sent it; if bitcoind doesn't know that header, from
+// Gate's tip, whose block came from bitcoind. Whether there is more to
+// send at once: Gate took new headers, or bitcoind's chain goes on above
+// those Gate held already.
+async function pushHeaders(gate, tip, tipHash, headerTip) {
+    let common;
+    try {
+        common = await commonWithNode(headerTip);
+    }
+    catch (e) {
+        if (!unknownToNode(e))
+            throw e;
+        common = await commonWithNode(tipHash);
+    }
     const best = await rpc.call("getblockcount");
-    const to = Math.min(best, common + PUSH_HEADERS, tip + HEADERS_AHEAD);
-    if (to <= common)
-        return 0;
+    let from = common;
+    if (sent !== null && sent.height > common) {
+        if (sent.height <= best && (await rpc.call("getblockhash", [sent.height])) === sent.hash)
+            from = sent.height;
+        else
+            sent = null;
+    }
+    const limit = Math.min(best, tip + HEADERS_AHEAD);
+    const to = Math.min(limit, from + PUSH_HEADERS);
+    if (to <= from)
+        return false;
     const raws = [];
-    for (let h = common + 1; h <= to; h++) {
-        const hash = await rpc.call("getblockhash", [h]);
-        raws.push(Buffer.from(await rpc.call("getblockheader", [hash, false]), "hex"));
+    let last = "";
+    for (let h = from + 1; h <= to; h++) {
+        last = await rpc.call("getblockhash", [h]);
+        raws.push(Buffer.from(await rpc.call("getblockheader", [last, false]), "hex"));
     }
     const r = await gate.push_headers(raws);
     const [refused] = r.refused;
-    const what = `headers ${common + 1}–${to}: ${r.taken} new, ${r.known} known${r.switched > 0n ? `, the heaviest chain switched ${r.switched}×` : ""}; Gate's header tip ${r.header_tip}`;
-    if (refused !== undefined)
-        log(`${what}; refused at ${common + 1 + Number(refused.index)}: ${refused.why}`);
-    else
-        log(what);
-    return Number(r.taken);
+    const what = `headers ${from + 1}–${to}: ${r.taken} new, ${r.known} known${r.switched > 0n ? `, the heaviest chain switched ${r.switched}×` : ""}; Gate's header tip ${r.header_tip}`;
+    if (refused !== undefined) {
+        log(`${what}; refused at ${from + 1 + Number(refused.index)}: ${refused.why}`);
+        sent = null;
+        return r.taken > 0n;
+    }
+    log(what);
+    sent = { height: to, hash: last };
+    return r.taken > 0n || to < limit;
 }
 async function run() {
     const gate = await gateActor(log);
@@ -203,7 +249,7 @@ async function run() {
                 await seedHeaders(gate, height, displayHex(st.tip.hash));
                 continue;
             }
-            if (await pushHeaders(gate, height, displayHex(st.header_tip.hash)) > 0) {
+            if (await pushHeaders(gate, height, displayHex(st.tip.hash), displayHex(st.header_tip.hash))) {
                 told = "";
                 continue;
             }
