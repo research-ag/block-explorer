@@ -28,7 +28,9 @@
 //     what the transaction did; else `spent_missing` says why. Not who
 //     spent it: the set doesn't keep that.
 //   - A script's UTXOs: its unspent outputs as the set holds them, not its
-//     history; no mempool.
+//     history; with the mempool (step 2e), each one's spender there, and
+//     the outputs the mempool pays the script that it doesn't spend
+//     (`ScriptUtxos.mempool`), as `/address/:address/utxo` has them.
 //   - The mempool (step 2c, through Esplora.Pool): a transaction it holds
 //     that no block whose txids are complete holds, with `mempool` set
 //     (when it was first seen, its vsize) and no block; an output's
@@ -241,15 +243,24 @@ module {
   // the next page starts (null: the block's last is in this one).
   public type TxPage = { start : Nat; txs : [Tx]; next : ?Nat };
 
-  public type Utxo = { txid : Blob; vout : Nat32; value : Nat64; height : Nat };
+  // A UTXO of the set, and its spender in the mempool (null: none, or the
+  // mempool not read: its script's `mempool` is null), as an output's
+  // (`Output.spender`).
+  public type Utxo = { txid : Blob; vout : Nat32; value : Nat64; height : Nat; spender : ?Spender };
+
+  // An output that a transaction of the mempool pays, and none of them
+  // spends: unconfirmed (null `height`), or in a block whose txids are
+  // complete and whose transactions the set hasn't applied yet (`height`,
+  // as a Spender's).
+  public type MempoolUtxo = { txid : Blob; vout : Nat32; value : Nat64; height : ?Nat };
 
   // A script's unspent outputs: their count and sum, and a page of them,
   // newest first, `next` the cursor for the page after (null: the last).
   // `height`: the newest block the set applied; `in_progress`: the block
   // it is applying, of which it holds the transactions before its cursor.
-  // `mempool` (step 2e): what the mempool's counted transactions pay it
-  // and spend of it, as `/address/:address`'s mempool_stats, and the
-  // newest of them (at most 50), newest first.
+  // `mempool` (step 2e): the script's mempool (`ScriptMempool`), and each
+  // UTXO's spender there; null where the budget ran out while they were
+  // read, or without a mempool.
   public type ScriptUtxos = {
     count : Nat;
     balance : Nat;
@@ -257,7 +268,25 @@ module {
     next : ?Outpoint;
     height : Nat;
     in_progress : ?Nat;
-    mempool : ?Esplora.ScriptMempool;
+    mempool : ?ScriptMempool;
+  };
+
+  // A script's mempool. What the mempool's counted transactions pay it and
+  // spend of it, as `/address/:address`'s mempool_stats, and the newest of
+  // them (at most Mempool.SCRIPT_TXS), newest first. And the outputs they
+  // pay it that none of them spends, newest first, as
+  // `/address/:address/utxo` lists them before the set's (Mempool.outputsIn:
+  // with those a block holds that the set hasn't applied yet): at most
+  // MEMPOOL_UTXOS, `more` if there are others.
+  public type ScriptMempool = {
+    funded_count : Nat;
+    funded_sum : Nat;
+    spent_count : Nat;
+    spent_sum : Nat;
+    tx_count : Nat;
+    txids : [Blob];
+    utxos : [MempoolUtxo];
+    more : Bool;
   };
 
   // ------------------------------------------------------------------
@@ -302,11 +331,16 @@ module {
 
   // The most transactions a page holds; the most blocks a list holds; the
   // most UTXOs a page of a script's holds (and the default); the most
-  // txids a query may ask for.
+  // txids a query may ask for; the most of the mempool's outputs a
+  // script's mempool lists.
   public let PAGE_LIMIT : Nat = 1_000;
   public let BLOCKS_LIMIT : Nat = 100;
   public let UTXO_LIMIT : Nat = 1_000;
   public let TXS_LIMIT : Nat = 100;
+  public let MEMPOOL_UTXOS : Nat = 50;
+
+  // A MempoolUtxo's bytes in the reply.
+  public let MEMPOOL_UTXO_BYTES : Nat = 64;
 
   // What a query may still spend: reply bytes, and instructions up to
   // `limit` by `counter` (main.mo: the call's performance counter; tests:
@@ -890,22 +924,69 @@ module {
   // `script`'s unspent outputs: their count and sum, and a page of `max`
   // (at most UTXO_LIMIT), newest first, after the UTXO `after` (the last
   // of the page before), as `/address/:address/utxo` pages them; then its
-  // mempool (`scriptMempool`).
+  // mempool (`withMempool`).
   public func utxos(r : Reads, sha : Sha256.Digest, script : Blob, after : ?Outpoint, max : Nat) : { #ok : ScriptUtxos; #err : Error } = switch (utxosOnly(r, sha, script, after, max)) {
-    case (#ok u) #ok({ u with mempool = scriptMempool(r, sha, script) });
+    case (#ok u) #ok(withMempool(r, sha, script, u));
     case (#err e) #err e;
   };
 
-  // `script`'s mempool, unless the budget ran out while it was read
-  // (Mempool.viewer's `stop`).
-  public func scriptMempool(r : Reads, sha : Sha256.Digest, script : Blob) : ?Esplora.ScriptMempool = do ? {
-    let pool = r.pool!;
+  // `u`, a page of `script`'s UTXOs, with its mempool: the script's
+  // counted transactions (Mempool.scriptIn); the first MEMPOOL_UTXOS of
+  // the outputs they pay it that none of them spends (Mempool.outputsIn),
+  // each with the height of the block that holds it, if one does (a lookup
+  // in the txid index, as a spender's: COST_SPENDER); and each UTXO's
+  // spender, the live one that `/utxo` leaves the UTXO out for
+  // (Mempool.outputsIn's `spender`: a block's, else a counted one; a
+  // transaction's outputs name the ranking's first, `spendersOf`). As it
+  // was, its mempool null, without a mempool or where the budget ran out
+  // while it was read (Mempool.viewer's `stop`, or the reply's bytes).
+  public func withMempool(r : Reads, sha : Sha256.Digest, script : Blob, u : ScriptUtxos) : ScriptUtxos {
+    let ?pool = r.pool else return u;
+    let budget = r.budget;
     sha.reset();
     sha.writeBlob(script);
     let hash = sha.sum();
     let m = pool.script(hash);
-    if (pool.stopped()) null!;
-    m;
+    let outputs = pool.scriptOutputs(hash);
+    func heightOf(txid : Blob) : ?Nat = do ? { r.chain.indexedTxLocation(txid)!.height };
+    // One more than are listed, to know whether there are others.
+    let listed : [Esplora.PoolOutput] = switch (do ? { outputs!.unspent(null, MEMPOOL_UTXOS + 1)! }) {
+      case (?l) l;
+      case null [];
+    };
+    let shown = Nat.min(listed.size(), MEMPOOL_UTXOS);
+    let mine = List.empty<MempoolUtxo>();
+    // A transaction's outputs are neighbors in the list: its block is
+    // looked up once.
+    var last : ?(Blob, ?Nat) = null;
+    for (i in Nat.range(0, shown)) {
+      let o = listed[i];
+      if (not budget.fits(MEMPOOL_UTXO_BYTES, COST_SPENDER)) return u;
+      budget.take(MEMPOOL_UTXO_BYTES);
+      let height = switch last {
+        case (?(t, h)) if (t == o.txid) h else heightOf(o.txid);
+        case null heightOf(o.txid);
+      };
+      last := ?(o.txid, height);
+      mine.add({ txid = o.txid; vout = o.vout.toNat32(); value = o.value.toNat64(); height });
+    };
+    let page = List.empty<Utxo>();
+    for (x in u.utxos.values()) {
+      let spender : ?Spender = switch (do ? { outputs!.spender(x.txid, x.vout.toNat())! }) {
+        case null null;
+        case (?(s, vin)) {
+          if (not budget.fits(SPENDER_BYTES, COST_SPENDER)) return u;
+          budget.take(SPENDER_BYTES);
+          ?{ txid = s; vin; height = heightOf(s) };
+        };
+      };
+      page.add({ x with spender });
+    };
+    if (pool.stopped()) return u;
+    {
+      u with utxos = page.toArray();
+      mempool = ?{ m with utxos = mine.toArray(); more = listed.size() > MEMPOOL_UTXOS };
+    };
   };
 
   // `utxos`, its mempool not read yet (null): main.mo's `get` reads it
@@ -944,7 +1025,7 @@ module {
         case (?x) x;
         case null return #err(#internal("no txid at index " # u.f.toText()));
       };
-      out.add({ txid; vout = u.vout.toNat32(); value = u.amount.toNat64(); height });
+      out.add({ txid; vout = u.vout.toNat32(); value = u.amount.toNat64(); height; spender = null });
       i += 1;
     };
     r.budget.take(64 * shown);

@@ -1715,6 +1715,11 @@ actor BlockExplorer {
   //             the mempool;
   //   script    a script's unspent count and sum and a page of its UTXOs
   //             (Query.utxos), `max` of them (default and most 1,000);
+  //             with its mempool (step 2e): what its transactions there
+  //             pay it and spend of it, the newest of them, the outputs
+  //             they pay it that none of them spends (at most 50, as
+  //             `/utxo` lists them before the set's), and each UTXO's
+  //             spender there;
   //   mempool   the mempool's transaction count and the last it admitted
   //             (step 2c, as `/mempool/recent`);
   //   mempool_summary  the mempool as a whole (Mempool.summary): its
@@ -1897,7 +1902,7 @@ actor BlockExplorer {
     };
     let script = do ? {
       switch (scriptRead!) {
-        case (#ok u) #ok({ u with mempool = Query.scriptMempool(reads, sha, req.script!.script) });
+        case (#ok u) #ok(Query.withMempool(reads, sha, req.script!.script, u));
         case (#err e) #err e;
       };
     };

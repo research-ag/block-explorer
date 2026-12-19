@@ -3271,7 +3271,9 @@ stay the public API; `get_view` and the other queries stay as they are.
   - **A mempool transaction** (step 2c) that no block whose txids are
     complete holds: no block, `mempool` set (see 2c's note).
 - **A script's UTXOs** as `/scripthash/:hash/utxo` pages them: the set's
-  unspent outputs; no history, no mempool. `height` is the newest block
+  unspent outputs; no history, no mempool (the mempool since step 2e: a
+  script's `mempool` part, and since 2026-12-18 each UTXO's spender there
+  and the mempool's own outputs: see 2e's UTXO lists). `height` is the newest block
   the set applied, `in_progress` the block it is applying. The cursor is
   the last UTXO of the page before; if it was spent since, the answer is
   `#invalid` (start over).
@@ -4841,9 +4843,21 @@ the mainnet check ran:
     short list. A page's own 500 stay far below it, but what is spent
     and walked past isn't bounded by the page: at 1M each, about 4,000 of
     an address's UTXOs in a row spent in the mempool end it.
-  - **The typed query** is left as it is: a script's `utxos` are the
-    set's, and its `mempool` part has what the mempool pays and spends of
-    it (counts, sums, the newest 50 transactions) apart.
+  - **The typed query** (2026-12-18, `Query.withMempool`): a script's
+    `utxos` stay the set's, paged by the same cursor, each with its
+    `spender` in the mempool (`Query.Spender`, as a transaction's outputs
+    have it: the txid, its input, and the block that holds it if one
+    does); `outputsIn`'s `spender` names the live one, a block's first.
+    Its `mempool` part has, beside what the mempool pays and spends of it
+    (counts, sums, the newest 50 transactions), the list's mempool outputs
+    (`utxos`, the first 50, with the height of the block that holds one
+    that a block does; `more` past them). So the route's list is the
+    mempool's `utxos`, then the page's UTXOs without a spender. It's read
+    last, as before, and it's all there or none: null where the budget
+    ran out (the stop, or the reply's bytes: 64 an output, 64 a
+    spender), and then no UTXO has a spender. Until then the frontend's
+    address page showed the set's outputs as unspent while a mempool
+    transaction spent them, and never what one paid back.
   - **Tests:** `test/MempoolUtxo.test.mo`.
 - **The typed query:** `mempool_blocks` (the projected blocks and the
   estimates); a mempool transaction's `view` (its package, counted, the
