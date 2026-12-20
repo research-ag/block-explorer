@@ -242,13 +242,13 @@ after an upload:
   block Gate's tip shares with bitcoind's chain, and the other branches
   bitcoind knows (`getchaintips`) that leave its chain where Gate keeps a
   branch and whose tip Gate doesn't hold: Gate says which it holds
-  (`headers_held`, a query of up to 1,000 hashes), so the feeder keeps
+  (`headers_held`, a query), so the feeder keeps
   nothing about what it sent, and a branch Gate dropped (a new seed of
   its window, its prune floor) or refused comes up again at the next
   poll. Those Gate would refuse, by what it reports that poll (leaving
-  below where it keeps a branch, longer than a call, past what it takes
-  ahead of its blocks), are skipped. One branch a poll, in turn, and only
-  while there is no block to send, so a block waits for one branch at
+  below where it keeps a branch, longer than a call, more than one header
+  past what it takes ahead of its blocks), are skipped. One branch a
+  poll, in turn, and only at the tip, so a block waits for one branch at
   most. Then the block Gate asks for, by hash, and waits if
   bitcoind doesn't have it. While Gate holds bitcoind's branch beside its
   heaviest chain, each call goes on from the last header sent, that one

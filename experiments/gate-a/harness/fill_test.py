@@ -45,10 +45,12 @@ new header a call: it seeds the headers' window, sends headers and blocks to
 the tip, and after bitcoind's reorg the new branch's headers, past those
 Gate holds beside its heaviest chain (a tie); Gate undoes 2 blocks by
 itself, the feeder sends the branch's blocks, and waits for one bitcoind
-lacks; a lighter branch beside bitcoind's chain (`getchaintips`) goes to
-Gate too, and stays beside its chain. Then a branch bitcoind doesn't
-know, which someone else sends to Gate: the feeder goes on from Gate's tip instead of its header tip, and
-sends bitcoind's chain and blocks once that chain outweighs the branch.
+lacks. Then a branch bitcoind doesn't know, which someone else sends to
+Gate: the feeder goes on from Gate's tip instead of its header tip, and
+sends bitcoind's chain and blocks once that chain outweighs the branch;
+a lighter branch beside bitcoind's chain (`getchaintips`), there since
+the feeder waited, goes to Gate once the feeder is at the tip, and stays
+beside its chain.
 Then a controller seeds Gate's header window again while the feeder has
 sent headers above Gate's blocks (bitcoind withholding those): the feeder
 sends them again, and the blocks once bitcoind has them. Then bitcoind's
@@ -1181,14 +1183,9 @@ def main():
                 raise SystemExit("after bitcoind's reorg: %r, %d undos" % (st, s3["undos"]))
             print("the feeder: seeded the headers, sent headers and blocks; after bitcoind's reorg its headers past a tie, and Gate undid 2 blocks by itself; then the branch's blocks", flush=True)
             # A branch bitcoind holds beside its active chain (getchaintips),
-            # lighter: Gate gets its headers, and keeps them beside its chain.
-            forks = g3.stats()["header_forks"]
+            # lighter. The feeder waits for a block bitcoind can't give, so
+            # the branch waits too: side branches go only at the tip (below).
             stale = chain3.child(theirs[0])
-            until(easychain.display(stale))
-            stale_at = len(lines)
-            if g3.stats()["header_forks"] != forks + 1 or g3.chain_state()["header_tip"][1] != missing:
-                raise SystemExit("bitcoind's other branch: %d forks, %d before, %r" % (g3.stats()["header_forks"], forks, g3.chain_state()))
-            print("the feeder: a branch beside bitcoind's chain (getchaintips), held beside Gate's", flush=True)
             # A branch that bitcoind doesn't know, sent by someone else,
             # outweighs bitcoind's: the feeder can't walk down from Gate's
             # header tip, and goes on from Gate's tip. bitcoind's chain then
@@ -1211,6 +1208,15 @@ def main():
             if st["tip"] != (tip3 + 7, more[-1]) or g3.stats()["undos"] != 2 or failed:
                 raise SystemExit("past a branch bitcoind doesn't know: %r, %d undos, %r" % (st, g3.stats()["undos"], failed))
             print("the feeder: past a header tip bitcoind doesn't know, from Gate's tip; bitcoind's heavier chain, then its blocks", flush=True)
+            # The lighter branch: sent once, at the tip (after the last
+            # block), and Gate holds it beside its chain.
+            sent = [i for i in range(mark, len(lines)) if easychain.display(stale) in lines[i]]
+            blocks = [i for i in range(mark, len(lines)) if "] block " in lines[i]]
+            (held,) = g3.query("headers_held", [("vec", "blob")], [[stale]])
+            if len(sent) != 1 or not blocks or sent[0] < blocks[-1] or "1 new" not in lines[sent[0]] or list(held) != [True]:
+                raise SystemExit("bitcoind's other branch: sent at %r, blocks at %r, held %r" % (sent, blocks, held))
+            stale_at = sent[0] + 1
+            print("the feeder: a branch beside bitcoind's chain (getchaintips), not sent while the feeder waited for a block, sent once at the tip, held beside Gate's", flush=True)
             # A controller seeds the header window again while the feeder
             # has sent headers above Gate's blocks, which bitcoind withholds:
             # Gate holds those headers no more, and nothing above them is

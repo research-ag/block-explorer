@@ -40,8 +40,8 @@
  *     Gate's heaviest chain there); the other branches bitcoind knows
  *     (`getchaintips`) where Gate keeps a branch and doesn't hold its tip
  *     (Gate's `headers_held` query; nothing about what was sent is kept),
- *     one a poll and only while there is no block to send; and the block
- *     Gate asks for (`chain_state`'s `next`), fetched by its hash, its transactions
+ *     one a poll and only at the tip; and the block Gate asks for
+ *     (`chain_state`'s `next`), fetched by its hash, its transactions
  *     stripped of witnesses. While Gate undoes blocks, this waits. If
  *     bitcoind doesn't have the block Gate asks for, this waits too. Where
  *     bitcoind's chain leaves Gate's deeper than Gate weighs a branch
@@ -310,10 +310,11 @@ async function pushHeaders(
 // poll. Skipped, as Gate would refuse them, judged by what Gate reports
 // this poll: those that leave the active chain below where Gate keeps a
 // branch, are longer than a call, reach past what Gate takes ahead of its
-// blocks, or that bitcoind found invalid. One branch a call at most, so
-// that a block Gate asks for waits for no more than one, each in turn
-// (`tipTurn`), so that one Gate keeps refusing holds up no other: whether
-// Gate took headers.
+// blocks (one header more, which Gate takes where it makes the branch the
+// heaviest: Gate judges the work), or that bitcoind found invalid. Called
+// only at the tip, one branch a call, so that a block Gate asks for waits
+// for no more than one, each in turn (`tipTurn`), so that one Gate keeps
+// refusing holds up no other: whether Gate took headers.
 let tipTurn = 0;
 // The last refusal logged, not to log it at every poll.
 let tipRefusedTold = "";
@@ -323,8 +324,7 @@ async function pushTip(gate: ActorSubclass<GateService>, header: { height: numbe
   const tips = await rpc.call<{ height: number; hash: string; branchlen: number; status: string }[]>("getchaintips");
   const wanted = tips
     .filter((t) => t.status !== "active" && t.status !== "invalid" && t.branchlen > 0 && t.branchlen <= MAX_HEADERS)
-    .filter((t) => t.height - t.branchlen >= lowest && t.height <= tip + HEADERS_AHEAD)
-    .slice(0, 1000);
+    .filter((t) => t.height - t.branchlen >= lowest && t.height <= tip + HEADERS_AHEAD + 1);
   if (wanted.length === 0) return false;
   const held = await gate.headers_held(wanted.map((t) => internal(t.hash)));
   const missing = wanted.filter((_, i) => !held[i]);
@@ -384,13 +384,6 @@ async function run(): Promise<void> {
         told = "";
         continue;
       }
-      // A branch beside bitcoind's chain, one a poll, where there is no
-      // block to send now.
-      const side = async (): Promise<boolean> => {
-        if (!(await pushTip(gate, header, height))) return false;
-        told = "";
-        return true;
-      };
       const [undoTo] = st.undo_to;
       if (undoTo !== undefined) {
         const [failed] = st.undo_failed;
@@ -399,7 +392,6 @@ async function run(): Promise<void> {
           // Undoing, or stopped where Gate holds no undo record (the
           // seed's block, or a reorg deeper than its records) until that
           // branch comes back: Gate's own words say which.
-          if (await side()) continue;
           const [out] = await gate.out_of_service();
           tell(out !== undefined ? out.why : `Gate's tip ${height} left the heaviest chain: Gate undoes its blocks down to ${undoTo}`);
         }
@@ -408,7 +400,11 @@ async function run(): Promise<void> {
       }
       const [next] = st.next;
       if (next === undefined) {
-        if (await side()) continue;
+        // At the tip: a branch beside bitcoind's chain, one a poll.
+        if (await pushTip(gate, header, height)) {
+          told = "";
+          continue;
+        }
         tell(`at the tip ${height}`);
         await sleep(poll);
         continue;
@@ -418,7 +414,6 @@ async function run(): Promise<void> {
       try {
         raw = Buffer.from(await rpc.call<string>("getblock", [nextHash, 0]), "hex");
       } catch (e) {
-        if (await side()) continue;
         tell(`Gate takes block ${next.height} ${nextHash} next, which bitcoind can't give: ${String(e).slice(0, 200)}`);
         await sleep(poll);
         continue;

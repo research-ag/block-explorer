@@ -318,9 +318,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // Which of `hashes` (headers' hashes, in internal byte order) Gate holds,
   // on its heaviest chain in the window or on a branch beside it: for the
   // feeder, which sends a branch bitcoind knows only where Gate doesn't
-  // hold its tip, and keeps nothing about what it sent. 1,000 at most.
+  // hold its tip, and keeps nothing about what it sent. No count limit: a
+  // message's 2 MB holds ~60K hashes, a lookup each, far below a query's
+  // instruction limit.
   public query func headers_held(hashes : [Blob]) : async [Bool] {
-    if (hashes.size() > 1000) Runtime.trap("over 1,000 hashes");
     Array.map<Blob, Bool>(hashes, func(h) = HeaderChain.holds(hdrs, h));
   };
 

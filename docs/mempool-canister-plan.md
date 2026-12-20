@@ -1244,7 +1244,7 @@ running uploaders, which stay unchanged. It follows bitcoind:
   block Gate's tip shares with bitcoind's chain, and the other branches
   bitcoind knows (`getchaintips`) where Gate keeps a branch and doesn't
   hold its tip (Gate's `headers_held` query: the feeder remembers nothing
-  it sent), one a poll while there is no block to send, then the block
+  it sent), one a poll and only at the tip, then the block
   Gate asks for (`chain_state`'s `next`), by hash; it waits if bitcoind
   doesn't have it. It never undoes. Where bitcoind's chain leaves Gate's
   deeper than Gate weighs a branch, it says so as an error and sends none
