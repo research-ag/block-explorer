@@ -112,11 +112,6 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // the checks of a branch 2,000 below the tip (HeaderChain.WINDOW's size).
   let hdrs = HeaderChain.new();
   transient let HEADERS_AHEAD : Nat = 2016;
-  // When the header window was last seeded (`set_raw_headers`), in IC
-  // nanoseconds, one more where two seeds share a round: a seed drops the
-  // branches Gate held, and the feeder sends them again. A reinstall's
-  // seed comes later, so the value doesn't repeat.
-  var seededAt : Int = 0;
   // `push_headers`' headers looked at, and their instructions, since the
   // start (for `stats`).
   transient var headersSeen = 0;
@@ -295,7 +290,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // down to while the tip is off that chain.
   public type ChainState = {
     tip : { height : Nat; hash : Blob };
-    header_tip : { height : Nat; hash : Blob; low : Nat; ready : Bool; seeded_at : Int };
+    header_tip : { height : Nat; hash : Blob; low : Nat; ready : Bool };
     next : ?{ height : Nat; hash : Blob };
     undo_to : ?Nat;
     undo_failed : ?Text;
@@ -310,7 +305,6 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
         hash = switch (HeaderChain.hashAt(hdrs, hdrs.tip)) { case (?h) h; case null "" };
         low = hdrs.low;
         ready = hdrs.ready;
-        seeded_at = seededAt;
       };
       next = if (off or not hdrs.ready) null else switch (HeaderChain.hashAt(hdrs, tipHeight + 1)) {
         case (?h) ?{ height = tipHeight + 1; hash = h };
@@ -319,6 +313,15 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       undo_to = if off ?commonHeight() else null;
       undo_failed = undoFailed;
     };
+  };
+
+  // Which of `hashes` (headers' hashes, in internal byte order) Gate holds,
+  // on its heaviest chain in the window or on a branch beside it: for the
+  // feeder, which sends a branch bitcoind knows only where Gate doesn't
+  // hold its tip, and keeps nothing about what it sent. 1,000 at most.
+  public query func headers_held(hashes : [Blob]) : async [Bool] {
+    if (hashes.size() > 1000) Runtime.trap("over 1,000 hashes");
+    Array.map<Blob, Bool>(hashes, func(h) = HeaderChain.holds(hdrs, h));
   };
 
   // The tip: its height and hash ("" before `set_tip`).
@@ -953,6 +956,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       #get : Any;
       #get_feeders : Any;
       #chain_state : Any;
+      #headers_held : Any;
       #is_serving : Any;
       #last_undo : Any;
       #last_block : Any;
@@ -1206,8 +1210,6 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       case (#err e) Runtime.trap(e);
       case (#ok) {};
     };
-    let now = Time.now();
-    seededAt := if (now > seededAt) now else seededAt + 1;
     undoFailed := null;
   };
 

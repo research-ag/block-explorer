@@ -164,6 +164,11 @@ module {
   // Competing headers held.
   public func forkCount(s : State) : Nat = s.forks.byId.size();
 
+  // Whether Gate holds header `hash`: on the canonical chain in the window,
+  // or on a branch beside it (with every header below it, down to the
+  // canonical chain).
+  public func holds(s : State, hash : Blob) : Bool = s.index.get(Blob.compare, hash) != null or s.forks.contains(hash);
+
   // ------------------------------------------------------------------
   // The seed.
   // ------------------------------------------------------------------

@@ -25,7 +25,8 @@
      headers kept 2,000 below Gate's blocks, not the header tip (a fork at
      the tip and its child taken), and one lower refused, as Gate would
      prune it at once: by the call, by `inspect` to a stranger each time,
-     and by the call to a canister that isn't a feeder;
+     and by the call to a canister that isn't a feeder; `headers_held`
+     says which headers Gate holds;
    - an upgrade keeps the headers;
    - the shortest seed (HeaderChain.seedFrom): a branch that forks 100
      below its tip is checked, a deeper one refused; that branch replaces
@@ -316,6 +317,12 @@ def part_easy(p, stub):
     if r[0] != H("err") or floor not in r[1] or g.stats()["header_forks"] != forks + 3:
         raise SystemExit("a header 2,001 below Gate's tip from a canister that isn't a feeder: %r, forks %d" % (r, g.stats()["header_forks"]))
     header_refused(g, [chain.raw(chain.child(gone))], "unknown parent")
+    # What Gate holds (`headers_held`, for the feeder): the kept header and
+    # the header tip, not the refused one nor one never sent; 1,000 at most.
+    (held,) = g.query("headers_held", [("vec", "blob")], [[kept, gone, run[-1], chain.child(run[-1])]])
+    if list(held) != [True, False, True, False]:
+        raise SystemExit("headers_held: %r" % (held,))
+    refused("over 1,000 hashes", lambda: g.query("headers_held", [("vec", "blob")], [[kept] * 1001]))
     print("  2,016 headers ahead of the blocks, %.2fM instructions each; the window from %d (6,144); the %d competing headers below Gate's tip kept, "
           "a fork at its tip and its child taken; one 2,000 below it kept, one 2,001 below refused by the call, by inspect to a stranger twice, "
           "and by the call to a canister that isn't a feeder"

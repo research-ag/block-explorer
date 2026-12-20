@@ -37,7 +37,7 @@ export const gateIdl = ({ IDL }) => {
     const Point = IDL.Record({ height: IDL.Nat, hash: Blob });
     const ChainState = IDL.Record({
         tip: Point,
-        header_tip: IDL.Record({ height: IDL.Nat, hash: Blob, low: IDL.Nat, ready: IDL.Bool, seeded_at: IDL.Int }),
+        header_tip: IDL.Record({ height: IDL.Nat, hash: Blob, low: IDL.Nat, ready: IDL.Bool }),
         next: IDL.Opt(Point),
         undo_to: IDL.Opt(IDL.Nat),
         undo_failed: IDL.Opt(IDL.Text),
@@ -52,6 +52,7 @@ export const gateIdl = ({ IDL }) => {
         set_raw_headers: IDL.Func([IDL.Vec(Blob)], [], []),
         chain_state: IDL.Func([], [ChainState], ["query"]),
         out_of_service: IDL.Func([], [IDL.Opt(IDL.Record({ why: IDL.Text, tip: Blob }))], ["query"]),
+        headers_held: IDL.Func([IDL.Vec(Blob)], [IDL.Vec(IDL.Bool)], ["query"]),
         set_tip: IDL.Func([IDL.Nat, Blob, IDL.Vec(IDL.Nat32)], [], []),
         set_headers: IDL.Func([Blob, IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
         coin: IDL.Func([Blob, IDL.Nat32], [IDL.Opt(Coin)], ["query"]),

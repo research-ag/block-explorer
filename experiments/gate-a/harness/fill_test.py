@@ -1185,6 +1185,7 @@ def main():
             forks = g3.stats()["header_forks"]
             stale = chain3.child(theirs[0])
             until(easychain.display(stale))
+            stale_at = len(lines)
             if g3.stats()["header_forks"] != forks + 1 or g3.chain_state()["header_tip"][1] != missing:
                 raise SystemExit("bitcoind's other branch: %d forks, %d before, %r" % (g3.stats()["header_forks"], forks, g3.chain_state()))
             print("the feeder: a branch beside bitcoind's chain (getchaintips), held beside Gate's", flush=True)
@@ -1225,6 +1226,10 @@ def main():
                 raise SystemExit("the headers above Gate's blocks: %r" % (g3.stats()["header_tip"],))
             reseed = chain3.path(more[-1], easychain.seed_from(tip3 + 7, False))
             mark = len(lines)
+            # Meanwhile, while Gate held it, the feeder didn't send that
+            # branch again (Gate's `headers_held` said so at every poll).
+            if any(easychain.display(stale) in line for line in lines[stale_at:mark]):
+                raise SystemExit("bitcoind's other branch sent again while Gate held it")
             g3.call("set_raw_headers", [("vec", "blob")], [[chain3.raw(x) for x in reseed]], "seed again")
             if g3.stats()["header_tip"] != tip3 + 7:
                 raise SystemExit("seeded again: header tip %r" % (g3.stats()["header_tip"],))
@@ -1232,15 +1237,15 @@ def main():
             until("at the tip %d" % (tip3 + 10))
             if g3.chain_state()["tip"] != (tip3 + 10, late[-1]):
                 raise SystemExit("after the header window's seed again: %r" % (g3.chain_state(),))
-            # The seed dropped the branches Gate held beside its chain: the
-            # feeder sends bitcoind's again (`seeded_at` changed), the one
-            # beside theirs[0] among them.
+            # The seed dropped the branches Gate held beside its chain: Gate
+            # no longer holds the one beside theirs[0] (`headers_held`), and
+            # the feeder sends it again.
             again = [line for line in lines[mark:] if easychain.display(stale) in line]
             if not again:
                 again = [until(easychain.display(stale))]
             if "1 new" not in again[0]:
                 raise SystemExit("bitcoind's other branch after the seed again: %r" % (again[0],))
-            print("the feeder: a controller seeded the header window again under headers it had sent; it sent them again, then their blocks, and bitcoind's branch beside its chain again", flush=True)
+            print("the feeder: a controller seeded the header window again under headers it had sent; it sent them again, then their blocks; bitcoind's branch beside its chain, not sent again while Gate held it, sent again once Gate dropped it", flush=True)
             # bitcoind's chain leaves Gate's at the window's lowest header,
             # below the lowest branch point Gate weighs: the feeder says so
             # and sends nothing; Gate keeps its chain and serves it.

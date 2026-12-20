@@ -241,14 +241,15 @@ after an upload:
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
   block Gate's tip shares with bitcoind's chain, and the other branches
   bitcoind knows (`getchaintips`) that leave its chain where Gate keeps a
-  branch, each once Gate took it whole: one Gate refused, wholly or in
-  part, goes again a minute on, and all go again when a controller seeds
-  the header window anew (`chain_state`'s `header_tip.seeded_at`, the
-  last seed's time, which a reinstall doesn't repeat) or when Gate's undo
-  lowers the floor it keeps branches above; one too long for a call or
-  leaving too low is looked at again each time. One branch a poll, and
-  only while there is no block to send, so a block waits for one branch
-  at most. Then the block Gate asks for, by hash, and waits if
+  branch and whose tip Gate doesn't hold: Gate says which it holds
+  (`headers_held`, a query of up to 1,000 hashes), so the feeder keeps
+  nothing about what it sent, and a branch Gate dropped (a new seed of
+  its window, its prune floor) or refused comes up again at the next
+  poll. Those Gate would refuse, by what it reports that poll (leaving
+  below where it keeps a branch, longer than a call, past what it takes
+  ahead of its blocks), are skipped. One branch a poll, in turn, and only
+  while there is no block to send, so a block waits for one branch at
+  most. Then the block Gate asks for, by hash, and waits if
   bitcoind doesn't have it. While Gate holds bitcoind's branch beside its
   heaviest chain, each call goes on from the last header sent, that one
   sent again first: Gate's answer says it still holds it (a controller

@@ -28,7 +28,7 @@ export type HeadersResult = {
 // Gate undoes its blocks down to (by itself), or why that undo failed.
 export type ChainState = {
   tip: { height: bigint; hash: Uint8Array };
-  header_tip: { height: bigint; hash: Uint8Array; low: bigint; ready: boolean; seeded_at: bigint };
+  header_tip: { height: bigint; hash: Uint8Array; low: bigint; ready: boolean };
   next: [] | [{ height: bigint; hash: Uint8Array }];
   undo_to: [] | [bigint];
   undo_failed: [] | [string];
@@ -49,6 +49,7 @@ export interface GateService {
   set_raw_headers(headers: Uint8Array[]): Promise<void>;
   chain_state(): Promise<ChainState>;
   out_of_service(): Promise<[] | [{ why: string; tip: Uint8Array }]>;
+  headers_held(hashes: Uint8Array[]): Promise<boolean[]>;
   set_tip(height: bigint, hash: Uint8Array, times: number[]): Promise<void>;
   set_headers(sha256: Uint8Array, hs: [bigint, Uint8Array, number][]): Promise<void>;
   coin(txid: Uint8Array, vout: number): Promise<[] | [Coin]>;
@@ -84,7 +85,7 @@ export const gateIdl: IDL.InterfaceFactory = ({ IDL }) => {
   const Point = IDL.Record({ height: IDL.Nat, hash: Blob });
   const ChainState = IDL.Record({
     tip: Point,
-    header_tip: IDL.Record({ height: IDL.Nat, hash: Blob, low: IDL.Nat, ready: IDL.Bool, seeded_at: IDL.Int }),
+    header_tip: IDL.Record({ height: IDL.Nat, hash: Blob, low: IDL.Nat, ready: IDL.Bool }),
     next: IDL.Opt(Point),
     undo_to: IDL.Opt(IDL.Nat),
     undo_failed: IDL.Opt(IDL.Text),
@@ -99,6 +100,7 @@ export const gateIdl: IDL.InterfaceFactory = ({ IDL }) => {
     set_raw_headers: IDL.Func([IDL.Vec(Blob)], [], []),
     chain_state: IDL.Func([], [ChainState], ["query"]),
     out_of_service: IDL.Func([], [IDL.Opt(IDL.Record({ why: IDL.Text, tip: Blob }))], ["query"]),
+    headers_held: IDL.Func([IDL.Vec(Blob)], [IDL.Vec(IDL.Bool)], ["query"]),
     set_tip: IDL.Func([IDL.Nat, Blob, IDL.Vec(IDL.Nat32)], [], []),
     set_headers: IDL.Func([Blob, IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
     coin: IDL.Func([Blob, IDL.Nat32], [IDL.Opt(Coin)], ["query"]),

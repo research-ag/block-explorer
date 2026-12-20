@@ -1242,10 +1242,9 @@ running uploaders, which stay unchanged. It follows bitcoind:
   over records the ring holds past its write position.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
   block Gate's tip shares with bitcoind's chain, and the other branches
-  bitcoind knows (`getchaintips`) where Gate keeps a branch, one a poll
-  while there is no block to send (again where Gate refused one, after a
-  new seed of the window, and after an undo lowers where Gate keeps
-  branches), then the block
+  bitcoind knows (`getchaintips`) where Gate keeps a branch and doesn't
+  hold its tip (Gate's `headers_held` query: the feeder remembers nothing
+  it sent), one a poll while there is no block to send, then the block
   Gate asks for (`chain_state`'s `next`), by hash; it waits if bitcoind
   doesn't have it. It never undoes. Where bitcoind's chain leaves Gate's
   deeper than Gate weighs a branch, it says so as an error and sends none
