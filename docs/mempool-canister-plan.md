@@ -1242,14 +1242,18 @@ running uploaders, which stay unchanged. It follows bitcoind:
   over records the ring holds past its write position.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
   block Gate's tip shares with bitcoind's chain, and the other branches
-  bitcoind knows (`getchaintips`) inside Gate's window, then the block
+  bitcoind knows (`getchaintips`) where Gate keeps a branch (again where
+  Gate refused one, and after a new seed of the window), then the block
   Gate asks for (`chain_state`'s `next`), by hash; it waits if bitcoind
   doesn't have it. It never undoes. Where bitcoind's chain leaves Gate's
   deeper than Gate weighs a branch, it says so as an error and sends none
   of that chain's headers.
 - **`push_headers` is open to anyone.** A stranger's call passes
-  `inspect` only with 1-100 headers whose first is new and passes every
-  check, so each one Gate pays for carries real proof of work.
+  `inspect` only with 1-100 headers whose first is new, passes every
+  check and isn't one Gate would prune at once, so each one Gate pays for
+  carries real proof of work and leaves a header behind. The call repeats
+  those checks for a stranger first, as a canister's call skips
+  `inspect`.
 - **`push_block` stays the controllers' and the feeders'** (a caller
   check). An open one would need `inspect` to check the merkle root, so
   that a junk body under the right header costs Gate nothing; that takes

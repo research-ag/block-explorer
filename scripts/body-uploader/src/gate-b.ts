@@ -28,7 +28,7 @@ export type HeadersResult = {
 // Gate undoes its blocks down to (by itself), or why that undo failed.
 export type ChainState = {
   tip: { height: bigint; hash: Uint8Array };
-  header_tip: { height: bigint; hash: Uint8Array; low: bigint; ready: boolean };
+  header_tip: { height: bigint; hash: Uint8Array; low: bigint; ready: boolean; seeds: bigint };
   next: [] | [{ height: bigint; hash: Uint8Array }];
   undo_to: [] | [bigint];
   undo_failed: [] | [string];
@@ -84,7 +84,7 @@ export const gateIdl: IDL.InterfaceFactory = ({ IDL }) => {
   const Point = IDL.Record({ height: IDL.Nat, hash: Blob });
   const ChainState = IDL.Record({
     tip: Point,
-    header_tip: IDL.Record({ height: IDL.Nat, hash: Blob, low: IDL.Nat, ready: IDL.Bool }),
+    header_tip: IDL.Record({ height: IDL.Nat, hash: Blob, low: IDL.Nat, ready: IDL.Bool, seeds: IDL.Nat }),
     next: IDL.Opt(Point),
     undo_to: IDL.Opt(IDL.Nat),
     undo_failed: IDL.Opt(IDL.Text),

@@ -326,8 +326,11 @@ module {
   // checks refuse a header whose bits are wrong). Never further: two such
   // branches that switch in turn (their bits differ after a retarget)
   // could otherwise climb. So the canonical tip goes one above `maxHeight`
-  // at most, and only with a switch.
-  public func verify(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat) : Result.Result<Checked, Text> {
+  // at most, and only with a switch. A header beside the canonical chain
+  // that `push` would prune at once (below `keptFrom`, `applied` the
+  // height of Gate's applied tip) is refused: it would leave nothing
+  // behind, and could come again and again.
+  public func verify(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat, applied : Nat) : Result.Result<Checked, Text> {
     if (not s.ready) return #err("Gate has no headers yet (to be seeded)");
     if (raw.size() != 80) return #err("a header is 80 bytes");
     let ?parsed = Header.parseHeader(raw) else return #err("the header doesn't parse");
@@ -338,6 +341,7 @@ module {
     let extends = p.canonical and p.height == s.tip;
     let work = p.work + Header.chainWork(parsed.bits);
     if (height > maxHeight + 1 or (height > maxHeight and (extends or work <= s.tipWork))) return #err("ahead of Gate's blocks: headers go at most to height " # maxHeight.toText() # " until more blocks are applied, or one above it where they make a branch beside the heaviest chain the heaviest");
+    if (not extends and work <= s.tipWork and height < keptFrom(s, applied)) return #err("below height " # keptFrom(s, applied).toText() # ", the lowest Gate keeps a branch at (FORK_DEPTH below its blocks or its header tip, or its window's low end)");
     // block_explorer's one-year rule: not far below the tip in time.
     if (Prim.nat32ToNat(parsed.time) + ONE_YEAR_SECS < Prim.nat32ToNat(timeAt(s, s.tip))) return #err("the header's time is more than a year before the tip's");
     let expected : Nat32 = if easy EASY_BITS else if (height % RETARGET == 0 and height >= RETARGET) {
@@ -375,7 +379,7 @@ module {
   // run further ahead of it, so that a branch which replaces Gate's blocks
   // can still be weighed.
   public func push(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat, applied : Nat) : Result.Result<Pushed, Text> {
-    switch (verify(s, sha, raw, nowSecs, easy, maxHeight)) {
+    switch (verify(s, sha, raw, nowSecs, easy, maxHeight, applied)) {
       case (#err e) #err e;
       case (#ok(#known)) #ok(#known);
       case (#ok(#new h)) {
@@ -423,9 +427,15 @@ module {
   // canonical parent left the window (`low`). Gate's headers run at most
   // 2016 ahead of its blocks (`push`'s maxHeight), so the cut is above the
   // window's low end unless Gate has undone blocks since.
-  func prune(s : State, applied : Nat) {
+  // The lowest height a competing header is kept at (`prune`), `applied`
+  // the height of Gate's applied tip.
+  public func keptFrom(s : State, applied : Nat) : Nat {
     let below = Nat.min(s.tip, applied);
-    let cut = Nat.max(s.low + 1, if (below >= FORK_DEPTH) below - FORK_DEPTH : Nat else 0);
+    Nat.max(s.low + 1, if (below >= FORK_DEPTH) below - FORK_DEPTH : Nat else 0);
+  };
+
+  func prune(s : State, applied : Nat) {
+    let cut = keptFrom(s, applied);
     var dropped = false;
     label drop loop {
       let ?(h, ids) = s.forks.byHeight.minEntry() else break drop;

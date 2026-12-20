@@ -239,9 +239,13 @@ after an upload:
   which writes on from there, would write over them and later read
   another block's bytes as their undo.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
-  block Gate's tip shares with bitcoind's chain, and once each the other
-  branches bitcoind knows (`getchaintips`) that leave its chain inside
-  Gate's window; then the block Gate asks for, by hash, and waits if
+  block Gate's tip shares with bitcoind's chain, and the other branches
+  bitcoind knows (`getchaintips`) that leave its chain where Gate keeps a
+  branch, each once Gate took it whole: one Gate refused, wholly or in
+  part, goes again a minute on, and all go again when a controller seeds
+  the header window anew (`chain_state`'s `header_tip.seeds` counts the
+  seeds); one too long for a call or leaving too low is looked at again
+  each time. Then the block Gate asks for, by hash, and waits if
   bitcoind doesn't have it. While Gate holds bitcoind's branch beside its
   heaviest chain, each call goes on from the last header sent, that one
   sent again first: Gate's answer says it still holds it (a controller
@@ -257,8 +261,12 @@ after an upload:
   sender. A stranger's call passes `inspect` (at no cost to Gate) only
   with 1-100 headers of 80 bytes whose first is new and passes every check
   (`HeaderChain.verify`, ~0.14M instructions), so each one that comes in
-  carries real proof of work; the call checks the rest and stops at the
-  first it refuses. The 100 bound keeps each call small (~8 KB of
+  carries real proof of work, and not one Gate would prune at once (a
+  branch's header more than 2,000 below its blocks, which would leave
+  nothing behind and could come again and again: `verify` refuses it to
+  anyone). A canister's call skips `inspect`, so the call makes the same
+  checks first for any caller that isn't a controller or a feeder. The
+  call checks the rest and stops at the first it refuses. The 100 bound keeps each call small (~8 KB of
   ingress), since every copy of one sent in the same round passes
   `inspect` until the first runs. `push_block` stays the feeders' and the
   controllers': to refuse a junk body under the right header at no cost,

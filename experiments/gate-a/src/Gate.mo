@@ -112,6 +112,9 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // the checks of a branch 2,000 below the tip (HeaderChain.WINDOW's size).
   let hdrs = HeaderChain.new();
   transient let HEADERS_AHEAD : Nat = 2016;
+  // How often the header window was seeded (`set_raw_headers`): a seed
+  // drops the branches Gate held, and the feeder sends them again.
+  var headerSeeds : Nat = 0;
   // `push_headers`' headers looked at, and their instructions, since the
   // start (for `stats`).
   transient var headersSeen = 0;
@@ -290,7 +293,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // down to while the tip is off that chain.
   public type ChainState = {
     tip : { height : Nat; hash : Blob };
-    header_tip : { height : Nat; hash : Blob; low : Nat; ready : Bool };
+    header_tip : { height : Nat; hash : Blob; low : Nat; ready : Bool; seeds : Nat };
     next : ?{ height : Nat; hash : Blob };
     undo_to : ?Nat;
     undo_failed : ?Text;
@@ -305,6 +308,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
         hash = switch (HeaderChain.hashAt(hdrs, hdrs.tip)) { case (?h) h; case null "" };
         low = hdrs.low;
         ready = hdrs.ready;
+        seeds = headerSeeds;
       };
       next = if (off or not hdrs.ready) null else switch (HeaderChain.hashAt(hdrs, tipHeight + 1)) {
         case (?h) ?{ height = tipHeight + 1; hash = h };
@@ -978,18 +982,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   }) : Bool {
     if (trusted(caller)) return true;
     switch msg {
-      // A stranger's headers: up to STRANGER_HEADERS of 80 bytes, the first
-      // new and passing every check (`HeaderChain.verify`: proof of work at
-      // the expected bits, so each call that comes in carries real work).
-      // The rest are checked by the call, which stops at the first refused.
+      // A stranger's headers (`strangerHeaders`; the call checks them
+      // again, for a canister's call, which skips `inspect`).
       case (#push_headers f) {
         if (arg.size() > STRANGER_HEADERS * 90 + 100) return false;
-        let raws = f();
-        if (raws.size() == 0 or raws.size() > STRANGER_HEADERS or not raws.all(func(r : Blob) : Bool = r.size() == 80)) return false;
-        switch (HeaderChain.verify(hdrs, sha, raws[0], Time.now() / 1_000_000_000, Pow.EASY, tipHeight + HEADERS_AHEAD)) {
-          case (#ok(#new _)) true;
-          case _ false;
-        };
+        strangerHeaders(f()) == null;
       };
       case (#push_mempool txs) {
         if (arg.size() > MEMPOOL_ARG_LIMIT or outOfService() != null) return false;
@@ -1207,6 +1204,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       case (#err e) Runtime.trap(e);
       case (#ok) {};
     };
+    headerSeeds += 1;
     undoFailed := null;
   };
 
@@ -1222,14 +1220,33 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     header_tip : Nat;
   };
 
+  // A stranger's headers, before any other work: up to STRANGER_HEADERS of
+  // 80 bytes, the first new and passing every check (`HeaderChain.verify`:
+  // proof of work at the expected bits, so each call carries real work),
+  // and not one Gate would prune at once. The rest are checked by the
+  // call, which stops at the first refused. Why not, or null.
+  func strangerHeaders(raws : [Blob]) : ?Text {
+    if (raws.size() == 0 or raws.size() > STRANGER_HEADERS) return ?("a stranger's call carries 1 to " # STRANGER_HEADERS.toText() # " headers");
+    if (not raws.all(func(r : Blob) : Bool = r.size() == 80)) return ?"a header is 80 bytes";
+    switch (HeaderChain.verify(hdrs, sha, raws[0], Time.now() / 1_000_000_000, Pow.EASY, tipHeight + HEADERS_AHEAD, tipHeight)) {
+      case (#ok(#new _)) null;
+      case (#ok(#known)) ?"a stranger's first header must be new: Gate holds it";
+      case (#err e) ?("a stranger's first header: " # e);
+    };
+  };
+
   // Headers, in order, each checked by Gate (HeaderChain.push): on the
   // heaviest chain or beside it. One that makes another branch the
   // heaviest, with the tip off it, starts the undo of the tip's blocks.
-  // Open to anyone: nothing rests on the sender (a stranger's call passes
-  // `inspect` only with a new first header that passes every check).
-  public shared func push_headers(raws : [Blob]) : async HeadersResult {
+  // Open to anyone: nothing rests on the sender. A stranger's call, from a
+  // canister too, goes on only past `strangerHeaders`.
+  public shared ({ caller }) func push_headers(raws : [Blob]) : async HeadersResult {
     if (raws.size() > MAX_HEADERS) Runtime.trap("over " # MAX_HEADERS.toText() # " headers");
     if (not hdrs.ready) Runtime.trap("Gate has no headers yet: set_raw_headers first");
+    if (not trusted(caller)) switch (strangerHeaders(raws)) {
+      case (?e) Runtime.trap(e);
+      case null {};
+    };
     let now = Time.now() / 1_000_000_000;
     var taken = 0;
     var known = 0;

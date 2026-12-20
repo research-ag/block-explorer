@@ -38,9 +38,10 @@
  *     so that Gate's answer says it still holds it, and no more than Gate
  *     takes ahead of its blocks: one more where bitcoind's branch ties
  *     Gate's heaviest chain there); the other branches bitcoind knows
- *     (`getchaintips`) inside Gate's window, each once; and the block Gate
- *     asks for
- *     (`chain_state`'s `next`), fetched by its hash, its transactions
+ *     (`getchaintips`) where Gate keeps a branch, each once Gate took it
+ *     whole (one it refused goes again a minute on; all go again after a
+ *     controller seeds Gate's header window anew); and the block Gate asks
+ *     for (`chain_state`'s `next`), fetched by its hash, its transactions
  *     stripped of witnesses. While Gate undoes blocks, this waits. If
  *     bitcoind doesn't have the block Gate asks for, this waits too. Where
  *     bitcoind's chain leaves Gate's deeper than Gate weighs a branch
@@ -80,6 +81,8 @@ const MAX_TIME_LOCK = 65_535 * 512;
 // blocks (Gate.mo's HEADERS_AHEAD).
 const PUSH_HEADERS = Number(process.env.PUSH_HEADERS ?? 500);
 const MAX_HEADERS = 2000;
+// How long a branch Gate refused waits before it goes again.
+const TIP_RETRY_MS = 60_000;
 const HEADERS_AHEAD = 2016;
 // How far below its blocks Gate keeps a branch (HeaderChain.FORK_DEPTH).
 const FORK_DEPTH = 2000;
@@ -232,17 +235,22 @@ let deepTold = "";
 // at once: Gate took new headers, or bitcoind's chain goes on above those
 // Gate held already. Not after a refusal: the same headers would come
 // again at once.
+// The lowest parent a branch Gate takes may have: a branch's first header
+// is kept FORK_DEPTH below Gate's blocks (or its header tip, where that is
+// lower; Gate refuses one lower, HeaderChain.keptFrom), and its median
+// reads 10 headers below its parent, or fewer where the window starts at
+// genesis.
+function branchFloor(header: { height: number; low: number }, tip: number): number {
+  return Math.max(header.low === 0 ? 0 : header.low + 10, Math.min(header.height, tip) - FORK_DEPTH - 1);
+}
+
 async function pushHeaders(
   gate: ActorSubclass<GateService>,
   tip: number,
   tipHash: string,
   header: { height: number; hash: string; low: number },
 ): Promise<boolean> {
-  // A branch's first header is kept FORK_DEPTH below Gate's blocks (or
-  // its header tip, where that is lower), and its median reads 10 headers
-  // below its parent, or fewer where the window starts at genesis. The
-  // walk down goes no further.
-  const lowest = Math.max(header.low === 0 ? 0 : header.low + 10, Math.min(header.height, tip) - FORK_DEPTH - 1);
+  const lowest = branchFloor(header, tip);
   let common: number;
   try {
     common = await commonWithNode(header.hash, lowest);
@@ -297,23 +305,33 @@ async function pushHeaders(
 
 // The branches beside bitcoind's active chain (`getchaintips`), so that Gate
 // sees every branch bitcoind knows: each one's headers from where it leaves
-// the active chain, once. Those that leave it below Gate's window (Gate
-// couldn't place them), are longer than a call, or that bitcoind found
-// invalid, are skipped; one that reaches past what Gate takes ahead of its
+// the active chain, once Gate took them all, until a controller seeds Gate's
+// header window again (`seeds`), which drops them. A branch Gate refused,
+// wholly or in part, goes again TIP_RETRY_MS on (its parent may have come
+// meanwhile). Those that leave the active chain below where Gate keeps a
+// branch, are longer than a call, or that bitcoind found invalid, are
+// skipped, and looked at again each time (bitcoind's active chain and
+// Gate's window move); one that reaches past what Gate takes ahead of its
 // blocks waits.
 const tipsDone = new Set<string>();
+const tipsRefused = new Map<string, { at: number; told: string }>();
+let tipsSeeds: bigint | null = null;
 
-async function pushTips(gate: ActorSubclass<GateService>, low: number, tip: number): Promise<number> {
+async function pushTips(gate: ActorSubclass<GateService>, header: { height: number; low: number; seeds: bigint }, tip: number): Promise<number> {
+  if (header.seeds !== tipsSeeds) {
+    tipsDone.clear();
+    tipsRefused.clear();
+    tipsSeeds = header.seeds;
+  }
+  const lowest = branchFloor(header, tip);
   const tips = await rpc.call<{ height: number; hash: string; branchlen: number; status: string }[]>("getchaintips");
   let taken = 0;
   for (const t of tips) {
     if (t.status === "active" || t.status === "invalid" || t.branchlen === 0 || tipsDone.has(t.hash)) continue;
     const from = t.height - t.branchlen + 1;
-    if (from <= low || t.branchlen > 2000) {
-      tipsDone.add(t.hash);
-      continue;
-    }
-    if (t.height > tip + HEADERS_AHEAD) continue;
+    if (from - 1 < lowest || t.branchlen > MAX_HEADERS || t.height > tip + HEADERS_AHEAD) continue;
+    const before = tipsRefused.get(t.hash);
+    if (before !== undefined && Date.now() - before.at < TIP_RETRY_MS) continue;
     const raws: Uint8Array[] = [];
     let h = t.hash;
     for (let i = 0; i < t.branchlen; i++) {
@@ -323,8 +341,15 @@ async function pushTips(gate: ActorSubclass<GateService>, low: number, tip: numb
     const r = await gate.push_headers(raws);
     const [refused] = r.refused;
     const what = `bitcoind's branch ${from}–${t.height} ${t.hash} (${t.status}): ${r.taken} new, ${r.known} known${r.switched > 0n ? `, the heaviest chain switched ${r.switched}×` : ""}; Gate's header tip ${r.header_tip}`;
-    log(refused !== undefined ? `${what}; refused at ${from + Number(refused.index)}: ${refused.why}` : what);
-    tipsDone.add(t.hash);
+    if (refused === undefined) {
+      log(what);
+      tipsDone.add(t.hash);
+      tipsRefused.delete(t.hash);
+    } else {
+      const m = `${what}; refused at ${from + Number(refused.index)}: ${refused.why}`;
+      if (m !== before?.told) log(m);
+      tipsRefused.set(t.hash, { at: Date.now(), told: m });
+    }
     taken += Number(r.taken);
   }
   return taken;
@@ -359,8 +384,8 @@ async function run(): Promise<void> {
         await seedHeaders(gate, height, displayHex(st.tip.hash));
         continue;
       }
-      const header = { height: Number(st.header_tip.height), hash: displayHex(st.header_tip.hash), low: Number(st.header_tip.low) };
-      if (await pushHeaders(gate, height, displayHex(st.tip.hash), header) || await pushTips(gate, header.low, height) > 0) {
+      const header = { height: Number(st.header_tip.height), hash: displayHex(st.header_tip.hash), low: Number(st.header_tip.low), seeds: st.header_tip.seeds };
+      if (await pushHeaders(gate, height, displayHex(st.tip.hash), header) || await pushTips(gate, header, height) > 0) {
         told = "";
         continue;
       }

@@ -37,7 +37,7 @@ export const gateIdl = ({ IDL }) => {
     const Point = IDL.Record({ height: IDL.Nat, hash: Blob });
     const ChainState = IDL.Record({
         tip: Point,
-        header_tip: IDL.Record({ height: IDL.Nat, hash: Blob, low: IDL.Nat, ready: IDL.Bool }),
+        header_tip: IDL.Record({ height: IDL.Nat, hash: Blob, low: IDL.Nat, ready: IDL.Bool, seeds: IDL.Nat }),
         next: IDL.Opt(Point),
         undo_to: IDL.Opt(IDL.Nat),
         undo_failed: IDL.Opt(IDL.Text),

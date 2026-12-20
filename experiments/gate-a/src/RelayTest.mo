@@ -3,13 +3,21 @@
 // of the undo the first started). An ingress message can't land between
 // two blocks of an undo: PocketIC runs a whole short undo in the round
 // that starts it. A canister's call goes in between Gate's own messages.
-// The relay must be one of Gate's feeders.
+// For `two`, the relay must be one of Gate's feeders. And `one`: a
+// stranger's call from a canister, which `inspect` doesn't see.
+import Error "mo:core/Error";
 import Principal "mo:core/Principal";
 
 persistent actor {
   type Gate = actor {
     push_headers : shared [Blob] -> async { taken : Nat; switched : Nat };
     chain_state : shared query () -> async { tip : { height : Nat; hash : Blob } };
+  };
+
+  // One `push_headers` call: the headers Gate took, or why the call failed.
+  public func one(gate : Principal, raws : [Blob]) : async { #ok : Nat; #err : Text } {
+    let g : Gate = actor (Principal.toText(gate));
+    try { #ok((await g.push_headers(raws)).taken) } catch (e) #err(Error.message(e));
   };
 
   // `first`, then, once Gate's tip is below its height before `first`,
