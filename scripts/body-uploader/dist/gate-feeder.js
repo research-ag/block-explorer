@@ -40,8 +40,10 @@
  *     Gate's heaviest chain there); the other branches bitcoind knows
  *     (`getchaintips`) where Gate keeps a branch, each once Gate took it
  *     whole (one it refused goes again a minute on; all go again after a
- *     controller seeds Gate's header window anew); and the block Gate asks
- *     for (`chain_state`'s `next`), fetched by its hash, its transactions
+ *     controller seeds Gate's header window anew, or where Gate's undo
+ *     lowers the floor it keeps branches above), one a poll and only while
+ *     there is no block to send; and the block Gate asks for
+ *     (`chain_state`'s `next`), fetched by its hash, its transactions
  *     stripped of witnesses. While Gate undoes blocks, this waits. If
  *     bitcoind doesn't have the block Gate asks for, this waits too. Where
  *     bitcoind's chain leaves Gate's deeper than Gate weighs a branch
@@ -289,28 +291,35 @@ async function pushHeaders(gate, tip, tipHash, header) {
     sent = { height: to, hash: hashes[hashes.length - 1] };
     return r.taken > 0n || to < limit;
 }
-// The branches beside bitcoind's active chain (`getchaintips`), so that Gate
-// sees every branch bitcoind knows: each one's headers from where it leaves
-// the active chain, once Gate took them all, until a controller seeds Gate's
-// header window again (`seeds`), which drops them. A branch Gate refused,
-// wholly or in part, goes again TIP_RETRY_MS on (its parent may have come
-// meanwhile). Those that leave the active chain below where Gate keeps a
-// branch, are longer than a call, or that bitcoind found invalid, are
-// skipped, and looked at again each time (bitcoind's active chain and
-// Gate's window move); one that reaches past what Gate takes ahead of its
-// blocks waits.
+// A branch beside bitcoind's active chain (`getchaintips`), so that Gate
+// sees every branch bitcoind knows: its headers from where it leaves the
+// active chain, once Gate took them all. A branch is sent again where Gate
+// may have dropped it: after a controller seeds Gate's header window anew
+// (`seeded_at`, the time of the last seed, which a reinstall doesn't
+// repeat), and where the floor Gate keeps branches above goes down (Gate
+// undid blocks), since Gate prunes those below the floor. A branch Gate
+// refused, wholly or in part, goes again TIP_RETRY_MS on (its parent may
+// have come meanwhile). Those that leave the active chain below that floor,
+// are longer than a call, or that bitcoind found invalid, are skipped, and
+// looked at again each time (bitcoind's active chain and Gate's window
+// move); one that reaches past what Gate takes ahead of its blocks waits.
+// One branch a call at most, so that a block Gate asks for waits for no
+// more than one: whether one was sent.
 const tipsDone = new Set();
 const tipsRefused = new Map();
-let tipsSeeds = null;
-async function pushTips(gate, header, tip) {
-    if (header.seeds !== tipsSeeds) {
+let tipsSeeded = null;
+let tipsFloor = null;
+async function pushTip(gate, header, tip) {
+    const lowest = branchFloor(header, tip);
+    if (header.seededAt !== tipsSeeded) {
         tipsDone.clear();
         tipsRefused.clear();
-        tipsSeeds = header.seeds;
+        tipsSeeded = header.seededAt;
     }
-    const lowest = branchFloor(header, tip);
+    else if (tipsFloor !== null && lowest < tipsFloor)
+        tipsDone.clear();
+    tipsFloor = lowest;
     const tips = await rpc.call("getchaintips");
-    let taken = 0;
     for (const t of tips) {
         if (t.status === "active" || t.status === "invalid" || t.branchlen === 0 || tipsDone.has(t.hash))
             continue;
@@ -323,8 +332,9 @@ async function pushTips(gate, header, tip) {
         const raws = [];
         let h = t.hash;
         for (let i = 0; i < t.branchlen; i++) {
-            raws.unshift(Buffer.from(await rpc.call("getblockheader", [h, false]), "hex"));
-            h = (await rpc.call("getblockheader", [h])).previousblockhash;
+            const raw = Buffer.from(await rpc.call("getblockheader", [h, false]), "hex");
+            raws.unshift(raw);
+            h = displayHex(raw.subarray(4, 36));
         }
         const r = await gate.push_headers(raws);
         const [refused] = r.refused;
@@ -340,9 +350,9 @@ async function pushTips(gate, header, tip) {
                 log(m);
             tipsRefused.set(t.hash, { at: Date.now(), told: m });
         }
-        taken += Number(r.taken);
+        return true;
     }
-    return taken;
+    return false;
 }
 async function run() {
     const gate = await gateActor(log);
@@ -375,11 +385,19 @@ async function run() {
                 await seedHeaders(gate, height, displayHex(st.tip.hash));
                 continue;
             }
-            const header = { height: Number(st.header_tip.height), hash: displayHex(st.header_tip.hash), low: Number(st.header_tip.low), seeds: st.header_tip.seeds };
-            if (await pushHeaders(gate, height, displayHex(st.tip.hash), header) || await pushTips(gate, header, height) > 0) {
+            const header = { height: Number(st.header_tip.height), hash: displayHex(st.header_tip.hash), low: Number(st.header_tip.low), seededAt: st.header_tip.seeded_at };
+            if (await pushHeaders(gate, height, displayHex(st.tip.hash), header)) {
                 told = "";
                 continue;
             }
+            // A branch beside bitcoind's chain, one a poll, where there is no
+            // block to send now.
+            const side = async () => {
+                if (!(await pushTip(gate, header, height)))
+                    return false;
+                told = "";
+                return true;
+            };
             const [undoTo] = st.undo_to;
             if (undoTo !== undefined) {
                 const [failed] = st.undo_failed;
@@ -389,6 +407,8 @@ async function run() {
                     // Undoing, or stopped where Gate holds no undo record (the
                     // seed's block, or a reorg deeper than its records) until that
                     // branch comes back: Gate's own words say which.
+                    if (await side())
+                        continue;
                     const [out] = await gate.out_of_service();
                     tell(out !== undefined ? out.why : `Gate's tip ${height} left the heaviest chain: Gate undoes its blocks down to ${undoTo}`);
                 }
@@ -397,6 +417,8 @@ async function run() {
             }
             const [next] = st.next;
             if (next === undefined) {
+                if (await side())
+                    continue;
                 tell(`at the tip ${height}`);
                 await sleep(poll);
                 continue;
@@ -407,6 +429,8 @@ async function run() {
                 raw = Buffer.from(await rpc.call("getblock", [nextHash, 0]), "hex");
             }
             catch (e) {
+                if (await side())
+                    continue;
                 tell(`Gate takes block ${next.height} ${nextHash} next, which bitcoind can't give: ${String(e).slice(0, 200)}`);
                 await sleep(poll);
                 continue;

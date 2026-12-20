@@ -112,9 +112,11 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // the checks of a branch 2,000 below the tip (HeaderChain.WINDOW's size).
   let hdrs = HeaderChain.new();
   transient let HEADERS_AHEAD : Nat = 2016;
-  // How often the header window was seeded (`set_raw_headers`): a seed
-  // drops the branches Gate held, and the feeder sends them again.
-  var headerSeeds : Nat = 0;
+  // When the header window was last seeded (`set_raw_headers`), in IC
+  // nanoseconds, one more where two seeds share a round: a seed drops the
+  // branches Gate held, and the feeder sends them again. A reinstall's
+  // seed comes later, so the value doesn't repeat.
+  var seededAt : Int = 0;
   // `push_headers`' headers looked at, and their instructions, since the
   // start (for `stats`).
   transient var headersSeen = 0;
@@ -293,7 +295,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   // down to while the tip is off that chain.
   public type ChainState = {
     tip : { height : Nat; hash : Blob };
-    header_tip : { height : Nat; hash : Blob; low : Nat; ready : Bool; seeds : Nat };
+    header_tip : { height : Nat; hash : Blob; low : Nat; ready : Bool; seeded_at : Int };
     next : ?{ height : Nat; hash : Blob };
     undo_to : ?Nat;
     undo_failed : ?Text;
@@ -308,7 +310,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
         hash = switch (HeaderChain.hashAt(hdrs, hdrs.tip)) { case (?h) h; case null "" };
         low = hdrs.low;
         ready = hdrs.ready;
-        seeds = headerSeeds;
+        seeded_at = seededAt;
       };
       next = if (off or not hdrs.ready) null else switch (HeaderChain.hashAt(hdrs, tipHeight + 1)) {
         case (?h) ?{ height = tipHeight + 1; hash = h };
@@ -1204,7 +1206,8 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       case (#err e) Runtime.trap(e);
       case (#ok) {};
     };
-    headerSeeds += 1;
+    let now = Time.now();
+    seededAt := if (now > seededAt) now else seededAt + 1;
     undoFailed := null;
   };
 

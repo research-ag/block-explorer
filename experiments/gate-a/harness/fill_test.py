@@ -1233,7 +1233,7 @@ def main():
             if g3.chain_state()["tip"] != (tip3 + 10, late[-1]):
                 raise SystemExit("after the header window's seed again: %r" % (g3.chain_state(),))
             # The seed dropped the branches Gate held beside its chain: the
-            # feeder sends bitcoind's again (`seeds` changed), the one
+            # feeder sends bitcoind's again (`seeded_at` changed), the one
             # beside theirs[0] among them.
             again = [line for line in lines[mark:] if easychain.display(stale) in line]
             if not again:
