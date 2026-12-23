@@ -56,7 +56,9 @@ a branch: the feeder says so and sends nothing, and Gate serves on. Last,
 a tie at the lead: a branch bitcoind doesn't know, 2,016 ahead of Gate's
 blocks, and bitcoind's chain beside it, as long and one further; a new
 feeder sends the header above the lead, Gate switches, and takes
-bitcoind's next block. The seed (`gate-feeder seed`) cut short after
+bitcoind's next block. Then, with the undo ring made one block, a reorg
+two blocks deep: Gate undoes its tip, holds no undo record for the next
+and stays out of service, and the feeder says why. The seed (`gate-feeder seed`) cut short after
 `set_tip`, run again, sends the header window's seed alone.
 
   OLD_GATE=path/to/live.wasm python3 fill_test.py ...
@@ -1240,6 +1242,8 @@ def main():
             ties = [first] + chain3.branch(first, 2016)
             node3.set_active(ties[-1])
             undos = g3.stats()["undos"]
+            # One undo record from the next block on: for the last part.
+            g3.call("set_undo_ring", ["nat", "nat64"], [1, 1 << 40], "setup")
             run = subprocess.Popen(["node", feeder_js, "run"], env=dict(env3, PUSH_HEADERS="500"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             until("the heaviest chain switched")
             # Its first block, then the next, which bitcoind can't give.
@@ -1248,6 +1252,20 @@ def main():
             if st["tip"] != (tip3 + 11, first) or st["header_tip"] != (tip3 + 2027, ties[-1]) or g3.stats()["undos"] != undos:
                 raise SystemExit("bitcoind's chain past a tie at the lead: %r, %d undos" % (st, g3.stats()["undos"] - undos))
             print("the feeder: bitcoind's chain tied a branch it doesn't know at the lead (2,016 ahead); it sent the header above the lead, Gate switched, then the block", flush=True)
+            # A reorg deeper than Gate's undo records: Gate holds the lead's
+            # first block's record alone. bitcoind's chain leaves Gate's 2
+            # below its tip and outweighs the lead by a header. Gate undoes
+            # its tip, then holds no undo record for the next and stays out
+            # of service until that branch comes back; the feeder says so in
+            # Gate's words, not that Gate still undoes.
+            deeper = chain3.branch(late[1], tip3 + 2028 - (tip3 + 9))
+            node3.set_active(deeper[-1])
+            until("holds no undo record")
+            st, s3 = g3.chain_state(), g3.stats()
+            (on,) = g3.query("is_serving", [], [])
+            if st["tip"] != (tip3 + 10, late[-1]) or st["header_tip"] != (tip3 + 2028, deeper[-1]) or s3["undos"] != undos + 1 or on:
+                raise SystemExit("a reorg deeper than the undo records: %r, %d undos, serving %r" % (st, s3["undos"] - undos, on))
+            print("the feeder: a reorg deeper than Gate's undo records; Gate undid its tip and stopped, and the feeder said why", flush=True)
         finally:
             run.kill()
             run.communicate()

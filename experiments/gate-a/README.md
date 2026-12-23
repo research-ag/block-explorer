@@ -21,7 +21,7 @@ step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
 | `harness/capture.py` | reads the replay data from bitcoind's JSON-RPC (read-only), run over ssh on the node; `has` and `reorg` for a stale block |
 | `harness/easychain.py` | made-up header chains at regtest's difficulty for the tests: seeds, real blocks under made-up headers, branches that make Gate undo |
 | `harness/fetch_headers.py` | real mainnet headers from an Esplora API (block_explorer's, queries), each checked against its hash |
-| `harness/headers_test.py` | the headers and Gate's own undos (*Headers and undos*): made-up branches on `gate-easy`, real headers through a retarget and a real block on `gate`, a real mainnet reorg (the stale block 974,400), and the window's reach (a branch header at a retarget, checked with the headers 2,016 ahead) |
+| `harness/headers_test.py` | the headers and Gate's own undos (*Headers and undos*): made-up branches on `gate-easy`, the undo ring, real headers through a retarget and a real block on `gate`, a real mainnet reorg (the stale block 974,400), and the window's reach (a branch header at a retarget, checked with the headers 2,016 ahead) |
 | `harness/replay.py` | the replay on a PocketIC server (on `gate-easy`: the blocks under made-up headers, the undos from mined branches), with its checks (coins after each block, an undo and redo of the last block, two blocks undone and applied again with each one's median time past, a push after the upgrade); `--heap --page-bench` times a sorted page of the mempool from the order maps and from one scan of the entries (`Gate.page_bench`, `Mempool.pageScan`) as the mempool grows |
 | `harness/report.py` | the replay's figures against the go criteria |
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
@@ -219,8 +219,25 @@ after an upload:
   queue full, its cycles at the freezing threshold) fails whole, the
   switch with it, and the feeder sends it again; an undo message that
   can't be sent later tries again a minute on. With no undo record for the tip
-  (the seed's block), it stays out of service until that branch comes
-  back. Nobody can undo a block by a call.
+  (the seed's block, or a reorg deeper than the records), it stays out of
+  service until that branch comes back (the feeder says why, in
+  `out_of_service`'s words). Nobody can undo a block by a call.
+- **Undo records**: the last 100 blocks', in a ring of 256 MiB in the undo
+  Region. A block's record starts at 0 again once the one before it ended
+  past 256 MiB, and the records it writes over go, with all older ones,
+  so the Region passes 256 MiB by one record at most (it doesn't shrink:
+  the live one keeps the size it grew to). A recent block's record is
+  ~0.5-1 MB, so 100 blocks take ~50-100 MB; the bytes bound only blocks
+  of unusual size. `stats` shows them (`undo_records`, `undo_low`,
+  `undo_bytes`, `undo_end`, `undo_region`); `set_undo_ring`, the
+  controllers' alone, makes the ring smaller for the tests (an upgrade
+  restores it). An upgrade from a build without the ring keeps the
+  records: the first block after it drops all but the newest 99. The way
+  back to a build without the ring is a snapshot taken before the upgrade,
+  not that build's wasm alone: once the ring has started at 0 again,
+  records it still holds lie past where it writes, and the older build,
+  which writes on from there, would write over them and later read
+  another block's bytes as their undo.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
   block Gate's tip shares with bitcoind's chain, then the block Gate asks
   for, by hash, and waits if bitcoind doesn't have it. While Gate holds

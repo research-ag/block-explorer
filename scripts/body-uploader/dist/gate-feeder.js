@@ -317,9 +317,15 @@ async function run() {
             const [undoTo] = st.undo_to;
             if (undoTo !== undefined) {
                 const [failed] = st.undo_failed;
-                tell(failed !== undefined
-                    ? `Gate's tip ${height} left the heaviest chain, and its undo failed: ${failed}`
-                    : `Gate's tip ${height} left the heaviest chain: Gate undoes its blocks down to ${undoTo}`);
+                if (failed !== undefined)
+                    tell(`Gate's tip ${height} left the heaviest chain, and its undo failed: ${failed}`);
+                else {
+                    // Undoing, or stopped where Gate holds no undo record (the
+                    // seed's block, or a reorg deeper than its records) until that
+                    // branch comes back: Gate's own words say which.
+                    const [out] = await gate.out_of_service();
+                    tell(out !== undefined ? out.why : `Gate's tip ${height} left the heaviest chain: Gate undoes its blocks down to ${undoTo}`);
+                }
                 await sleep(poll);
                 continue;
             }
