@@ -361,41 +361,45 @@ Caveats:
   in 3,327 `fill_groups` calls (6.41 GB, ~15T); `gate-fill check` matched
   the totals and a sample of 2,000 coins.
 - **Headers:** hash and median time from 920,146, one longest BIP68 time
-  lock back (`gate-feeder seed`), then each block's.
+  lock back (`gate-feeder seed`), then each block's. The verified
+  headers' window starts at 979,776: `gate-feeder run` seeded it at
+  980,974 (1,199 headers), right after the upgrade that brought them.
 - **On the node** (`~/gate-b/`, apart from block_explorer's uploaders):
   `gate-b.sh` (`scripts/body-uploader/gate-b.sh`: `convert`, `fill-start`,
-  `check`, `seed`, `start` the block feeder; the live one also has `serve`,
-  to turn a stopped service on again, which goes with the verified headers)
-  and `mempool/gate-mempool.sh`,
+  `check`, `seed`, `start` the block feeder) and `mempool/gate-mempool.sh`,
   a copy of the mempool uploader that sends to Gate.
 - **`get`:** block_explorer's typed query for the mempool's parts, in its
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
   block_explorer for the rest. The projected blocks are PR #127's (linear
   time on chains).
-- **The live version** is commit 28857da (module `0x900ae0d1…`, #123's
-  branch with #163, #165 and #166, built with sha2 0.3.4), since
-  2026-12-19 17:43 UTC: the cap kept at 200 MB, the signature checks kept
-  off. Its way back is the snapshot `00000000000000000000000000c0caf60101`
-  (10.29 GiB, ≈0.28T cycles a day to keep at the 13-node storage price),
-  taken at 17:43:42 with the feeder and Gate stopped, right before the
-  install (17:43:54): see the next point. Built with `build.sh` and moc
-  1.16.2 from an export of the commit; 9d6fe00 rebuilt the same way gave
-  its installed module 0x4b3d984c's code, data and Candid byte for byte
-  (only the `motoko:stable-types` metadata differs, in path-dependent
-  type-name hashes). Before it, 9d6fe00 (`0x4b3d984c…`, #123's branch with #151,
-  #152, #157 and #160) since 09:45 UTC, the cap kept at 200 MB, the
-  signature checks on until 10:37 UTC. 34696a5 (`0x27efa72c…`) isn't a
-  way back from 9d6fe00: moc refuses to drop the stable variable #157 adds
-  (`signatureChecks`). Before 9d6fe00, 34696a5 since 2026-12-18 10:15 UTC
-  (PR #151, the cap as a setting: 150 MB, then 200 MB from 14:09 UTC);
-  before that 7c8c7ea since 2026-12-17 15:02 UTC, which moc wouldn't take
-  back either (34696a5's `mempoolCap`); 277d459, 4046466 and 0d0875f have
-  7c8c7ea's interface and stable variables. 3f40eb3 isn't one either. The
-  feeder and its tools on the node are 9d6fe00's since that upgrade
-  (0d0875f's before, kept in `~/gate-b/bak-pre-9d6fe00`; no feeder code
-  changed up to 28857da); the mempool uploader there is 7c8c7ea's (as
-  `main`'s since #143, the same as this branch's), since 15:57 UTC on
-  2026-12-17.
+- **The live version** is commit 81a8d08 (module `0xe5d74da0…`), #169's
+  head before its last rebase: its source and its feeder are 28aaa04's,
+  this branch with #167, #168 and #169. It's live since 2026-12-20 19:52
+  UTC, the cap kept at 200 MB, the signature checks kept off. Built with
+  `build.sh` and moc 1.16.2 from a checkout of the commit.
+  - **Its way back** is the snapshot `00000000000000010000000000c0caf60101`
+    (28857da and its state; 10.44 GiB, ≈0.28T cycles a day to keep at the
+    13-node storage price), taken at 19:52:01 with the feeder and Gate
+    stopped, right before the install, and with it the feeder kept in
+    `~/gate-b/bak-pre-81a8d08`. 28857da's wasm alone is none: see the undo
+    records above.
+  - **On the node,** the feeder and `gate-b.sh` are 81a8d08's since 19:53
+    UTC that day (9d6fe00's before; no feeder code changed up to 28857da).
+    The mempool uploader is 7c8c7ea's (as `main`'s since #143, the same as
+    this branch's), since 15:57 UTC on 2026-12-17.
+  - **Before it:** 28857da (`0x900ae0d1…`, with #163, #165 and #166, built
+    with sha2 0.3.4) since 2026-12-19 17:43 UTC; 9d6fe00 (`0x4b3d984c…`,
+    with #151, #152, #157 and #160) since 09:45 UTC that day, the signature
+    checks on until 10:37 UTC; 34696a5 (`0x27efa72c…`, PR #151, the cap as a
+    setting: 150 MB, then 200 MB from 14:09 UTC) since 2026-12-18 10:15 UTC;
+    7c8c7ea since 2026-12-17 15:02 UTC. moc refuses to go back from 9d6fe00
+    to 34696a5 (it would drop #157's stable variable, `signatureChecks`) and
+    from 34696a5 to 7c8c7ea (`mempoolCap`). 277d459, 4046466 and 0d0875f
+    have 7c8c7ea's interface and stable variables. 3f40eb3 isn't a way
+    back either.
+  - **A rebuild** of 9d6fe00 the same way gave its installed module's code,
+    data and Candid byte for byte (only the `motoko:stable-types` metadata
+    differs, in path-dependent type-name hashes).
 - **The way back from the flat spend (#166) is a snapshot.** From the
   upgrade that brings #166 on, a spend marks its record in place and a
   group spent whole stays in its page, dropped. A wasm from before #166
@@ -408,14 +412,16 @@ Caveats:
   afterwards doesn't repair the table. So take a canister snapshot right
   before that upgrade, and back out by loading it (code and state
   together). Never install the older wasm on the state #166 has written.
+  The snapshot taken then, `00000000000000000000000000c0caf60101`, is gone:
+  81a8d08's took its place, so nothing leads back past #166 any more.
 - **After 2026-12-15's reviews,** live since 0d0875f: the fill and the
   seed's headers are bound to one conversion and closed by the seed, no
   block goes in before it, the bench's made-up groups and a conversion
   can't share a table, Gate serves from the feeder's first block after
-  a seed, a stopped service comes on again only for the stop and the tip
-  that were checked (`gate-feeder serve`), a wrong or missing verifier
-  reply admits nothing, and the mempool's hash indexes get a secret seed at
-  every start.
+  a seed, a wrong or missing verifier reply admits nothing, and the
+  mempool's hash indexes get a secret seed at every start. (A stopped
+  service came on again only by `gate-feeder serve`, until 81a8d08: Gate
+  now undoes its blocks itself and serves again when it's done.)
 - **Core's cluster limits,** live since 4046466 (10:35 UTC that day): 64
   linked transactions and 101,000 vB, and at most 100 stored descendants of
   a transaction, ported from PR #139. Before, 25 ancestors and 25
@@ -504,16 +510,17 @@ Caveats:
   - **The uploader** must send the two side by side: `mempool-uploader`
     does since PR #143, and so does the one on the node
     (`~/gate-b/mempool`).
-- **Gaps:** `push_block` checks the parent and the merkle root, not proof
-  of work or the heaviest branch: it trusts its one feeder (controllers and
-  the feeder's key only), whose bitcoind validated the block. Gate's
+- **Gaps:** `push_block` (controllers and the feeders only) takes only the
+  heaviest verified chain's next block, with its merkle root matched and
+  its inputs in the set, but it doesn't check the transactions' scripts,
+  signatures or amounts: for those it relies on the block's proof of work
+  and on the feeder's bitcoind, which validated it. Gate's
   verifier is block_explorer's build, so its free `verify` is open to
   anyone here too, called as an update at the verifier's own cost
   (`verifier/README.md`; kept open by decision). Out of cycles, it would
-  fail every push that needs a signature checked: watch its balance. The undo
-  records aren't capped yet (~0.45 MB a block). An upgrade empties the
-  mempool, and the uploader's next pass fills it again (97,000 transactions
-  in 52 minutes on 2026-12-17).
+  fail every push that needs a signature checked: watch its balance. An
+  upgrade empties the mempool, and the uploader's next pass fills it again
+  (97,000 transactions in 52 minutes on 2026-12-17).
 
 ## Caveats
 
