@@ -23,7 +23,10 @@
    - headers ahead of the blocks, to 2,016 above the tip and no further;
      the window trimmed to 6,144, and a header below it refused; competing
      headers kept 2,000 below Gate's blocks, not the header tip (a fork at
-     the tip and its child taken), and pruned below that;
+     the tip and its child taken), and one lower refused, as Gate would
+     prune it at once: by the call, by `inspect` to a stranger each time,
+     and by the call to a canister that isn't a feeder; `headers_held`
+     says which headers Gate holds;
    - an upgrade keeps the headers;
    - the shortest seed (HeaderChain.seedFrom): a branch that forks 100
      below its tip is checked, a deeper one refused; that branch replaces
@@ -34,6 +37,15 @@
    its branch comes back; records in a ring of bytes, written over from
    the oldest, undone across the ring's end; an upgrade's limits back to
    100 blocks; the setter refused to a stranger.
+   A stranger's headers (`push_headers` is open): taken when the first is
+   new and passes every check, refused by `inspect` otherwise (known,
+   proof of work, unknown parent, not 80 bytes, none, over 100); a junk
+   header after a good one refused by the call; a stranger's heavier
+   branch, which Gate undoes its blocks for; `set_raw_headers` and
+   `push_block` still refused to a stranger. A stranger's call from a
+   canister (out/relaytest, not a feeder), which `inspect` doesn't see:
+   the call itself refuses it (known, unknown parent, over 100), and takes
+   100.
 2. --real: on out/gate (Bitcoin's own checks), real mainnet headers
    (fetch_headers.py; HEADERS.json from 977760 on), the seed from the
    difficulty period's first block, the headers through the retarget at
@@ -285,17 +297,37 @@ def part_easy(p, stub):
     r, _ = g.push_headers([chain.raw(h) for h in rival], "beside the tip")
     if r[H("taken")] != 2 or r[H("refused")] or g.stats()["header_forks"] != forks + 2:
         raise SystemExit("a fork at Gate's tip, 2,016 headers behind the header tip: %r, forks %d" % (r, g.stats()["header_forks"]))
-    # 2,000 below Gate's tip a competing header stays, one lower goes at
-    # once, and its child finds no parent.
+    # 2,000 below Gate's tip a competing header stays. One lower Gate would
+    # prune at once: refused, by the call, by `inspect` to a stranger each
+    # time it comes, and by the call to a canister that isn't a feeder
+    # (`inspect` doesn't see a canister's call). Its child finds no parent.
     at = lambda h: chain.path(run[-1], h)[0]
     kept, gone = chain.child(at(T + 10 - 2001)), chain.child(at(T + 10 - 2002))
-    g.push_headers([chain.raw(kept)], "2,000 below the tip")
-    r, _ = g.push_headers([chain.raw(gone)], "2,001 below the tip")
+    r, _ = g.push_headers([chain.raw(kept)], "2,000 below the tip")
     if r[H("taken")] != 1 or g.stats()["header_forks"] != forks + 3:
-        raise SystemExit("competing headers 2,000 and 2,001 below Gate's tip: %r, forks %d" % (r, g.stats()["header_forks"]))
+        raise SystemExit("a competing header 2,000 below Gate's tip: %r, forks %d" % (r, g.stats()["header_forks"]))
+    floor = "below height %d, the lowest Gate keeps a branch at" % (T + 10 - 2000)
+    header_refused(g, [chain.raw(gone)], floor)
+    stranger = hashlib.sha256(b"stranger").digest()[:28] + b"\x02"
+    for _ in range(2):
+        refused("canister_inspect_message explicitly refused message",
+                lambda: p.wait(p.submit(g.c, "push_headers", pic.encode([("vec", "blob")], [[chain.raw(gone)]]), effective=g.c, sender=stranger)))
+    g.call("set_feeders", [("vec", "principal")], [[]], "setup")
+    (r,) = pic.decode(p.update(relay, "one", pic.encode(["principal", ("vec", "blob")], [g.c, [chain.raw(gone)]])))
+    if r[0] != H("err") or floor not in r[1] or g.stats()["header_forks"] != forks + 3:
+        raise SystemExit("a header 2,001 below Gate's tip from a canister that isn't a feeder: %r, forks %d" % (r, g.stats()["header_forks"]))
     header_refused(g, [chain.raw(chain.child(gone))], "unknown parent")
+    # What Gate holds (`headers_held`, for the feeder): the kept header and
+    # the header tip, not the refused one nor one never sent; no count limit.
+    (held,) = g.query("headers_held", [("vec", "blob")], [[kept, gone, run[-1], chain.child(run[-1])]])
+    if list(held) != [True, False, True, False]:
+        raise SystemExit("headers_held: %r" % (held,))
+    (held,) = g.query("headers_held", [("vec", "blob")], [[kept, gone] * 25000])
+    if list(held) != [True, False] * 25000:
+        raise SystemExit("headers_held, 50,000 hashes: %d answers" % (len(held),))
     print("  2,016 headers ahead of the blocks, %.2fM instructions each; the window from %d (6,144); the %d competing headers below Gate's tip kept, "
-          "a fork at its tip and its child taken; one 2,000 below it kept, one 2,001 below pruned"
+          "a fork at its tip and its child taken; one 2,000 below it kept, one 2,001 below refused by the call, by inspect to a stranger twice, "
+          "and by the call to a canister that isn't a feeder"
           % (per / 1e6, s["header_low"], forks), flush=True)
 
     # A tie at the lead: another branch from Gate's tip (T + 10), as long
@@ -465,6 +497,89 @@ def part_ring(p, stub):
     print("  after an upgrade, 100 records and 256 MiB again: %d records after 12 blocks (%d before)" % (g.stats()["undo_records"], n), flush=True)
 
 
+def part_open(p, stub):
+    print("1c. a stranger's headers on gate-easy", flush=True)
+    g, _ = new_gate(p, stub, GATE_EASY)
+    chain = easychain.Chain(b"open")
+    T = 700_000
+    times = [int(time.time()) - 30 * 86400 + 600 * i for i in range(11)]
+    raws, base = chain.seed(T, times)
+    g.call("set_tip", TIP_TYPES, [T, base, times], "setup")
+    g.call("set_raw_headers", [("vec", "blob")], [raws], "seed")
+    stranger = hashlib.sha256(b"stranger").digest()[:28] + b"\x02"
+
+    def as_stranger(method, types, values):
+        return pic.decode(p.wait(p.submit(g.c, method, pic.encode(types, values), effective=g.c, sender=stranger)))
+
+    def push(raws):
+        (r,) = as_stranger("push_headers", [("vec", "blob")], [raws])
+        return r
+
+    INSPECT = "canister_inspect_message explicitly refused message"
+    bodies = {}
+    A, h = [], base
+    for i in range(3):
+        h, bodies[h] = easychain.coinbase_block(chain, h, b"A %d" % i)
+        A.append(h)
+    r = push([chain.raw(x) for x in A])
+    if r[H("taken")] != 3 or g.chain_state()["header_tip"] != (T + 3, A[-1]):
+        raise SystemExit("a stranger's headers: %r" % (r,))
+    print("  a stranger's 3 headers taken", flush=True)
+    refused(INSPECT, lambda: push([chain.raw(A[0])]))
+    t = chain.next_time(A[-1])
+    nonce = 0
+    while int.from_bytes(dsha(easychain.header(0x20000000, A[-1], dsha(b"x"), t, EASY_BITS, nonce)), "little") <= easychain.EASY_TARGET:
+        nonce += 1
+    refused(INSPECT, lambda: push([easychain.header(0x20000000, A[-1], dsha(b"x"), t, EASY_BITS, nonce)]))
+    refused(INSPECT, lambda: push([easychain.mine(0x20000000, dsha(b"nowhere"), dsha(b"y"), t)[0]]))
+    refused(INSPECT, lambda: push([chain.raw(chain.child(A[-1]))[:79]]))
+    refused(INSPECT, lambda: push([]))
+    run = chain.branch(A[-1], 101)
+    refused(INSPECT, lambda: push([chain.raw(x) for x in run]))
+    r = push([chain.raw(x) for x in run[:100]])
+    if r[H("taken")] != 100:
+        raise SystemExit("a stranger's 100 headers: %r" % (r,))
+    print("  inspect refuses a stranger's call whose first header is known, fails proof of work, has an unknown parent, isn't 80 bytes; none, or 101; 100 taken", flush=True)
+    junk = easychain.header(0x20000000, dsha(b"nowhere"), dsha(b"x"), t, EASY_BITS, 0)
+    r = push([chain.raw(run[100]), junk])
+    if r[H("taken")] != 1 or not r[H("refused")] or r[H("refused")][0][H("index")] != 1:
+        raise SystemExit("a good header, then junk: %r" % (r,))
+    print("  a good header, then junk: the first taken, the call refused the second (%s)" % r[H("refused")][0][H("why")], flush=True)
+    refused(INSPECT, lambda: as_stranger("set_raw_headers", [("vec", "blob")], [raws]))
+    refused(INSPECT, lambda: as_stranger("push_block", ["blob", ("vec", "blob")], [bodies[A[0]][:80], []]))
+    # A stranger's heavier branch: Gate undoes its blocks for it.
+    catch_up(g, bodies)
+    if g.chain_state()["tip"] != (T + 3, A[-1]):
+        raise SystemExit("A's blocks: %r" % (g.chain_state(),))
+    B = chain.branch(A[0], 104)
+    undos = g.stats()["undos"]
+    r = push([chain.raw(x) for x in B[:100]])
+    r2 = push([chain.raw(x) for x in B[100:]])
+    s = g.wait_undos()
+    if r2[H("switched")] != 1 or s["undos"] - undos != 2 or g.chain_state()["tip"] != (T + 1, A[0]):
+        raise SystemExit("a stranger's heavier branch: %r, %d undone, %r" % (r2, s["undos"] - undos, g.chain_state()))
+    print("  a stranger's heavier branch (104 on A's first): Gate undid A's 2 blocks above it by itself", flush=True)
+    # A stranger's call from a canister (not a feeder): `inspect` doesn't
+    # see it, the call checks it first.
+    relay = p.create_canister()
+    install(p, relay, open(RELAY, "rb").read(), pic.encode([], []))
+
+    def from_canister(raws):
+        (r,) = pic.decode(p.update(relay, "one", pic.encode(["principal", ("vec", "blob")], [g.c, raws])))
+        return r
+    more = chain.branch(B[-1], 101)
+    for raws, want in (([chain.raw(B[0])], "must be new"),
+                       ([easychain.mine(0x20000000, dsha(b"nowhere"), dsha(b"z"), t)[0]], "unknown parent"),
+                       ([chain.raw(x) for x in more], "1 to 100 headers")):
+        r = from_canister(raws)
+        if r[0] != H("err") or want not in r[1]:
+            raise SystemExit("a stranger canister's call that should fail for %r: %r" % (want, r))
+    r = from_canister([chain.raw(x) for x in more[:100]])
+    if r != (H("ok"), 100) or g.chain_state()["header_tip"] != (T + 205, more[99]):
+        raise SystemExit("a stranger canister's 100 headers: %r, %r" % (r, g.chain_state()))
+    print("  a stranger's call from a canister: refused by the call (known, unknown parent, 101 headers); 100 taken", flush=True)
+
+
 def coins_of(blocks, below):
     """The coins `blocks` spend that were made below height `below`."""
     return [(unhex_id(t), v, val, bytes.fromhex(s), h, cb) for b in blocks
@@ -613,6 +728,7 @@ def main():
         install(p, stub, open(STUB, "rb").read(), pic.encode([], []))
         part_easy(p, stub)
         part_ring(p, stub)
+        part_open(p, stub)
         if a.real:
             part_real(p, stub, *a.real)
         if a.reorg:

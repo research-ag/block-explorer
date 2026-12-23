@@ -6,7 +6,7 @@
 // - Headers: `push_headers`, each checked by Gate itself as block_explorer
 //   checks them (HeaderChain.mo): the heaviest chain it knows, over a
 //   trailing window of 6,144. The node that sends them is no source of
-//   truth: only what Gate can verify counts.
+//   truth: only what Gate can verify counts. Anyone may send them.
 // - Blocks: `push_block(header, txs)`, the transactions stripped of their
 //   witnesses: only the block of the heaviest chain's header at the tip's
 //   height + 1 (`chain_state` says which), checked against its merkle
@@ -118,6 +118,10 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   transient var headersInstructions = 0;
   // Headers in one `push_headers` call, at most.
   transient let MAX_HEADERS : Nat = 2000;
+  // A stranger's call, at most: `inspect` lets in every copy of a call
+  // until the first one runs (its first header is new till then), and Gate
+  // pays each one's ingress, so a stranger's stay small (~8 KB).
+  transient let STRANGER_HEADERS : Nat = 100;
 
   // The buckets the synthetic fill wrote.
   let filled = VarArray.repeat<Nat8>(0, init.buckets / 8 + 1);
@@ -309,6 +313,16 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       undo_to = if off ?commonHeight() else null;
       undo_failed = undoFailed;
     };
+  };
+
+  // Which of `hashes` (headers' hashes, in internal byte order) Gate holds,
+  // on its heaviest chain in the window or on a branch beside it: for the
+  // feeder, which sends a branch bitcoind knows only where Gate doesn't
+  // hold its tip, and keeps nothing about what it sent. No count limit: a
+  // message's 2 MB holds ~60K hashes, a lookup each, far below a query's
+  // instruction limit.
+  public query func headers_held(hashes : [Blob]) : async [Bool] {
+    Array.map<Blob, Bool>(hashes, func(h) = HeaderChain.holds(hdrs, h));
   };
 
   // The tip: its height and hash ("" before `set_tip`).
@@ -943,6 +957,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       #get : Any;
       #get_feeders : Any;
       #chain_state : Any;
+      #headers_held : Any;
       #is_serving : Any;
       #last_undo : Any;
       #last_block : Any;
@@ -955,7 +970,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
       #page_use : Any;
       #prof_sums : Any;
       #push_block : Any;
-      #push_headers : Any;
+      #push_headers : () -> (raws : [Blob]);
       #push_mempool : () -> (txs : [Blob]);
       #reset_counts : Any;
       #set_evict_limit : Any;
@@ -974,6 +989,12 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
   }) : Bool {
     if (trusted(caller)) return true;
     switch msg {
+      // A stranger's headers (`strangerHeaders`; the call checks them
+      // again, for a canister's call, which skips `inspect`).
+      case (#push_headers f) {
+        if (arg.size() > STRANGER_HEADERS * 90 + 100) return false;
+        strangerHeaders(f()) == null;
+      };
       case (#push_mempool txs) {
         if (arg.size() > MEMPOOL_ARG_LIMIT or outOfService() != null) return false;
         switch (base()) {
@@ -981,7 +1002,7 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
           case (#err _) false;
         };
       };
-      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #push_headers _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_mempool_cap _ or #set_profile _ or #set_raw_headers _ or #set_settle_each_input _ or #set_signature_checks _ or #set_tip _ or #set_undo_ring _) false;
+      case (#add_coins _ or #bench_table _ or #fill_begin _ or #fill_groups _ or #fill_synthetic _ or #mempool_digest _ or #noop _ or #page_bench _ or #push_block _ or #reset_counts _ or #set_evict_limit _ or #set_feeders _ or #set_headers _ or #set_mempool_cap _ or #set_profile _ or #set_raw_headers _ or #set_settle_each_input _ or #set_signature_checks _ or #set_tip _ or #set_undo_ring _) false;
       case _ true;
     };
   };
@@ -1205,13 +1226,33 @@ persistent actor class Gate(init : { salt : Blob; buckets : Nat; verifier : Prin
     header_tip : Nat;
   };
 
+  // A stranger's headers, before any other work: up to STRANGER_HEADERS of
+  // 80 bytes, the first new and passing every check (`HeaderChain.verify`:
+  // proof of work at the expected bits, so each call carries real work),
+  // and not one Gate would prune at once. The rest are checked by the
+  // call, which stops at the first refused. Why not, or null.
+  func strangerHeaders(raws : [Blob]) : ?Text {
+    if (raws.size() == 0 or raws.size() > STRANGER_HEADERS) return ?("a stranger's call carries 1 to " # STRANGER_HEADERS.toText() # " headers");
+    if (not raws.all(func(r : Blob) : Bool = r.size() == 80)) return ?"a header is 80 bytes";
+    switch (HeaderChain.verify(hdrs, sha, raws[0], Time.now() / 1_000_000_000, Pow.EASY, tipHeight + HEADERS_AHEAD, tipHeight)) {
+      case (#ok(#new _)) null;
+      case (#ok(#known)) ?"a stranger's first header must be new: Gate holds it";
+      case (#err e) ?("a stranger's first header: " # e);
+    };
+  };
+
   // Headers, in order, each checked by Gate (HeaderChain.push): on the
   // heaviest chain or beside it. One that makes another branch the
   // heaviest, with the tip off it, starts the undo of the tip's blocks.
+  // Open to anyone: nothing rests on the sender. A stranger's call, from a
+  // canister too, goes on only past `strangerHeaders`.
   public shared ({ caller }) func push_headers(raws : [Blob]) : async HeadersResult {
-    admin(caller);
     if (raws.size() > MAX_HEADERS) Runtime.trap("over " # MAX_HEADERS.toText() # " headers");
     if (not hdrs.ready) Runtime.trap("Gate has no headers yet: set_raw_headers first");
+    if (not trusted(caller)) switch (strangerHeaders(raws)) {
+      case (?e) Runtime.trap(e);
+      case null {};
+    };
     let now = Time.now() / 1_000_000_000;
     var taken = 0;
     var known = 0;

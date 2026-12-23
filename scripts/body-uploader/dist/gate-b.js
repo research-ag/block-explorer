@@ -52,6 +52,7 @@ export const gateIdl = ({ IDL }) => {
         set_raw_headers: IDL.Func([IDL.Vec(Blob)], [], []),
         chain_state: IDL.Func([], [ChainState], ["query"]),
         out_of_service: IDL.Func([], [IDL.Opt(IDL.Record({ why: IDL.Text, tip: Blob }))], ["query"]),
+        headers_held: IDL.Func([IDL.Vec(Blob)], [IDL.Vec(IDL.Bool)], ["query"]),
         set_tip: IDL.Func([IDL.Nat, Blob, IDL.Vec(IDL.Nat32)], [], []),
         set_headers: IDL.Func([Blob, IDL.Vec(IDL.Tuple(IDL.Nat, Blob, IDL.Nat32))], [], []),
         coin: IDL.Func([Blob, IDL.Nat32], [IDL.Opt(Coin)], ["query"]),

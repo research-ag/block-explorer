@@ -1241,12 +1241,25 @@ running uploaders, which stay unchanged. It follows bitcoind:
   takes a snapshot from before the upgrade: the older build would write
   over records the ring holds past its write position.
 - **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
-  block Gate's tip shares with bitcoind's chain, then the block Gate asks
-  for (`chain_state`'s `next`), by hash; it waits if bitcoind doesn't
-  have it. It never undoes. Where bitcoind's chain leaves Gate's deeper
-  than Gate weighs a branch, it says so as an error and sends nothing.
-- Only the controllers and the feeder's principal may call `push_block`
-  and `push_headers` (a caller check).
+  block Gate's tip shares with bitcoind's chain, and the other branches
+  bitcoind knows (`getchaintips`) where Gate keeps a branch and doesn't
+  hold its tip (Gate's `headers_held` query: the feeder remembers nothing
+  it sent), one a poll and only at the tip, then the block
+  Gate asks for (`chain_state`'s `next`), by hash; it waits if bitcoind
+  doesn't have it. It never undoes. Where bitcoind's chain leaves Gate's
+  deeper than Gate weighs a branch, it says so as an error and sends none
+  of that chain's headers.
+- **`push_headers` is open to anyone.** A stranger's call passes
+  `inspect` only with 1-100 headers whose first is new, passes every
+  check and isn't one Gate would prune at once, so each one Gate pays for
+  carries real proof of work and leaves a header behind. The call repeats
+  those checks for a stranger first, as a canister's call skips
+  `inspect`.
+- **`push_block` stays the controllers' and the feeders'** (a caller
+  check). An open one would need `inspect` to check the merkle root, so
+  that a junk body under the right header costs Gate nothing; that takes
+  175-350M instructions for recent full blocks (sha2 on wasm32), over
+  inspect's 200M. The node can withhold a block, not forge one.
 - **Not checked:** a branch that leaves the chain more than 2,000 below
   Gate's blocks, or below its window of 6,144 headers (Gate can't weigh
   it, and refuses its headers; Gate serves its own chain until a

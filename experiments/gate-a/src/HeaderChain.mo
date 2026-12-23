@@ -164,6 +164,11 @@ module {
   // Competing headers held.
   public func forkCount(s : State) : Nat = s.forks.byId.size();
 
+  // Whether Gate holds header `hash`: on the canonical chain in the window,
+  // or on a branch beside it (with every header below it, down to the
+  // canonical chain).
+  public func holds(s : State, hash : Blob) : Bool = s.index.get(Blob.compare, hash) != null or s.forks.contains(hash);
+
   // ------------------------------------------------------------------
   // The seed.
   // ------------------------------------------------------------------
@@ -309,22 +314,28 @@ module {
 
   func check(r : Result.Result<(), Text>) : ?Text = switch r { case (#err e) ?e; case (#ok) null };
 
-  // Header `raw` checked and stored: on the canonical chain, beside it, or
-  // in place of its tip and the blocks under it to a common ancestor (a
-  // heavier branch). `nowSecs` is the IC's clock. A header above
-  // `maxHeight` is refused, Gate keeps its applied blocks in the window,
-  // unless it is on a branch beside the canonical chain and makes that
-  // branch the heaviest: a branch that ties the canonical chain at
-  // `maxHeight` still takes over with one header more (its work is read
-  // from its bits before they are checked; the checks refuse a header
-  // whose bits are wrong). Never further: two such branches that switch
-  // in turn (their bits differ after a retarget) could otherwise climb.
-  // So the canonical tip goes one above `maxHeight` at most, and only
-  // with a switch.
-  // `applied` is the height of Gate's applied tip: competing headers stay
-  // FORK_DEPTH below it even where the headers run further ahead of it, so
-  // that a branch which replaces Gate's blocks can still be weighed.
-  public func push(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat, applied : Nat) : Result.Result<Pushed, Text> {
+  // What `verify` found: a header Gate holds, or a new one that passed,
+  // with its height and work, and whether it extends the canonical tip.
+  public type Checked = {
+    #known;
+    #new : { hash : Blob; prev : Blob; height : Nat; work : Nat; extends : Bool };
+  };
+
+  // Header `raw` checked against what Gate holds, nothing stored: for
+  // `push`, and for `inspect` (a stranger's first header). `nowSecs` is the
+  // IC's clock. A header above `maxHeight` is refused, Gate keeps its
+  // applied blocks in the window, unless it is on a branch beside the
+  // canonical chain and makes that branch the heaviest: a branch that ties
+  // the canonical chain at `maxHeight` still takes over with one header
+  // more (its work is read from its bits before they are checked; the
+  // checks refuse a header whose bits are wrong). Never further: two such
+  // branches that switch in turn (their bits differ after a retarget)
+  // could otherwise climb. So the canonical tip goes one above `maxHeight`
+  // at most, and only with a switch. A header beside the canonical chain
+  // that `push` would prune at once (below `keptFrom`, `applied` the
+  // height of Gate's applied tip) is refused: it would leave nothing
+  // behind, and could come again and again.
+  public func verify(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat, applied : Nat) : Result.Result<Checked, Text> {
     if (not s.ready) return #err("Gate has no headers yet (to be seeded)");
     if (raw.size() != 80) return #err("a header is 80 bytes");
     let ?parsed = Header.parseHeader(raw) else return #err("the header doesn't parse");
@@ -335,6 +346,7 @@ module {
     let extends = p.canonical and p.height == s.tip;
     let work = p.work + Header.chainWork(parsed.bits);
     if (height > maxHeight + 1 or (height > maxHeight and (extends or work <= s.tipWork))) return #err("ahead of Gate's blocks: headers go at most to height " # maxHeight.toText() # " until more blocks are applied, or one above it where they make a branch beside the heaviest chain the heaviest");
+    if (not extends and work <= s.tipWork and height < keptFrom(s, applied)) return #err("below height " # keptFrom(s, applied).toText() # ", the lowest Gate keeps a branch at (FORK_DEPTH below its blocks or its header tip, or its window's low end)");
     // block_explorer's one-year rule: not far below the tip in time.
     if (Prim.nat32ToNat(parsed.time) + ONE_YEAR_SECS < Prim.nat32ToNat(timeAt(s, s.tip))) return #err("the header's time is more than a year before the tip's");
     let expected : Nat32 = if easy EASY_BITS else if (height % RETARGET == 0 and height >= RETARGET) {
@@ -362,15 +374,31 @@ module {
       };
     } else check(Header.validateParsed(parsed, hash, height, expected, p.hash, mtp, nowSecs));
     switch failed { case (?e) return #err e; case null {} };
-    if (extends) {
-      append(s, hash, raw, work);
-      prune(s, applied);
-      return #ok(#extended);
+    #ok(#new { hash; prev = parsed.prev_hash; height; work; extends });
+  };
+
+  // Header `raw` checked (`verify`) and stored: on the canonical chain,
+  // beside it, or in place of its tip and the blocks under it to a common
+  // ancestor (a heavier branch). `applied` is the height of Gate's applied
+  // tip: competing headers stay FORK_DEPTH below it even where the headers
+  // run further ahead of it, so that a branch which replaces Gate's blocks
+  // can still be weighed.
+  public func push(s : State, sha : Sha256.Digest, raw : Blob, nowSecs : Int, easy : Bool, maxHeight : Nat, applied : Nat) : Result.Result<Pushed, Text> {
+    switch (verify(s, sha, raw, nowSecs, easy, maxHeight, applied)) {
+      case (#err e) #err e;
+      case (#ok(#known)) #ok(#known);
+      case (#ok(#new h)) {
+        if (h.extends) {
+          append(s, h.hash, raw, h.work);
+          prune(s, applied);
+          return #ok(#extended);
+        };
+        s.forks.add(h.hash, h.height, { hash = h.hash; prev = h.prev; raw; height = h.height; work = h.work });
+        let result = if (h.work > s.tipWork) switchTo(s, h.hash, h.work) else #fork;
+        prune(s, applied);
+        #ok(result);
+      };
     };
-    s.forks.add(hash, height, { hash; prev = parsed.prev_hash; raw; height; work });
-    let result = if (work > s.tipWork) switchTo(s, hash, work) else #fork;
-    prune(s, applied);
-    #ok(result);
   };
 
   // The chain switched to the branch ending at fork header `id`, heavier
@@ -404,9 +432,15 @@ module {
   // canonical parent left the window (`low`). Gate's headers run at most
   // 2016 ahead of its blocks (`push`'s maxHeight), so the cut is above the
   // window's low end unless Gate has undone blocks since.
-  func prune(s : State, applied : Nat) {
+  // The lowest height a competing header is kept at (`prune`), `applied`
+  // the height of Gate's applied tip.
+  public func keptFrom(s : State, applied : Nat) : Nat {
     let below = Nat.min(s.tip, applied);
-    let cut = Nat.max(s.low + 1, if (below >= FORK_DEPTH) below - FORK_DEPTH : Nat else 0);
+    Nat.max(s.low + 1, if (below >= FORK_DEPTH) below - FORK_DEPTH : Nat else 0);
+  };
+
+  func prune(s : State, applied : Nat) {
+    let cut = keptFrom(s, applied);
     var dropped = false;
     label drop loop {
       let ?(h, ids) = s.forks.byHeight.minEntry() else break drop;
