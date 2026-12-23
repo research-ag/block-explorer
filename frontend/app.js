@@ -42,9 +42,11 @@ function deriveHost() {
 // ---------------------------------------------------------------------------
 // Candid IDL for the BlockExplorer canister: the typed query, and the two
 // other queries the page calls (a txid by its index, an uploader's blocks).
+// `gate`: Gate's (experiments/gate-a, the wasm32 mempool canister), whose
+// typed query answers the mempool's parts only, in the same types.
 // ---------------------------------------------------------------------------
 
-const idlFactory = ({ IDL }) => {
+const idlFactoryFor = (gate) => ({ IDL }) => {
   const Blob = IDL.Vec(IDL.Nat8);
   // W (internal byte order) and the witness reserved value, from the
   // block's raw-upload record. `none` when the block has no record (not
@@ -237,8 +239,13 @@ const idlFactory = ({ IDL }) => {
     was_confirmed: WasConfirmed,
   });
   const TxPage = IDL.Record({ start: IDL.Nat, txs: IDL.Vec(Tx), next: IDL.Opt(IDL.Nat) });
-  const Utxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Nat });
-  // A script's transactions in the mempool (step 2e).
+  // A UTXO of the set, and its spender in the mempool.
+  const Utxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Nat, spender: IDL.Opt(Spender) });
+  // An output the mempool pays a script and doesn't spend: unconfirmed, or
+  // in a block the set hasn't applied yet (`height`).
+  const MempoolUtxo = IDL.Record({ txid: Blob, vout: IDL.Nat32, value: IDL.Nat64, height: IDL.Opt(IDL.Nat) });
+  // A script's transactions in the mempool (step 2e), and the outputs they
+  // pay it that none of them spends (at most 50, `more` past them).
   const ScriptMempool = IDL.Record({
     funded_count: IDL.Nat,
     funded_sum: IDL.Nat,
@@ -246,6 +253,8 @@ const idlFactory = ({ IDL }) => {
     spent_sum: IDL.Nat,
     tx_count: IDL.Nat,
     txids: IDL.Vec(Blob),
+    utxos: IDL.Vec(MempoolUtxo),
+    more: IDL.Bool,
   });
   const ScriptUtxos = IDL.Record({
     count: IDL.Nat,
@@ -418,6 +427,23 @@ const idlFactory = ({ IDL }) => {
     double_spends: IDL.Opt(IDL.Variant({ ok: IDL.Vec(DoubleSpend), err: Error })),
   });
 
+  if (gate) {
+    const GateRequest = IDL.Record({
+      mempool: IDL.Opt(IDL.Null),
+      mempool_summary: IDL.Opt(IDL.Null),
+      mempool_page: IDL.Opt(IDL.Record({ sort: MempoolSort, descending: IDL.Bool, offset: IDL.Nat, limit: IDL.Nat })),
+      mempool_blocks: IDL.Opt(IDL.Null),
+    });
+    const GateResponse = IDL.Record({
+      state_time: IDL.Nat64,
+      tip: IDL.Record({ height: IDL.Nat, hash: Blob, time: IDL.Nat32 }),
+      mempool: IDL.Opt(Mempool),
+      mempool_summary: IDL.Opt(MempoolSummary),
+      mempool_page: IDL.Opt(MempoolPage),
+      mempool_blocks: IDL.Opt(MempoolBlocks),
+    });
+    return IDL.Service({ get: IDL.Func([GateRequest], [GateResponse], ["query"]) });
+  }
   return IDL.Service({
     get: IDL.Func([QueryRequest], [QueryResponse], ["query"]),
     txid_at_index: IDL.Func([IDL.Nat], [IDL.Opt(IDL.Text)], ["query"]),
@@ -451,7 +477,51 @@ const agent = await HttpAgent.create({
   rootKey: env.IC_ROOT_KEY,
 });
 
-const actor = Actor.createActor(idlFactory, { agent, canisterId });
+const actor = Actor.createActor(idlFactoryFor(false), { agent, canisterId });
+
+// ---------------------------------------------------------------------------
+// The mempool's backend (the ⚙ button): block_explorer answers every part
+// of a view, or Gate answers the mempool's parts (home's mempool card, the
+// Mempool page) and block_explorer the rest. Gate keeps the UTXO set,
+// recent headers and the mempool only, so blocks, transactions, addresses
+// and the double-spends (Gate has no list of them) stay with
+// block_explorer either way. The choice is kept in this browser.
+// ---------------------------------------------------------------------------
+
+const GATE_CANISTER_ID = env["PUBLIC_CANISTER_ID:gate"] ?? "zq5ia-6qaaa-aaaag-azl3a-cai";
+// How long Gate gets to answer (askSplit). Its agent is its own, with
+// requests that end by then too: those of a Gate that hangs don't pile up,
+// a few more at each poll, beside block_explorer's.
+const GATE_WAIT_MS = 10_000;
+const gateAgent = await HttpAgent.create({
+  host: deriveHost(),
+  rootKey: env.IC_ROOT_KEY,
+  fetch: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(GATE_WAIT_MS) }),
+});
+const gateActor = Actor.createActor(idlFactoryFor(true), { agent: gateAgent, canisterId: GATE_CANISTER_ID });
+const GATE_PARTS = ["mempool", "mempool_summary", "mempool_page", "mempool_blocks"];
+const BACKEND_KEY = "mempoolBackend";
+// This page's choice: the stored one when the page loads, then what's
+// picked here. Another tab's switch changes only the stored one: this page
+// would otherwise ask the other backend under its own badge and order.
+let backendChosen = "block_explorer";
+try {
+  if (localStorage.getItem(BACKEND_KEY) === "gate") backendChosen = "gate";
+} catch {
+  // No storage (a private window's setting).
+}
+const backend = () => backendChosen;
+// What the badge shows: Gate's tip at its last answer (and how it stands
+// to block_explorer's), or its failure, from the reply at `gateSeenOrder`.
+let gateSeen = null;
+let gateSeenOrder = NO_ORDER;
+// The page's choice of mempool backend, counted: each switch is a new
+// generation, and a reply sent before it is older than any after
+// (`isOlder`), so a poll still out at the switch shows nothing.
+let backendGen = 0;
+// "the canister" or "Gate", for the mempool's texts.
+const mempoolCanister = () => (backend() === "gate" ? "Gate" : "the canister");
+const mempoolOwner = () => (backend() === "gate" ? "Gate's" : "the canister's");
 
 // ---------------------------------------------------------------------------
 // The typed query. `parts` names what a view needs:
@@ -485,23 +555,93 @@ function natOpt(x) {
 // stages.js), and each reply keeps its place (`orderOf`: its state's time,
 // then the order sent): the parts both render (the tip, the header chain,
 // the sync status, home's list) are rendered from the newest.
+// With Gate as the mempool's backend, its parts are ordered and kept fresh
+// by Gate's own state time (`gate_state_time`, `newestGate`,
+// `mempoolOrderOf`). A reply Gate failed (`gate_failed`) has no state of
+// its: only when it was sent orders it (time 0n), never block_explorer's
+// clock, which could keep the failure over Gate's next answer.
 let askSeq = 0;
 let newestState = 0n;
+let newestGate = 0n;
 const askOrder = new WeakMap();
+const gateOrder = new WeakMap();
 const orderOf = (r) => askOrder.get(r) ?? NO_ORDER;
+const mempoolOrderOf = (r) => gateOrder.get(r) ?? orderOf(r);
 async function ask(parts) {
   const seq = ++askSeq;
+  const gen = backendGen;
+  // The badge, in the order of the parts it stands for: an older reply
+  // (a poll's that fails after a view's answered) leaves it.
+  const seeGate = (r, time) => {
+    const order = { time, seq, gen };
+    gateOrder.set(r, order);
+    if (gen !== backendGen || isOlder(order, gateSeenOrder)) return;
+    gateSeen = r.gate_seen;
+    gateSeenOrder = order;
+    renderBackend();
+  };
   const { r, time } = await askFresh(
     () => askGet(parts),
     (r) => opt(r.state_time) ?? 0n,
     () => newestState,
-  );
+    (r) => r.gate_state_time === undefined || r.gate_state_time >= newestGate,
+  ).catch((e) => {
+    if (e.gateReply) seeGate(e.gateReply, 0n);
+    throw e;
+  });
   if (time > newestState) newestState = time;
-  askOrder.set(r, { time, seq });
+  askOrder.set(r, { time, seq, gen });
+  if (r.gate_state_time !== undefined) {
+    if (r.gate_state_time > newestGate) newestGate = r.gate_state_time;
+    seeGate(r, r.gate_state_time);
+  } else if (r.gate_failed) seeGate(r, 0n);
   return r;
 }
 function askGet(parts) {
-  return actor.get({
+  const req = requestOf(parts);
+  if (backend() !== "gate" || !GATE_PARTS.some((k) => parts[k])) return actor.get(req);
+  return askSplit(req);
+}
+
+// Gate's mempool parts in block_explorer's reply, which keeps its own
+// state_time and tip; Gate's state time comes with them
+// (`gate_state_time`, which orders them: `mempoolOrderOf`). Where Gate
+// doesn't answer, its parts are null: the views say it didn't answer
+// them. So too where it hasn't answered in GATE_WAIT_MS: the rest of the
+// reply, and the poll's next turn, don't wait for it any longer. For the
+// badge (`gate_seen`), the two tips compared: Gate behind, or at the same
+// height with another hash (another branch). Where block_explorer fails,
+// so does the request; if Gate did too, the error says so (`gateReply`),
+// for the mempool's views and the badge.
+async function askSplit(req) {
+  const none = Object.fromEntries(GATE_PARTS.map((k) => [k, []]));
+  const [be, g] = await Promise.all([
+    actor.get({ ...req, ...none }).then((r) => ({ r }), (e) => ({ failed: e })),
+    within(GATE_WAIT_MS, gateActor.get(Object.fromEntries(GATE_PARTS.map((k) => [k, req[k]])))).catch((e) => ({ failed: e })),
+  ]);
+  const gateReply = g.failed && { ...none, gate_failed: true, gate_seen: { error: String(g.failed.message || g.failed) } };
+  if (be.failed) throw Object.assign(be.failed, { gateReply });
+  const r = be.r;
+  if (gateReply) return { ...r, ...gateReply };
+  const gate_seen = {
+    height: g.tip.height,
+    behind: r.tip.height > g.tip.height ? r.tip.height - g.tip.height : 0n,
+    otherBranch: r.tip.height === g.tip.height && hashToHex(r.tip.hash) !== hashToHex(g.tip.hash),
+  };
+  return { ...r, ...Object.fromEntries(GATE_PARTS.map((k) => [k, g[k]])), gate_state_time: g.state_time, gate_seen };
+}
+
+// `promise`, or an error if it isn't settled in `ms`.
+function within(ms, promise) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer in ${ms / 1000} s`)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+function requestOf(parts) {
+  return {
     chain: parts.chain ? [null] : [],
     sync: parts.sync ? [null] : [],
     uploaders: natOpt(parts.uploaders),
@@ -532,7 +672,7 @@ function askGet(parts) {
       : [],
     mempool_blocks: parts.mempool_blocks ? [null] : [],
     double_spends: parts.double_spends ? [{ after: parts.double_spends.after ? [parts.double_spends.after] : [], reorged: [parts.double_spends.reorged] }] : [],
-  });
+  };
 }
 
 // Candid's shapes: an opt is [] or [x]; a variant an object of one key.
@@ -1213,7 +1353,7 @@ function renderSync(s, tip, txidHeight) {
         link("#double-spends", "The double-spends the explorer keeps", "those it double-spent for good"),
         ")",
       ],
-      ["Address balances", "unspent outputs only: no history, no mempool"],
+      ["Address balances", "unspent outputs only, with what the mempool pays and spends of them: no history"],
       ["Block size and weight", `canonical blocks above height ${fmtNat(st.start_height)}`],
       ["Block fees", ...(ratesFrom !== null ? ["blocks ", heightLink(ratesFrom), " and up, as the set applies them"] : ["none yet"])],
       [
@@ -1254,7 +1394,7 @@ async function loadHome() {
   if (!r) return null;
   renderCommon(r);
   showRecent(opt(r.blocks) ?? [], orderOf(r));
-  renderMempool(opt(r.mempool), orderOf(r));
+  renderMempool(opt(r.mempool), mempoolOrderOf(r));
   const [k, d] = variant(opt(r.block));
   if (k === "ok") renderBlock(d, r.tip.height);
   show("home");
@@ -1361,12 +1501,12 @@ function renderMempool(m, order) {
   if (isOlder(order, mempoolOrder)) return;
   mempoolOrder = order;
   if (!m) {
-    $("mempool-count").textContent = "the canister didn't answer it";
+    $("mempool-count").textContent = `${mempoolCanister()} didn't answer it`;
     $("mempool-body").replaceChildren();
     $("mempool-empty").style.display = "none";
     return;
   }
-  $("mempool-count").textContent = `${plural(m.count, "transaction")} in the canister's mempool`;
+  $("mempool-count").textContent = `${plural(m.count, "transaction")} in ${mempoolOwner()} mempool`;
   $("mempool-body").replaceChildren(
     ...m.recent.map((t) => {
       const seen = nsToSecs(t.first_seen);
@@ -1418,10 +1558,10 @@ async function loadMempool() {
   const r = await askView(current, { ...VIEW, mempool_summary: true, mempool_blocks: true, mempool_page: mpPart() });
   if (!r) return null;
   renderCommon(r);
-  renderMempoolSummary(opt(r.mempool_summary), r, orderOf(r));
-  renderNextBlock(opt(r.mempool_blocks), orderOf(r));
+  renderMempoolSummary(opt(r.mempool_summary), r, mempoolOrderOf(r));
+  renderNextBlock(opt(r.mempool_blocks), mempoolOrderOf(r));
   // A load shows its rows as they are; the poll's new ones slide in.
-  renderMempoolList(opt(r.mempool_page), key, orderOf(r), false);
+  renderMempoolList(opt(r.mempool_page), key, mempoolOrderOf(r), false);
   show("mempool");
   setUrl("#mempool");
   setStatus($("search-status"), "");
@@ -1457,7 +1597,7 @@ function setText(id, text) {
 function tileValue(id, text, sub, title) {
   const node = $(id);
   if (changed(node, `${text}\u0000${sub ?? ""}\u0000${title ?? ""}`))
-    node.replaceChildren(el("span", { title }, text), sub ? el("span", { class: "sub" }, sub) : null);
+    node.replaceChildren(...[el("span", { title }, text), sub ? el("span", { class: "sub" }, sub) : null].filter(Boolean));
 }
 
 // Bars from `specs` ({ cls, height, title }), the ones there updated in place
@@ -1494,7 +1634,7 @@ function renderMempoolSummary(m, r, order) {
     }
     $("mp-hist-note").textContent = "";
     $("mp-hist-empty").style.display = "none";
-    $("mp-note").textContent = "the canister didn't answer it";
+    $("mp-note").textContent = `${mempoolCanister()} didn't answer it`;
     mpHistRates = [];
     renderHistLines();
     return;
@@ -1511,8 +1651,8 @@ function renderMempoolSummary(m, r, order) {
   if (oldest === null) tileValue("mp-oldest", "—");
   else tileValue("mp-oldest", fmtAgo(nsToSecs(oldest)), `${fmtTime(nsToSecs(oldest))} UTC`);
   // Incoming: the last INCOMING_WINDOW minutes, from their start to the
-  // state's time; a bar per minute.
-  const now = opt(r.state_time) ?? BigInt(Date.now()) * 1_000_000n;
+  // state's time (Gate's, for Gate's summary); a bar per minute.
+  const now = r.gate_state_time ?? opt(r.state_time) ?? BigInt(Date.now()) * 1_000_000n;
   const minute = (now / MINUTE_NS) * MINUTE_NS;
   const from = minute - (INCOMING_WINDOW - 1n) * MINUTE_NS;
   let count = 0n;
@@ -1631,7 +1771,7 @@ function renderNextBlock(m, order) {
     for (const id of tiles) tileValue(id, "—");
     $("nb-estimates").replaceChildren();
     delete $("nb-estimates").dataset.sig;
-    setText("nb-note", "the canister didn't answer it");
+    setText("nb-note", `${mempoolCanister()} didn't answer it`);
     mpBlockEnds = [];
     renderHistLines();
     return;
@@ -1885,11 +2025,12 @@ function mpGo() {
 
 // The list from a reply at `order` that asked for page `key` (mpKey): one
 // for another page (the sort or the offset changed since) is dropped, and
-// so is one older than the list's for the same page. With `animate`, on the
+// so is one asked of the other backend before a switch, whatever the page
+// shown meanwhile, and one older than the list's for the same page. With `animate`, on the
 // live view, new rows trickle in (mpTrickle); otherwise, and on a load, the
 // rows are placed as they are.
 function renderMempoolList(p, key, order, animate = true) {
-  if (key !== mpKey()) return;
+  if (key !== mpKey() || (order.gen ?? 0) !== backendGen) return;
   const same = mpShown !== null && mpShown.key === key;
   if (same && isOlder(order, mpShown.order)) return;
   for (const b of document.querySelectorAll("#mempool-page button.sort")) {
@@ -1901,7 +2042,7 @@ function renderMempoolList(p, key, order, animate = true) {
     mpStopTrickle();
     mpPlace([]);
     $("mp-empty").style.display = "none";
-    $("mp-range").textContent = "the canister didn't answer it";
+    $("mp-range").textContent = `${mempoolCanister()} didn't answer it`;
     for (const id of ["mp-first", "mp-prev", "mp-next"]) $(id).disabled = true;
     return;
   }
@@ -2761,23 +2902,26 @@ function renderConflicts(c, ck, loss) {
   );
 }
 
+// An output's spender in the mempool: unconfirmed, or in a block whose
+// transactions the set hasn't applied yet.
+function spentBy(spender) {
+  const h = opt(spender.height);
+  return el(
+    "span",
+    {},
+    el("span", { class: "warn" }, "spent"),
+    " by ",
+    txLink(spender.txid, `${shortHex(hashToHex(spender.txid))}:${spender.vin}`),
+    " ",
+    h !== null ? el("span", { class: "sub" }, "in block ", heightLink(h), ", not applied yet") : el("span", { class: "sub" }, "unconfirmed"),
+  );
+}
+
 // An output's spent cell: spent or unspent in the UTXO set, and where the
-// set has it unspent, its spender in the mempool: unconfirmed, or in a
-// block whose transactions the set hasn't applied yet.
+// set has it unspent, its spender in the mempool (`spentBy`).
 function spentCell(o) {
   const spender = opt(o.spender);
-  if (spender) {
-    const h = opt(spender.height);
-    return el(
-      "span",
-      {},
-      el("span", { class: "warn" }, "spent"),
-      " by ",
-      txLink(spender.txid, `${shortHex(hashToHex(spender.txid))}:${spender.vin}`),
-      " ",
-      h !== null ? el("span", { class: "sub" }, "in block ", heightLink(h), ", not applied yet") : el("span", { class: "sub" }, "unconfirmed"),
-    );
-  }
+  if (spender) return spentBy(spender);
   const spent = opt(o.spent);
   return spent === null
     ? el("span", { class: "muted" }, "—")
@@ -2820,7 +2964,10 @@ function inputDetails(input) {
 
 // ---------------------------------------------------------------------------
 // An address: its unspent outputs, their count and sum, in pages newest
-// first. No history, no mempool.
+// first. With the mempool (step 2e): first, on the first page, the
+// outputs its transactions pay the address that none of them spends (as
+// Esplora's /utxo lists them), and each of the set's that one spends
+// marked with its spender. No history.
 // ---------------------------------------------------------------------------
 
 let addrText = null;
@@ -2870,7 +3017,8 @@ async function loadAddress(text, page = 0, after = null) {
   setStatus($("addr-status"), "");
   setCell("addr-count", fmtNat(v.count));
   setCell("addr-balance", `${fmtBtc(v.balance)} BTC`);
-  renderAddrMempool(opt(v.mempool));
+  const m = opt(v.mempool);
+  renderAddrMempool(m);
   const inProgress = opt(v.in_progress);
   setCell(
     "addr-height",
@@ -2881,32 +3029,60 @@ async function loadAddress(text, page = 0, after = null) {
       : "",
   );
   addrNext = opt(v.next);
+  // The mempool's outputs on the first page, above the set's: unconfirmed,
+  // or in a block whose transactions the set hasn't applied yet.
+  const pending = page === 0 && m ? m.utxos : [];
+  const confirmations = (h) => fmtNat(r.tip.height - h + 1n);
   $("addr-utxos").replaceChildren(
-    ...v.utxos.map((u) =>
-      el(
+    ...pending.map((o) => {
+      const h = opt(o.height);
+      return el(
         "tr",
         {},
-        el("td", {}, txLink(u.txid, `${hashToHex(u.txid)}:${u.vout}`)),
+        el("td", {}, txLink(o.txid, `${hashToHex(o.txid)}:${o.vout}`)),
+        el("td", {}, fmtBtc(o.value)),
+        el("td", {}, h !== null ? [heightLink(h), el("span", { class: "muted" }, ", not applied yet")] : el("span", { class: "warn" }, "unconfirmed")),
+        el("td", {}, h !== null ? confirmations(h) : el("span", { class: "warn" }, "unconfirmed")),
+      );
+    }),
+    ...v.utxos.map((u) => {
+      const spender = opt(u.spender);
+      return el(
+        "tr",
+        {},
+        el("td", {}, txLink(u.txid, `${hashToHex(u.txid)}:${u.vout}`), spender ? el("div", {}, spentBy(spender)) : null),
         el("td", {}, fmtBtc(u.value)),
         el("td", {}, heightLink(u.height)),
-        el("td", {}, fmtNat(r.tip.height - u.height + 1n)),
-      ),
-    ),
+        el("td", {}, confirmations(u.height)),
+      );
+    }),
   );
-  // A cursor names an output, not its rank now: outputs spent since the
-  // first page shift the ranks, so a later page says its count and the
-  // current total, not "outputs 26–50".
-  $("addr-shown").textContent = v.utxos.length
-    ? page === 0
-      ? `${range("output", 1, v.utxos.length)} of ${fmtNat(v.count)}, newest first`
-      : `page ${fmtNat(page + 1)}: ${plural(v.utxos.length, "output")} older than the page before, of ${fmtNat(v.count)} unspent now`
-    : v.count === 0n
-      ? "no unspent outputs: an address that spent everything it received shows nothing here"
-      : "";
+  $("addr-shown").textContent = addrShown(page, v, pending, m !== null && m.more);
   $("addr-newest").disabled = page === 0;
   $("addr-newer").disabled = page === 0;
   $("addr-older").disabled = addrNext === null;
   return true;
+}
+
+// What the address's page shows: the mempool's outputs, then the set's.
+// A cursor names an output, not its rank now: outputs spent since the
+// first page shift the ranks, so a later page says its count and the
+// current total, not "outputs 26–50".
+function addrShown(page, v, pending, more) {
+  const spent = v.utxos.filter((u) => opt(u.spender) !== null).length;
+  const set =
+    (v.utxos.length
+      ? page === 0
+        ? `${range("output", 1, v.utxos.length)} of ${fmtNat(v.count)}, newest first`
+        : `page ${fmtNat(page + 1)}: ${plural(v.utxos.length, "output")} older than the page before, of ${fmtNat(v.count)} unspent now`
+      : v.count === 0n
+        ? pending.length
+          ? "no confirmed ones"
+          : "no unspent outputs: an address that spent everything it received shows nothing here"
+        : "") + (spent ? `; ${fmtNat(spent)} of them spent in the mempool` : "");
+  if (!pending.length) return set;
+  const mine = plural(pending.length, "unconfirmed output");
+  return `${more ? `the newest ${mine} (more not shown)` : mine}, then ${set}`;
 }
 
 // The address's transactions in the mempool (step 2e): how many, what they
@@ -3472,12 +3648,22 @@ async function poll() {
   }
   const listKey = shownKind === "mempool" && !mp.paused ? mpKey() : null;
   if (listKey !== null) parts.mempool_page = mpPart();
+  // Only a reply that asked for it: one sent before home was shown has no
+  // mempool part, which would clear the rows.
+  const renderMempoolParts = (r) => {
+    if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), mempoolOrderOf(r));
+    if (parts.mempool_summary && shownKind === "mempool") {
+      renderMempoolSummary(opt(r.mempool_summary), r, mempoolOrderOf(r));
+      renderNextBlock(opt(r.mempool_blocks), mempoolOrderOf(r));
+      if (listKey !== null && !mp.paused) renderMempoolList(opt(r.mempool_page), listKey, mempoolOrderOf(r));
+    }
+  };
   let failed = false;
   try {
     const r = await ask(parts);
     // A newer reply already rendered (a view's load sent after this poll
     // and answered first, or this one from a replica behind even after
-    // askFresh's retries): this reply is dropped.
+    // askFresh's retries): this reply's common parts are dropped.
     if (renderCommon(r)) {
       renderStrip(r);
       const blocks = opt(r.blocks) ?? [];
@@ -3486,17 +3672,15 @@ async function poll() {
         if (recentSigOf(blocks) !== recentSig) showRecent(blocks, orderOf(r));
         else if (isOlder(recentOrder, orderOf(r))) recentOrder = orderOf(r);
       }
-      // Only a reply that asked for it: one sent before home was shown
-      // has no mempool part, which would clear the rows.
-      if (parts.mempool && shownKind === "home") renderMempool(opt(r.mempool), orderOf(r));
-      if (parts.mempool_summary && shownKind === "mempool") {
-        renderMempoolSummary(opt(r.mempool_summary), r, orderOf(r));
-        renderNextBlock(opt(r.mempool_blocks), orderOf(r));
-        if (listKey !== null && !mp.paused) renderMempoolList(opt(r.mempool_page), listKey, orderOf(r));
-      }
     }
+    // The mempool's parts have an order of their own, Gate's where it
+    // answers them: fresh ones may come with an older block_explorer reply.
+    renderMempoolParts(r);
   } catch (e) {
     failed = true;
+    // Both canisters failed: the mempool's parts say so of Gate, as they do
+    // when block_explorer answers.
+    if (e.gateReply) renderMempoolParts(e.gateReply);
     const note = $("strip-note");
     note.textContent = `update failed: ${e.message || e}`;
     note.className = "warn";
@@ -3592,6 +3776,55 @@ $("btn-refresh").addEventListener("click", async () => {
     btn.disabled = false;
   }
 });
+
+// The backend's panel and badge.
+function renderBackend() {
+  const gate = backend() === "gate";
+  const badge = $("backend-badge");
+  badge.style.display = gate ? "" : "none";
+  badge.classList.toggle("error", Boolean(gate && gateSeen && (gateSeen.error || gateSeen.otherBranch)));
+  badge.textContent = !gateSeen
+    ? "mempool: Gate"
+    : gateSeen.error
+      ? "mempool: Gate didn't answer"
+      : `mempool: Gate at ${fmtNat(gateSeen.height)}${gateSeen.otherBranch ? ", another branch" : gateSeen.behind > 0n ? `, ${fmtNat(gateSeen.behind)} behind` : ""}`;
+  badge.title =
+    gateSeen && gateSeen.error
+      ? gateSeen.error
+      : gateSeen && gateSeen.otherBranch
+        ? "Gate's tip has block_explorer's height and another hash: its mempool is another branch's until its feeder catches up."
+        : `The mempool's parts come from Gate (${GATE_CANISTER_ID}), the rest from block_explorer (${canisterId}); Gate's tip at its last answer.`;
+  for (const input of document.querySelectorAll('input[name="backend"]')) input.checked = input.value === backend();
+}
+$("backend-be-id").textContent = canisterId;
+$("backend-gate-id").textContent = GATE_CANISTER_ID;
+$("btn-backend").addEventListener("click", () => {
+  const card = $("backend-card");
+  card.style.display = card.style.display === "none" ? "" : "none";
+});
+$("btn-backend-close").addEventListener("click", () => ($("backend-card").style.display = "none"));
+for (const input of document.querySelectorAll('input[name="backend"]')) {
+  input.addEventListener("change", () => {
+    backendChosen = input.value;
+    try {
+      localStorage.setItem(BACKEND_KEY, input.value);
+    } catch {
+      // No storage (a private window's setting): the choice lasts this page.
+    }
+    // A new generation: what's out (a poll, a load) is older than what
+    // comes now, and the mempool's views take only the new backend's.
+    backendGen++;
+    const floor = { ...NO_ORDER, gen: backendGen };
+    mempoolOrder = mpSummaryOrder = mpBlocksOrder = floor;
+    mpShown = { key: mpKey(), order: floor };
+    // Rows of the old backend still waiting to slide in: none comes.
+    mpStopTrickle();
+    gateSeen = null;
+    renderBackend();
+    loadFromUrl().catch(queryFailed);
+  });
+}
+renderBackend();
 
 poll();
 await loadFromUrl().catch(queryFailed);

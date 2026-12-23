@@ -113,10 +113,15 @@ export function pollDelay(incomplete, sinceMovedMs) {
 // state time (0n from a canister without it), then the order the queries
 // were sent in, for replies from one state. Of two replies one of which
 // has no state time (the canister was just upgraded to give it, or rolled
-// back to before it), the one sent later is the newer.
+// back to before it), the one sent later is the newer. Before all that, an
+// optional `gen`: the page's choice of mempool backend when it was sent
+// (0 without), so that a reply asked of the backend before a switch is
+// older than any after it.
 export const NO_ORDER = { time: 0n, seq: 0 };
 
 export function isOlder(a, b) {
+  const ga = a.gen ?? 0, gb = b.gen ?? 0;
+  if (ga !== gb) return ga < gb;
   if (a.time === 0n || b.time === 0n || a.time === b.time) return a.seq < b.seq;
   return a.time < b.time;
 }
@@ -129,11 +134,13 @@ export const STALE_RETRIES = 3;
 // (`timeOf`) than `newest()`, the newest state seen so far, at most
 // STALE_RETRIES more times: another replica likely answers the next one,
 // or the same one has caught up. A reply without a state time (0n) isn't
-// asked again. Returns the last reply and its time.
-export async function askFresh(send, timeOf, newest) {
+// asked again. `fresh` (optional): whether the reply's other parts are
+// fresh too (another canister's, by its own state time); one that isn't is
+// asked again as well. Returns the last reply and its time.
+export async function askFresh(send, timeOf, newest, fresh = () => true) {
   for (let tries = 0; ; tries++) {
     const r = await send();
     const time = timeOf(r);
-    if (time === 0n || time >= newest() || tries >= STALE_RETRIES) return { r, time };
+    if (((time === 0n || time >= newest()) && fresh(r)) || tries >= STALE_RETRIES) return { r, time };
   }
 }

@@ -25,9 +25,30 @@
       <span id="tip-age" class="muted"></span>
       <span class="muted">difficulty <span id="tip-difficulty">…</span></span>
       <span class="spacer"></span>
+      <span id="backend-badge" class="status" style="display: none"></span>
       <span id="refresh-status" class="status"></span>
+      <button id="btn-backend" class="secondary small" title="Which canister answers the mempool's parts">⚙ Backend</button>
       <button id="btn-refresh" class="secondary small" title="Load the view shown again">↻ Refresh</button>
     </div>
+
+    <section class="card" id="backend-card" style="display: none">
+      <div class="card-head">
+        <h2>Mempool backend</h2>
+        <span class="spacer"></span>
+        <button id="btn-backend-close" class="secondary small">Close</button>
+      </div>
+      <label class="choice">
+        <input type="radio" name="backend" value="block_explorer" />
+        <strong>block_explorer</strong> <span id="backend-be-id" class="muted hash"></span>: every part of every view.
+      </label>
+      <label class="choice">
+        <input type="radio" name="backend" value="gate" />
+        <strong>Gate</strong> <span id="backend-gate-id" class="muted hash"></span>, the wasm32 mempool canister (an experiment): home's
+        mempool card and the Mempool page. Blocks, transactions, addresses and the double-spends stay with block_explorer: Gate keeps
+        only the UTXO set, recent headers and the mempool.
+      </label>
+      <p class="muted">The choice is kept in this browser.</p>
+    </section>
 
     <section class="card" id="strip-card">
       <div class="card-head">
@@ -357,7 +378,7 @@
       <div class="card-head">
         <h2>Address</h2>
         <span class="spacer"></span>
-        <span class="muted" title="Unspent outputs only, as the UTXO set holds them: no transaction history (spent outputs, past payments). The mempool's unconfirmed transactions are apart (Unconfirmed): what they pay the address and spend of it.">unspent outputs only ⓘ</span>
+        <span class="muted" title="Unspent outputs only: no transaction history (spent outputs, past payments). First the outputs the mempool's transactions pay the address that none of them spends (unconfirmed), then the UTXO set's, newest first, each one a mempool transaction spends marked with it. Balance and Unspent outputs count the set's; Unconfirmed, what the mempool's transactions pay the address and spend of it.">unspent outputs only ⓘ</span>
       </div>
       <div class="hashline">
         <span id="addr-text" class="hash"></span><button class="copy-btn" data-copy-target="addr-text" title="Copy">⎘</button>
