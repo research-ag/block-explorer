@@ -9,20 +9,26 @@ step 2, on a PocketIC server. Gate B runs the same canister on mainnet: see
 | file | what |
 |---|---|
 | `src/UtxoPages.mo` | the UTXO set: a salted SipHash-1-3-128 table of 64 KiB slotted pages in a Region, groups of up to 64 outputs of a transaction, compressed amounts and scripts, an arena for long scripts, overflow pages, lazy compaction; lookup, spend, create, restore, delete, and the bench's synthetic page fill |
-| `src/Gate.mo` | the actor (moc 1.16.x, `--legacy-persistence --incremental-gc`): `push_block` (a stripped block, checked against the tip and the merkle root, applied whole: spends, creations, an undo record, the mempool's events), `undo_block`, `push_mempool` / `mempool_precheck` / `mempool_txids` as block_explorer has them, the bench's setup methods, `stats`, `bench_table` (a coin's hash, lookup and spend) and `mempool_digest` (the ranking, for comparing runs) |
+| `src/Gate.mo` | the actor (moc 1.16.x, `--legacy-persistence --incremental-gc`): `push_headers` and `set_raw_headers` (the headers Gate verifies, see *Headers and undos*), `push_block` (a stripped block under the heaviest chain's next header, checked against its merkle root, applied whole: spends, creations, an undo record, the mempool's events), its own undos (one block a message, when another branch is the heaviest), `chain_state`, `push_mempool` / `mempool_precheck` / `mempool_txids` as block_explorer has them, the bench's setup methods, `stats`, `bench_table` (a coin's hash, lookup and spend) and `mempool_digest` (the ranking, for comparing runs) |
+| `src/HeaderChain.mo` | the headers Gate verifies: block_explorer's checks (bitcoin-primitives' `Header`), the heaviest chain over a ring of 6,144 in a Region, the branches beside it in `heaviest-chain`'s fork store, the switch by its `Reorg` |
+| `src/Pow.mo` | `EASY`: regtest's difficulty, `true` only in the tests' builds, `out/gate-easy.wasm` and `out/gate-forcegc.wasm` (never for mainnet) |
 | `src/mempool/` | block_explorer's Mempool.mo and its modules, from the hash-index branch (PR #121) with main's projected blocks (PR #127), cluster limits (PR #139) and the parent its child pays for (PR #143) since, with small edits marked "Gate A"; `Chain.mo`, `RawBlocks.mo`, `BlockEngine.mo` and `Esplora.mo` are shims with the names Mempool.mo uses |
 | `src/Prof.mo`, `src/PR.mo` | the profiler: instructions by structure ("bucket"), and Region pages touched and written per message; `PR.mo` routes Region accesses through it |
 | `src/VerifierStub.mo` | a verifier that says yes, with the verifier's Candid (`set_mode`: a no to the last check, a verdict too few or too many, or no answer) |
 | `src/TableTest.mo` | UtxoPages against a reference map, random operations on a few buckets (overflow, compaction, the arena); `table_test.py` runs 6 seeds, 3,000–20,000 operations on 1–64 buckets |
+| `src/RelayTest.mo` | for headers_test: two `push_headers` calls from a canister beside Gate, the second once Gate has undone a block (an ingress message can't land between two undo messages on PocketIC) |
 | `src/ClusterTest.mo` | the cluster limits, and the parent its child pays for, in Gate's copy of the mempool: block_explorer's cases (`test/MempoolCluster*.test.mo`, `test/MempoolPairs.test.mo`), Gate's own (a block settled once, one that takes a version that lost, an undo that evicts, stopped at each step; a block that takes such a pair or its parent alone, and its undo; the address index's sets through blocks, an undo and a replacement; a cap lowered under what the mempool holds, and caps of 0, 1 and 2^80), the address index held to a walk of the store after each step (`Mempool.checkScripts`), random transactions against the limits worked out from the definition, and random batches of such pairs |
-| `harness/capture.py` | reads the replay data from bitcoind's JSON-RPC (read-only), run over ssh on the node |
-| `harness/replay.py` | the replay on a PocketIC server, with its checks (coins after each block, an undo and redo of the last block, two blocks undone and applied again with each one's median time past, a push after the upgrade); `--heap --page-bench` times a sorted page of the mempool from the order maps and from one scan of the entries (`Gate.page_bench`, `Mempool.pageScan`) as the mempool grows |
+| `harness/capture.py` | reads the replay data from bitcoind's JSON-RPC (read-only), run over ssh on the node; `has` and `reorg` for a stale block |
+| `harness/easychain.py` | made-up header chains at regtest's difficulty for the tests: seeds, real blocks under made-up headers, branches that make Gate undo |
+| `harness/fetch_headers.py` | real mainnet headers from an Esplora API (block_explorer's, queries), each checked against its hash |
+| `harness/headers_test.py` | the headers and Gate's own undos (*Headers and undos*): made-up branches on `gate-easy`, real headers through a retarget and a real block on `gate`, a real mainnet reorg (the stale block 974,400), and the window's reach (a branch header at a retarget, checked with the headers 2,016 ahead) |
+| `harness/replay.py` | the replay on a PocketIC server (on `gate-easy`: the blocks under made-up headers, the undos from mined branches), with its checks (coins after each block, an undo and redo of the last block, two blocks undone and applied again with each one's median time past, a push after the upgrade); `--heap --page-bench` times a sorted page of the mempool from the order maps and from one scan of the entries (`Gate.page_bench`, `Mempool.pageScan`) as the mempool grows |
 | `harness/report.py` | the replay's figures against the go criteria |
 | `harness/pages.py` | page charges by structure, from a Linux and a macOS replay |
 | `harness/table_test.py` | runs TableTest.mo |
 | `harness/cluster_test.py` | runs ClusterTest.mo, each case on a PocketIC instance of its own: under 0.6 GB of memory, server included |
 | `harness/admit_test.py` | a legacy transaction of 675 P2PKH inputs (99.9 kB) pushed alone, with the signature checks off and on: some 5.1B instructions of scripts before admission, past `ADMIT_LIMIT`; both must come in, so admission counts only its own instructions when it runs in the push's own message. Under 0.5 GB of memory, server included |
-| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, conversions the table must refuse (another dump's, for another salt or bucket count), an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind and the service from the first block after it, a verifier that answers wrong or not at all, a stranger's pushes (`inspect`), the mempool's cap (`set_mempool_cap`: refused to a stranger and a feeder, any value taken (0, 1, 2^80), the default after the upgrade from `OLD_GATE` and after a reinstall, kept by an upgrade and by the mempool an undo makes anew), `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit), and last a parent without a fee, alone and with the child that pays for it, and the signature checks (`set_signature_checks`: refused to a stranger and a feeder, kept by an upgrade; off, a push calls no verifier and its checks pass, on again it calls it). Run it with few buckets (8) and with many, so that some are empty. Mainnet's blocks 525140-525142 with 8 and with 1000 buckets stay under 0.9 GB of memory, server included; full recent blocks, or 4000 buckets, pass 1 GB. The upgrade needs `OLD_GATE` set (that wasm's path), and the reinstall after this wasm's own whole fill needs it unset, so a full test is two runs, one each way; the last line names what a run left out; the undos of blocks need a capture of at least 3 blocks; the evictions and their limit also need a transaction of the last block, admitted to the mempool, that spends an output of the block before it. The last line is `ok, all of it`, or `ok, but not tested:` and what was left out |
+| `harness/fill_test.py` | Gate B's path on PocketIC: a dump with edge cases, `gate-fill` convert, upload (resumed, re-cut, after a reinstall, and with the directory converted again under it) and check, conversions the table must refuse (another dump's, for another salt or bucket count), an upgrade from `OLD_GATE` that keeps the set, `gate-feeder`'s seed from a made-up bitcoind (the header window's too) and the service from the first block after it, a branch beside the seed's block (nothing can undo it: out of service until it comes back), blocks refused off the heaviest chain, a verifier that answers wrong or not at all, a stranger's pushes (`inspect`), the mempool's cap (`set_mempool_cap`: refused to a stranger and a feeder, any value taken (0, 1, 2^80), the default after the upgrade from `OLD_GATE` and after a reinstall, kept by an upgrade and by the mempool an undo makes anew), `get`'s mempool parts, then real blocks on the filled set, with undos (past the seed, and past the evictions' limit), and last a parent without a fee, alone and with the child that pays for it, and the signature checks (`set_signature_checks`: refused to a stranger and a feeder, kept by an upgrade; off, a push calls no verifier and its checks pass, on again it calls it); then `gate-feeder run` end to end on a Gate of its own: the header window's seed, headers and blocks, and a reorg of bitcoind's that reaches Gate only as headers. On `gate-easy`, the blocks under made-up headers. Run it with few buckets (8) and with many, so that some are empty. Mainnet's blocks 525140-525142 with 8 and with 1000 buckets stay under 0.9 GB of memory, server included; full recent blocks, or 4000 buckets, pass 1 GB. The upgrade needs `OLD_GATE` set (that wasm's path), and the reinstall after this wasm's own whole fill needs it unset, so a full test is two runs, one each way; the last line names what a run left out; the undos of blocks need a capture of at least 3 blocks; the evictions and their limit also need a transaction of the last block, admitted to the mempool, that spends an output of the block before it. The last line is `ok, all of it`, or `ok, but not tested:` and what was left out |
 
 The edits to Mempool.mo:
 - its `Base` reads coins through a function (the table), not UtxoSet;
@@ -78,7 +84,7 @@ Then here. The compiler is Gate's own, not the one `mops.toml` pins:
 
 ```bash
 # moc 1.16.2 (legacy persistence): any 1.16.x from the motoko releases
-MOC=/path/to/moc ./build.sh                    # out/gate.wasm, out/stub.wasm, out/tabletest.wasm, out/clustertest.wasm, out/gate-forcegc.wasm
+MOC=/path/to/moc ./build.sh                    # out/gate.wasm, out/stub.wasm, out/tabletest.wasm, out/clustertest.wasm; for tests only, at regtest's difficulty: out/gate-easy.wasm, out/gate-forcegc.wasm
 ```
 
 With `wasm-opt` on the PATH it also writes an optimized `.opt.wasm` of each,
@@ -120,6 +126,15 @@ python3 harness/cluster_test.py http://127.0.0.1:18080   # exits 1 if a case fai
 ```bash
 python3 harness/admit_test.py http://127.0.0.1:18080   # exits 1 unless both come in
 ```
+
+```bash
+python3 harness/headers_test.py http://127.0.0.1:18080 --real headers-977760-979810.json blocks-979189.json --reorg headers-973728-974401.json reorg-974400.json --window headers-973728-977824.json
+```
+
+headers_test's real parts take real headers (`fetch_headers.py FROM TO
+OUT.json`, from block_explorer's Esplora API) and blocks from the node
+(below): `blocks 979189 3`, and `reorg` of a stale block the node still
+holds (`has HASH...` tells; block_explorer's `reorg_log` names them).
 
 The data stays out of the repository (tens of MB). From the node, read-only.
 capture.py sends the RPC credentials in clear text, only to the loopback
@@ -163,6 +178,73 @@ Replay options:
   heap read after each block's worth. The build collects after every
   message, so its heap readings are live sizes (its costs aren't
   representative).
+
+## Headers and undos
+
+Gate doesn't take its node's word for the chain, only what it can verify
+after an upload:
+- **Headers** (`push_headers`, up to 2,000 a call) pass block_explorer's
+  checks: bitcoin-primitives' `Header.validateParsed` (the parent, the bits
+  with their retargets, proof of work, the median time of the last 11, two
+  hours in the future at most, BIP34/65/66's versions) and the rule against
+  a header more than a year before the tip's. Gate keeps the heaviest
+  chain's last 6,144 in a ring Region (128 bytes each), the branches beside
+  it in `heaviest-chain`'s fork store, pruned 2,000 below the tip (below
+  Gate's blocks where the headers run further ahead). A branch
+  takes over only with strictly more work: the first seen keeps a tie.
+  Work counts from the seed's first header. Headers run ahead of the
+  blocks by 2,016 at most, but for one more on a branch beside the
+  heaviest chain that makes it the heaviest: a branch that ties the
+  heaviest chain at the limit still takes over. The ring holds what a
+  kept branch's checks read: 2,017 ahead, 2,000 below the blocks, and the
+  2,015 below that a branch's first retarget reads (6,033 heights).
+- **The seed** (`set_raw_headers`): the raw headers from the tip's
+  difficulty period's first block to the tip, and deep enough for a
+  branch that forks up to 100 below the tip (`HeaderChain.seedFrom`),
+  each hashing to the header Gate holds at its height, so it takes
+  nothing on trust but the tip it was filled for. A feeder may send it
+  once (the feeder's `seed` does), a controller any time. Without it Gate
+  takes no header and no block and is out of service; an upgrade from a
+  build without headers starts there.
+- **Blocks** (`push_block`): only the heaviest chain's next header, on the
+  tip (`chain_state`'s `next` says which).
+- **Undos**: when the heaviest chain leaves Gate's tip, Gate undoes its
+  blocks itself, one a message (self-calls started by the push that
+  switched the chain, and after an upgrade), down to the common block. It
+  is out of service meanwhile (`out_of_service` says to which height), and
+  takes no mempool push. If an undo traps, it stops there and says why;
+  an upgrade clears that and starts the undos again. A failure counts only
+  for the block it was for: if the tip moved meanwhile, the undo goes on
+  with the tip. A header push whose undo can't be sent (the canister's
+  queue full, its cycles at the freezing threshold) fails whole, the
+  switch with it, and the feeder sends it again; an undo message that
+  can't be sent later tries again a minute on. With no undo record for the tip
+  (the seed's block), it stays out of service until that branch comes
+  back. Nobody can undo a block by a call.
+- **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
+  block Gate's tip shares with bitcoind's chain, then the block Gate asks
+  for, by hash, and waits if bitcoind doesn't have it. While Gate holds
+  bitcoind's branch beside its heaviest chain, each call goes on from the
+  last header sent, that one sent again first: Gate's answer says it
+  still holds it (a controller may have seeded the window again). Where
+  Gate's heaviest chain leaves bitcoind's, it sends the one header past
+  the limit that a tie there needs. Where bitcoind's
+  chain leaves Gate's below the lowest branch point Gate weighs (2,000
+  below its blocks, or its window's low end), it logs an error at every
+  new bitcoind tip and sends nothing: Gate serves its own chain, and a
+  controller must look. A `seed` cut short after `set_tip` sends the
+  header window's seed when run again.
+- **Tests**: `out/gate-easy.wasm` and `out/gate-forcegc.wasm` take
+  headers at regtest's difficulty (`Pow.EASY`, set only by build.sh's
+  copy; neither may go on mainnet), so the tests can mine
+  branches over real blocks; the production build refuses such headers
+  (headers_test checks both). The replay and fill_test run on it.
+- **Measured** (headers_test): a real header 0.14M instructions to check
+  and keep; a real one-block reorg (974,400) undone by Gate in 1.49G.
+- **Not covered:** a branch that leaves the chain below the lowest branch
+  point Gate weighs (Gate refuses it and serves its own chain; the feeder
+  says so); an undo that traps, an undo message that can't be sent, and
+  the restart of undos after an upgrade, aren't exercised by a test.
 
 ## Page charges by structure
 
@@ -238,8 +320,9 @@ Caveats:
   lock back (`gate-feeder seed`), then each block's.
 - **On the node** (`~/gate-b/`, apart from block_explorer's uploaders):
   `gate-b.sh` (`scripts/body-uploader/gate-b.sh`: `convert`, `fill-start`,
-  `check`, `seed`, `start` the block feeder, then `serve` to turn a stopped
-  service on again) and `mempool/gate-mempool.sh`,
+  `check`, `seed`, `start` the block feeder; the live one also has `serve`,
+  to turn a stopped service on again, which goes with the verified headers)
+  and `mempool/gate-mempool.sh`,
   a copy of the mempool uploader that sends to Gate.
 - **`get`:** block_explorer's typed query for the mempool's parts, in its
   types. The frontend's ⚙ Backend choice asks Gate for those parts and
@@ -315,7 +398,7 @@ Caveats:
   `set_mempool_cap(bytes)`, the controllers' alone, any value (they are
   trusted to choose it with care; at 0 nothing comes in), in a stable variable, so an upgrade keeps it; `Mempool.CAP_BYTES` (100 MB) until it's set, and
   `stats` reads it (`mempool_cap`). Every mempool Gate makes takes it: at a
-  start, after an upgrade, and where `undo_block` drops the mempool whole.
+  start, after an upgrade, and where an undo drops the mempool whole.
   Full at 100 MB on 2026-12-18, Gate's memory had grown to 1.11 GB, with
   390 MB live at most; wasm32 can't pass 4 GiB, and Gate's memory limit is
   3 GiB. Full at 150 MB (11:16-14:09, ~100K transactions), 1.24 GB, 369 MB
@@ -329,7 +412,7 @@ Caveats:
   Gate's 3 GiB at 200 MB, and wasm32 can't pass 4 GiB. The other is the
   collector: its increment at a message's end ignores the 40B limit and
   can be the whole rest of a collection, ~22 instructions a byte of live
-  data (macOS PocketIC). `undo_block` stops its evictions at 20B and keeps
+  data (macOS PocketIC). An undo stops its evictions at 20B and keeps
   the other 20B for it, enough for ~0.7-0.8 GB of live data. Lowered under what the mempool holds, nothing goes for it in that
   message: an upload then needs room as when the mempool is full, from the
   200 lowest ranked below it (`ROOM_WALK`), else it's "mempool full"; and

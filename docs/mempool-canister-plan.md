@@ -1173,41 +1173,24 @@ get in before the seed (`push_block` refuses without a tip).
 
 **Catching up:** blocks that come during the fill (~1 h) queue in the
 feeder and are applied from the snapshot's height + 1 on.
+- **First the header window's seed** (`set_raw_headers`, below): after
+  `set_tip` Gate has no headers, and takes no header and no block until
+  that seed. `gate-feeder seed` sends it after `set_tip`, and
+  `gate-feeder run` sends it where Gate has none; an operator who
+  uploads by hand must send it before any header or block.
 - **Gate serves from the feeder's first block on,** not from the seed.
-  The snapshot's block can leave the active chain after the seeder last
-  looked. The feeder looks again before it pushes: if the block is gone,
-  its undo finds no record, and Gate stays out of service.
-- **What that doesn't rule out:** the chain can also change between the
-  feeder's look and its first `push_block`, one block fetch and one call
-  later. Gate then takes the block and serves the branch that just lost,
-  until the feeder's next pass undoes it. That is the same window as
-  before every later block: Gate can't see bitcoind's chain, so it is
-  never fresher than its feeder's last look.
-- **If the snapshot's block itself is gone by that next pass,** its undo
-  finds no record and ends Gate's service. Only a reinstall or
-  `set_serving` brings it back, not a block on it: one sent before that
-  undo may be applied after it, when the feeder has already stopped.
-  `set_serving` names the stop it ends and the tip that was checked
-  (`gate-feeder serve` reads both, then looks the tip up in bitcoind).
-  Gate refuses if its tip is another by then, or if it was stopped again:
-  such an undo leaves the tip as it is.
-- **To bring it back, if the snapshot's block stays off the chain:**
-  reinstall Gate, take a new dump and fill it again (~15T). Nothing else
-  helps: the feeder ends at its first look, and `serve` refuses.
-- **If the block is back on the chain:** start the feeder, then
-  `gate-b.sh serve`, which refuses without a running feeder for this
-  canister. The other way round, a feeder that doesn't start would leave
-  Gate serving with nobody to see the next reorg. The feeder runs on a
-  stopped Gate too.
-- **`gate-feeder serve` doesn't stand in for the first block.** It ends a
-  stop, and a Gate that was only seeded isn't stopped. If the seed's block
-  left and came back before any block went in, `serve` ends the stop, and
-  Gate still waits for its feeder's first block.
-- **If that undo's reply is lost** and the block comes back, the feeder
-  goes on feeding a Gate that doesn't serve. It asks Gate at every look and
-  logs the reason, but doesn't turn it on.
-- **If the handoff stops in between,** Gate stays out of service until a
-  feeder runs.
+  The snapshot's block can leave the heaviest chain after the seeder last
+  looked.
+- **Since Gate verifies headers** (below), it sees that itself: when
+  another branch is heavier than the one through the seed's block, Gate
+  holds no undo record for it and stays out of service (`out_of_service`
+  says so) until that branch comes back, which needs only more headers.
+- **If it doesn't come back:** reinstall Gate, take a new dump and fill
+  it again (~15T).
+- (Before the verified headers, the feeder undid blocks itself, and
+  `set_serving`, from `gate-feeder serve`, ended a stop: live until
+  Gate's next upgrade. A Gate stopped then stays out of service after
+  the upgrade until it applies a block on the heaviest chain.)
 
 **Rejected:**
 - **HTTPS outcalls:** ~800 × 13 cycles a byte, 5× ingress.
@@ -1222,17 +1205,51 @@ running uploaders, which stay unchanged. It follows bitcoind:
   `push_block(header : Blob, txs : [Blob])`, one blob a transaction.
 - A stripped block is ≤ 1 MB by consensus (weight ≤ 4M), so it always
   fits one ingress message.
-- **What Gate B checks:** the header's parent is the tip, and the merkle
+- **What Gate B checks:** the block's header is the next on the heaviest
+  chain of headers Gate verified, its parent is the tip, and the merkle
   root matches the stripped transactions' txids.
-- **Planned, not built:** proof of work, and the choice of the heaviest
-  branch. Until then Gate B trusts its feeder for both, and the feeder
-  its bitcoind.
-- On a reorg the feeder undoes blocks until the tip is on the active chain
-  again (`undo_block`, each only at the tip it checked), then pushes the
-  new branch. The canister doesn't choose: it refuses a block whose parent
-  isn't the tip.
+- **The headers** (`push_headers`, up to 2,000 a call): block_explorer's
+  checks (bitcoin-primitives' `Header.validateParsed`: the parent, the
+  bits with their retargets, proof of work, the median time of the last
+  11, two hours in the future at most, BIP34/65/66's versions) and its
+  rule against a header more than a year before the tip's. Gate keeps the
+  last 6,144 of the heaviest chain in a Region ring (all that a kept
+  branch's checks read, its retarget too) and the branches beside
+  it in `heaviest-chain`'s fork store (2,000 below the tip, or below
+  Gate's blocks where the headers run further ahead); a branch takes over
+  only with strictly more work, so the first seen keeps a tie. Work counts from the seed's first header: Gate trusts its seed
+  once, as it trusts its snapshot. Headers run ahead of the blocks by
+  2,016 at most, but for one more that makes a branch beside the
+  heaviest chain the heaviest (a tie at the limit can't hold Gate on the
+  first branch seen).
+- **The seed of the window** (`set_raw_headers`): the raw headers from the
+  difficulty period's first block to the tip, and deep enough for a branch
+  that forks up to 100 below the tip (its median times, and the period
+  before's first block if it crosses a retarget), whichever is lower;
+  each must hash to the header Gate already holds at its height. Once for
+  a feeder, any time for a controller.
+- **Undos:** when the heaviest chain leaves Gate's tip, Gate undoes its
+  blocks itself, one a message (self-calls, started by the header push
+  that switched it, and again after an upgrade), down to the common
+  block; the feeder then sends the branch's blocks. Gate is out of service
+  while it undoes, and if an undo traps it stops there and says why (an
+  upgrade starts the undos again). A header push whose undo can't be sent
+  fails whole, the switch with it. No caller can undo a
+  block.
+- **The feeder** (`gate-feeder run`) sends bitcoind's headers from the
+  block Gate's tip shares with bitcoind's chain, then the block Gate asks
+  for (`chain_state`'s `next`), by hash; it waits if bitcoind doesn't
+  have it. It never undoes. Where bitcoind's chain leaves Gate's deeper
+  than Gate weighs a branch, it says so as an error and sends nothing.
 - Only the controllers and the feeder's principal may call `push_block`
-  and `undo_block` (a caller check).
+  and `push_headers` (a caller check).
+- **Not checked:** a branch that leaves the chain more than 2,000 below
+  Gate's blocks, or below its window of 6,144 headers (Gate can't weigh
+  it, and refuses its headers; Gate serves its own chain until a
+  controller steps in, and the feeder logs an error). A heavier branch
+  whose blocks never come (withheld, or invalid in a way Gate checks)
+  keeps Gate waiting below its old tip until another branch outweighs it:
+  the most-work rule, which only a majority of the hash rate can bend.
 
 ### Mempool transactions: a second uploader process
 

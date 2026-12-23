@@ -21,6 +21,7 @@ import hashlib, os, struct, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from replay import COIN, GATE, H, OUTCOMES, STUB, Gate, dsha, install, started  # noqa: E402
+import easychain  # noqa: E402
 import pic  # noqa: E402
 
 ADMIT_LIMIT = 1_800_000_000
@@ -60,7 +61,12 @@ def main():
     install(p, c, open(GATE, "rb").read(), init)
     started(p)
     g = Gate(p, c)
-    g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [TIP, b"\x02" * 32, [1_765_000_000 + 600 * i for i in range(11)]], "setup")
+    # A made-up tip, and its header window's seed (easychain.py): Gate serves
+    # only with both.
+    times = [1_765_000_000 + 600 * i for i in range(11)]
+    raws, tip_hash = easychain.Chain().seed(TIP, times, easy=False)
+    g.call("set_tip", ["nat", "blob", ("vec", "nat32")], [TIP, tip_hash, times], "setup")
+    g.call("set_raw_headers", [("vec", "blob")], [raws], "setup")
     txs = {on: legacy(b"on" if on else b"off") for on in (False, True)}
     g.call("add_coins", [("vec", COIN)], [[c for _, _, cs in txs.values() for c in cs]], "setup")
     bad = []

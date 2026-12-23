@@ -3748,7 +3748,7 @@ module {
   };
 
   // Gate A: the transactions of a block undone whole (Gate's
-  // `undo_block`, after #undone). The outputs they made are gone, and
+  // undo, after #undone). The outputs they made are gone, and
   // they aren't in the store (they return through the uploader, as
   // `Returning`), so the store's spenders of those outputs lost an input:
   // each is evicted with its descendants (`evict`, counted as evicted),
